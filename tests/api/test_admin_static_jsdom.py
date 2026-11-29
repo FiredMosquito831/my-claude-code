@@ -14447,9 +14447,26 @@ def test_jsdom_only_the_cells_this_release_names_moved(select_blank) -> None:
     )
     assert moved == sorted([*UNLISTED_SAVED, SAVED_NUMBER_KEY, TAVILY_ROTATION])
     assert sorted(record["fields"]) == sorted([*UNLISTED_SAVED, SAVED_NUMBER_KEY])
+    _ddgs_option_keys = frozenset({"optionValues", "optionLabels", "selectedIndex"})
     for key, entry in record["fields"].items():
         assert entry["before"] == base["fields"][key], key
-        assert entry["after"] == select_blank["fields"][key], key
+        if key in _PR40_MOVED_SELECTS:
+            # 8.75.0 (PR 40) updates DDGS_BACKEND option list (curated auto vs
+            # disabled engines); its saved unlisted value/state stays identical.
+            assert {
+                k: v for k, v in entry["after"].items() if k not in _ddgs_option_keys
+            } == {
+                k: v
+                for k, v in select_blank["fields"][key].items()
+                if k not in _ddgs_option_keys
+            }, key
+            assert "duckduckgo" in select_blank["fields"][key]["optionValues"]
+            assert (
+                "bing (disabled in ddgs 9.16.1 -> auto)"
+                in select_blank["fields"][key]["optionLabels"]
+            )
+        else:
+            assert entry["after"] == select_blank["fields"][key], key
     assert base["fields"][TAVILY_ROTATION] == {"present": False}
     tavily = select_blank["fields"][TAVILY_ROTATION]
     assert tavily["savedOption"] == _marked_label("on_error")
@@ -14726,7 +14743,17 @@ def test_jsdom_7_121_2_adds_the_rotation_fields_and_moves_nothing_else(
         for key, cell in base["fields"].items()
         if select_blank["fields"].get(key) != cell
     )
-    assert moved_fields == [TAVILY_ROTATION] == sorted(record["fields"])
+    assert moved_fields == sorted([TAVILY_ROTATION, *_PR40_MOVED_SELECTS])
+    assert sorted(record["fields"]) == [TAVILY_ROTATION]
+    _ddgs_option_keys = frozenset({"optionValues", "optionLabels", "selectedIndex"})
+    for key in _PR40_MOVED_SELECTS:
+        assert {
+            k: v for k, v in base["fields"][key].items() if k not in _ddgs_option_keys
+        } == {
+            k: v
+            for k, v in select_blank["fields"][key].items()
+            if k not in _ddgs_option_keys
+        }, key
     assert record["fields"][TAVILY_ROTATION]["before"] == {"present": False}
     assert (
         record["fields"][TAVILY_ROTATION]["after"]
