@@ -1,6 +1,6 @@
 # Web search
 
-Claude Code's official `web_search` server tool, fulfilled at the proxy by 16 search providers (including Context7's library documentation since 7.113.0 and DeepSeek's standalone Search API since 8.25.0). Moved out of the README in 6.57.0.
+Claude Code's official `web_search` server tool, fulfilled at the proxy by 17 search providers (including Context7's library documentation since 7.113.0, DeepSeek's standalone Search API since 8.25.0, and opt-in ChatGPT OAuth web search). Moved out of the README in 6.57.0.
 
 Claude Code's `web_search` is an Anthropic **server tool**: normally Anthropic's servers execute the search and bill you for it. MCC fulfills that server tool at the proxy level instead — the client emits a `web_search` tool-use block, MCC runs the search against a provider you choose (or the keyless default), and streams the results back as a regular text block. No Anthropic search credits are used, and the whole flow works with any model provider.
 
@@ -11,7 +11,7 @@ Claude Code's `web_search` is an Anthropic **server tool**: normally Anthropic's
 
 ### Search Providers
 
-MCC supports 16 search backends, resolved by `WEB_SEARCH_PROVIDER`:
+MCC supports 17 search backends, resolved by `WEB_SEARCH_PROVIDER`:
 
 | Provider | Env var | Free tier | Get a key |
 | --- | --- | --- | --- |
@@ -31,10 +31,11 @@ MCC supports 16 search backends, resolved by `WEB_SEARCH_PROVIDER`:
 | SerpAPI | `SERPAPI_API_KEY` | 250 free searches/month | [serpapi.com/manage-api-key](https://serpapi.com/manage-api-key) |
 | Context7 (library docs) | `CONTEXT7_API_KEY` | Free key from the dashboard; paid plans raise the limits | [context7.com/dashboard](https://context7.com/dashboard) |
 | DeepSeek (manual-only) | `DEEPSEEK_SEARCH_API_KEY` | $0.75 per 1,000 successful calls (no free tier) | [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) |
+| ChatGPT OAuth (opt-in, manual-only) | `CHATGPT_OAUTH_WEBSEARCH_ENABLED` | Uses existing ChatGPT/Codex OAuth accounts (shared with Providers tab) | [OAuth Providers](./OAUTH-PROVIDERS.md#chatgpt-oauth-provider-experimental) |
 
-`WEB_SEARCH_PROVIDER` accepts `auto` (default), `off`, `disabled`, or one of the provider IDs `ddgs | ollama | exa | tavily | brave | searxng | jina | serper | firecrawl | linkup | perplexity | parallel | searchapi | serpapi | context7 | deepseek`:
+`WEB_SEARCH_PROVIDER` accepts `auto` (default), `off`, `disabled`, or one of the provider IDs `ddgs | ollama | exa | tavily | brave | searxng | jina | serper | firecrawl | linkup | perplexity | parallel | searchapi | serpapi | context7 | deepseek | chatgpt_oauth`:
 
-- **`auto`** cascades across all configured auto-eligible providers in catalog order — never `context7` (library documentation) or `deepseek` (paid `$0.75/1k` standalone Search API) — before falling back to the keyless `ddgs` metasearch and then the keyless DuckDuckGo hop (both [below](#the-ddgs-provider-is-a-metasearch)), so search works **zero-config out of the box**.
+- **`auto`** cascades across all configured auto-eligible providers in catalog order — never `context7` (library documentation), `deepseek` (paid `$0.75/1k` standalone Search API), or `chatgpt_oauth` (consumes ChatGPT subscription quota) — before falling back to the keyless `ddgs` metasearch and then the keyless DuckDuckGo hop (both [below](#the-ddgs-provider-is-a-metasearch)), so search works **zero-config out of the box**.
 - **`off`** runs only the keyless DuckDuckGo hop, without the provider registry or `ddgs`.
 - **`disabled`** rejects web searches without making an outbound search request.
 - An explicit ID pins that provider and is strict by default: missing credentials or upstream failure are surfaced instead of silently changing providers.
@@ -119,6 +120,16 @@ DeepSeek exposes a dedicated standalone search endpoint (`POST` to `api.deepseek
 
 **`auto` never selects `deepseek`** (even when `DEEPSEEK_API_KEY` or `DEEPSEEK_SEARCH_API_KEY` is configured) so web searches cannot quietly charge your account: pin `WEB_SEARCH_PROVIDER=deepseek`, pass `provider="deepseek"` to `/v1/websearch`, or add `deepseek` explicitly to `WEB_SEARCH_CHAIN`. `DEEPSEEK_SEARCH_NEED_CONTENT` (or `include_content`) requests full Markdown page bodies in `content`; `DEEPSEEK_SEARCH_LOCALIZATION` takes an optional IPv4/IPv6 address string (`country` codes are never forwarded into `localization`). Verified against fake upstream payloads; not verified on a live DeepSeek key.
 
+### ChatGPT OAuth: subscription web search (opt-in, 8.76.0)
+
+`chatgpt_oauth` executes standalone `/v1/websearch` (and search chain steps) through `chatgpt.com/backend-api/codex/responses` using Codex's hosted `web_search` tool and the same multi-account OAuth credential store (`~/.mcc/auth/chatgpt-oauth.json`) as the **Providers** tab:
+
+- **Strictly opt-in:** `CHATGPT_OAUTH_WEBSEARCH_ENABLED` defaults to `false` and `auto_select` stays disabled (`false`), so `WEB_SEARCH_PROVIDER=auto` never selects `chatgpt_oauth` or consumes your ChatGPT subscription quota silently. Pin `WEB_SEARCH_PROVIDER=chatgpt_oauth`, add `chatgpt_oauth` to `WEB_SEARCH_CHAIN`, or pass `provider="chatgpt_oauth"` to `/v1/websearch` after enabling it.
+- **Model, reasoning, and sources defaults:** Uses `gpt-6-luna` (`CHATGPT_OAUTH_WEBSEARCH_MODEL`) with `reasoning.effort="high"` (`CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT`) and `include: ["web_search_call.action.sources"]` (`CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES`, on by default) so both inline `url_citation` annotations and consulted `action.sources` return with deduplicated URLs and an optional answer lead (`answer_summary`).
+- **Multi-account pool & failover:** Every ChatGPT OAuth account stored on the **Providers** or **Web Search** page is a slot in the `chatgpt_oauth` web search pool, governed by `CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY` (empty inherits `CHATGPT_OAUTH_ACCESS_TOKEN_ROTATION` or defaults to `failover` across 2+ accounts). A `401` refreshes only that slot's token once; a `429` or `usage_limit_reached` cooldown benches that account and immediately fails over to the next healthy account before surfacing to `WEB_SEARCH_CHAIN`. Single-account pools stay on the never-outage rule.
+- **Web Search UI controls (`8.76.0`):** In **Admin UI → Web Search**, the **ChatGPT OAuth** card displays the live account count, pool health badges, and **Providers** sharing hint; opening its **Configure** drawer exposes inline account status, **Refresh** / **Disconnect**, **Log in with device code**, **Browser login**, and **Import Codex CLI tokens** backed by `GET /admin/api/websearch/providers` and `/admin/api/chatgpt-oauth/*`.
+- **Advanced knobs:** Supports `allowed_domains` (normalized and capped at 20 domains per OpenAI Responses specification), `CHATGPT_OAUTH_WEBSEARCH_CONTEXT_SIZE` (`low`/`medium`/`high` or per-request `search_depth`), `CHATGPT_OAUTH_WEBSEARCH_EXTERNAL_WEB_ACCESS` (`true`/`false`), and `CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY` / `CHATGPT_OAUTH_WEBSEARCH_LOCATION_CITY` / `CHATGPT_OAUTH_WEBSEARCH_LOCATION_TIMEZONE` (`user_location`).
+
 ### The ddgs provider is a metasearch
 
 The keyless provider `auto` falls back to — **DuckDuckGo (ddgs)** on the Web Search page — is the `ddgs` package (MIT), a **metasearch**, not DuckDuckGo itself. With **Backend engine** (`DDGS_BACKEND`) left empty (`auto`), MCC asks a **curated web-first engine set** (`duckduckgo`, `brave`, `startpage`, `mojeek`, `yahoo`) rather than letting `wikipedia` / `grokipedia` hijack general coding or technical queries or letting `duckduckgo` + `yahoo` collide inside the engine map, merges what returns without blocking on a hung secondary engine, and labels the results `ddgs`. To ask DuckDuckGo and nothing else, pin it:
@@ -171,6 +182,7 @@ Each provider exposes dotenv-only knobs (never in pydantic Settings); empty/unse
 | SerpAPI | `SERPAPI_ENGINE` (`google_light` is cheaper, `num=100` works), `SERPAPI_TBS`, `SERPAPI_GL`, `SERPAPI_HL`, `SERPAPI_SAFE` |
 | SearchAPI.io | `SEARCHAPI_ENGINE` (google/news/scholar/bing), `SEARCHAPI_TIME_PERIOD`, `SEARCHAPI_GL`, `SEARCHAPI_HL`, `SEARCHAPI_SAFE` |
 | DeepSeek | `DEEPSEEK_SEARCH_USE_INFERENCE_KEY` (`false` default: keeps inference `DEEPSEEK_API_KEY` separate), `DEEPSEEK_SEARCH_NEED_CONTENT` (full Markdown `content`), `DEEPSEEK_SEARCH_LOCALIZATION` (optional IP string) |
+| ChatGPT OAuth | `CHATGPT_OAUTH_WEBSEARCH_MODEL` (default `gpt-6-luna`), `CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT` (default `high`), `CHATGPT_OAUTH_WEBSEARCH_CONTEXT_SIZE`, `CHATGPT_OAUTH_WEBSEARCH_EXTERNAL_WEB_ACCESS`, `CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES` (default `true`), `CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY` / `CHATGPT_OAUTH_WEBSEARCH_LOCATION_CITY` / `CHATGPT_OAUTH_WEBSEARCH_LOCATION_TIMEZONE`, `CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY` |
 
 Every option's drawer states what leaving it blank does, so an empty field always reproduces the provider's own default. See the **Web Search Advanced Options** block in [.env.example](../.env.example) for the full list with inline cost notes.
 

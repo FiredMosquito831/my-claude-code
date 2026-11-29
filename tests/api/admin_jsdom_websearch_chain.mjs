@@ -180,11 +180,19 @@ export function prepareWebSearchChainScenario({ window, ROUTES }) {
     '.field[data-key="WEB_SEARCH_FALLBACK_ON_EMPTY"]',
     // 8.75.0: PR 40 short-TTL dedup cache control, additive.
     '.field[data-key="WEB_SEARCH_CACHE_TTL_SECONDS"]',
-    // 8.70.0: Opt-in ChatGPT OAuth standalone websearch card/options/toggle, additive.
+    // 8.70.0+: Opt-in ChatGPT OAuth standalone websearch card/options/toggle, additive.
     '[data-websearch-provider="chatgpt_oauth"]',
     'option[value="chatgpt_oauth"]',
     '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_ENABLED"]',
     '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_MODEL"]',
+    '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT"]',
+    '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_CONTEXT_SIZE"]',
+    '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_EXTERNAL_WEB_ACCESS"]',
+    '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES"]',
+    '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY"]',
+    '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_LOCATION_CITY"]',
+    '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_LOCATION_TIMEZONE"]',
+    '.field[data-key="CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY"]',
   ];
   const stripped = (node) => {
     if (!node) return null;
@@ -464,6 +472,7 @@ export function prepareWebSearchChainScenario({ window, ROUTES }) {
           label: flat(cg.querySelector(".provider-title-label strong")),
           pill: flat(cg.querySelector(".status-pill")),
           meta: flat(cg.querySelector(".provider-meta")),
+          oauthSummary: flat(cg.querySelector(".ws-oauth-card-summary")),
           buttons: Array.from(cg.querySelectorAll(".card-actions button")).map(flat),
           useDisabled: Boolean(cg.querySelector(".card-actions button")?.disabled),
           gridEnabledField: Boolean(
@@ -476,8 +485,21 @@ export function prepareWebSearchChainScenario({ window, ROUTES }) {
               (node) => node.dataset.key,
             );
             const hasKeyManager = Boolean(body.querySelector(".ws-key-manager"));
+            const hasOAuthPanel = Boolean(body.querySelector(".ws-oauth-panel"));
+            const oauthButtons = Array.from(
+              body.querySelectorAll(".ws-oauth-panel button"),
+            ).map(flat);
+            const modelSuggestions = Array.from(
+              body.querySelectorAll(".ws-oauth-model-chip"),
+            ).map((btn) => btn.dataset.modelSlug || flat(btn));
             closeDialog();
-            return { keys, hasKeyManager };
+            return {
+              keys,
+              hasKeyManager,
+              hasOAuthPanel,
+              oauthButtons,
+              modelSuggestions,
+            };
           })(),
         }
       : null;

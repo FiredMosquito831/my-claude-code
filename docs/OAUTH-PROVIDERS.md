@@ -124,6 +124,8 @@ models.dev's `openai` catalogue is **not** used to decide which models exist (it
 
 **ChatGPT OAuth is experimental and unsanctioned.** It is not an official OpenAI API product. The ChatGPT/Codex backend only exposes a limited set of built-in tools, so custom MCC tools may be rejected; use it at your own risk.
 
+**Opt-in standalone Web Search (`8.76.0`).** The same multi-account `~/.mcc/auth/chatgpt-oauth.json` store also backs `chatgpt_oauth` in **Admin UI → Web Search** when `CHATGPT_OAUTH_WEBSEARCH_ENABLED=true` (off by default, never auto-selected by `WEB_SEARCH_PROVIDER=auto`), defaulting to `gpt-6-luna` (`high` reasoning effort, `web_search_call.action.sources` included) with per-account `401` refresh and `429`/quota failover governed by `CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY`. See [Web search](./WEB-SEARCH.md#chatgpt-oauth-subscription-web-search-opt-in-8760).
+
 <a id="google-antigravity-scaffold"></a>
 
 ### Google Antigravity (OAuth, Caution) — scaffold only (8.22.0)

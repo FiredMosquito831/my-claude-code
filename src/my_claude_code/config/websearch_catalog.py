@@ -1085,10 +1085,11 @@ WEBSEARCH_CATALOG: dict[str, WebSearchDescriptor] = {
         requires_key=False,
         auth_kind="oauth",
         supports_domains=True,
-        free_tier="ChatGPT/Codex OAuth subscription (opt-in; consumes Codex quota)",
+        free_tier="ChatGPT/Codex OAuth subscription (opt-in; shared with Providers tab)",
         notes=(
             "Opt-in standalone /v1/websearch via CHATGPT_OAUTH_WEBSEARCH_ENABLED=true "
-            "reusing ChatGPT/Codex OAuth credentials (POST /codex/responses; never auto-selected)."
+            "reusing the shared Providers ChatGPT/Codex OAuth account store "
+            "(POST /codex/responses, default gpt-6-luna high effort; never auto-selected)."
         ),
         advanced_options=(
             WebSearchOptionSpec(
@@ -1097,8 +1098,119 @@ WEBSEARCH_CATALOG: dict[str, WebSearchDescriptor] = {
                 field_type="text",
                 default="",
                 cost_note=(
-                    "Empty uses the default Codex model (gpt-5.4). Override to pin "
-                    "another ChatGPT/Codex model for standalone OAuth web searches."
+                    "Empty uses gpt-6-luna. Override with another Codex model "
+                    "(for example gpt-6.1-sol or gpt-5.4) for OAuth web searches."
+                ),
+            ),
+            WebSearchOptionSpec(
+                env="CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT",
+                label="Reasoning effort",
+                field_type="select",
+                default="",
+                options=(
+                    ("", "high (default)"),
+                    ("low", "low"),
+                    ("medium", "medium"),
+                    ("high", "high"),
+                    ("xhigh", "xhigh"),
+                    ("none", "none"),
+                ),
+                cost_note=(
+                    "Empty uses high reasoning effort. Lower levels reduce latency "
+                    "and Codex subscription quota consumption."
+                ),
+            ),
+            WebSearchOptionSpec(
+                env="CHATGPT_OAUTH_WEBSEARCH_CONTEXT_SIZE",
+                label="Search context size",
+                field_type="select",
+                default="",
+                options=(
+                    ("", "auto / per-request"),
+                    ("low", "low"),
+                    ("medium", "medium"),
+                    ("high", "high"),
+                ),
+                cost_note=(
+                    "Empty lets per-request search_depth decide (or upstream default). "
+                    "Sets Responses web_search search_context_size."
+                ),
+            ),
+            WebSearchOptionSpec(
+                env="CHATGPT_OAUTH_WEBSEARCH_EXTERNAL_WEB_ACCESS",
+                label="External web access",
+                field_type="select",
+                default="",
+                options=(
+                    ("", "true (live index default)"),
+                    ("true", "true (live web)"),
+                    ("false", "false (cached index only)"),
+                ),
+                cost_note=(
+                    "Empty uses upstream default (live web index). Set false to "
+                    "restrict searches to OpenAI's cached web index."
+                ),
+            ),
+            WebSearchOptionSpec(
+                env="CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES",
+                label="Include all consulted sources",
+                field_type="select",
+                default="",
+                options=(
+                    ("", "true (default)"),
+                    ("true", "true"),
+                    ("false", "false (citations only)"),
+                ),
+                cost_note=(
+                    "Empty requests web_search_call.action.sources so all consulted "
+                    "URLs return alongside inline url_citation annotations."
+                ),
+            ),
+            WebSearchOptionSpec(
+                env="CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY",
+                label="Location country (ISO-2)",
+                field_type="text",
+                default="",
+                cost_note=(
+                    "Optional 2-letter ISO country code for approximate user_location "
+                    "bias (for example US, GB, RO)."
+                ),
+            ),
+            WebSearchOptionSpec(
+                env="CHATGPT_OAUTH_WEBSEARCH_LOCATION_CITY",
+                label="Location city",
+                field_type="text",
+                default="",
+                cost_note=(
+                    "Optional city name for approximate user_location search bias "
+                    "(for example New York, London)."
+                ),
+            ),
+            WebSearchOptionSpec(
+                env="CHATGPT_OAUTH_WEBSEARCH_LOCATION_TIMEZONE",
+                label="Location timezone (IANA)",
+                field_type="text",
+                default="",
+                cost_note=(
+                    "Optional IANA timezone for approximate user_location search bias "
+                    "(for example America/New_York, Europe/London)."
+                ),
+            ),
+            WebSearchOptionSpec(
+                env="CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY",
+                label="Account rotation policy",
+                field_type="select",
+                default="",
+                options=(
+                    ("", "auto (failover across accounts)"),
+                    ("failover", "Failover"),
+                    ("round_robin", "Round robin"),
+                    ("least_used", "Least used"),
+                    ("single", "Single account"),
+                ),
+                cost_note=(
+                    "Empty inherits CHATGPT_OAUTH_ACCESS_TOKEN_ROTATION or uses "
+                    "failover when multiple ChatGPT OAuth accounts are linked."
                 ),
             ),
         ),

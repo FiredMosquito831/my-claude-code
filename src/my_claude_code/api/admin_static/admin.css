@@ -13782,6 +13782,149 @@ audio.req-media-preview {
   font-size: 12px;
 }
 
+.ws-oauth-card-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted, #94a3b8);
+}
+
+.ws-oauth-shared-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #334155);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ws-oauth-card-detail {
+  color: var(--muted, #94a3b8);
+  font-size: 12px;
+}
+
+.ws-oauth-chain-pill {
+  font-size: 11px;
+}
+
+.ws-oauth-host {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ws-oauth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border, #334155);
+  border-radius: 10px;
+}
+
+.ws-oauth-shared-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.ws-oauth-shared-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted, #94a3b8);
+}
+
+.ws-oauth-quick-controls,
+.ws-oauth-auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-oauth-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ws-oauth-accounts-heading {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ws-oauth-account-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #334155);
+  border-radius: 8px;
+}
+
+.ws-oauth-account-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ws-oauth-account-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ws-oauth-account-meta {
+  font-size: 12px;
+  color: var(--muted, #94a3b8);
+  overflow-wrap: anywhere;
+}
+
+.ws-oauth-account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ws-oauth-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted, #94a3b8);
+}
+
+.ws-oauth-model-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ws-oauth-model-presets-label {
+  font-size: 11px;
+  color: var(--muted, #94a3b8);
+}
+
+.ws-oauth-model-chip {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ws-oauth-model-chip.is-selected {
+  border-color: var(--accent, #22d3ee);
+  color: var(--accent, #22d3ee);
+}
+
 /* Web Search analytics: a chain row's per-key tries, drawn with the request
    ladder's own .req-chain-tries list. */
 .ws-tries summary {

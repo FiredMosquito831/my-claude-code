@@ -15,7 +15,7 @@ without transport or circular dependencies.
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from my_claude_code.core.websearch.models import WebSearchResultItem
@@ -27,9 +27,38 @@ CODEX_BASE_INSTRUCTIONS = (
 )
 
 CHATGPT_OAUTH_DEFAULT_BASE = "https://chatgpt.com/backend-api"
-CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL = "gpt-5.4"
+CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL = "gpt-6-luna"
+CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT = "high"
+CHATGPT_OAUTH_WEBSEARCH_MODEL_SUGGESTIONS: tuple[str, ...] = (
+    "gpt-6-luna",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.4",
+)
+CHATGPT_OAUTH_WEBSEARCH_SOURCES_INCLUDE = "web_search_call.action.sources"
+CHATGPT_OAUTH_WEBSEARCH_MAX_ALLOWED_DOMAINS = 20
 CHATGPT_OAUTH_ZSTD_THRESHOLD_BYTES = 786_432
 CHATGPT_OAUTH_ZSTD_LEVEL = 3
+
+_VALID_SEARCH_CONTEXT_SIZES = frozenset({"low", "medium", "high"})
+_USER_LOCATION_KEYS = ("country", "city", "region", "timezone")
+_TIME_RANGE_GUIDANCE: dict[str, str] = {
+    "day": "the past 24 hours",
+    "d": "the past 24 hours",
+    "week": "the past 7 days",
+    "w": "the past 7 days",
+    "month": "the past 30 days",
+    "m": "the past 30 days",
+    "year": "the past 12 months",
+    "y": "the past 12 months",
+}
 
 _SNIPPET_MAX_CHARS = 320
 _SNIPPET_CONTEXT_BEFORE = 80
@@ -69,31 +98,100 @@ def normalize_chatgpt_oauth_base_url(raw_base_url: str | None) -> str:
     return base_url or CHATGPT_OAUTH_DEFAULT_BASE
 
 
+def _normalize_allowed_domains(allowed_domains: tuple[str, ...]) -> list[str]:
+    """Normalize, deduplicate, and cap ``allowed_domains`` at Codex's 20-host limit."""
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_domain in allowed_domains:
+        if not isinstance(raw_domain, str):
+            continue
+        candidate = raw_domain.strip()
+        if not candidate:
+            continue
+        if "://" in candidate:
+            try:
+                candidate = (urlsplit(candidate).hostname or "").strip()
+            except ValueError:
+                continue
+        else:
+            candidate = candidate.split("/", 1)[0].strip()
+        candidate = candidate.strip(".").lower()
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        normalized.append(candidate)
+        if len(normalized) >= CHATGPT_OAUTH_WEBSEARCH_MAX_ALLOWED_DOMAINS:
+            break
+    return normalized
+
+
+def _normalize_user_location(
+    user_location: Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    if not isinstance(user_location, Mapping):
+        return None
+    loc: dict[str, str] = {}
+    for key in _USER_LOCATION_KEYS:
+        raw_val = user_location.get(key)
+        if not isinstance(raw_val, str):
+            continue
+        cleaned = raw_val.strip()
+        if not cleaned:
+            continue
+        if key == "country" and len(cleaned) == 2:
+            cleaned = cleaned.upper()
+        loc[key] = cleaned
+    if not loc:
+        return None
+    return {"type": "approximate", **loc}
+
+
 def build_chatgpt_oauth_websearch_payload(
     query: str,
     *,
     model: str = CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL,
     instructions: str = CODEX_BASE_INSTRUCTIONS,
     allowed_domains: tuple[str, ...] = (),
+    reasoning_effort: str | None = CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT,
+    include_sources: bool = True,
+    search_context_size: Literal["low", "medium", "high"] | None = None,
+    user_location: Mapping[str, str] | None = None,
+    external_web_access: bool | None = None,
+    time_range: str | None = None,
 ) -> dict[str, Any]:
     """Build a Codex ``/codex/responses`` JSON payload for ``web_search``."""
 
     tool: dict[str, Any] = {"type": "web_search"}
-    cleaned_domains = [
-        domain.strip()
-        for domain in allowed_domains
-        if isinstance(domain, str) and domain.strip()
-    ]
+    cleaned_domains = _normalize_allowed_domains(allowed_domains)
     if cleaned_domains:
         tool["filters"] = {"allowed_domains": cleaned_domains}
+    if isinstance(search_context_size, str):
+        clean_size = search_context_size.strip().lower()
+        if clean_size in _VALID_SEARCH_CONTEXT_SIZES:
+            tool["search_context_size"] = clean_size
+    normalized_location = _normalize_user_location(user_location)
+    if normalized_location is not None:
+        tool["user_location"] = normalized_location
+    if external_web_access is not None:
+        tool["external_web_access"] = bool(external_web_access)
 
     effective_model = model.strip() if isinstance(model, str) else ""
     if not effective_model:
         effective_model = CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL
 
-    return {
+    effective_instructions = instructions
+    if isinstance(time_range, str):
+        window_phrase = _TIME_RANGE_GUIDANCE.get(time_range.strip().lower())
+        if window_phrase:
+            effective_instructions = (
+                f"{instructions.rstrip()}\n\n"
+                f"Focus search results on sources published within {window_phrase}."
+            )
+
+    payload: dict[str, Any] = {
         "model": effective_model,
-        "instructions": instructions,
+        "instructions": effective_instructions,
         "store": False,
         "stream": True,
         "tools": [tool],
@@ -106,6 +204,14 @@ def build_chatgpt_oauth_websearch_payload(
             }
         ],
     }
+    clean_effort = (
+        reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) else ""
+    )
+    if clean_effort:
+        payload["reasoning"] = {"effort": clean_effort}
+    if include_sources:
+        payload["include"] = [CHATGPT_OAUTH_WEBSEARCH_SOURCES_INCLUDE]
+    return payload
 
 
 def _mapping(value: Any) -> dict[str, Any] | None:
@@ -143,13 +249,14 @@ def _classify_sse_error(container: Mapping[str, Any]) -> tuple[str, str]:
     err = container.get("error")
     err_map = _mapping(err)
     code = _clean_str(err_map.get("code")) if err_map else ""
+    err_type = _clean_str(err_map.get("type")) if err_map else ""
     msg = (
         _clean_str(err_map.get("message"))
         if err_map
         else (_clean_str(err) or _clean_str(container.get("message")))
     )
-    detail = msg or code or "upstream stream error"
-    lower = f"{code} {detail}".lower()
+    detail = msg or code or err_type or "upstream stream error"
+    lower = f"{code} {err_type} {detail}".lower()
     if any(
         token in lower
         for token in ("rate_limit", "rate limit", "too_many_requests", "too many")

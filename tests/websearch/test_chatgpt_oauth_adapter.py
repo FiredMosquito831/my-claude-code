@@ -13,11 +13,19 @@ from fastapi.testclient import TestClient
 from my_claude_code.api.web_tools import outbound, search_chain
 from my_claude_code.api.web_tools.search_providers import reset_runtime_providers
 from my_claude_code.config.constants import CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE
+from my_claude_code.config.credential_names import (
+    oauth_credential_id,
+    oauth_pool_id,
+    set_name,
+)
 from my_claude_code.config.paths import chatgpt_oauth_auth_path, reset_config_dir_cache
 from my_claude_code.config.settings import Settings, get_settings
 from my_claude_code.config.websearch_catalog import WEBSEARCH_CATALOG
 from my_claude_code.core.chatgpt_oauth_websearch import (
     CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL,
+    CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT,
+    CHATGPT_OAUTH_WEBSEARCH_MAX_ALLOWED_DOMAINS,
+    CHATGPT_OAUTH_WEBSEARCH_SOURCES_INCLUDE,
     CHATGPT_OAUTH_ZSTD_THRESHOLD_BYTES,
     CODEX_BASE_INSTRUCTIONS,
 )
@@ -30,7 +38,10 @@ from my_claude_code.websearch.adapters.chatgpt_oauth import (
     ChatGPTOAuthWebSearchProvider,
 )
 from my_claude_code.websearch.analytics import reset_analytics_state
-from my_claude_code.websearch.base import WebSearchProviderConfig
+from my_claude_code.websearch.base import (
+    WebSearchProviderConfig,
+    WebSearchRequestOptions,
+)
 from my_claude_code.websearch.errors import (
     WebSearchAuthError,
     WebSearchConfigError,
@@ -59,7 +70,16 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Pa
         "WEB_SEARCH_CHAIN",
         "CHATGPT_OAUTH_WEBSEARCH_ENABLED",
         "CHATGPT_OAUTH_WEBSEARCH_MODEL",
+        "CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT",
+        "CHATGPT_OAUTH_WEBSEARCH_CONTEXT_SIZE",
+        "CHATGPT_OAUTH_WEBSEARCH_EXTERNAL_WEB_ACCESS",
+        "CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES",
+        "CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY",
+        "CHATGPT_OAUTH_WEBSEARCH_LOCATION_CITY",
+        "CHATGPT_OAUTH_WEBSEARCH_LOCATION_TIMEZONE",
+        "CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY",
         "CHATGPT_OAUTH_ACCESS_TOKEN",
+        "CHATGPT_OAUTH_ACCESS_TOKEN_ROTATION",
         "CHATGPT_OAUTH_ACCOUNT_ID",
         "CHATGPT_OAUTH_BASE_URL",
         "CHATGPT_OAUTH_PROXY",
@@ -311,14 +331,22 @@ class TestChatGPTOAuthAdapter:
         assert req.headers["originator"] == "codex_cli_rs"
         assert req.headers["chatgpt-account-id"] == "acct_42"
         assert req.headers["accept"] == "text/event-stream"
+        assert req.headers["x-client-request-id"]
         assert "content-encoding" not in req.headers
 
         body = json.loads(req.content.decode("utf-8"))
+        assert CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL == "gpt-6-luna"
+        assert CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT == "high"
+        assert (
+            CHATGPT_OAUTH_WEBSEARCH_SOURCES_INCLUDE == "web_search_call.action.sources"
+        )
         assert body == {
-            "model": CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL,
+            "model": "gpt-6-luna",
             "instructions": CODEX_BASE_INSTRUCTIONS,
             "store": False,
             "stream": True,
+            "reasoning": {"effort": "high"},
+            "include": ["web_search_call.action.sources"],
             "tools": [
                 {
                     "type": "web_search",
@@ -617,3 +645,381 @@ class TestRestWebSearchChatGPTOAuthRoute:
         ]
         assert len(recorded) == 1
         assert recorded[0].headers["authorization"] == "Bearer rest-oauth-tok"
+
+
+def _write_multi_account_oauth_store(
+    accounts: list[tuple[str, str, str]],
+    *,
+    names: dict[str, str] | None = None,
+) -> Path:
+    path = chatgpt_oauth_auth_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    account_rows = [
+        {
+            "id": account_id,
+            "origin": "mcc",
+            "write_back": False,
+            "added_at": f"2026-11-27T00:0{index}:00Z",
+            "ordinal": index + 1,
+            "tokens": {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "account_id": account_id,
+                "expires_at": 4_102_444_800,
+            },
+        }
+        for index, (account_id, access_token, refresh_token) in enumerate(accounts)
+    ]
+    payload: dict[str, Any] = {
+        "version": 1,
+        "accounts_version": 1,
+        "tokens": account_rows[0]["tokens"],
+        "accounts": account_rows,
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    if names:
+        pool = oauth_pool_id("chatgpt_oauth")
+        for account_id, display_name in names.items():
+            set_name(pool, oauth_credential_id(account_id), display_name)
+    return path
+
+
+class TestChatGPTOAuthMultiAccountAndAdmin:
+    @pytest.mark.asyncio
+    async def test_payload_options_reasoning_location_context_external_and_domain_cap(
+        self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        del isolated_env
+        _write_managed_oauth_store(access_token="opt-tok", account_id="acct_opt")
+        monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_MODEL", "gpt-6.1-sol")
+        monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT", "low")
+        monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_CONTEXT_SIZE", "high")
+        monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_EXTERNAL_WEB_ACCESS", "false")
+        monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES", "false")
+        monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY", "US")
+        monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_LOCATION_CITY", "New York")
+        monkeypatch.setenv(
+            "CHATGPT_OAUTH_WEBSEARCH_LOCATION_TIMEZONE", "America/New_York"
+        )
+        settings = Settings.model_validate(
+            {
+                **NO_WEB_SEARCH_CREDENTIALS,
+                "CHATGPT_OAUTH_WEBSEARCH_ENABLED": True,
+                "CHATGPT_OAUTH_ACCESS_TOKEN": CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
+            }
+        )
+        provider = build_provider(settings, "chatgpt_oauth")
+        captured: list[httpx.Request] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return _sse_response(_sample_codex_sse_events())
+
+        provider._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        many_domains = (
+            *(
+                f"https://docs-{i}.example.com/path"
+                for i in range(CHATGPT_OAUTH_WEBSEARCH_MAX_ALLOWED_DOMAINS + 5)
+            ),
+            "docs-0.example.com",
+        )
+        try:
+            await provider.search(
+                "latest ai news",
+                allowed_domains=many_domains,
+                request_options=WebSearchRequestOptions(time_range="week"),
+            )
+        finally:
+            await provider.close()
+
+        assert len(captured) == 1
+        body = json.loads(captured[0].content.decode("utf-8"))
+        assert body["model"] == "gpt-6.1-sol"
+        assert body["reasoning"] == {"effort": "low"}
+        assert "include" not in body
+        tool = body["tools"][0]
+        assert tool["type"] == "web_search"
+        assert tool["search_context_size"] == "high"
+        assert tool["external_web_access"] is False
+        assert tool["user_location"] == {
+            "type": "approximate",
+            "country": "US",
+            "city": "New York",
+            "timezone": "America/New_York",
+        }
+        assert len(tool["filters"]["allowed_domains"]) == (
+            CHATGPT_OAUTH_WEBSEARCH_MAX_ALLOWED_DOMAINS
+        )
+        assert tool["filters"]["allowed_domains"][0] == "docs-0.example.com"
+        assert "the past 7 days" in body["instructions"]
+
+    @pytest.mark.asyncio
+    async def test_multi_account_pool_failover_on_429_and_quota(
+        self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        del isolated_env
+        _write_multi_account_oauth_store(
+            [
+                ("acct_one", "tok-one", "ref-one"),
+                ("acct_two", "tok-two", "ref-two"),
+            ],
+            names={"acct_one": "alice@example.com", "acct_two": "bob@example.com"},
+        )
+        settings = Settings.model_validate(
+            {
+                **NO_WEB_SEARCH_CREDENTIALS,
+                "ENABLE_WEB_SERVER_TOOLS": True,
+                "WEB_SEARCH_PROVIDER": "chatgpt_oauth",
+                "CHATGPT_OAUTH_WEBSEARCH_ENABLED": True,
+                "CHATGPT_OAUTH_ACCESS_TOKEN": CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
+                "REQUEST_LOG_ENABLED": False,
+                "WEBSEARCH_LOG_ENABLED": False,
+            }
+        )
+        built = build_provider(settings, "chatgpt_oauth")
+        assert built.config.api_keys == ("acct_one", "acct_two")
+        assert built.config.credential_rotation == "failover"
+        assert built.key_label(0) == "alice@example.com"
+        assert built.key_label(1) == "bob@example.com"
+        await built.close()
+
+        seen_accounts: list[tuple[str, str]] = []
+        cached_providers: dict[str, Any] = {}
+
+        async def _fake_runtime_provider(cfg: Settings, provider_id: str) -> Any:
+            existing = cached_providers.get(provider_id)
+            if existing is not None:
+                return existing
+            prov = build_provider(cfg, provider_id)
+            old = prov.__dict__.get("_client")
+            if old is not None:
+                await old.aclose()
+
+            def _dispatch(req: httpx.Request) -> httpx.Response:
+                auth = req.headers["authorization"]
+                acct = req.headers["chatgpt-account-id"]
+                seen_accounts.append((acct, auth))
+                if acct == "acct_one":
+                    return _sse_response(
+                        [
+                            {
+                                "type": "error",
+                                "error": {
+                                    "code": "usage_limit_reached",
+                                    "message": "weekly cap reached",
+                                },
+                            }
+                        ]
+                    )
+                return _sse_response(_sample_codex_sse_events())
+
+            prov.__dict__["_client"] = httpx.AsyncClient(
+                transport=httpx.MockTransport(_dispatch)
+            )
+            cached_providers[provider_id] = prov
+            return prov
+
+        monkeypatch.setattr(outbound, "runtime_provider", _fake_runtime_provider)
+        monkeypatch.setattr(search_chain, "runtime_provider", _fake_runtime_provider)
+        app = create_test_app(settings)
+        app.dependency_overrides[get_settings] = lambda: settings
+        client = TestClient(app, client=("127.0.0.1", 50000))
+        try:
+            res_1 = client.post(
+                "/v1/websearch",
+                json={"query": "first query", "provider": "chatgpt_oauth"},
+            )
+            assert res_1.status_code == 200, res_1.text
+            res_2 = client.post(
+                "/v1/websearch",
+                json={"query": "second query", "provider": "chatgpt_oauth"},
+            )
+            assert res_2.status_code == 200, res_2.text
+        finally:
+            for prov in cached_providers.values():
+                await prov.close()
+            await reset_runtime_providers()
+
+        # First search tries acct_one (usage_limit_reached -> benched) then fails over to acct_two;
+        # second search skips benched acct_one and goes straight to acct_two.
+        assert seen_accounts == [
+            ("acct_one", "Bearer tok-one"),
+            ("acct_two", "Bearer tok-two"),
+            ("acct_two", "Bearer tok-two"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_multi_account_401_refreshes_only_attempted_slot(
+        self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        del isolated_env
+        _write_multi_account_oauth_store(
+            [
+                ("acct_one", "stale-one", "ref-one"),
+                ("acct_two", "valid-two", "ref-two"),
+            ]
+        )
+        monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY", "round_robin")
+        refreshed_calls: list[str | None] = []
+
+        def _fake_refresh(
+            account_id: str | None = None, *, purpose: Any = None
+        ) -> oauth_creds.ChatGPTOAuthCredentials:
+            del purpose
+            refreshed_calls.append(account_id)
+            return oauth_creds.ChatGPTOAuthCredentials(
+                access_token="fresh-one",
+                account_id=account_id or "acct_one",
+                source_name=oauth_creds.CHATGPT_OAUTH_MANAGED_SOURCE_NAME,
+            )
+
+        monkeypatch.setattr(
+            "my_claude_code.websearch.adapters.chatgpt_oauth.force_refresh_managed_chatgpt_oauth_credentials",
+            _fake_refresh,
+        )
+        settings = Settings.model_validate(
+            {
+                **NO_WEB_SEARCH_CREDENTIALS,
+                "CHATGPT_OAUTH_WEBSEARCH_ENABLED": True,
+                "CHATGPT_OAUTH_ACCESS_TOKEN": CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
+            }
+        )
+        provider = build_provider(settings, "chatgpt_oauth")
+        assert provider.config.credential_rotation == "round_robin"
+        seen: list[tuple[str, str]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            seen.append(
+                (req.headers["chatgpt-account-id"], req.headers["authorization"])
+            )
+            if req.headers["authorization"] == "Bearer stale-one":
+                return httpx.Response(401, json={"error": {"message": "expired"}})
+            return _sse_response(_sample_codex_sse_events())
+
+        provider._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        try:
+            await provider.search("slot refresh")
+        finally:
+            await provider.close()
+
+        assert refreshed_calls == ["acct_one"]
+        assert seen == [
+            ("acct_one", "Bearer stale-one"),
+            ("acct_one", "Bearer fresh-one"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_single_account_preserves_search_pool_never_outage(
+        self, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        del isolated_env
+        _write_managed_oauth_store(access_token="solo-tok", account_id="acct_solo")
+        settings = Settings.model_validate(
+            {
+                **NO_WEB_SEARCH_CREDENTIALS,
+                "ENABLE_WEB_SERVER_TOOLS": True,
+                "WEB_SEARCH_PROVIDER": "chatgpt_oauth",
+                "CHATGPT_OAUTH_WEBSEARCH_ENABLED": True,
+                "CHATGPT_OAUTH_ACCESS_TOKEN": CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
+                "REQUEST_LOG_ENABLED": False,
+                "WEBSEARCH_LOG_ENABLED": False,
+            }
+        )
+        calls = 0
+
+        async def _fake_runtime_provider(cfg: Settings, provider_id: str) -> Any:
+            prov = build_provider(cfg, provider_id)
+            old = prov.__dict__.get("_client")
+            if old is not None:
+                await old.aclose()
+
+            def _dispatch(_req: httpx.Request) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return httpx.Response(503, json={"error": {"message": "busy"}})
+                return _sse_response(_sample_codex_sse_events())
+
+            prov.__dict__["_client"] = httpx.AsyncClient(
+                transport=httpx.MockTransport(_dispatch)
+            )
+            return prov
+
+        monkeypatch.setattr(outbound, "runtime_provider", _fake_runtime_provider)
+        monkeypatch.setattr(search_chain, "runtime_provider", _fake_runtime_provider)
+        app = create_test_app(settings)
+        app.dependency_overrides[get_settings] = lambda: settings
+        client = TestClient(app, client=("127.0.0.1", 50000))
+        try:
+            res_1 = client.post(
+                "/v1/websearch",
+                json={"query": "solo 1", "provider": "chatgpt_oauth"},
+            )
+            assert res_1.status_code == 502
+            res_2 = client.post(
+                "/v1/websearch",
+                json={"query": "solo 2", "provider": "chatgpt_oauth"},
+            )
+            assert res_2.status_code == 200
+        finally:
+            await reset_runtime_providers()
+        assert calls == 2
+
+    def test_admin_config_and_websearch_providers_endpoint(
+        self, isolated_env: Path
+    ) -> None:
+        del isolated_env
+        _write_multi_account_oauth_store(
+            [
+                ("acct_a", "tok-a", "ref-a"),
+                ("acct_b", "tok-b", "ref-b"),
+            ],
+            names={"acct_a": "Primary Team", "acct_b": "Backup Plus"},
+        )
+        settings = Settings.model_validate(
+            {
+                **NO_WEB_SEARCH_CREDENTIALS,
+                "ENABLE_WEB_SERVER_TOOLS": True,
+                "CHATGPT_OAUTH_WEBSEARCH_ENABLED": True,
+                "CHATGPT_OAUTH_ACCESS_TOKEN": CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
+                "REQUEST_LOG_ENABLED": False,
+                "WEBSEARCH_LOG_ENABLED": False,
+            }
+        )
+        app = create_test_app(settings)
+        app.dependency_overrides[get_settings] = lambda: settings
+        client = TestClient(app, client=("127.0.0.1", 50000))
+
+        cfg_resp = client.get("/admin/api/config")
+        assert cfg_resp.status_code == 200, cfg_resp.text
+        cfg_data = cfg_resp.json()
+        summary = cfg_data["websearch_oauth_summary"]["chatgpt_oauth"]
+        assert summary["ready"] is True
+        assert summary["account_count"] == 2
+        assert [row["name"] for row in summary["accounts_summary"]] == [
+            "Primary Team",
+            "Backup Plus",
+        ]
+
+        prov_resp = client.get("/admin/api/websearch/providers")
+        assert prov_resp.status_code == 200, prov_resp.text
+        prov_data = prov_resp.json()
+        oauth_entry = next(
+            p for p in prov_data["providers"] if p["provider_id"] == "chatgpt_oauth"
+        )
+        assert oauth_entry["account_count"] == 2
+        assert oauth_entry["enabled"] is True
+        assert oauth_entry["configured"] is True
+        assert oauth_entry["auto_select"] is False
+        assert oauth_entry["model"] == CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL
+        assert oauth_entry["reasoning_effort"] == (
+            CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT
+        )
+        assert CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL in oauth_entry["codex_models"]
+        assert [row["name"] for row in oauth_entry["accounts_summary"]] == [
+            "Primary Team",
+            "Backup Plus",
+        ]
+
+        remote_client = TestClient(app, client=("203.0.113.10", 50000))
+        assert remote_client.get("/admin/api/websearch/providers").status_code == 403

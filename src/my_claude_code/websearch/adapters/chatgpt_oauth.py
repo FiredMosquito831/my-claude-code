@@ -11,12 +11,13 @@ import platform
 import uuid
 from collections.abc import Mapping
 from compression import zstd
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import httpx
 
 from my_claude_code.core.chatgpt_oauth_websearch import (
     CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL,
+    CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT,
     CHATGPT_OAUTH_ZSTD_LEVEL,
     CHATGPT_OAUTH_ZSTD_THRESHOLD_BYTES,
     ChatGPTOAuthWebSearchAnswerError,
@@ -58,8 +59,40 @@ from ..errors import (
     reset_last_http_status,
     set_last_http_status,
 )
+from ..options import option_enabled
 from ._common import opt_str
 from .http import build_async_client, map_status_error
+
+_SEARCH_DEPTH_TO_CONTEXT_SIZE: dict[str, Literal["low", "medium", "high"]] = {
+    "fast": "low",
+    "basic": "low",
+    "low": "low",
+    "standard": "medium",
+    "medium": "medium",
+    "deep": "high",
+    "advanced": "high",
+    "high": "high",
+}
+
+
+def _normalize_context_size(
+    raw: str | None,
+) -> Literal["low", "medium", "high"] | None:
+    cleaned = raw.strip().lower() if isinstance(raw, str) else ""
+    return _SEARCH_DEPTH_TO_CONTEXT_SIZE.get(cleaned)
+
+
+def _location_from_options(options: Mapping[str, str]) -> dict[str, str] | None:
+    location: dict[str, str] = {}
+    for env_key, field_key in (
+        ("CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY", "country"),
+        ("CHATGPT_OAUTH_WEBSEARCH_LOCATION_CITY", "city"),
+        ("CHATGPT_OAUTH_WEBSEARCH_LOCATION_TIMEZONE", "timezone"),
+    ):
+        value = opt_str(options.get(env_key))
+        if value:
+            location[field_key] = value
+    return location or None
 
 
 def _codex_user_agent() -> str:
@@ -72,6 +105,8 @@ def _codex_user_agent() -> str:
 def _build_codex_headers(
     credentials: ChatGPTOAuthCredentials,
     session_id: str,
+    *,
+    client_request_id: str | None = None,
 ) -> dict[str, str]:
     headers = {
         "Authorization": f"Bearer {credentials.access_token}",
@@ -81,6 +116,7 @@ def _build_codex_headers(
         "originator": CODEX_OAUTH_ORIGINATOR,
         "User-Agent": _codex_user_agent(),
         "session-id": session_id,
+        "x-client-request-id": client_request_id or str(uuid.uuid4()),
     }
     if credentials.account_id:
         headers["ChatGPT-Account-ID"] = credentials.account_id
@@ -118,10 +154,43 @@ class ChatGPTOAuthWebSearchProvider(BaseWebSearchProvider):
             opt_str(config.options.get("CHATGPT_OAUTH_WEBSEARCH_MODEL"))
             or CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL
         )
+        self._reasoning_effort = (
+            opt_str(config.options.get("CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT"))
+            or CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT
+        )
+        self._include_sources = option_enabled(
+            config.options.get("CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES"),
+            default=True,
+        )
+        self._search_context_size = _normalize_context_size(
+            opt_str(config.options.get("CHATGPT_OAUTH_WEBSEARCH_CONTEXT_SIZE"))
+        )
+        raw_external_access = opt_str(
+            config.options.get("CHATGPT_OAUTH_WEBSEARCH_EXTERNAL_WEB_ACCESS")
+        )
+        self._external_web_access: bool | None = (
+            option_enabled(raw_external_access, default=True)
+            if raw_external_access
+            else None
+        )
+        self._user_location = _location_from_options(config.options)
         self._session_id = str(uuid.uuid4())
         self._client = build_async_client(
             proxy=config.proxy, http_timeout=config.http_timeout
         )
+
+    def key_label(self, key_index: int) -> str:
+        """Return the account display label (or account id) for pool telemetry."""
+
+        if 0 <= key_index < len(self._config.oauth_account_labels):
+            label = self._config.oauth_account_labels[key_index]
+            if label:
+                return label
+        if 0 <= key_index < len(self._config.oauth_account_ids):
+            return self._config.oauth_account_ids[key_index]
+        if self._config.oauth_account_id:
+            return self._config.oauth_account_id
+        return super().key_label(key_index)
 
     async def _send_codex_post(
         self,
@@ -198,14 +267,71 @@ class ChatGPTOAuthWebSearchProvider(BaseWebSearchProvider):
         blocked_domains: tuple[str, ...],
         request_options: WebSearchRequestOptions | None = None,
     ) -> WebSearchResponse:
-        del key
         model = self._model
-        if request_options is not None and isinstance(
-            request_options.provider_params, Mapping
+        reasoning_effort = self._reasoning_effort
+        include_sources = self._include_sources
+        search_context_size = self._search_context_size
+        external_web_access = self._external_web_access
+        user_location: dict[str, str] | None = (
+            dict(self._user_location) if self._user_location else None
+        )
+        time_range: str | None = None
+
+        if request_options is not None:
+            if request_options.time_range:
+                time_range = request_options.time_range
+            if request_options.search_depth:
+                mapped_depth = _normalize_context_size(request_options.search_depth)
+                if mapped_depth is not None:
+                    search_context_size = mapped_depth
+            if request_options.country and request_options.country.strip():
+                user_location = dict(user_location or {})
+                user_location["country"] = request_options.country.strip()
+            if isinstance(request_options.provider_params, Mapping):
+                params = request_options.provider_params
+                override_model = opt_str(params.get("model"))
+                if override_model:
+                    model = override_model
+                override_effort = opt_str(params.get("reasoning_effort"))
+                if override_effort:
+                    reasoning_effort = override_effort
+                override_sources = params.get("include_sources")
+                if isinstance(override_sources, bool):
+                    include_sources = override_sources
+                override_context = _normalize_context_size(
+                    opt_str(params.get("search_context_size"))
+                )
+                if override_context is not None:
+                    search_context_size = override_context
+                override_external = params.get("external_web_access")
+                if isinstance(override_external, bool):
+                    external_web_access = override_external
+                override_location = params.get("user_location")
+                if isinstance(override_location, Mapping):
+                    merged_location = dict(user_location or {})
+                    for loc_key in ("country", "city", "region", "timezone"):
+                        loc_val = opt_str(override_location.get(loc_key))
+                        if loc_val:
+                            merged_location[loc_key] = loc_val
+                    if merged_location:
+                        user_location = merged_location
+
+        slot_id = key.strip() if isinstance(key, str) and key.strip() else ""
+        if (
+            not slot_id
+            and self._config.oauth_account_ids
+            and 0 <= key_index < len(self._config.oauth_account_ids)
         ):
-            override_model = opt_str(request_options.provider_params.get("model"))
-            if override_model:
-                model = override_model
+            slot_id = self._config.oauth_account_ids[key_index]
+
+        if self._config.oauth_account_ids:
+            header_account_id = (
+                (self._config.oauth_account_id or None)
+                if slot_id == self._config.oauth_account_ids[0]
+                else None
+            )
+        else:
+            header_account_id = self._config.oauth_account_id or None
 
         purpose = stream_purpose()
         try:
@@ -213,7 +339,8 @@ class ChatGPTOAuthWebSearchProvider(BaseWebSearchProvider):
                 credentials = await asyncio.to_thread(
                     load_chatgpt_oauth_credentials,
                     access_token=self._config.oauth_access_token or None,
-                    account_id=self._config.oauth_account_id or None,
+                    account_id=header_account_id,
+                    pinned_account_id=slot_id or None,
                 )
         except ChatGPTOAuthError as exc:
             raise WebSearchConfigError(self.provider_id, str(exc)) from exc
@@ -222,9 +349,19 @@ class ChatGPTOAuthWebSearchProvider(BaseWebSearchProvider):
             query,
             model=model,
             allowed_domains=allowed_domains,
+            reasoning_effort=reasoning_effort,
+            include_sources=include_sources,
+            search_context_size=search_context_size,
+            user_location=user_location,
+            external_web_access=external_web_access,
+            time_range=time_range,
         )
         url = f"{self._base_url}/codex/responses"
-        headers = _build_codex_headers(credentials, self._session_id)
+        headers = _build_codex_headers(
+            credentials,
+            self._session_id,
+            client_request_id=str(uuid.uuid4()),
+        )
 
         reset_last_http_status()
         response = await self._send_codex_post(
@@ -238,18 +375,23 @@ class ChatGPTOAuthWebSearchProvider(BaseWebSearchProvider):
             and credentials.source_name == CHATGPT_OAUTH_MANAGED_SOURCE_NAME
         ):
             await response.aclose()
+            refresh_target = slot_id or credentials.account_id or None
             try:
                 with claimed_scope(purpose), refresh_exit(self._config.proxy):
                     credentials = await asyncio.to_thread(
                         force_refresh_managed_chatgpt_oauth_credentials,
-                        credentials.account_id or None,
+                        refresh_target,
                     )
             except ChatGPTOAuthError as exc:
                 set_last_http_status(401)
                 raise WebSearchAuthError(
                     self.provider_id, str(exc), status_code=401
                 ) from exc
-            headers = _build_codex_headers(credentials, self._session_id)
+            headers = _build_codex_headers(
+                credentials,
+                self._session_id,
+                client_request_id=str(uuid.uuid4()),
+            )
             response = await self._send_codex_post(
                 url,
                 headers,
