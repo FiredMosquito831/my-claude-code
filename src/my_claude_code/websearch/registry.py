@@ -22,6 +22,11 @@ from loguru import logger
 from my_claude_code.config.constants import (
     CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
 )
+from my_claude_code.config.credential_names import (
+    oauth_credential_id,
+    oauth_pool_id,
+    pool_names,
+)
 from my_claude_code.config.credentials import parse_credential_keys
 from my_claude_code.config.env_files import env_file_override
 from my_claude_code.config.settings import Settings, get_settings
@@ -155,6 +160,10 @@ def build_provider(settings: Settings, provider_id: str) -> BaseWebSearchProvide
         )
     oauth_access_token: str | None = None
     oauth_account_id: str | None = None
+    oauth_account_ids: tuple[str, ...] = ()
+    oauth_account_labels: tuple[str, ...] = ()
+    keys: tuple[str, ...] = ()
+    options = read_websearch_options(provider_id, descriptor)
     if descriptor.auth_kind == "oauth":
         if descriptor.provider_id != "chatgpt_oauth":
             raise WebSearchConfigError(
@@ -173,11 +182,22 @@ def build_provider(settings: Settings, provider_id: str) -> BaseWebSearchProvide
                 "ChatGPT OAuth credentials are not configured "
                 "(sign in or import Codex credentials in Admin to enable ChatGPT OAuth)",
             )
-        keys: tuple[str, ...] = ()
         oauth_access_token = settings.chatgpt_oauth_access_token.strip() or None
         oauth_account_id = settings.chatgpt_oauth_account_id.strip() or None
         base_url = settings.chatgpt_oauth_base_url.strip() or None
-        rotation = "single"
+        explicit_token = (
+            oauth_access_token
+            if oauth_access_token
+            and oauth_access_token != CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE
+            else None
+        )
+        if explicit_token is not None:
+            keys = ()
+            rotation = "single"
+        else:
+            oauth_account_ids, oauth_account_labels = _chatgpt_oauth_account_slots()
+            keys = oauth_account_ids
+            rotation = _resolve_oauth_rotation_policy(options, len(keys))
         proxy = resolve_websearch_proxy() or (
             settings.chatgpt_oauth_proxy.strip() or None
         )
@@ -192,7 +212,6 @@ def build_provider(settings: Settings, provider_id: str) -> BaseWebSearchProvide
         base_url = _descriptor_base_url(descriptor, settings)
         rotation = _resolve_rotation_policy(descriptor, len(keys))
         proxy = resolve_websearch_proxy()
-    options = read_websearch_options(provider_id, descriptor)
     adapter_cls = ADAPTER_CLASSES[provider_id]
     return adapter_cls(
         WebSearchProviderConfig(
@@ -205,6 +224,8 @@ def build_provider(settings: Settings, provider_id: str) -> BaseWebSearchProvide
             quota_cooldown_seconds=settings.web_search_quota_cooldown_seconds,
             oauth_access_token=oauth_access_token,
             oauth_account_id=oauth_account_id,
+            oauth_account_ids=oauth_account_ids,
+            oauth_account_labels=oauth_account_labels,
         )
     )
 
@@ -906,6 +927,45 @@ def _descriptor_base_url(
             )
         return descriptor.default_base_url
     return base_url
+
+
+def _chatgpt_oauth_account_slots() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Enumerate linked ChatGPT OAuth account IDs and display labels read-only."""
+
+    try:
+        records = load_chatgpt_accounts(migrate=False)
+    except Exception:
+        return (), ()
+    account_ids = tuple(record.id for record in records if record.id)
+    if not account_ids:
+        return (), ()
+    try:
+        names = pool_names(oauth_pool_id("chatgpt_oauth"))
+    except Exception:
+        names = {}
+    labels = tuple(
+        names.get(oauth_credential_id(acct_id), "") or acct_id
+        for acct_id in account_ids
+    )
+    return account_ids, labels
+
+
+def _resolve_oauth_rotation_policy(options: Mapping[str, str], key_count: int) -> str:
+    raw = options.get(
+        "CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY", ""
+    ).strip() or _env_or_dotenv("CHATGPT_OAUTH_ACCESS_TOKEN_ROTATION")
+    if not raw:
+        return default_rotation_policy(key_count)
+    value = raw.strip().lower()
+    if value == ON_ERROR_ROTATION_ALIAS:
+        value = "failover"
+    if value not in ROTATION_POLICIES:
+        logger.warning(
+            "Invalid ChatGPT OAuth websearch rotation policy {!r}; using default",
+            raw,
+        )
+        return default_rotation_policy(key_count)
+    return value
 
 
 def _oauth_credentials_ready(

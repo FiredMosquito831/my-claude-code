@@ -229,6 +229,7 @@ from my_claude_code.config.rtk import (
 )
 from my_claude_code.config.server_urls import local_proxy_root_url
 from my_claude_code.config.settings import Settings
+from my_claude_code.config.settings import get_settings as load_settings
 from my_claude_code.config.websearch_catalog import (
     WEBSEARCH_CATALOG,
     WebSearchDescriptor,
@@ -236,6 +237,11 @@ from my_claude_code.config.websearch_catalog import (
 from my_claude_code.core.async_stacks import (
     DEFAULT_FRAME_LIMIT,
     DEFAULT_TASK_LIMIT,
+)
+from my_claude_code.core.chatgpt_oauth_websearch import (
+    CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL,
+    CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT,
+    CHATGPT_OAUTH_WEBSEARCH_MODEL_SUGGESTIONS,
 )
 from my_claude_code.core.client_fingerprint import (
     NON_REGISTRY_HARNESS_LABELS,
@@ -865,6 +871,113 @@ def _chatgpt_oauth_websearch_credentials_ready() -> bool:
         return False
 
 
+def _chatgpt_oauth_websearch_model_suggestions() -> list[str]:
+    """Return ordered Codex model suggestions for ChatGPT OAuth websearch."""
+
+    models: list[str] = [CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL]
+    seen = set(models)
+    live = latest_live_codex_catalogue()
+    catalogue = (
+        live.catalogue
+        if live is not None
+        else (load_codex_models_cache() or load_codex_catalogue())
+    )
+    if catalogue is not None:
+        for entry in catalogue.entries:
+            slug = (entry.slug or "").strip()
+            if slug and slug not in seen:
+                seen.add(slug)
+                models.append(slug)
+    for seed_id in CHATGPT_OAUTH_WEBSEARCH_MODEL_SUGGESTIONS:
+        if seed_id not in seen:
+            seen.add(seed_id)
+            models.append(seed_id)
+    return models
+
+
+def _chatgpt_oauth_websearch_summary(
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Return multi-account ChatGPT OAuth summary and pool health for Web Search."""
+
+    state = load_value_state()
+    raw_token = str(
+        state.get("CHATGPT_OAUTH_ACCESS_TOKEN", {}).get("value", "")
+    ).strip()
+    explicit_token = bool(
+        raw_token and raw_token != CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE
+    )
+    explicit_account_id = str(
+        state.get("CHATGPT_OAUTH_ACCOUNT_ID", {}).get("value", "")
+    ).strip()
+    if settings is None:
+        try:
+            settings = load_settings()
+        except Exception:
+            settings = None
+
+    if explicit_token:
+        return {
+            "ready": True,
+            "credential_source": "explicit_token",
+            "account_count": 1,
+            "accounts_summary": [
+                {
+                    "account_id": explicit_account_id or "explicit",
+                    "name": "Explicit token",
+                    "plan_type": "",
+                    "origin": "env",
+                    "mode": "explicit",
+                    "pool_state": "healthy",
+                    "remaining_s": 0.0,
+                    "reason": None,
+                }
+            ],
+            "health": None,
+            "key_health": {"pool": "default", "keys": None},
+        }
+
+    try:
+        accounts = load_chatgpt_oauth_accounts(migrate=False)
+    except Exception:
+        accounts = []
+    account_ids = tuple(record.id for record in accounts if record.id)
+    health: dict[str, Any] | None = None
+    key_health: dict[str, Any] = {"pool": "default", "keys": None}
+    if settings is not None:
+        health, key_health = _websearch_key_health(
+            settings, "chatgpt_oauth", account_ids
+        )
+    facts = key_health.get("keys")
+    accounts_summary: list[dict[str, Any]] = []
+    for index, record in enumerate(accounts):
+        fact = facts[index] if isinstance(facts, list) and index < len(facts) else None
+        accounts_summary.append(
+            {
+                "account_id": record.id,
+                "name": oauth_account_name("chatgpt_oauth", record.id) or record.id,
+                "plan_type": stored_chatgpt_plan_type(account_id=record.id),
+                "origin": record.origin,
+                "mode": OAUTH_MODE_SHARED if record.is_shared else OAUTH_MODE_NATIVE,
+                "pool_state": str(fact.get("state") or "healthy")
+                if isinstance(fact, Mapping)
+                else "healthy",
+                "remaining_s": float(fact.get("remaining_s") or 0.0)
+                if isinstance(fact, Mapping)
+                else 0.0,
+                "reason": fact.get("reason") if isinstance(fact, Mapping) else None,
+            }
+        )
+    return {
+        "ready": bool(accounts),
+        "credential_source": "shared_providers_store",
+        "account_count": len(accounts),
+        "accounts_summary": accounts_summary,
+        "health": health,
+        "key_health": key_health,
+    }
+
+
 def _config_response() -> dict[str, Any]:
     """The admin config payload, plus the tier alias each route answers to.
 
@@ -893,8 +1006,16 @@ def _config_response() -> dict[str, Any]:
         provider_id: descriptor.auth_kind
         for provider_id, descriptor in WEBSEARCH_CATALOG.items()
     }
-    payload["websearch_oauth_ready"] = {
-        "chatgpt_oauth": _chatgpt_oauth_websearch_credentials_ready()
+    oauth_summary = _chatgpt_oauth_websearch_summary()
+    payload["websearch_oauth_ready"] = {"chatgpt_oauth": bool(oauth_summary["ready"])}
+    payload["websearch_oauth_summary"] = {
+        "chatgpt_oauth": {
+            "ready": bool(oauth_summary["ready"]),
+            "credential_source": oauth_summary["credential_source"],
+            "account_count": oauth_summary["account_count"],
+            "accounts_summary": oauth_summary["accounts_summary"],
+            "key_health": oauth_summary["key_health"],
+        }
     }
     _attach_provider_status_endpoints(payload)
     return payload
@@ -3328,6 +3449,103 @@ async def reset_websearch_credential_key(
         "health": health,
         "key_health": key_health,
     }
+
+
+@router.get("/admin/api/websearch/providers")
+async def list_websearch_providers(
+    request: Request,
+    response: Response,
+    services: ApiServices = Depends(get_services),
+):
+    """Return websearch catalog status, multi-account OAuth pool summary, and key health."""
+
+    require_loopback_admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    settings = services.requests.current_settings()
+    state = load_value_state()
+    providers_out: list[dict[str, Any]] = []
+    for provider_id, descriptor in WEBSEARCH_CATALOG.items():
+        if descriptor.auth_kind == "oauth" and provider_id == "chatgpt_oauth":
+            summary = await asyncio.to_thread(
+                _chatgpt_oauth_websearch_summary, settings
+            )
+            enabled = bool(settings.chatgpt_oauth_websearch_enabled)
+            codex_models = await asyncio.to_thread(
+                _chatgpt_oauth_websearch_model_suggestions
+            )
+            model_val = (
+                str(
+                    state.get("CHATGPT_OAUTH_WEBSEARCH_MODEL", {}).get("value", "")
+                ).strip()
+                or CHATGPT_OAUTH_WEBSEARCH_DEFAULT_MODEL
+            )
+            effort_val = (
+                str(
+                    state.get("CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT", {}).get(
+                        "value", ""
+                    )
+                ).strip()
+                or CHATGPT_OAUTH_WEBSEARCH_DEFAULT_REASONING_EFFORT
+            )
+            providers_out.append(
+                {
+                    "provider_id": provider_id,
+                    "display_name": descriptor.display_name,
+                    "auth_kind": descriptor.auth_kind,
+                    "auto_select": descriptor.auto_select,
+                    "supports_domains": descriptor.supports_domains,
+                    "enabled": enabled,
+                    "configured": bool(enabled and summary["ready"]),
+                    "credential_env": None,
+                    "credential_source": summary["credential_source"],
+                    "account_count": summary["account_count"],
+                    "accounts_summary": summary["accounts_summary"],
+                    "health": summary["health"],
+                    "key_health": summary["key_health"],
+                    "model": model_val,
+                    "reasoning_effort": effort_val,
+                    "codex_models": codex_models,
+                }
+            )
+            continue
+
+        if descriptor.credential_env is not None:
+            raw_keys = str(state.get(descriptor.credential_env, {}).get("value", ""))
+            keys = parse_credential_keys(raw_keys)
+            configured = bool(keys)
+            if not configured and provider_id == "deepseek":
+                use_inf = str(
+                    state.get("DEEPSEEK_SEARCH_USE_INFERENCE_KEY", {}).get("value", "")
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                if use_inf:
+                    keys = parse_credential_keys(
+                        str(state.get("DEEPSEEK_API_KEY", {}).get("value", ""))
+                    )
+                    configured = bool(keys)
+        elif descriptor.base_url_attr is not None:
+            raw_url = str(state.get("SEARXNG_BASE_URL", {}).get("value", "")).strip()
+            keys = ()
+            configured = bool(raw_url)
+        else:
+            keys = ()
+            configured = True
+        health, key_health = _websearch_key_health(settings, provider_id, keys)
+        providers_out.append(
+            {
+                "provider_id": provider_id,
+                "display_name": descriptor.display_name,
+                "auth_kind": descriptor.auth_kind,
+                "auto_select": descriptor.auto_select,
+                "supports_domains": descriptor.supports_domains,
+                "enabled": True,
+                "configured": configured,
+                "credential_env": descriptor.credential_env,
+                "credential_count": len(keys),
+                "health": health,
+                "key_health": key_health,
+            }
+        )
+    return {"providers": providers_out}
 
 
 @router.post("/admin/api/websearch/providers/{provider_id}/test")

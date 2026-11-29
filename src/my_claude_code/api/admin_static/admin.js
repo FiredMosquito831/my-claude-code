@@ -12006,6 +12006,7 @@ function webSearchOAuthState(
   fieldsMap,
   providerStatus,
   oauthReadyMap,
+  oauthSummaryMap = null,
 ) {
   const enabledField =
     providerId === "chatgpt_oauth"
@@ -12032,10 +12033,23 @@ function webSearchOAuthState(
     ? Boolean(oauthReadyMap[providerId])
     : providerStatusReady ||
       Boolean(tokenField?.configured || tokenField?.value);
+  const summary = oauthSummaryMap?.[providerId] || null;
+  const accountsSummary = Array.isArray(summary?.accounts_summary)
+    ? summary.accounts_summary
+    : [];
+  const accountCount =
+    summary && typeof summary.account_count === "number"
+      ? summary.account_count
+      : accountsSummary.length || (oauthSignedIn ? 1 : 0);
+  const credentialSource =
+    summary?.credential_source || "shared_providers_store";
   return {
     enabled,
     oauthSignedIn,
     configured: enabled && oauthSignedIn,
+    accountCount,
+    accountsSummary,
+    credentialSource,
   };
 }
 
@@ -19760,7 +19774,13 @@ function promptForAnthropicOAuthCode(paste) {
    contacts OpenAI, and no token, sub or email is ever fetched or shown. */
 // The two per-account controls, which this card did not have at all before
 // 7.30.0: ChatGPT had no refresh-now route and no disconnect route.
-async function chatgptOAuthAccountAction(accountId, action, button, details) {
+async function chatgptOAuthAccountAction(
+  accountId,
+  action,
+  button,
+  details,
+  onAuthChange = null,
+) {
   const original = button.textContent;
   button.disabled = true;
   button.textContent = action === "refresh" ? "Refreshing..." : "Disconnecting...";
@@ -19770,6 +19790,7 @@ async function chatgptOAuthAccountAction(accountId, action, button, details) {
       { method: "POST", body: "{}" },
     );
     if (result.status === "complete") showMessage(result.message, "ok");
+    if (typeof onAuthChange === "function") await onAuthChange(result);
   } catch (error) {
     showMessage(`Could not ${action} that account: ${error.message}`, "error");
   } finally {
@@ -24658,7 +24679,7 @@ function adoptUsageReadAllAnswer(answer) {
   if (next !== previous && state.activeView === "usage") usagePoller.restart();
 }
 
-async function importChatGPTOAuthCodexTokens(button) {
+async function importChatGPTOAuthCodexTokens(button, onComplete = null) {
   const original = button.textContent;
   button.disabled = true;
   button.textContent = "Importing...";
@@ -24676,6 +24697,7 @@ async function importChatGPTOAuthCodexTokens(button) {
         "Copied renewable Codex credentials. Apply settings to activate the provider.",
         "ok",
       );
+      if (typeof onComplete === "function") await onComplete(result);
     }
   } catch (error) {
     showMessage(`Could not import Codex tokens: ${error.message}`, "error");
@@ -24703,16 +24725,19 @@ async function runChatGPTOAuthLogin(button, buttons, progressLabel, login) {
   }
 }
 
-async function startChatGPTOAuthDeviceLogin(button, buttons) {
+async function startChatGPTOAuthDeviceLogin(button, buttons, onComplete = null) {
   await runChatGPTOAuthLogin(
     button,
     buttons,
     "Starting device login...",
-    startDeviceOAuthLogin,
+    async () => {
+      const result = await startDeviceOAuthLogin();
+      if (result && typeof onComplete === "function") await onComplete(result);
+    },
   );
 }
 
-async function startChatGPTOAuthBrowserLogin(button, buttons) {
+async function startChatGPTOAuthBrowserLogin(button, buttons, onComplete = null) {
   await runChatGPTOAuthLogin(
     button,
     buttons,
@@ -24732,7 +24757,8 @@ async function startChatGPTOAuthBrowserLogin(button, buttons) {
         "ChatGPT OAuth: complete the login in the same-device browser tab.",
         "warn",
       );
-      await pollBrowserOAuthLogin();
+      const result = await pollBrowserOAuthLogin();
+      if (result && typeof onComplete === "function") await onComplete(result);
     },
   );
 }
@@ -24754,7 +24780,7 @@ async function pollBrowserOAuthLogin() {
         "ChatGPT OAuth login complete. Apply settings to activate the provider.",
         "ok",
       );
-      return;
+      return result;
     }
     if (result.status === "error") {
       throw new Error(result.message || "Browser login failed");
@@ -24814,7 +24840,7 @@ async function startDeviceOAuthLogin() {
         "ChatGPT OAuth login complete. Apply settings to activate the provider.",
         "ok",
       );
-      return;
+      return result;
     }
   }
   throw new Error("Timed out waiting for device authorization");
@@ -24928,6 +24954,7 @@ function webSearchProviders() {
           state.fields,
           state.config?.provider_status,
           oauthReadyMap,
+          state.config?.websearch_oauth_summary,
         );
         return {
           id: item.value,
@@ -24935,6 +24962,9 @@ function webSearchProviders() {
           authKind,
           enabled: oauth.enabled,
           oauthSignedIn: oauth.oauthSignedIn,
+          accountCount: oauth.accountCount,
+          accountsSummary: oauth.accountsSummary,
+          credentialSource: oauth.credentialSource,
           envKey: null,
           rotationKey: null,
           configured: oauth.configured,
@@ -24976,13 +25006,19 @@ function webSearchProviderStatus(provider) {
 
 function webSearchProviderAuthLabel(provider) {
   if (provider.authKind === "oauth") {
+    const count = Number(provider.accountCount) || 0;
+    const countPart = count > 0 ? `${count} ${count === 1 ? "account" : "accounts"}` : "";
     if (!provider.enabled) {
-      return "Opt-in off (CHATGPT_OAUTH_WEBSEARCH_ENABLED=false)";
+      return countPart
+        ? `Opt-in off (CHATGPT_OAUTH_WEBSEARCH_ENABLED=false) · ${countPart} shared`
+        : "Opt-in off (CHATGPT_OAUTH_WEBSEARCH_ENABLED=false)";
     }
     if (!provider.oauthSignedIn) {
-      return "OAuth sign-in required (CHATGPT_OAUTH_ACCESS_TOKEN)";
+      return "OAuth sign-in required (Shared with Providers)";
     }
-    return "ChatGPT OAuth (opt-in)";
+    return countPart
+      ? `ChatGPT OAuth (${countPart} · Shared with Providers)`
+      : "ChatGPT OAuth (Shared with Providers)";
   }
   return (
     provider.envKey ||
@@ -25293,6 +25329,411 @@ function renderWebSearchAdvanced(provider) {
 /** What the open web-search dialog is showing, for the same re-render reason. */
 let webSearchOverlayOpen = null;
 
+const CHATGPT_OAUTH_WEBSEARCH_MODEL_FALLBACKS = [
+  "gpt-6-luna",
+  "gpt-6.2-sol",
+  "gpt-6.1-sol",
+  "gpt-5.4",
+];
+
+function syncFieldControlAfterApply(key, value) {
+  const stringVal = String(value ?? "");
+  const field = state.fields?.get?.(key);
+  if (field) {
+    field.value = stringVal;
+    field.configured = Boolean(stringVal.trim());
+  }
+  const control = document.querySelector(`[data-key="${key}"]`);
+  if (control && control.dataset) {
+    control.value = stringVal;
+    control.dataset.original = stringVal;
+    control.dataset.configured = Boolean(stringVal.trim()) ? "true" : "false";
+    delete control.dataset.dirty;
+  }
+}
+
+function populateWebSearchCodexModelDatalist(datalist, models) {
+  if (!datalist) return;
+  const list = Array.isArray(models) && models.length
+    ? models
+    : CHATGPT_OAUTH_WEBSEARCH_MODEL_FALLBACKS;
+  datalist.replaceChildren(
+    ...list.map((slug) => {
+      const opt = document.createElement("option");
+      opt.value = slug;
+      return opt;
+    }),
+  );
+}
+
+function formatOAuthAccountExpiry(expiresAt) {
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt <= 0) {
+    return "freshness unknown";
+  }
+  const secondsLeft = Math.round(expiresAt - Date.now() / 1000);
+  if (secondsLeft <= 0) return "expired (refresh needed)";
+  if (secondsLeft < 3600) return `active (${Math.max(1, Math.round(secondsLeft / 60))}m left)`;
+  const hours = Math.round(secondsLeft / 3600);
+  return hours >= 48 ? "active" : `active (${hours}h left)`;
+}
+
+function renderWebSearchOAuthCardSummary(card, provider) {
+  const existing = card.querySelector(".ws-oauth-card-summary");
+  if (existing) existing.remove();
+  if (provider.authKind !== "oauth") return;
+  const summary = document.createElement("div");
+  summary.className = "ws-oauth-card-summary";
+
+  const sharedBadge = document.createElement("span");
+  sharedBadge.className = "ws-oauth-shared-pill";
+  sharedBadge.textContent = "Shared with Providers";
+  summary.appendChild(sharedBadge);
+
+  const detail = document.createElement("span");
+  detail.className = "ws-oauth-card-detail";
+  const count = Number(provider.accountCount) || 0;
+  const accounts = Array.isArray(provider.accountsSummary) ? provider.accountsSummary : [];
+  if (count > 0) {
+    const plans = Array.from(
+      new Set(
+        accounts
+          .map((item) => String(item.plan_type || "").trim())
+          .filter(Boolean),
+      ),
+    );
+    const planNote = plans.length ? ` (${plans.join(", ")})` : "";
+    detail.textContent = `${count} ${count === 1 ? "account" : "accounts"}${planNote} · Click to manage or sign in`;
+  } else {
+    detail.textContent = "No accounts linked · Click to sign in or import";
+  }
+  summary.appendChild(detail);
+
+  const actions = card.querySelector(".card-actions");
+  if (actions) card.insertBefore(summary, actions);
+  else card.appendChild(summary);
+}
+
+function renderChatGPTOAuthAccountPanel(
+  container,
+  { context = "websearch", onAuthChange = null, modelDatalist = null } = {},
+) {
+  const panel = document.createElement("div");
+  panel.className = "ws-oauth-panel";
+
+  const banner = document.createElement("div");
+  banner.className = "ws-oauth-shared-banner";
+  const sharedPill = document.createElement("span");
+  sharedPill.className = "status-pill";
+  sharedPill.textContent = "Shared with Providers tab (ChatGPT OAuth)";
+  const sharedNote = document.createElement("p");
+  sharedNote.className = "ws-oauth-shared-note";
+  sharedNote.textContent =
+    "Linked accounts are shared between LLM requests on Providers and ChatGPT OAuth Web Search (IV.24 opt-in, default gpt-6-luna high effort).";
+  banner.append(sharedPill, sharedNote);
+  panel.appendChild(banner);
+
+  const notifyAuthChange = async () => {
+    if (typeof onAuthChange === "function") {
+      await onAuthChange();
+    }
+    document.querySelectorAll(".chatgpt-oauth-details").forEach((el) => {
+      refreshChatGPTOAuthStatus(el);
+    });
+  };
+
+  if (context === "websearch") {
+    const quickControls = document.createElement("div");
+    quickControls.className = "ws-oauth-quick-controls";
+
+    const enabledField = state.fields?.get?.("CHATGPT_OAUTH_WEBSEARCH_ENABLED");
+    const isEnabled = ["1", "true", "yes", "on"].includes(
+      String(enabledField?.value ?? enabledField?.default ?? "false")
+        .trim()
+        .toLowerCase(),
+    );
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = isEnabled ? "secondary-button" : "primary-button";
+    toggleBtn.textContent = isEnabled
+      ? "Disable ChatGPT OAuth Web Search"
+      : "Enable ChatGPT OAuth Web Search";
+    toggleBtn.addEventListener("click", async () => {
+      const nextVal = isEnabled ? "false" : "true";
+      const originalText = toggleBtn.textContent;
+      toggleBtn.disabled = true;
+      toggleBtn.textContent = isEnabled ? "Disabling..." : "Enabling...";
+      try {
+        await api("/admin/api/config/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            values: { CHATGPT_OAUTH_WEBSEARCH_ENABLED: nextVal },
+          }),
+        });
+        syncFieldControlAfterApply("CHATGPT_OAUTH_WEBSEARCH_ENABLED", nextVal);
+        showMessage(
+          nextVal === "true"
+            ? "Enabled ChatGPT OAuth Web Search."
+            : "Disabled ChatGPT OAuth Web Search.",
+          "ok",
+        );
+        await refreshConfigState();
+        updateDirtyState();
+      } catch (error) {
+        showMessage(`Could not update CHATGPT_OAUTH_WEBSEARCH_ENABLED: ${error.message}`, "error");
+        toggleBtn.textContent = originalText;
+        toggleBtn.disabled = false;
+      }
+    });
+    quickControls.appendChild(toggleBtn);
+
+    const chainState = webSearchChainState();
+    const inChain = chainState.entries.some((entry) => entry.id === "chatgpt_oauth");
+    if (inChain) {
+      const chainBadge = document.createElement("span");
+      chainBadge.className = "status-pill ok ws-oauth-chain-pill";
+      chainBadge.textContent = "In Search Chain";
+      quickControls.appendChild(chainBadge);
+    } else {
+      const addToChainBtn = document.createElement("button");
+      addToChainBtn.type = "button";
+      addToChainBtn.className = "secondary-button";
+      addToChainBtn.textContent = "Add chatgpt_oauth to Search Chain";
+      addToChainBtn.addEventListener("click", async () => {
+        const currentIds = webSearchChainIds(
+          state.fields?.get?.("WEB_SEARCH_CHAIN")?.value || "",
+        );
+        const nextChain = [...currentIds, "chatgpt_oauth"].join(",");
+        const originalText = addToChainBtn.textContent;
+        addToChainBtn.disabled = true;
+        addToChainBtn.textContent = "Adding to chain...";
+        try {
+          await api("/admin/api/config/apply", {
+            method: "POST",
+            body: JSON.stringify({ values: { WEB_SEARCH_CHAIN: nextChain } }),
+          });
+          syncFieldControlAfterApply("WEB_SEARCH_CHAIN", nextChain);
+          await refreshConfigState();
+          if (state.config?.sections && state.config?.fields) {
+            renderSections(state.config.sections, state.config.fields);
+            syncRoutePauseUi();
+            renderWebSearchProviders();
+          }
+          updateDirtyState();
+          showMessage("Added chatgpt_oauth to Search Chain.", "ok");
+        } catch (error) {
+          showMessage(`Could not update WEB_SEARCH_CHAIN: ${error.message}`, "error");
+          addToChainBtn.textContent = originalText;
+          addToChainBtn.disabled = false;
+        }
+      });
+      quickControls.appendChild(addToChainBtn);
+    }
+
+    panel.appendChild(quickControls);
+  }
+
+  const authActions = document.createElement("div");
+  authActions.className = "ws-oauth-auth-actions";
+
+  const browserBtn = document.createElement("button");
+  browserBtn.type = "button";
+  browserBtn.className = "primary-button";
+  browserBtn.textContent = "Sign in with Browser (PKCE)";
+
+  const deviceBtn = document.createElement("button");
+  deviceBtn.type = "button";
+  deviceBtn.className = "secondary-button";
+  deviceBtn.textContent = "Sign in with Device Code";
+
+  const importBtn = document.createElement("button");
+  importBtn.type = "button";
+  importBtn.className = "secondary-button";
+  importBtn.textContent = "Import Codex CLI tokens";
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "ghost-button";
+  refreshBtn.textContent = "Refresh";
+
+  const loginButtons = [browserBtn, deviceBtn, importBtn];
+  browserBtn.addEventListener("click", () => {
+    startChatGPTOAuthBrowserLogin(browserBtn, loginButtons, async () => {
+      await notifyAuthChange();
+    });
+  });
+  deviceBtn.addEventListener("click", () => {
+    startChatGPTOAuthDeviceLogin(deviceBtn, loginButtons, async () => {
+      await notifyAuthChange();
+    });
+  });
+  importBtn.addEventListener("click", () => {
+    importChatGPTOAuthCodexTokens(importBtn, async () => {
+      await notifyAuthChange();
+    });
+  });
+
+  authActions.append(browserBtn, deviceBtn, importBtn, refreshBtn);
+  panel.appendChild(authActions);
+
+  const accountsBox = document.createElement("div");
+  accountsBox.className = "ws-oauth-accounts";
+  const loadingMsg = document.createElement("p");
+  loadingMsg.className = "ws-oauth-empty";
+  loadingMsg.textContent = "Loading linked ChatGPT OAuth accounts…";
+  accountsBox.appendChild(loadingMsg);
+  panel.appendChild(accountsBox);
+
+  const loadPanel = async () => {
+    const [statusOutcome, wsProvidersOutcome] = await Promise.allSettled([
+      api("/admin/api/chatgpt-oauth/status"),
+      context === "websearch"
+        ? api("/admin/api/websearch/providers")
+        : Promise.resolve(null),
+    ]);
+    accountsBox.replaceChildren();
+
+    const status =
+      statusOutcome.status === "fulfilled" && statusOutcome.value
+        ? statusOutcome.value
+        : {};
+    if (statusOutcome.status === "fulfilled" && statusOutcome.value) {
+      rememberUsagePayload("chatgpt_oauth", statusOutcome.value);
+    }
+
+    const wsPayload =
+      wsProvidersOutcome.status === "fulfilled" ? wsProvidersOutcome.value : null;
+    const wsProvider = Array.isArray(wsPayload?.providers)
+      ? wsPayload.providers.find((entry) => entry.provider_id === "chatgpt_oauth")
+      : null;
+    if (modelDatalist) {
+      populateWebSearchCodexModelDatalist(modelDatalist, wsProvider?.codex_models);
+    }
+
+    const accounts = Array.isArray(status.accounts) ? status.accounts : [];
+    const poolFacts = Array.isArray(wsProvider?.key_health?.keys)
+      ? wsProvider.key_health.keys
+      : null;
+
+    if (!accounts.length) {
+      const empty = document.createElement("p");
+      empty.className = "ws-oauth-empty";
+      empty.textContent =
+        "No ChatGPT OAuth accounts linked yet. Sign in with Browser, Device Code, or import Codex CLI tokens above.";
+      accountsBox.appendChild(empty);
+      return;
+    }
+
+    const heading = document.createElement("div");
+    heading.className = "ws-oauth-accounts-heading";
+    heading.textContent = `Linked accounts (${accounts.length})`;
+    accountsBox.appendChild(heading);
+
+    accounts.forEach((account, index) => {
+      const row = document.createElement("div");
+      row.className = "ws-oauth-account-row";
+      row.dataset.accountId = account.account_id || "";
+
+      const info = document.createElement("div");
+      info.className = "ws-oauth-account-info";
+
+      const titleLine = document.createElement("div");
+      titleLine.className = "ws-oauth-account-title";
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = account.name || account.account_id || `Account ${index + 1}`;
+      titleLine.appendChild(nameEl);
+
+      if (account.plan_type) {
+        const planBadge = document.createElement("span");
+        planBadge.className = "status-pill ok";
+        planBadge.textContent = String(account.plan_type);
+        titleLine.appendChild(planBadge);
+      }
+
+      const modeBadge = document.createElement("span");
+      modeBadge.className = "status-pill";
+      modeBadge.textContent = account.mode === "shared" ? "shared" : "native";
+      titleLine.appendChild(modeBadge);
+
+      const fact = poolFacts && poolFacts[index] ? poolFacts[index] : null;
+      if (fact) {
+        const poolBadge = document.createElement("span");
+        poolBadge.className = `status-pill ${keyHealthClass(fact)}`;
+        poolBadge.textContent =
+          fact.state === "healthy"
+            ? "pool: healthy"
+            : `pool: ${fact.state}${fact.remaining_s ? ` (${Math.ceil(fact.remaining_s)}s)` : ""}`;
+        titleLine.appendChild(poolBadge);
+      }
+
+      const metaLine = document.createElement("div");
+      metaLine.className = "ws-oauth-account-meta";
+      metaLine.textContent = [
+        account.account_id || "unknown",
+        formatOAuthAccountExpiry(account.expires_at),
+        account.origin ? `from ${account.origin}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+      info.append(titleLine, metaLine);
+
+      const rowActions = document.createElement("div");
+      rowActions.className = "ws-oauth-account-actions";
+
+      const rowRefreshBtn = document.createElement("button");
+      rowRefreshBtn.type = "button";
+      rowRefreshBtn.className = "secondary-button";
+      rowRefreshBtn.textContent = "Refresh";
+      rowRefreshBtn.addEventListener("click", () => {
+        chatgptOAuthAccountAction(
+          account.account_id,
+          "refresh",
+          rowRefreshBtn,
+          null,
+          async () => {
+            await notifyAuthChange();
+          },
+        );
+      });
+
+      const rowDisconnectBtn = document.createElement("button");
+      rowDisconnectBtn.type = "button";
+      rowDisconnectBtn.className = "secondary-button";
+      rowDisconnectBtn.textContent = "Disconnect";
+      rowDisconnectBtn.addEventListener("click", () => {
+        chatgptOAuthAccountAction(
+          account.account_id,
+          "disconnect",
+          rowDisconnectBtn,
+          null,
+          async () => {
+            await notifyAuthChange();
+          },
+        );
+      });
+
+      rowActions.append(rowRefreshBtn, rowDisconnectBtn);
+      row.append(info, rowActions);
+      accountsBox.appendChild(row);
+    });
+  };
+
+  refreshBtn.addEventListener("click", () => {
+    loadPanel().catch((error) => showMessage(error.message, "error"));
+  });
+
+  loadPanel().catch((error) => {
+    accountsBox.replaceChildren();
+    const errEl = document.createElement("p");
+    errEl.className = "ws-oauth-empty";
+    errEl.textContent = `Could not load ChatGPT OAuth accounts: ${error.message}`;
+    accountsBox.appendChild(errEl);
+  });
+
+  container.appendChild(panel);
+  return panel;
+}
+
 /** The dialog's body for one search provider: everything the card used to hold.
  *
  * The same three things moved out of the card as on the Providers page --
@@ -25318,6 +25759,25 @@ function buildWebSearchOverlayBody(provider) {
   );
   actions.appendChild(testButton);
   body.appendChild(actions);
+
+  let modelDatalist = null;
+  if (provider.authKind === "oauth" && provider.id === "chatgpt_oauth") {
+    modelDatalist = document.createElement("datalist");
+    modelDatalist.id = "wsChatGPTOAuthModelList";
+    populateWebSearchCodexModelDatalist(modelDatalist, null);
+    body.appendChild(modelDatalist);
+    const oauthHost = document.createElement("div");
+    oauthHost.className = "ws-oauth-host";
+    renderChatGPTOAuthAccountPanel(oauthHost, {
+      context: "websearch",
+      modelDatalist,
+      onAuthChange: async () => {
+        await refreshConfigState();
+      },
+    });
+    body.appendChild(oauthHost);
+  }
+
   // 7.121.2: the key pool's rotation policy, in the dialog whose pool it is.
   // The generic grid skips every `_ROTATION` field because this dialog hosts
   // its own; renderField gives it what every field has -- its source, its
@@ -25327,7 +25787,17 @@ function buildWebSearchOverlayBody(provider) {
     : null;
   if (rotationField) body.appendChild(renderField(rotationField));
   const advanced = renderWebSearchAdvanced(provider);
-  if (advanced) body.appendChild(advanced);
+  if (advanced) {
+    if (modelDatalist) {
+      const modelInput = advanced.querySelector(
+        'input[data-key="CHATGPT_OAUTH_WEBSEARCH_MODEL"]',
+      );
+      if (modelInput) {
+        modelInput.setAttribute("list", modelDatalist.id);
+      }
+    }
+    body.appendChild(advanced);
+  }
   if (provider.envKey) {
     const manageButton = document.createElement("button");
     manageButton.type = "button";
@@ -25466,6 +25936,7 @@ function renderWebSearchProviders() {
     actions.appendChild(faceControl(selectButton));
 
     card.append(title, meta, actions);
+    renderWebSearchOAuthCardSummary(card, provider);
     setWebSearchCardEffective(card, effectiveProvider === provider.id);
     // Everything below is the dialog's now: the rotation policy, the advanced
     // options group and the key pool. Nothing is built here -- a `[data-key]`
@@ -25587,6 +26058,7 @@ function updateWebSearchCardsFromState() {
       active,
       effectiveProvider,
     );
+    renderWebSearchOAuthCardSummary(card, provider);
     const selectButton = Array.from(card.querySelectorAll("button")).find(
       (button) =>
         button.textContent === "Selected" || button.textContent === "Use provider",

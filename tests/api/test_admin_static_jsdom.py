@@ -12872,11 +12872,31 @@ def test_jsdom_chatgpt_oauth_card_renders_opt_in_disabled_state_honestly(
     assert "No key required" not in card["meta"]
     assert "Manual only · never picked by Auto" in card["meta"]
     assert "CHATGPT_OAUTH_WEBSEARCH_ENABLED=false" in card["meta"]
+    assert card["oauthSummary"]
+    assert "Shared with Providers" in card["oauthSummary"]
     assert card["buttons"] == ["Use provider"]
     assert card["useDisabled"] is True
     assert card["gridEnabledField"] is True
     assert card["dialog"]["hasKeyManager"] is False
-    assert "CHATGPT_OAUTH_WEBSEARCH_MODEL" in card["dialog"]["keys"]
+    assert card["dialog"]["hasOAuthPanel"] is True
+    assert "Sign in with Device Code" in card["dialog"]["oauthButtons"]
+    assert "Sign in with Browser (PKCE)" in card["dialog"]["oauthButtons"]
+    assert "Import Codex CLI tokens" in card["dialog"]["oauthButtons"]
+    assert "Enable ChatGPT OAuth Web Search" in card["dialog"]["oauthButtons"]
+    assert "Add chatgpt_oauth to Search Chain" in card["dialog"]["oauthButtons"]
+    assert "gpt-6-luna" in card["dialog"]["modelSuggestions"]
+    for expected_key in (
+        "CHATGPT_OAUTH_WEBSEARCH_MODEL",
+        "CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT",
+        "CHATGPT_OAUTH_WEBSEARCH_CONTEXT_SIZE",
+        "CHATGPT_OAUTH_WEBSEARCH_EXTERNAL_WEB_ACCESS",
+        "CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES",
+        "CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY",
+        "CHATGPT_OAUTH_WEBSEARCH_LOCATION_CITY",
+        "CHATGPT_OAUTH_WEBSEARCH_LOCATION_TIMEZONE",
+        "CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY",
+    ):
+        assert expected_key in card["dialog"]["keys"]
 
 
 def test_jsdom_analytics_shows_position_key_tries_and_failure_kind(

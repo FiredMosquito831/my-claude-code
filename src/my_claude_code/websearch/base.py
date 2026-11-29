@@ -113,6 +113,8 @@ class WebSearchProviderConfig:
     quota_cooldown_seconds: float = WEB_SEARCH_QUOTA_COOLDOWN_SECONDS_DEFAULT
     oauth_access_token: str | None = field(default=None, repr=False)
     oauth_account_id: str | None = None
+    oauth_account_ids: tuple[str, ...] = ()
+    oauth_account_labels: tuple[str, ...] = ()
 
 
 class BaseWebSearchProvider(ABC):
