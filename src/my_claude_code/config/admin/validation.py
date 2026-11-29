@@ -6,9 +6,22 @@ from typing import Any
 from pydantic import ValidationError
 
 from my_claude_code.config.limits import describe_range, range_for
+from my_claude_code.config.model_refs import parse_model_ref_chain
 from my_claude_code.config.settings import Settings
 
 from .manifest import FIELDS, field_input_key
+
+WEB_SEARCH_EMPTY_CHAIN_ERROR = (
+    "WEB_SEARCH_CHAIN: Keep at least one provider in the search chain "
+    "or turn off Enable Web Search."
+)
+
+
+def _web_search_enabled_in_values(values: Mapping[str, str]) -> bool:
+    raw = values.get("WEB_SEARCH_ENABLED")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
 
 
 def validate_values(values: Mapping[str, str]) -> tuple[bool, list[str]]:
@@ -43,6 +56,13 @@ def settings_from_values(
         # Report the range rather than letting Settings clamp: a form that
         # silently changes what was typed teaches the user nothing.
         return None, out_of_range
+
+    if (
+        "WEB_SEARCH_CHAIN" in values
+        and not parse_model_ref_chain(str(values["WEB_SEARCH_CHAIN"] or "").lower())
+        and _web_search_enabled_in_values(values)
+    ):
+        return None, [WEB_SEARCH_EMPTY_CHAIN_ERROR]
 
     try:
         return Settings(**kwargs), []

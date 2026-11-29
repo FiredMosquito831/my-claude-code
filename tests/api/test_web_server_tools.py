@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 import my_claude_code.api.web_tools.constants as web_tool_constants
 from my_claude_code.api.handlers import MessagesHandler
 from my_claude_code.api.web_tools import egress as web_egress
+from my_claude_code.api.web_tools import outbound
 from my_claude_code.api.web_tools.egress import (
     WebFetchEgressPolicy,
     WebFetchEgressViolation,
@@ -532,7 +533,7 @@ async def test_streams_web_search_server_tool_result(monkeypatch):
 @pytest.mark.asyncio
 async def test_disabled_web_search_streams_clear_error_without_outbound(monkeypatch):
     monkeypatch.setitem(Settings.model_config, "env_file", ())
-    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "disabled")
+    monkeypatch.setenv("WEB_SEARCH_ENABLED", "false")
     runtime_provider = AsyncMock()
     legacy = AsyncMock()
     monkeypatch.setattr(
@@ -562,9 +563,7 @@ async def test_disabled_web_search_streams_clear_error_without_outbound(monkeypa
 
     events = parse_sse_text(raw)
     assert_anthropic_stream_contract(events)
-    assert "web search is disabled by WEB_SEARCH_PROVIDER=disabled" in text_content(
-        events
-    )
+    assert "web search is disabled by WEB_SEARCH_ENABLED=false" in text_content(events)
     result_blocks = [
         event.data["content_block"]
         for event in events
@@ -963,7 +962,9 @@ def _web_search_response(*titles: str) -> WebSearchResponse:
 
 @pytest.mark.asyncio
 async def test_run_web_search_routes_through_configured_provider(monkeypatch):
-    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"})
+    settings = Settings.model_validate(
+        {"WEB_SEARCH_PROVIDER": "auto", "EXA_API_KEY": "k1-aaaa1111bbbb"}
+    ).model_copy(update={"web_search_chain": None})
     provider = MagicMock()
     runtime_provider = AsyncMock(return_value=provider)
     search_with_logging = AsyncMock(return_value=_web_search_response("One", "Two"))
@@ -973,6 +974,12 @@ async def test_run_web_search_routes_through_configured_provider(monkeypatch):
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound.search_with_logging",
         search_with_logging,
+    )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa", "ddgs"), use_legacy_scrape=True, disabled=False
+        ),
     )
 
     results = await _run_web_search("test query", settings)
@@ -1006,8 +1013,8 @@ async def test_run_web_search_routes_through_configured_provider(monkeypatch):
     assert awaited.kwargs["attempt_number"] == 1
     assert isinstance(awaited.kwargs["route_id"], str)
     assert awaited.kwargs["route_context"] == {
-        "selected_provider": "auto",
-        "fallback_policy": "auto",
+        "web_search_enabled": True,
+        "search_chain": None,
         "resolved_provider_path": ["exa", "ddgs", "legacy"],
         "legacy_fallback": True,
         "disabled": False,
@@ -1019,7 +1026,9 @@ async def test_run_web_search_routes_through_configured_provider(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_web_search_falls_back_to_ddgs_after_provider_error(monkeypatch):
-    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"})
+    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"}).model_copy(
+        update={"web_search_chain": None}
+    )
     requested: list[str] = []
 
     async def fake_runtime_provider(_settings: Settings, provider_id: str):
@@ -1040,6 +1049,12 @@ async def test_run_web_search_falls_back_to_ddgs_after_provider_error(monkeypatc
         "my_claude_code.api.web_tools.outbound.search_with_logging",
         search_with_logging,
     )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa", "ddgs"), use_legacy_scrape=True, disabled=False
+        ),
+    )
 
     results = await _run_web_search("test query", settings)
 
@@ -1059,7 +1074,9 @@ async def test_run_web_search_falls_back_to_ddgs_after_provider_error(monkeypatc
 
 @pytest.mark.asyncio
 async def test_fallback_success_emits_one_correlated_route(monkeypatch):
-    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"})
+    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"}).model_copy(
+        update={"web_search_chain": None}
+    )
     search_with_logging = AsyncMock(
         side_effect=[
             WebSearchUpstreamError("exa", "boom"),
@@ -1077,6 +1094,12 @@ async def test_fallback_success_emits_one_correlated_route(monkeypatch):
     )
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound.emit_route_outcome", routes.append
+    )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa", "ddgs"), use_legacy_scrape=True, disabled=False
+        ),
     )
 
     await _run_web_search("test query", settings)
@@ -1103,7 +1126,9 @@ async def test_fallback_success_emits_one_correlated_route(monkeypatch):
 async def test_run_web_search_falls_back_to_legacy_scrape_when_providers_fail(
     monkeypatch,
 ):
-    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"})
+    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"}).model_copy(
+        update={"web_search_chain": None}
+    )
     requested: list[str] = []
 
     async def fake_runtime_provider(_settings: Settings, provider_id: str):
@@ -1123,6 +1148,12 @@ async def test_run_web_search_falls_back_to_legacy_scrape_when_providers_fail(
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound._legacy_web_search_scrape", legacy
     )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa", "ddgs"), use_legacy_scrape=True, disabled=False
+        ),
+    )
 
     results = await _run_web_search("test query", settings)
 
@@ -1139,7 +1170,9 @@ async def test_run_web_search_falls_back_to_legacy_scrape_when_providers_fail(
 
 @pytest.mark.asyncio
 async def test_legacy_success_emits_terminal_attempt_and_route(monkeypatch):
-    settings = Settings.model_validate({"WEB_SEARCH_PROVIDER": "off"})
+    settings = Settings.model_validate({"WEB_SEARCH_PROVIDER": "off"}).model_copy(
+        update={"web_search_chain": None}
+    )
     attempts: list[SearchOutcome] = []
     routes: list[SearchRouteOutcome] = []
     monkeypatch.setattr(
@@ -1151,6 +1184,10 @@ async def test_legacy_success_emits_terminal_attempt_and_route(monkeypatch):
     )
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound.emit_route_outcome", routes.append
+    )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute((), use_legacy_scrape=True, disabled=False),
     )
 
     results = await _run_web_search("test query", settings)
@@ -1187,7 +1224,7 @@ async def test_legacy_success_emits_terminal_attempt_and_route(monkeypatch):
     assert attempt.provider_config["provider_id"] == "legacy"
     route_config = attempt.provider_config["route"]
     assert isinstance(route_config, dict)
-    assert route_config.get("selected_provider") == "off"
+    assert route_config.get("web_search_enabled") is True
     assert route.provider_path == ("legacy",)
     assert route.primary_provider == "legacy"
     assert route.terminal_provider == "legacy"
@@ -1203,7 +1240,7 @@ async def test_legacy_terminal_failure_emits_correlated_error_route(monkeypatch)
             "WEB_SEARCH_FALLBACK_POLICY": "legacy",
             "EXA_API_KEY": "k1-aaaa1111bbbb",
         }
-    )
+    ).model_copy(update={"web_search_chain": None})
     attempts: list[SearchOutcome] = []
     routes: list[SearchRouteOutcome] = []
     monkeypatch.setattr(
@@ -1223,6 +1260,12 @@ async def test_legacy_terminal_failure_emits_correlated_error_route(monkeypatch)
     )
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound.emit_route_outcome", routes.append
+    )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa", "ddgs"), use_legacy_scrape=True, disabled=False
+        ),
     )
 
     with pytest.raises(httpx.ConnectError, match="legacy unavailable"):
@@ -1264,7 +1307,7 @@ async def test_explicit_provider_is_strict_under_default_auto_policy(monkeypatch
             "WEB_SEARCH_PROVIDER": "exa",
             "EXA_API_KEY": "k1-aaaa1111bbbb",
         }
-    )
+    ).model_copy(update={"web_search_chain": None})
     requested: list[str] = []
 
     async def fake_runtime_provider(_settings: Settings, provider_id: str):
@@ -1284,6 +1327,12 @@ async def test_explicit_provider_is_strict_under_default_auto_policy(monkeypatch
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound._legacy_web_search_scrape", legacy
     )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa",), use_legacy_scrape=False, disabled=False
+        ),
+    )
 
     with pytest.raises(WebSearchUpstreamError, match="exa: boom"):
         await _run_web_search("test query", settings)
@@ -1294,23 +1343,16 @@ async def test_explicit_provider_is_strict_under_default_auto_policy(monkeypatch
 
 @pytest.mark.asyncio
 async def test_explicit_missing_credentials_surfaces_config_error(monkeypatch):
-    # Stated, not inherited: the case is "exa is selected and has no key", and
-    # a developer with EXA_API_KEY exported turned it into "exa is selected and
-    # works", so this test passed or failed on whose machine ran it.
-    settings = Settings.model_validate(
-        {
-            **NO_WEB_SEARCH_CREDENTIALS,
-            "WEB_SEARCH_PROVIDER": "exa",
-            "WEB_SEARCH_FALLBACK_POLICY": "legacy",
-        }
-    )
+    settings = Settings.model_validate(dict(NO_WEB_SEARCH_CREDENTIALS))
     legacy = AsyncMock()
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound._legacy_web_search_scrape", legacy
     )
 
     with pytest.raises(WebSearchConfigError, match="EXA_API_KEY"):
-        await _run_web_search("test query", settings)
+        await outbound._run_web_search_response(
+            "test query", settings, provider_override="exa"
+        )
 
     legacy.assert_not_called()
 
@@ -1323,7 +1365,7 @@ async def test_explicit_ddgs_policy_stops_after_ddgs_failure(monkeypatch):
             "WEB_SEARCH_FALLBACK_POLICY": "ddgs",
             "EXA_API_KEY": "k1-aaaa1111bbbb",
         }
-    )
+    ).model_copy(update={"web_search_chain": None})
     requested: list[str] = []
 
     async def fake_runtime_provider(_settings: Settings, provider_id: str):
@@ -1348,6 +1390,12 @@ async def test_explicit_ddgs_policy_stops_after_ddgs_failure(monkeypatch):
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound._legacy_web_search_scrape", legacy
     )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa", "ddgs"), use_legacy_scrape=False, disabled=False
+        ),
+    )
 
     with pytest.raises(WebSearchUpstreamError, match="ddgs: fallback failed"):
         await _run_web_search("test query", settings)
@@ -1364,7 +1412,7 @@ async def test_explicit_legacy_policy_runs_complete_fallback_chain(monkeypatch):
             "WEB_SEARCH_FALLBACK_POLICY": "legacy",
             "EXA_API_KEY": "k1-aaaa1111bbbb",
         }
-    )
+    ).model_copy(update={"web_search_chain": None})
     requested: list[str] = []
 
     async def fake_runtime_provider(_settings: Settings, provider_id: str):
@@ -1386,6 +1434,12 @@ async def test_explicit_legacy_policy_runs_complete_fallback_chain(monkeypatch):
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound._legacy_web_search_scrape", legacy
     )
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa", "ddgs"), use_legacy_scrape=True, disabled=False
+        ),
+    )
 
     results = await _run_web_search("test query", settings)
 
@@ -1402,24 +1456,29 @@ async def test_explicit_legacy_policy_runs_complete_fallback_chain(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_web_search_ddgs_failure_skips_second_ddgs_attempt(monkeypatch):
-    # The auto route is "ddgs alone" only when nothing else is keyed, and an
-    # ambient EXA_API_KEY put ``exa`` in front of it.
     settings = Settings.model_validate(dict(NO_WEB_SEARCH_CREDENTIALS))
     requested: list[str] = []
 
     async def fake_runtime_provider(_settings: Settings, provider_id: str):
         requested.append(provider_id)
-        return MagicMock()
+        provider = MagicMock()
+        provider.PROVIDER_ID = provider_id
+        provider.SUPPORTS_DOMAINS = False
+        provider.config.api_keys = ()
+        provider.config.credential_rotation = "single"
+        provider.config.base_url = None
+        provider.config.proxy = None
+        provider.config.http_timeout = 20.0
+        provider.config.options = {}
+        provider.search_once = AsyncMock(
+            side_effect=WebSearchUpstreamError("ddgs", "boom")
+        )
+        return provider
 
-    search_with_logging = AsyncMock(side_effect=WebSearchUpstreamError("ddgs", "boom"))
     legacy = AsyncMock(return_value=[])
     monkeypatch.setattr(
-        "my_claude_code.api.web_tools.outbound.runtime_provider",
+        "my_claude_code.api.web_tools.search_chain.runtime_provider",
         fake_runtime_provider,
-    )
-    monkeypatch.setattr(
-        "my_claude_code.api.web_tools.outbound.search_with_logging",
-        search_with_logging,
     )
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound._legacy_web_search_scrape", legacy
@@ -1434,7 +1493,7 @@ async def test_run_web_search_ddgs_failure_skips_second_ddgs_attempt(monkeypatch
 
 @pytest.mark.asyncio
 async def test_run_web_search_disabled_rejects_without_outbound_search(monkeypatch):
-    settings = Settings.model_validate({"WEB_SEARCH_PROVIDER": "disabled"})
+    settings = Settings.model_validate({"WEB_SEARCH_ENABLED": False})
     runtime_provider = AsyncMock()
     legacy = AsyncMock()
     monkeypatch.setattr(
@@ -1444,8 +1503,12 @@ async def test_run_web_search_disabled_rejects_without_outbound_search(monkeypat
         "my_claude_code.api.web_tools.outbound._legacy_web_search_scrape", legacy
     )
 
-    with pytest.raises(WebSearchConfigError, match="WEB_SEARCH_PROVIDER=disabled"):
+    with pytest.raises(WebSearchConfigError, match="WEB_SEARCH_ENABLED=false"):
         await _run_web_search("test query", settings)
+    with pytest.raises(WebSearchConfigError, match="WEB_SEARCH_ENABLED=false"):
+        await outbound._run_web_search_response(
+            "test query", settings, provider_override="exa"
+        )
 
     runtime_provider.assert_not_called()
     legacy.assert_not_called()
@@ -1479,7 +1542,7 @@ async def test_run_web_search_off_uses_legacy_scrape_only(monkeypatch):
     runtime_provider = AsyncMock()
     legacy = AsyncMock(return_value=[{"title": "Legacy", "url": "https://legacy.test"}])
     monkeypatch.setattr(
-        "my_claude_code.api.web_tools.outbound.runtime_provider", runtime_provider
+        "my_claude_code.api.web_tools.search_chain.runtime_provider", runtime_provider
     )
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound._legacy_web_search_scrape", legacy
@@ -1502,16 +1565,21 @@ async def test_run_web_search_off_uses_legacy_scrape_only(monkeypatch):
 async def test_run_web_search_builds_settings_when_not_passed(monkeypatch):
     monkeypatch.setitem(Settings.model_config, "env_file", ())
     monkeypatch.setenv("EXA_API_KEY", "k1-aaaa1111bbbb")
+    monkeypatch.setenv("WEB_SEARCH_CHAIN", "exa")
     monkeypatch.delenv("WEB_SEARCH_PROVIDER", raising=False)
     provider = MagicMock()
+    provider.PROVIDER_ID = "exa"
+    provider.SUPPORTS_DOMAINS = False
+    provider.config.api_keys = ("k1-aaaa1111bbbb",)
+    provider.config.credential_rotation = "single"
+    provider.config.base_url = None
+    provider.config.proxy = None
+    provider.config.http_timeout = 20.0
+    provider.config.options = {}
+    provider.search_once = AsyncMock(return_value=_web_search_response("Env"))
     runtime_provider = AsyncMock(return_value=provider)
-    search_with_logging = AsyncMock(return_value=_web_search_response("Env"))
     monkeypatch.setattr(
-        "my_claude_code.api.web_tools.outbound.runtime_provider", runtime_provider
-    )
-    monkeypatch.setattr(
-        "my_claude_code.api.web_tools.outbound.search_with_logging",
-        search_with_logging,
+        "my_claude_code.api.web_tools.search_chain.runtime_provider", runtime_provider
     )
 
     results = await _run_web_search("test query")
@@ -1964,7 +2032,9 @@ async def test_run_web_search_forwards_domain_filters_to_provider(monkeypatch):
     layer never read the filters off the client's tool definition.
     """
 
-    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"})
+    settings = Settings.model_validate({"EXA_API_KEY": "k1-aaaa1111bbbb"}).model_copy(
+        update={"web_search_chain": None}
+    )
     search_with_logging = AsyncMock(return_value=_web_search_response("One"))
     monkeypatch.setattr(
         "my_claude_code.api.web_tools.outbound.runtime_provider",
@@ -1975,11 +2045,12 @@ async def test_run_web_search_forwards_domain_filters_to_provider(monkeypatch):
         search_with_logging,
     )
 
-    await _run_web_search(
+    await outbound._run_web_search_response(
         "test query",
         settings,
         allowed_domains=("docs.python.org",),
         blocked_domains=(),
+        provider_override="exa",
     )
 
     await_args = search_with_logging.await_args
@@ -1987,3 +2058,97 @@ async def test_run_web_search_forwards_domain_filters_to_provider(monkeypatch):
     kwargs = await_args.kwargs
     assert kwargs["allowed_domains"] == ("docs.python.org",)
     assert kwargs["blocked_domains"] == ()
+
+
+@pytest.mark.asyncio
+async def test_web_search_enabled_false_disables_search_but_keeps_web_fetch(
+    monkeypatch,
+):
+    from my_claude_code.api.web_tools import tool_loop
+
+    settings = Settings.model_validate(
+        {"ENABLE_WEB_SERVER_TOOLS": True, "WEB_SEARCH_ENABLED": False}
+    )
+    runtime_provider = AsyncMock()
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound.runtime_provider", runtime_provider
+    )
+    cfg = tool_loop.WebToolLoopConfig(enable_search=True, enable_fetch=True)
+    counts = {"web_search": 0, "web_fetch": 0}
+    sources: list[tool_loop.GatheredSource] = []
+
+    # Search inside tool_loop fails cleanly without any upstream call.
+    rec_search, _srv_s, _res_s, llm_search = await tool_loop._execute_synthetic_call(
+        tool_name=tool_loop.SYNTHETIC_WEB_SEARCH_TOOL_NAME,
+        raw_id="call_search",
+        raw_input={"query": "test"},
+        config=cfg,
+        settings=settings,
+        usage_counts=counts,
+        gathered_sources=sources,
+    )
+    assert rec_search.status == "failed"
+    assert rec_search.error_code == "unavailable"
+    assert llm_search.model_dump().get("is_error") is True
+    assert "disabled" in str(llm_search.content).lower()
+    runtime_provider.assert_not_called()
+
+    # web_fetch remains enabled while ENABLE_WEB_SERVER_TOOLS=true.
+    monkeypatch.setattr(
+        "my_claude_code.api.web_tools.outbound._run_web_fetch_detail",
+        AsyncMock(
+            return_value=(
+                {
+                    "title": "Example",
+                    "data": "Fetched content",
+                    "url": "https://example.com",
+                },
+                "basic",
+                False,
+            )
+        ),
+    )
+    rec_fetch, _srv_f, _res_f, llm_fetch = await tool_loop._execute_synthetic_call(
+        tool_name=tool_loop.SYNTHETIC_WEB_FETCH_TOOL_NAME,
+        raw_id="call_fetch",
+        raw_input={"url": "https://example.com"},
+        config=cfg,
+        settings=settings,
+        usage_counts=counts,
+        gathered_sources=sources,
+    )
+    assert rec_fetch.status == "completed"
+    assert not llm_fetch.model_dump().get("is_error")
+    assert "Fetched content" in str(llm_fetch.content)
+
+
+def test_admin_update_rejects_empty_web_search_chain_when_enabled(
+    monkeypatch, tmp_path
+) -> None:
+    from my_claude_code.config.admin.persistence import prepare_admin_update
+    from my_claude_code.config.admin.validation import (
+        WEB_SEARCH_EMPTY_CHAIN_ERROR,
+        settings_from_values,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    preview_settings, preview_errors = settings_from_values(
+        {"WEB_SEARCH_ENABLED": "true", "WEB_SEARCH_CHAIN": ""}
+    )
+    assert preview_settings is None
+    assert preview_errors == [WEB_SEARCH_EMPTY_CHAIN_ERROR]
+
+    rejected = prepare_admin_update(
+        {"WEB_SEARCH_ENABLED": "true", "WEB_SEARCH_CHAIN": ""},
+        strict=False,
+    )
+    assert rejected.errors == (WEB_SEARCH_EMPTY_CHAIN_ERROR,)
+
+    allowed = prepare_admin_update(
+        {"WEB_SEARCH_ENABLED": "false", "WEB_SEARCH_CHAIN": ""},
+        strict=False,
+    )
+    assert allowed.errors == ()

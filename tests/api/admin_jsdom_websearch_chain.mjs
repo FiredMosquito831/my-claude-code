@@ -55,6 +55,7 @@ export function prepareWebSearchChainScenario({ window, ROUTES }) {
       ...config.fields.filter((field) => field.section !== "websearch"),
       ...fixture[fieldsMode],
     ];
+    config.websearch_providers = clone(fixture.websearch_providers || []);
     config.websearch_manual_only = fixture.manual_only;
     return config;
   };
@@ -403,6 +404,34 @@ export function prepareWebSearchChainScenario({ window, ROUTES }) {
         brave: flat(card("brave")?.querySelector(".provider-meta")),
       },
     };
+
+    // Emptying every row when WEB_SEARCH_ENABLED=true blocks Apply client-side (Q7 Opt A).
+    while (chainRows().length) {
+      press(chainRows()[0].querySelector(".model-chain-remove"));
+      await settle();
+    }
+    const postsBeforeEmptyApply = posts.length;
+    press(doc.getElementById("applyButton"));
+    await wait(200);
+    out.emptyValidation = {
+      chainValue: chainInput() ? chainInput().value : null,
+      warning: flat(doc.querySelector(".ws-chain-card .ws-chain-validation")),
+      blockedApply: posts.length === postsBeforeEmptyApply,
+    };
+
+    // Default route on fresh setup shows ddgs,legacy.
+    fieldsMode = "fields_default";
+    await reload();
+    await openView();
+    out.defaultRoute = {
+      chain: describeChain(),
+      summary: describeSummary(),
+    };
+
+    // Reload fields_chain_set cleanly for key health assertions below.
+    fieldsMode = "fields_chain_set";
+    await reload();
+    await openView();
 
     // --------------------------------------------- key health and Reset
     const words = await openKeys("exa");

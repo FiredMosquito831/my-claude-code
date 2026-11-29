@@ -435,7 +435,7 @@ the live **Web Search** and **Model Config → Web tools** dashboard configurati
 `synthesis_max_tokens`) to run a priced MCC model turn (`is_local=0` in `requests.db`)
 returning grounded inline `[N]` citations.
 Validation and SSRF refusals answer `400` in OpenAI's `{"error": {...}}`
-envelope; `WEB_SEARCH_PROVIDER=disabled` or `ENABLE_WEB_SERVER_TOOLS=false`
+envelope; `WEB_SEARCH_ENABLED=false` or `ENABLE_WEB_SERVER_TOOLS=false`
 answers `503`. See [Web search guide](WEB-SEARCH.md#standalone-rest-endpoints-post-v1websearch-post-v1webfetch).
 
 #### Streamable HTTP MCP (`POST /v1/mcp/websearch`) and native door web search

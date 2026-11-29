@@ -41,6 +41,7 @@ DOCUMENTED_CONTROLS: tuple[str, ...] = (
     "Validate",
     "Apply",
     "Manage keys",
+    "Use provider",
     # 7.122.0: Get Started's step 1 names the button that adds an endpoint the
     # list does not carry, and the media step names the per-agent button.
     "Add custom provider",

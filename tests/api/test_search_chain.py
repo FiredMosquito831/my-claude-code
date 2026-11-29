@@ -642,18 +642,19 @@ async def test_nothing_reaches_the_requests_own_ladder(
 @pytest.mark.asyncio
 async def test_with_no_chain_the_door_is_never_entered(monkeypatch) -> None:
     async def must_not_run(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("the chain door ran with WEB_SEARCH_CHAIN unset")
+        raise AssertionError("the chain door ran with provider_override='legacy'")
 
     async def fake_legacy(query: str) -> list[dict[str, str]]:
         return []
 
     monkeypatch.setattr(outbound, "run_search_chain", must_not_run)
     monkeypatch.setattr(outbound, "_legacy_web_search_scrape", fake_legacy)
-    settings = Settings.model_validate(
-        {**NO_WEB_SEARCH_CREDENTIALS, "WEB_SEARCH_PROVIDER": "off"}
-    )
+    settings = Settings.model_validate(dict(NO_WEB_SEARCH_CREDENTIALS))
 
-    assert await outbound._run_web_search("plain", settings) == []
+    _resp, items, _meta = await outbound._run_web_search_response(
+        "plain", settings, provider_override="legacy", capture_meta=False
+    )
+    assert items == []
 
 
 def test_the_pool_sentence_maps_to_the_cause_for_the_client() -> None:

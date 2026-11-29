@@ -484,17 +484,20 @@ async def test_t5_q3_fallback_on_empty_chain_and_clean_empty_return(
 
 
 @pytest.mark.asyncio
-async def test_t5_q6_q7_auto_cascade_order_and_empty_non_chain_vs_strict_override(
+async def test_t5_q6_q7_auto_cascade_order_and_empty_chain_vs_strict_override(
     upstream: ScriptedUpstream, recorded: RecordedLog
 ) -> None:
-    """T5-Q6/Q7: auto cascades configured auto_select=True providers -> ddgs -> legacy; explicit overrides stay strict."""
-    settings = _settings(
-        WEB_SEARCH_CHAIN="",
-        WEB_SEARCH_PROVIDER="auto",
-        WEB_SEARCH_FALLBACK_POLICY="auto",
-        CONTEXT7_API_KEY="ctx7-should-skip",
-        DEEPSEEK_SEARCH_API_KEY="ds-should-skip",
-    )
+    """T5-Q6/Q7: legacy auto compat cascades auto_select=True -> ddgs -> legacy; empty chain raises; strict overrides stay strict."""
+    legacy_payload = {
+        **NO_WEB_SEARCH_CREDENTIALS,
+        "EXA_API_KEY": f"{EXA_KEY_1},{EXA_KEY_2}",
+        "TAVILY_API_KEY": TAVILY_KEY,
+        "WEB_SEARCH_PROVIDER": "auto",
+        "WEB_SEARCH_FALLBACK_POLICY": "auto",
+        "CONTEXT7_API_KEY": "ctx7-should-skip",
+        "DEEPSEEK_SEARCH_API_KEY": "ds-should-skip",
+    }
+    settings = Settings.model_validate(legacy_payload)
     route = resolve_search_route(settings)
     assert "exa" in route.provider_ids and "tavily" in route.provider_ids
     assert "ddgs" in route.provider_ids and route.use_legacy_scrape is True
@@ -502,20 +505,30 @@ async def test_t5_q6_q7_auto_cascade_order_and_empty_non_chain_vs_strict_overrid
     assert "context7" not in route.provider_ids
     assert "deepseek" not in route.provider_ids
 
+    # Explicit empty WEB_SEARCH_CHAIN when WEB_SEARCH_ENABLED=true fails cleanly (Q7 Opt A).
+    with pytest.raises(WebSearchConfigError, match="Keep at least one provider"):
+        resolve_search_route(_settings(WEB_SEARCH_CHAIN=""))
+
     # Named + auto remains strict, explicit override stays strict.
     strict_named = resolve_search_route(
-        _settings(WEB_SEARCH_CHAIN="", WEB_SEARCH_PROVIDER="exa")
+        Settings.model_validate(
+            {
+                **NO_WEB_SEARCH_CREDENTIALS,
+                "EXA_API_KEY": EXA_KEY_1,
+                "WEB_SEARCH_PROVIDER": "exa",
+            }
+        )
     )
     assert (
         strict_named.provider_ids == ("exa",)
         and strict_named.use_legacy_scrape is False
     )
     explicit = resolve_search_route(
-        settings.model_copy(update={"web_search_provider": "tavily"})
+        settings.model_copy(update={"web_search_chain": "tavily"})
     )
     assert explicit.provider_ids == ("tavily",) and explicit.use_legacy_scrape is False
 
-    # Non-chain auto fallback on empty 200 -> cascades exa empty -> tavily ok!
+    # Legacy auto compat cascade fallback on empty 200 -> cascades exa empty -> tavily ok!
     upstream.answer("exa", EXA_KEY_1, (200, {}, []))
     upstream.answer("tavily", TAVILY_KEY, 200)
     res_auto = await outbound._run_web_search("non_chain_empty", settings)
@@ -535,15 +548,19 @@ async def test_t5_q6_q7_auto_cascade_order_and_empty_non_chain_vs_strict_overrid
 
 
 @pytest.mark.asyncio
-async def test_outbound_unexpected_exception_falls_back_in_non_chain(
+async def test_outbound_unexpected_exception_falls_back_when_no_chain(
     upstream: ScriptedUpstream, recorded: RecordedLog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item 7: _provider_web_search catches unexpected non-WebSearchError Exception and falls back."""
-    settings = _settings(
-        WEB_SEARCH_CHAIN="",
-        WEB_SEARCH_PROVIDER="auto",
-        WEB_SEARCH_FALLBACK_POLICY="auto",
-    )
+    settings = Settings.model_validate(
+        {
+            **NO_WEB_SEARCH_CREDENTIALS,
+            "EXA_API_KEY": f"{EXA_KEY_1},{EXA_KEY_2}",
+            "TAVILY_API_KEY": TAVILY_KEY,
+            "WEB_SEARCH_PROVIDER": "auto",
+            "WEB_SEARCH_FALLBACK_POLICY": "auto",
+        }
+    ).model_copy(update={"web_search_chain": None})
     call_count = 0
     real_swl = outbound.search_with_logging
 
@@ -555,6 +572,13 @@ async def test_outbound_unexpected_exception_falls_back_in_non_chain(
         return await real_swl(provider, query, **kwargs)
 
     monkeypatch.setattr(outbound, "search_with_logging", flaky_swl)
+    monkeypatch.setattr(
+        outbound,
+        "resolve_search_route",
+        lambda _s: outbound.WebSearchRoute(
+            ("exa", "tavily"), use_legacy_scrape=False, disabled=False
+        ),
+    )
     upstream.answer("tavily", TAVILY_KEY, 200)
     res = await outbound._run_web_search("unexpected_exc", settings)
     assert call_count == 1

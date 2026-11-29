@@ -24,6 +24,7 @@ from typing import Any
 
 from loguru import logger
 
+from my_claude_code.config.model_refs import parse_model_ref_chain
 from my_claude_code.config.paths import managed_env_path
 from my_claude_code.config.settings import Settings
 
@@ -41,7 +42,11 @@ from .sources import (
     is_locked_source,
     repo_env_path,
 )
-from .validation import settings_from_values
+from .validation import (
+    WEB_SEARCH_EMPTY_CHAIN_ERROR,
+    _web_search_enabled_in_values,
+    settings_from_values,
+)
 from .values import (
     MASKED_SECRET,
     blank_is_accepted,
@@ -353,6 +358,21 @@ def prepare_admin_update(
 
     target_values, warnings = target_values_with_updates(updates, strict=strict)
     effective_values = effective_values_for_validation(target_values, strict=strict)
+    if (
+        "WEB_SEARCH_CHAIN" in updates
+        and not parse_model_ref_chain(
+            normalize_for_env(updates["WEB_SEARCH_CHAIN"]).lower()
+        )
+        and _web_search_enabled_in_values(effective_values)
+    ):
+        return PreparedAdminUpdate(
+            target_values=target_values,
+            settings=None,
+            errors=(WEB_SEARCH_EMPTY_CHAIN_ERROR,),
+            pending_fields=(),
+            path=managed_env_path(),
+            warnings=warnings,
+        )
     settings, errors = settings_from_values(effective_values)
     pending_fields = (
         tuple(

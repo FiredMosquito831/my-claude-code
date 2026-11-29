@@ -352,6 +352,9 @@ def test_the_docs_say_which_rules_apply_with_and_without_a_chain() -> None:
     text = (_REPO_ROOT / "docs" / "WEB-SEARCH.md").read_text(encoding="utf-8")
     # The 7.111 sentence was false for semantics (spec §8 F6).
     assert "share the same engine and health semantics" not in text
-    assert "No `WEB_SEARCH_CHAIN` (the default)" in text
-    assert "`WEB_SEARCH_CHAIN` set (7.112.0)" in text
+    assert (
+        "Search chain routing (`WEB_SEARCH_CHAIN`, `ddgs,legacy` default; 8.33.0 resilience upgrades)"
+        in text
+    )
+    assert "Direct per-request `provider` override" in text
     assert "`on_error` is accepted" in text

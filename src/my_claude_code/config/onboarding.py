@@ -547,27 +547,27 @@ def build_state(
         OnboardingStep(
             id="websearch",
             label="Enable web search (optional)",
-            # 7.122.0: web search answers with no key at all (DuckDuckGo is
-            # the keyless default), and keys are added from Manage keys, saved
-            # at once -- the old text asked for a key first and described a
-            # field and an Apply that no longer exist. `done` still means "a
-            # key for a keyed service is set", exactly as before.
+            # 7.122.0 / 8.77.0: web search answers with no key at all
+            # (ddgs,legacy is the keyless default chain), and keys are added
+            # from Manage keys, saved at once. `done` still means "a key for a
+            # keyed service is set", exactly as before.
             description=(
-                "Claude Code's web search and web fetch are answered here. They "
-                "work with no key — DuckDuckGo is the keyless default — and a "
-                "key adds another service to choose from."
+                "Claude Code's web search and web fetch are answered here. Search "
+                "works out of the box with no key (ddgs,legacy default chain), and "
+                "adding a key lets you prioritize paid providers in Search chain."
             ),
             view="web_search",
             optional=True,
             done=_websearch_credential_configured(),
             instructions=(
-                "Open Web Search: the card at the top says which service "
-                "answers right now.",
+                "Open Web Search: Enable Web Search and the Search chain card "
+                "(default ddgs,legacy) show which service answers first.",
                 "For a keyed service, press Manage keys on its card and paste "
                 "the key into 'Add key'; it is saved at once.",
-                "To try several services in order, put them on the Search chain card.",
+                "Use 'Use provider' on a card or reorder rows on Search chain to "
+                "try several services in order.",
             ),
-            target='[data-key="WEB_SEARCH_PROVIDER"]',
+            target='[data-key="WEB_SEARCH_ENABLED"]',
         ),
         OnboardingStep(
             id="messaging",

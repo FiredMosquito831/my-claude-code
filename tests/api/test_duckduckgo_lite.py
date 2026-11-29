@@ -788,12 +788,12 @@ async def test_with_no_chain_an_http_error_status_is_worded_through_the_shared_m
     upstream = ddg(
         html=httpx.Response(status, headers=headers, content=b"<html>error</html>")
     )
-    settings = Settings.model_validate(
-        {**NO_WEB_SEARCH_CREDENTIALS, "WEB_SEARCH_PROVIDER": "off"}
-    )
+    settings = Settings.model_validate(dict(NO_WEB_SEARCH_CREDENTIALS))
 
     with pytest.raises(error_type) as raised:
-        await outbound._run_web_search(QUERY, settings)
+        await outbound._run_web_search_response(
+            QUERY, settings, provider_override="legacy"
+        )
 
     error = raised.value
     assert isinstance(error.__cause__, httpx.HTTPStatusError)
@@ -809,12 +809,12 @@ async def test_with_no_chain_the_bot_check_is_never_no_results(
     ddg: Callable[..., _DuckDuckGo], clean_options: None
 ) -> None:
     ddg(html=_ok("octos_html_challenge_reconstructed.html", status=202))
-    settings = Settings.model_validate(
-        {**NO_WEB_SEARCH_CREDENTIALS, "WEB_SEARCH_PROVIDER": "off"}
-    )
+    settings = Settings.model_validate(dict(NO_WEB_SEARCH_CREDENTIALS))
 
     with pytest.raises(WebSearchRateLimitError) as raised:
-        await outbound._run_web_search(QUERY, settings)
+        await outbound._run_web_search_response(
+            QUERY, settings, provider_override="legacy"
+        )
 
     text = outbound._web_tool_client_error_summary(
         "web_search", raised.value, verbose=False
@@ -832,11 +832,11 @@ async def test_with_no_chain_a_genuinely_empty_page_says_so(
     ddg: Callable[..., _DuckDuckGo], clean_options: None
 ) -> None:
     ddg(html=_NOTHING, lite=_NOTHING)
-    settings = Settings.model_validate(
-        {**NO_WEB_SEARCH_CREDENTIALS, "WEB_SEARCH_PROVIDER": "off"}
-    )
+    settings = Settings.model_validate(dict(NO_WEB_SEARCH_CREDENTIALS))
 
-    results = await outbound._run_web_search(QUERY, settings)
+    _resp, results, _meta = await outbound._run_web_search_response(
+        QUERY, settings, provider_override="legacy"
+    )
 
     assert results == []
     assert (

@@ -1,5 +1,6 @@
 """Flat application settings schema loaded by Pydantic Settings."""
 
+import os
 from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
@@ -13,7 +14,11 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from .constants import (
     ADMIN_DENSITY_DEFAULT,
@@ -283,10 +288,12 @@ from .constants import (
     WEB_FETCH_EXTRACTOR_DEFAULT,
     WEB_FETCH_EXTRACTOR_NAMES,
     WEB_SEARCH_CACHE_TTL_SECONDS_DEFAULT,
+    WEB_SEARCH_CHAIN_DEFAULT,
     WEB_SEARCH_CHAIN_SKIP_KINDS_DEFAULT,
     WEB_SEARCH_CHAT_ENABLED_DEFAULT,
     WEB_SEARCH_DOOR_MODE_DEFAULT,
     WEB_SEARCH_DOOR_MODE_VALUES,
+    WEB_SEARCH_ENABLED_DEFAULT,
     WEB_SEARCH_FALLBACK_ON_EMPTY_DEFAULT,
     WEB_SEARCH_GEMINI_ENABLED_DEFAULT,
     WEB_SEARCH_QUOTA_COOLDOWN_SECONDS_DEFAULT,
@@ -314,7 +321,14 @@ from .paths import (
 from .prompt_cache_lifetimes import normalize_prompt_cache_ttl
 from .provider_registry import get_provider_registry
 from .reasoning import ReasoningPreference
-from .websearch_catalog import SUPPORTED_WEBSEARCH_PROVIDER_IDS
+from .websearch_catalog import (
+    LEGACY_WEB_SEARCH_FALLBACK_POLICIES,
+    LEGACY_WEB_SEARCH_PROVIDER_CHOICES,
+    SUPPORTED_WEBSEARCH_PROVIDER_IDS,
+    WEBSEARCH_CATALOG,
+    configured_auto_select_websearch_providers,
+    resolve_legacy_websearch_route,
+)
 
 # Settings fields whose validators read a blank value as "not set" rather than
 # as a broken value. The admin layer needs the same list: writing ``KEY=`` is
@@ -357,7 +371,6 @@ BLANK_MEANS_UNSET_FIELDS: tuple[str, ...] = (
     "model_tts_paused",
     "model_asr_paused",
     "model_video_paused",
-    "web_search_chain",
     "web_search_chain_paused",
     "ollama_search_api_key",
     "exa_api_key",
@@ -482,6 +495,65 @@ def _canonical_web_search_chain_text(entries: tuple[str, ...]) -> str | None:
                 f"{', '.join(allowed)}"
             )
     return format_model_ref_list(entries)
+
+
+def _first_present(data: dict[str, Any], *keys: str) -> tuple[bool, Any]:
+    for key in keys:
+        if key in data:
+            return True, data[key]
+    return False, None
+
+
+def _credential_mapping_from_settings_data(
+    data: dict[str, Any],
+) -> dict[str, str | None]:
+    values: dict[str, str | None] = {}
+    for descriptor in WEBSEARCH_CATALOG.values():
+        if descriptor.credential_env is not None:
+            for key in (
+                descriptor.credential_env,
+                descriptor.settings_attr or "",
+            ):
+                if key and key in data and isinstance(data[key], str):
+                    values[descriptor.credential_env] = data[key]
+                    break
+        elif descriptor.base_url_attr is not None:
+            for key in ("SEARXNG_BASE_URL", descriptor.base_url_attr):
+                if key in data and isinstance(data[key], str):
+                    values["SEARXNG_BASE_URL"] = data[key]
+                    break
+    return values
+
+
+class _LegacyWebSearchCompatSource(PydanticBaseSettingsSource):
+    """Read retired ``WEB_SEARCH_PROVIDER`` / ``WEB_SEARCH_FALLBACK_POLICY`` read-only."""
+
+    def __init__(
+        self,
+        settings_cls: type[BaseSettings],
+        dotenv_vars: dict[str, Any],
+    ) -> None:
+        super().__init__(settings_cls)
+        self._dotenv_vars = dotenv_vars
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for env_key in ("WEB_SEARCH_PROVIDER", "WEB_SEARCH_FALLBACK_POLICY"):
+            if env_key in os.environ:
+                out[env_key] = os.environ[env_key]
+            else:
+                lower = env_key.lower()
+                if lower in self._dotenv_vars and self._dotenv_vars[lower] is not None:
+                    out[env_key] = self._dotenv_vars[lower]
+                elif (
+                    env_key in self._dotenv_vars
+                    and self._dotenv_vars[env_key] is not None
+                ):
+                    out[env_key] = self._dotenv_vars[env_key]
+        return out
 
 
 def _no_ceiling_when_zero(value: int | None) -> int | None:
@@ -2229,24 +2301,18 @@ class Settings(BaseSettings):
     )
 
     # ==================== Web Search Providers ====================
-    # Backend for the proxy-fulfilled web_search server tool:
-    # "auto" (first configured catalog provider, else ddgs), "off" (legacy scrape),
-    # "disabled" (reject searches), or a provider id from config.websearch_catalog.
-    web_search_provider: str = Field(
-        default="auto", validation_alias="WEB_SEARCH_PROVIDER"
+    # Master kill switch for web search across all doors (8.77.0).
+    # Keeps web_fetch enabled when ENABLE_WEB_SERVER_TOOLS=true.
+    web_search_enabled: bool = Field(
+        default=WEB_SEARCH_ENABLED_DEFAULT,
+        validation_alias="WEB_SEARCH_ENABLED",
     )
-    # "auto" keeps auto-selection resilient but treats an explicit provider as strict.
-    # Other values explicitly choose no fallback, DDGS only, or DDGS then legacy.
-    web_search_fallback_policy: str = Field(
-        default="auto", validation_alias="WEB_SEARCH_FALLBACK_POLICY"
-    )
-    # Ordered search chain (7.112.0): provider ids from the catalogue plus
-    # "legacy", comma-separated, a repeat tried again at its place. Unset is
-    # the route above, untouched. Set, it replaces the two settings above for
-    # routing (WEB_SEARCH_PROVIDER=disabled still disables) and its keys follow
-    # the model providers' key, 429, lockout and retry rules.
+    # Ordered search chain (7.112.0; default "ddgs,legacy" since 8.77.0):
+    # provider ids from the catalogue plus "legacy", comma-separated, a repeat
+    # tried again at its place. Its keys follow the model providers' key, 429,
+    # lockout and retry rules.
     web_search_chain: str | None = Field(
-        default=None, validation_alias="WEB_SEARCH_CHAIN"
+        default=WEB_SEARCH_CHAIN_DEFAULT, validation_alias="WEB_SEARCH_CHAIN"
     )
     # Entries of WEB_SEARCH_CHAIN that are paused (a set: every occurrence).
     web_search_chain_paused: str | None = Field(
@@ -3096,17 +3162,71 @@ class Settings(BaseSettings):
             raise ValueError("messaging_rate_window must be > 0")
         return float(v)
 
-    @field_validator("web_search_provider")
+    @model_validator(mode="before")
     @classmethod
-    def validate_web_search_provider(cls, v: str) -> str:
-        value = v.strip().lower()
-        allowed = {"auto", "off", "disabled", *SUPPORTED_WEBSEARCH_PROVIDER_IDS}
-        if value not in allowed:
-            raise ValueError(
-                f"web_search_provider must be 'auto', 'off', 'disabled', or one of "
-                f"{SUPPORTED_WEBSEARCH_PROVIDER_IDS}, got {v!r}"
+    def resolve_legacy_websearch_compat(cls, data: Any) -> Any:
+        """Translate retired ``WEB_SEARCH_PROVIDER`` / ``WEB_SEARCH_FALLBACK_POLICY``."""
+        if not isinstance(data, dict):
+            return data
+
+        has_provider, raw_provider = _first_present(
+            data, "WEB_SEARCH_PROVIDER", "web_search_provider"
+        )
+        has_policy, raw_policy = _first_present(
+            data, "WEB_SEARCH_FALLBACK_POLICY", "web_search_fallback_policy"
+        )
+        if not has_provider and not has_policy:
+            return data
+
+        out = dict(data)
+        provider_val: str | None = None
+        if has_provider and raw_provider is not None:
+            normalized_provider = str(raw_provider).strip().lower()
+            if normalized_provider:
+                if normalized_provider not in LEGACY_WEB_SEARCH_PROVIDER_CHOICES:
+                    raise ValueError(
+                        "web_search_provider must be 'auto', 'off', 'disabled', or one of "
+                        f"{SUPPORTED_WEBSEARCH_PROVIDER_IDS}, got {raw_provider!r}"
+                    )
+                provider_val = normalized_provider
+
+        policy_val: str | None = None
+        if has_policy and raw_policy is not None:
+            normalized_policy = str(raw_policy).strip().lower()
+            if normalized_policy:
+                if normalized_policy not in LEGACY_WEB_SEARCH_FALLBACK_POLICIES:
+                    raise ValueError(
+                        "web_search_fallback_policy must be 'auto', 'none', 'ddgs', "
+                        f"or 'legacy', got {raw_policy!r}"
+                    )
+                policy_val = normalized_policy
+
+        has_enabled, raw_enabled = _first_present(
+            out, "WEB_SEARCH_ENABLED", "web_search_enabled"
+        )
+        if (
+            not has_enabled or raw_enabled is None or str(raw_enabled).strip() == ""
+        ) and provider_val == "disabled":
+            out["WEB_SEARCH_ENABLED"] = False
+
+        has_chain, raw_chain = _first_present(
+            out, "WEB_SEARCH_CHAIN", "web_search_chain"
+        )
+        if (not has_chain or raw_chain is None) and (
+            provider_val is not None or policy_val is not None
+        ):
+            configured = configured_auto_select_websearch_providers(
+                _credential_mapping_from_settings_data(out)
             )
-        return value
+            _enabled, resolved_chain = resolve_legacy_websearch_route(
+                provider_val,
+                policy_val,
+                configured_auto_select=configured,
+            )
+            out.pop("web_search_chain", None)
+            out["WEB_SEARCH_CHAIN"] = resolved_chain
+
+        return out
 
     @field_validator("web_search_chain")
     @classmethod
@@ -3114,7 +3234,10 @@ class Settings(BaseSettings):
         """Every entry a catalogue provider id or ``legacy``; repeats kept."""
         if v is None:
             return None
-        return _canonical_web_search_chain_text(parse_model_ref_chain(v.lower()))
+        entries = parse_model_ref_chain(v.lower())
+        if not entries:
+            return ""
+        return _canonical_web_search_chain_text(entries)
 
     @field_validator("web_search_chain_paused")
     @classmethod
@@ -3123,18 +3246,6 @@ class Settings(BaseSettings):
         if v is None:
             return None
         return _canonical_web_search_chain_text(parse_model_ref_list(v.lower()))
-
-    @field_validator("web_search_fallback_policy")
-    @classmethod
-    def validate_web_search_fallback_policy(cls, v: str) -> str:
-        value = v.strip().lower()
-        allowed = ("auto", "none", "ddgs", "legacy")
-        if value not in allowed:
-            raise ValueError(
-                "web_search_fallback_policy must be 'auto', 'none', 'ddgs', "
-                f"or 'legacy', got {v!r}"
-            )
-        return value
 
     @field_validator("web_search_door_mode")
     @classmethod
@@ -3768,6 +3879,24 @@ class Settings(BaseSettings):
         from .paths import request_log_path
 
         return request_log_path()
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        dotenv_vars = getattr(dotenv_settings, "env_vars", None) or {}
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            _LegacyWebSearchCompatSource(settings_cls, dotenv_vars),
+            file_secret_settings,
+        )
 
     model_config = SettingsConfigDict(
         env_file=LazyEnvFiles(),

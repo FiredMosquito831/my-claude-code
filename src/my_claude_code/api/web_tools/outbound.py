@@ -409,7 +409,7 @@ async def _run_web_search_response(
     if normalized_override == "auto":
         normalized_override = None
 
-    if settings.web_search_provider == "disabled":
+    if not settings.web_search_enabled:
         trace = _SearchRouteTrace(
             route_id=uuid4().hex,
             ts_epoch=time.time(),
@@ -417,16 +417,11 @@ async def _run_web_search_response(
             started=time.perf_counter(),
             door=current_telemetry_door(),
         )
-        route = resolve_search_route(settings)
-        if route.provider_ids:
-            trace.primary_provider = route.provider_ids[0]
-            trace.terminal_provider = route.provider_ids[0]
-        else:
-            trace.primary_provider = settings.web_search_provider
-            trace.terminal_provider = settings.web_search_provider
+        trace.primary_provider = "disabled"
+        trace.terminal_provider = "disabled"
         error = WebSearchConfigError(
             "disabled",
-            "web search is disabled by WEB_SEARCH_PROVIDER=disabled",
+            "web search is disabled by WEB_SEARCH_ENABLED=false",
         )
         try:
             trace.fail(trace.terminal_provider, error)
@@ -443,7 +438,7 @@ async def _run_web_search_response(
                 normalized_override,
                 f"unknown web search provider: {normalized_override!r}",
             )
-    elif settings.web_search_chain:
+    elif settings.web_search_chain is not None:
         return await _chain_route_search_detail(
             query,
             settings,
@@ -486,12 +481,12 @@ async def _run_web_search_response(
             trace.primary_provider = _LEGACY_PROVIDER_ID
             trace.terminal_provider = _LEGACY_PROVIDER_ID
         else:
-            trace.primary_provider = settings.web_search_provider
-            trace.terminal_provider = settings.web_search_provider
+            trace.primary_provider = "disabled" if route.disabled else "web_search"
+            trace.terminal_provider = trace.primary_provider
         if route.disabled:
             error = WebSearchConfigError(
                 "disabled",
-                "web search is disabled by WEB_SEARCH_PROVIDER=disabled",
+                "web search is disabled by WEB_SEARCH_ENABLED=false",
             )
             trace.fail(trace.terminal_provider, error)
             raise error
@@ -559,7 +554,7 @@ async def _run_web_search_response(
                         items = empty_items
             else:
                 error = WebSearchConfigError(
-                    settings.web_search_provider,
+                    "web_search",
                     "web search has no configured route",
                 )
                 trace.fail(trace.terminal_provider, error)
@@ -945,7 +940,7 @@ async def _provider_web_search(
     if last_error is not None:
         raise last_error
     raise WebSearchConfigError(
-        settings.web_search_provider,
+        "web_search",
         "web search provider route is empty",
     )
 
@@ -1157,8 +1152,8 @@ def _route_context_snapshot(
     if route.use_legacy_scrape:
         provider_path.append(_LEGACY_PROVIDER_ID)
     return {
-        "selected_provider": settings.web_search_provider,
-        "fallback_policy": settings.web_search_fallback_policy,
+        "web_search_enabled": settings.web_search_enabled,
+        "search_chain": settings.web_search_chain,
         "resolved_provider_path": provider_path,
         "legacy_fallback": route.use_legacy_scrape,
         "disabled": route.disabled,

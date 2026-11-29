@@ -11,7 +11,7 @@ Claude Code's `web_search` is an Anthropic **server tool**: normally Anthropic's
 
 ### Search Providers
 
-MCC supports 17 search backends, resolved by `WEB_SEARCH_PROVIDER`:
+MCC supports 17 search backends, enabled globally by `WEB_SEARCH_ENABLED` (`true` by default) and routed in order by `WEB_SEARCH_CHAIN` (`ddgs,legacy` by default):
 
 | Provider | Env var | Free tier | Get a key |
 | --- | --- | --- | --- |
@@ -33,29 +33,17 @@ MCC supports 17 search backends, resolved by `WEB_SEARCH_PROVIDER`:
 | DeepSeek (manual-only) | `DEEPSEEK_SEARCH_API_KEY` | $0.75 per 1,000 successful calls (no free tier) | [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) |
 | ChatGPT OAuth (opt-in, manual-only) | `CHATGPT_OAUTH_WEBSEARCH_ENABLED` | Uses existing ChatGPT/Codex OAuth accounts (shared with Providers tab) | [OAuth Providers](./OAUTH-PROVIDERS.md#chatgpt-oauth-provider-experimental) |
 
-`WEB_SEARCH_PROVIDER` accepts `auto` (default), `off`, `disabled`, or one of the provider IDs `ddgs | ollama | exa | tavily | brave | searxng | jina | serper | firecrawl | linkup | perplexity | parallel | searchapi | serpapi | context7 | deepseek | chatgpt_oauth`:
+- **`WEB_SEARCH_ENABLED` (`8.77.0`, default `true`):** Master kill-switch for web search execution across `/v1/messages`, `/v1/responses`, `/v1/chat/completions`, `/v1beta`, `/v1/mcp/websearch`, and `/v1/websearch` (leaving `ENABLE_WEB_SERVER_TOOLS=false` to disable both `web_search` and `web_fetch`). When `false`, search calls are refused cleanly without touching any upstream provider.
+- **`WEB_SEARCH_CHAIN` (`7.112.0`; default `"ddgs,legacy"` in `8.77.0`):** Ordered comma-separated list of provider IDs (`ddgs`, `ollama`, `exa`, `tavily`, `brave`, `searxng`, `jina`, `serper`, `firecrawl`, `linkup`, `perplexity`, `parallel`, `searchapi`, `serpapi`, `context7`, `deepseek`, `chatgpt_oauth`) plus `legacy` (the keyless DuckDuckGo hop [below](#the-keyless-duckduckgo-hop-71190)). Fresh setups default to `"ddgs,legacy"`, so search works **zero-config out of the box** without silently hitting `context7`, `deepseek`, or `chatgpt_oauth`. Leaving `WEB_SEARCH_CHAIN=""` explicitly empty while `WEB_SEARCH_ENABLED=true` is rejected cleanly — keep at least one provider in the chain or turn off `WEB_SEARCH_ENABLED`.
+- **Upgrading older `.env` files:** Existing managed `.env` files carrying the retired `WEB_SEARCH_PROVIDER` and `WEB_SEARCH_FALLBACK_POLICY` settings are migrated automatically once to `WEB_SEARCH_ENABLED` and `WEB_SEARCH_CHAIN`, and read-only `.env` files keep backward-compatible runtime translation.
 
-- **`auto`** cascades across all configured auto-eligible providers in catalog order — never `context7` (library documentation), `deepseek` (paid `$0.75/1k` standalone Search API), or `chatgpt_oauth` (consumes ChatGPT subscription quota) — before falling back to the keyless `ddgs` metasearch and then the keyless DuckDuckGo hop (both [below](#the-ddgs-provider-is-a-metasearch)), so search works **zero-config out of the box**.
-- **`off`** runs only the keyless DuckDuckGo hop, without the provider registry or `ddgs`.
-- **`disabled`** rejects web searches without making an outbound search request.
-- An explicit ID pins that provider and is strict by default: missing credentials or upstream failure are surfaced instead of silently changing providers.
+Configuration failures such as a missing API key on the only configured provider or an empty chain fail visibly. DDGS is never attempted twice unless listed twice, and the rich digest identifies the provider that ultimately produced the results.
 
-`WEB_SEARCH_FALLBACK_POLICY` controls the route after the selected provider:
-
-| Policy | Behavior |
-| --- | --- |
-| `auto` (default) | `WEB_SEARCH_PROVIDER=auto` uses selected → DDGS → legacy; a named provider is strict |
-| `none` | Selected provider only |
-| `ddgs` | Selected provider → DDGS |
-| `legacy` | Selected provider → DDGS → legacy scraper |
-
-Configuration failures such as a missing API key always fail visibly. DDGS is never attempted twice, and the rich digest identifies the provider that ultimately produced the results.
-
-Minimal `.env` example (two keys with round-robin, see below):
+Minimal `.env` example (default keyless chain plus a keyed primary with round-robin, see below):
 
 ```bash
-WEB_SEARCH_PROVIDER=auto
-WEB_SEARCH_FALLBACK_POLICY=auto
+WEB_SEARCH_ENABLED=true
+WEB_SEARCH_CHAIN="tavily,ddgs,legacy"
 TAVILY_API_KEY="tvly-key1,tvly-key2"
 TAVILY_API_KEY_ROTATION=round_robin
 # Optional outbound proxy for web search (http/socks5):
@@ -77,25 +65,26 @@ The default is `failover` when multiple keys are set, `single` otherwise; `on_er
 
 Since 7.121.2 the same setting is on each provider's card in **Admin UI → Web Search**, as its **Key Rotation** field under the card's buttons (before 7.121.2 it could only be set in the file). A value written by hand that the list does not offer, such as `on_error`, shows as its own option — *on_error — saved, not in today's list* — and is kept until you pick another.
 
-Web search keys run on the same rotation engine as model provider keys, but **which rules apply depends on whether a search chain is set**:
+Web search keys run on the same rotation engine as model provider keys:
 
-- **No `WEB_SEARCH_CHAIN` (the default):** each key is tried at most once per search, with no retry on the same key, and since 7.112.1 a key is charged by the same model rules as with a chain: only a rejected key (a 401 or 403: locked out for 5 minutes, doubling up to an hour), a 429 (benched for the wait the provider published, 60 s if it gave none) or an out-of-credits error (402, Tavily's 432/433, or an out-of-credits message: benched in cooldown for `WEB_SEARCH_QUOTA_COOLDOWN_SECONDS`, 1800 s by default) costs the key anything — a 5xx, a timeout, a refused connection or an unreadable body leaves it usable, and the search moves on to the next key or fallback (including across multi-key attempts logged in `tries_json` and empty HTTP 200 responses when `WEB_SEARCH_FALLBACK_ON_EMPTY=true` on fallback routes). A provider with **one** key is never benched into an outage: the next search tries it again, except inside a 429's wait, which is answered "rate limited, retry after N s" without a call; a keyless provider (DuckDuckGo, SearXNG) is never benched at all. A failed search tells the client what happened (for example `web_search rate limited by exa: retry after 7s` or `web_search unavailable: exa answered with a server error (HTTP 503)`).
-- **`WEB_SEARCH_CHAIN` set (7.112.0):** each service's keys (8.33.0 resilience upgrades) bench for a rejected key (`CREDENTIAL_LOCKOUT_TIERS`), a 429 (`RATE_LIMIT_COOLDOWN_MODE/SECONDS/MAX_SECONDS`), or an out-of-credits error (`WEB_SEARCH_QUOTA_COOLDOWN_SECONDS`, default `1800`). When multiple healthy keys exist, 429/503/504 rotate immediately after 1 try per key before moving on, while the last/only key retries up to `PROVIDER_RETRY_ATTEMPTS` within `FALLBACK_TOTAL_TIMEOUT` and is never benched into an outage. Rate-limited keyless entries (`ddgs`/`legacy`) are stepped over without sleeping whenever a viable configured entry follows. Every key try is recorded on the attempt row.
+- **Search chain routing (`WEB_SEARCH_CHAIN`, `ddgs,legacy` default; 8.33.0 resilience upgrades):** each service's keys bench for a rejected key (`CREDENTIAL_LOCKOUT_TIERS`), a 429 (`RATE_LIMIT_COOLDOWN_MODE/SECONDS/MAX_SECONDS`), or an out-of-credits error (`WEB_SEARCH_QUOTA_COOLDOWN_SECONDS`, default `1800`). When multiple healthy keys exist, 429/503/504 rotate immediately after 1 try per key before moving on, while the last/only key retries up to `PROVIDER_RETRY_ATTEMPTS` within `FALLBACK_TOTAL_TIMEOUT` and is never benched into an outage. Rate-limited keyless entries (`ddgs`/`legacy`) are stepped over without sleeping whenever a viable configured entry follows. Every key try is recorded on the attempt row.
+- **Direct per-request `provider` override:** when a caller pins a provider override (for instance via `/v1/websearch` `provider="..."` without a chain), each key is tried at most once per search, using the same health rules without retrying the same key.
 
-#### Search chain (`WEB_SEARCH_CHAIN`, 7.112.0)
+#### Search chain (`WEB_SEARCH_CHAIN`, `7.112.0` / default `"ddgs,legacy"` in `8.77.0`)
 
 ```bash
-WEB_SEARCH_CHAIN=exa,tavily,ddgs,legacy   # ordered; a service listed twice is tried again at its place
+WEB_SEARCH_ENABLED=true                   # master switch; false disables all web search execution
+WEB_SEARCH_CHAIN=exa,tavily,ddgs,legacy   # ordered (defaults to ddgs,legacy); repeats allowed
 WEB_SEARCH_CHAIN_PAUSED=                  # entries to skip without removing them
 WEB_SEARCH_CHAIN_SKIP_KINDS=              # comma-separated failure kinds that abort the search chain (decoupled from LLM FALLBACK_SKIP_KINDS)
 WEB_SEARCH_QUOTA_COOLDOWN_SECONDS=1800    # cooldown seconds for quota / 402 / 432 / 433 exhausted keys (0 disables benching)
-WEB_SEARCH_FALLBACK_ON_EMPTY=true         # fall back on HTTP 200 with 0 results in chains and auto/fallback routes
+WEB_SEARCH_FALLBACK_ON_EMPTY=true         # fall back on HTTP 200 with 0 results in chains
 WEB_SEARCH_CACHE_TTL_SECONDS=60           # short-TTL dedup cache (seconds, 0-3600) for ddgs/legacy; 0 disables
 ```
 
-Unset, nothing changes: `WEB_SEARCH_PROVIDER` and `WEB_SEARCH_FALLBACK_POLICY` route every search exactly as before. Set, the chain replaces both for routing (`WEB_SEARCH_PROVIDER=disabled` still disables search). Entries are the provider IDs above plus `legacy` (the keyless DuckDuckGo hop, below). An entry whose key is not set is skipped and its attempt row names the variable (and trailing unconfigured entries never starve an earlier cooled-down configured entry); a paused entry is skipped; a keyed entry whose keys are cooling down for at least `FALLBACK_COOLDOWN_STEP_OVER_FLOOR` (or any rate-limited keyless entry such as `ddgs`/`legacy`) is stepped over whenever a viable configured entry follows. A 400 from one service moves on to the next by default; a failure kind listed in `WEB_SEARCH_CHAIN_SKIP_KINDS` ends the search; `WEB_SEARCH_FALLBACK_ON_EMPTY=true` cascades empty 200 results without charging key/route health (`outcome="empty"` in Analytics) and returns `[]` cleanly if every remaining entry fails or stays empty; `FALLBACK_TOTAL_TIMEOUT` (0 = none) bounds the whole search. No proxy chains apply to search; `WEBSEARCH_PROXY` and the system proxy behave as before.
+Every search executes through `WEB_SEARCH_CHAIN` when `WEB_SEARCH_ENABLED=true`. Entries are the provider IDs above plus `legacy` (the keyless DuckDuckGo hop, below). An entry whose key is not set is skipped and its attempt row names the variable (and trailing unconfigured entries never starve an earlier cooled-down configured entry); a paused entry is skipped; a keyed entry whose keys are cooling down for at least `FALLBACK_COOLDOWN_STEP_OVER_FLOOR` (or any rate-limited keyless entry such as `ddgs`/`legacy`) is stepped over whenever a viable configured entry follows. A 400 from one service moves on to the next by default; a failure kind listed in `WEB_SEARCH_CHAIN_SKIP_KINDS` ends the search; `WEB_SEARCH_FALLBACK_ON_EMPTY=true` cascades empty 200 results without charging key/route health (`outcome="empty"` in Analytics) and returns `[]` cleanly if every remaining entry fails or stays empty; `FALLBACK_TOTAL_TIMEOUT` (0 = none) bounds the whole search. No proxy chains apply to search; `WEBSEARCH_PROXY` and the system proxy behave as before.
 
-**On the dashboard (7.113.0).** **Admin → Web Search → Search chain** draws the chain with the same editor as a model fallback chain: **Add search service** adds a row with a picker of every service above plus the old scraper; the arrows and the grip reorder it (a drag says what it moved and offers **Undo**); a service you list twice shows a `×2` chip and is tried again at its place; **Pause** on a row pauses that service at every place it is listed (`WEB_SEARCH_CHAIN_PAUSED`); a row whose service has no key says *no key configured* — the search skips it. Nothing is written until **Apply**, through the same save as every other setting. With a chain set, the route summary at the top of the page shows the chain instead of the provider route and says plainly that Web Search Provider and Fallback Policy are not used while it is; each provider card says where it sits in the chain (`Search chain #1, #3`) or that it is not in it.
+**On the dashboard (7.113.0).** **Admin → Web Search → Search chain** draws the chain with the same editor as a model fallback chain: **Add search service** adds a row with a picker of every service above plus the old scraper; the arrows and the grip reorder it (a drag says what it moved and offers **Undo**); a service you list twice shows a `×2` chip and is tried again at its place; **Pause** on a row pauses that service at every place it is listed (`WEB_SEARCH_CHAIN_PAUSED`); a row whose service has no key says *no key configured* — the search skips it. Nothing is written until **Apply**, through the same save as every other setting (and applying an empty chain while **Enable Web Search** is on is rejected cleanly). Clicking **Use provider** on any provider card promotes that provider to the head of `WEB_SEARCH_CHAIN`. The route summary at the top of the page shows the configured chain and enable status; each provider card says where it sits in the chain (`Search chain #1, #3`) or that it is not in it.
 
 <div align="center">
   <img src="../assets/admin-websearch-chain.png" alt="The Search chain card: three rows Exa, Context7 and Tavily, each with a drag grip, a number, a service picker, Pause and move buttons, an Add search service button and the setting's help text" width="820">
@@ -108,7 +97,7 @@ Unset, nothing changes: `WEB_SEARCH_PROVIDER` and `WEB_SEARCH_FALLBACK_POLICY` r
 
 ### Context7: library documentation as a search service (7.113.0)
 
-Context7 returns up-to-date **documentation and code examples for software libraries**, not web pages. Add `CONTEXT7_API_KEY` (keys start with `ctx7sk`; a comma list rotates like every other provider, with `CONTEXT7_API_KEY_ROTATION`), then either choose it by name (`WEB_SEARCH_PROVIDER=context7`) or — more useful — put it in the search chain where you want documentation answers, e.g. `WEB_SEARCH_CHAIN=context7,exa,tavily`. **`auto` never picks it**, so a key you set for it (or export for another tool) never turns every web search into a documentation lookup.
+Context7 returns up-to-date **documentation and code examples for software libraries**, not web pages. Add `CONTEXT7_API_KEY` (keys start with `ctx7sk`; a comma list rotates like every other provider, with `CONTEXT7_API_KEY_ROTATION`), then put `context7` in `WEB_SEARCH_CHAIN` where you want documentation answers, e.g. `WEB_SEARCH_CHAIN=context7,exa,tavily` (or use **Use provider** on its card). **`ddgs,legacy` never picks it automatically**, so a key you set for it (or export for another tool) never turns every web search into a documentation lookup.
 
 One search is two calls with `Authorization: Bearer <key>`: `GET https://context7.com/api/v2/libs/search` resolves the query to the best-matching library, then `GET /v2/context` returns that library's documentation for the query. Each snippet becomes one result: the title is the library and the section (*Next.js — Cache a fetch request*), the URL is the source Context7 cites, and the excerpt is the description followed by the code, cut at 1,000 characters with a visible `…[excerpt truncated]` marker (the digest's page-text cap, `WEBSEARCH_DIGEST_CONTENT_CHARS`, reads a longer form). No matching library is an empty answer, not an error. A rejected key, a 429 (with Context7's `Retry-After`), a 5xx or an unreadable answer are handled exactly as for every other provider, with or without a chain. Context7 has no advanced options and no domain filters.
 
@@ -118,13 +107,13 @@ The API was read from Context7's own clients (`@upstash/context7-mcp` and `@upst
 
 DeepSeek exposes a dedicated standalone search endpoint (`POST` to `api.deepseek.com` tools search, Bearer auth) priced at **$0.75 per 1,000 successful calls** with no free tier (`cost_usd=0.00075` logged per call). By default it requires its own `DEEPSEEK_SEARCH_API_KEY` and keeps your inference `DEEPSEEK_API_KEY` balance strictly isolated; set `DEEPSEEK_SEARCH_USE_INFERENCE_KEY=true` only if you want `DEEPSEEK_API_KEY` used as a fallback when `DEEPSEEK_SEARCH_API_KEY` is unset.
 
-**`auto` never selects `deepseek`** (even when `DEEPSEEK_API_KEY` or `DEEPSEEK_SEARCH_API_KEY` is configured) so web searches cannot quietly charge your account: pin `WEB_SEARCH_PROVIDER=deepseek`, pass `provider="deepseek"` to `/v1/websearch`, or add `deepseek` explicitly to `WEB_SEARCH_CHAIN`. `DEEPSEEK_SEARCH_NEED_CONTENT` (or `include_content`) requests full Markdown page bodies in `content`; `DEEPSEEK_SEARCH_LOCALIZATION` takes an optional IPv4/IPv6 address string (`country` codes are never forwarded into `localization`). Verified against fake upstream payloads; not verified on a live DeepSeek key.
+**DeepSeek is never selected by default** (even when `DEEPSEEK_API_KEY` or `DEEPSEEK_SEARCH_API_KEY` is configured) so web searches cannot quietly charge your account: add `deepseek` explicitly to `WEB_SEARCH_CHAIN` or pass `provider="deepseek"` to `/v1/websearch`. `DEEPSEEK_SEARCH_NEED_CONTENT` (or `include_content`) requests full Markdown page bodies in `content`; `DEEPSEEK_SEARCH_LOCALIZATION` takes an optional IPv4/IPv6 address string (`country` codes are never forwarded into `localization`). Verified against fake upstream payloads; not verified on a live DeepSeek key.
 
 ### ChatGPT OAuth: subscription web search (opt-in, 8.76.0)
 
 `chatgpt_oauth` executes standalone `/v1/websearch` (and search chain steps) through `chatgpt.com/backend-api/codex/responses` using Codex's hosted `web_search` tool and the same multi-account OAuth credential store (`~/.mcc/auth/chatgpt-oauth.json`) as the **Providers** tab:
 
-- **Strictly opt-in:** `CHATGPT_OAUTH_WEBSEARCH_ENABLED` defaults to `false` and `auto_select` stays disabled (`false`), so `WEB_SEARCH_PROVIDER=auto` never selects `chatgpt_oauth` or consumes your ChatGPT subscription quota silently. Pin `WEB_SEARCH_PROVIDER=chatgpt_oauth`, add `chatgpt_oauth` to `WEB_SEARCH_CHAIN`, or pass `provider="chatgpt_oauth"` to `/v1/websearch` after enabling it.
+- **Strictly opt-in:** `CHATGPT_OAUTH_WEBSEARCH_ENABLED` defaults to `false` and `auto_select` stays disabled (`false`), so the default `WEB_SEARCH_CHAIN` never selects `chatgpt_oauth` or consumes your ChatGPT subscription quota silently. Add `chatgpt_oauth` to `WEB_SEARCH_CHAIN` (or click **Use provider** on its card), or pass `provider="chatgpt_oauth"` to `/v1/websearch` after enabling it.
 - **Model, reasoning, and sources defaults:** Uses `gpt-6-luna` (`CHATGPT_OAUTH_WEBSEARCH_MODEL`) with `reasoning.effort="high"` (`CHATGPT_OAUTH_WEBSEARCH_REASONING_EFFORT`) and `include: ["web_search_call.action.sources"]` (`CHATGPT_OAUTH_WEBSEARCH_INCLUDE_SOURCES`, on by default) so both inline `url_citation` annotations and consulted `action.sources` return with deduplicated URLs and an optional answer lead (`answer_summary`).
 - **Multi-account pool & failover:** Every ChatGPT OAuth account stored on the **Providers** or **Web Search** page is a slot in the `chatgpt_oauth` web search pool, governed by `CHATGPT_OAUTH_WEBSEARCH_ROTATION_POLICY` (empty inherits `CHATGPT_OAUTH_ACCESS_TOKEN_ROTATION` or defaults to `failover` across 2+ accounts). A `401` refreshes only that slot's token once; a `429` or `usage_limit_reached` cooldown benches that account and immediately fails over to the next healthy account before surfacing to `WEB_SEARCH_CHAIN`. Single-account pools stay on the never-outage rule.
 - **Web Search UI controls (`8.76.0`):** In **Admin UI → Web Search**, the **ChatGPT OAuth** card displays the live account count, pool health badges, and **Providers** sharing hint; opening its **Configure** drawer exposes inline account status, **Refresh** / **Disconnect**, **Log in with device code**, **Browser login**, and **Import Codex CLI tokens** backed by `GET /admin/api/websearch/providers` and `/admin/api/chatgpt-oauth/*`.
@@ -335,8 +324,8 @@ error envelopes (`{"error": {"message", "type", "param", "code"}}`).
 ### `POST /v1/websearch`
 
 Defaults 1:1 to your live dashboard configuration (`ENABLE_WEB_SERVER_TOOLS`,
-`WEB_SEARCH_PROVIDER`, `WEB_SEARCH_CHAIN`, `WEB_SEARCH_CHAIN_PAUSED`,
-`WEB_SEARCH_FALLBACK_POLICY`, `WEBSEARCH_PROXY`, and `WEBSEARCH_DIGEST_*`) with
+`WEB_SEARCH_ENABLED`, `WEB_SEARCH_CHAIN`, `WEB_SEARCH_CHAIN_PAUSED`,
+`WEBSEARCH_PROXY`, and `WEBSEARCH_DIGEST_*`) with
 zero extra environment variables:
 
 ```json
@@ -456,7 +445,7 @@ Honors `ENABLE_WEB_SERVER_TOOLS`, `WEB_FETCH_EXTRACTOR`, `WEB_FETCH_ALLOWED_SCHE
 | `401` | Missing or invalid proxy auth token (`WWW-Authenticate: Bearer`) |
 | `429` | Upstream rate limit or exhausted quota (`Retry-After` included when published) |
 | `502` | Upstream search/fetch HTTP error or network timeout (keys redacted) |
-| `503` | `ENABLE_WEB_SERVER_TOOLS=false`, `WEB_SEARCH_PROVIDER=disabled`, missing provider key, or upstream auth failure |
+| `503` | `ENABLE_WEB_SERVER_TOOLS=false`, `WEB_SEARCH_ENABLED=false`, missing provider key, or upstream auth failure |
 
 When `synthesize: false` (default), every REST call logs to `requests.db` as a
 local tool answer (`local:web_search` / `local:web_fetch` with `provider=NULL` and
@@ -469,7 +458,7 @@ search step in `websearch.db` and writes **one** model-billed row (`is_local=0`,
 
 ## Multi-door agent search & HTTP MCP (`8.26.0` / `8.27.0`)
 
-Beyond Claude Code's single-tool `/v1/messages` fast path, MCC supports web search and fetch across all four model doors plus Streamable HTTP MCP, sharing the same configured **Web Search** provider/chain (`WEB_SEARCH_PROVIDER`, `WEB_SEARCH_FALLBACK_POLICY`, `WEB_SEARCH_CHAIN`, `WEB_SEARCH_CHAIN_PAUSED`), **Web Fetch** extractor/SSRF policy (`WEB_FETCH_*`), `WEBSEARCH_PROXY`, and `/v1/messages` formatting (`format_search_digest`, `WEBSEARCH_DIGEST_*`):
+Beyond Claude Code's single-tool `/v1/messages` fast path, MCC supports web search and fetch across all four model doors plus Streamable HTTP MCP, sharing the same configured **Web Search** switch and chain (`WEB_SEARCH_ENABLED`, `WEB_SEARCH_CHAIN`, `WEB_SEARCH_CHAIN_PAUSED`), **Web Fetch** extractor/SSRF policy (`WEB_FETCH_*`), `WEBSEARCH_PROXY`, and `/v1/messages` formatting (`format_search_digest`, `WEBSEARCH_DIGEST_*`):
 
 | Control | Default | Meaning |
 | --- | --- | --- |

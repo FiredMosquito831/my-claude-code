@@ -138,7 +138,10 @@ class GeminiHandler:
         request_payload = request_data.model_dump(mode="json", exclude_none=True)
         response_id = self._gemini_adapter.new_response_id()
 
-        allow_web_search = bool(self._settings.web_search_gemini_enabled)
+        allow_web_search = bool(
+            self._settings.web_search_enabled
+            and self._settings.web_search_gemini_enabled
+        )
 
         capture: RequestCapture | None = None
         try:

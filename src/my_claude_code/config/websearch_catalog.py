@@ -5,8 +5,12 @@ free of adapter implementation imports (see contract tests). Insertion order of
 ``WEBSEARCH_CATALOG`` is the canonical display/auto-resolution order.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
+
+from .constants import WEB_SEARCH_CHAIN_DEFAULT
+from .credentials import parse_credential_keys
 
 OLLAMA_SEARCH_DEFAULT_BASE = "https://ollama.com"
 EXA_DEFAULT_BASE = "https://api.exa.ai"
@@ -82,11 +86,11 @@ class WebSearchDescriptor:
     notes: str
     auth_kind: Literal["api_key", "keyless", "oauth"] = "api_key"
     advanced_options: tuple[WebSearchOptionSpec, ...] = ()
-    #: Whether ``WEB_SEARCH_PROVIDER=auto`` may pick this provider (7.113.0).
+    #: Whether legacy ``WEB_SEARCH_PROVIDER=auto`` could pick this provider (7.113.0).
     #: False only for a provider that answers something other than a web
     #: search -- Context7 returns library documentation -- so a key added for
     #: it, or exported for another tool, never turns every web search into a
-    #: documentation lookup. It stays selectable by name and as a chain entry.
+    #: documentation lookup. It stays selectable as a chain entry or override.
     auto_select: bool = True
 
 
@@ -1221,6 +1225,75 @@ WEBSEARCH_CATALOG: dict[str, WebSearchDescriptor] = {
 # Insertion order is the canonical display order and the `auto` resolution order;
 # ``SUPPORTED_WEBSEARCH_PROVIDER_IDS`` inherits it for UI and validation.
 SUPPORTED_WEBSEARCH_PROVIDER_IDS: tuple[str, ...] = tuple(WEBSEARCH_CATALOG.keys())
+LEGACY_WEB_SEARCH_PROVIDER_CHOICES: frozenset[str] = frozenset(
+    {"auto", "off", "disabled", *SUPPORTED_WEBSEARCH_PROVIDER_IDS}
+)
+LEGACY_WEB_SEARCH_FALLBACK_POLICIES: frozenset[str] = frozenset(
+    {"auto", "none", "ddgs", "legacy"}
+)
 
 if len(set(SUPPORTED_WEBSEARCH_PROVIDER_IDS)) != len(SUPPORTED_WEBSEARCH_PROVIDER_IDS):
     raise AssertionError("Duplicate provider ids in WEBSEARCH_CATALOG key order")
+
+
+def configured_auto_select_websearch_providers(
+    values: Mapping[str, str | None],
+) -> tuple[str, ...]:
+    """Return configured auto-selectable web search provider IDs in catalog order."""
+
+    configured: list[str] = []
+    for provider_id, descriptor in WEBSEARCH_CATALOG.items():
+        if provider_id == "ddgs" or not descriptor.auto_select:
+            continue
+        if descriptor.auth_kind == "oauth":
+            continue
+        if descriptor.requires_key and descriptor.credential_env is not None:
+            raw = values.get(descriptor.credential_env)
+            if parse_credential_keys(raw if isinstance(raw, str) else None):
+                configured.append(provider_id)
+        elif descriptor.base_url_attr is not None:
+            raw_url = values.get("SEARXNG_BASE_URL")
+            if isinstance(raw_url, str) and raw_url.strip():
+                configured.append(provider_id)
+    return tuple(configured)
+
+
+def resolve_legacy_websearch_route(
+    provider: str | None,
+    policy: str | None,
+    *,
+    configured_auto_select: tuple[str, ...] = (),
+    default_chain: str = WEB_SEARCH_CHAIN_DEFAULT,
+) -> tuple[bool, str]:
+    """Map retired ``(WEB_SEARCH_PROVIDER, WEB_SEARCH_FALLBACK_POLICY)`` to ``(enabled, chain)``."""
+
+    normalized_provider = (provider or "auto").strip().lower() or "auto"
+    normalized_policy = (policy or "auto").strip().lower() or "auto"
+
+    if normalized_provider == "disabled":
+        return False, default_chain
+    if normalized_provider == "off":
+        return True, "legacy"
+    if normalized_provider == "auto":
+        if configured_auto_select:
+            if normalized_policy == "none":
+                return True, configured_auto_select[0]
+            if normalized_policy == "ddgs":
+                return True, ",".join((*configured_auto_select, "ddgs"))
+            return True, ",".join((*configured_auto_select, "ddgs", "legacy"))
+        if normalized_policy in {"none", "ddgs"}:
+            return True, "ddgs"
+        return True, default_chain
+
+    # Specific provider id
+    if normalized_policy == "ddgs":
+        if normalized_provider == "ddgs":
+            return True, "ddgs"
+        return True, f"{normalized_provider},ddgs"
+    if normalized_policy == "legacy":
+        if normalized_provider == "legacy":
+            return True, "legacy"
+        if normalized_provider == "ddgs":
+            return True, "ddgs,legacy"
+        return True, f"{normalized_provider},ddgs,legacy"
+    return True, normalized_provider

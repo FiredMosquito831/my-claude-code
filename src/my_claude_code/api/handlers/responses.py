@@ -121,7 +121,10 @@ class ResponsesHandler:
         """Create a Responses-compatible response (SSE or non-streaming JSON)."""
         request_id = request_id or new_request_id()
         request_payload = request_data.model_dump(mode="json", exclude_none=True)
-        allow_web_search = bool(self._settings.web_search_responses_enabled)
+        allow_web_search = bool(
+            self._settings.web_search_enabled
+            and self._settings.web_search_responses_enabled
+        )
         wants_stream = request_data.stream is not False
 
         capture: RequestCapture | None = None

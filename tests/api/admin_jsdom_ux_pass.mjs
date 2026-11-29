@@ -245,14 +245,19 @@ export function prepareUxPassScenario({ window, ROUTES }) {
     // control -- the exact shape that made "rotation" match 13 of 15 cards.
     const setField = (field) => harness.state.fields.set(field.key, field);
     setField({
-      key: "WEB_SEARCH_PROVIDER", label: "Web search provider", section: "websearch",
-      type: "select", value: "tavily", default: "auto",
-      options: [
-        { value: "tavily", label: "Tavily" },
-        { value: "ddgs", label: "DuckDuckGo (ddgs)" },
-      ],
-      source: "managed_env", secret: false, configured: true,
+      key: "WEB_SEARCH_ENABLED", label: "Enable Web Search", section: "websearch",
+      type: "boolean", value: "true", default: "true",
+      options: [], source: "managed_env", secret: false, configured: true,
     });
+    setField({
+      key: "WEB_SEARCH_CHAIN", label: "Search chain", section: "websearch",
+      type: "websearch_chain", value: "tavily,ddgs,legacy", default: "ddgs,legacy",
+      options: [], source: "managed_env", secret: false, configured: true,
+    });
+    harness.state.config.websearch_providers = [
+      { id: "tavily", label: "Tavily" },
+      { id: "ddgs", label: "DuckDuckGo (ddgs)" },
+    ];
     setField({
       key: "TAVILY_API_KEY", label: "Tavily API Key", section: "websearch",
       type: "secret", value: "tvly-FAKE", default: "",

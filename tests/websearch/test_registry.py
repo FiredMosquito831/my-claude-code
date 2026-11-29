@@ -109,43 +109,105 @@ class TestBuildProviders:
 
 
 class TestResolve:
-    def test_auto_picks_first_configured_catalog_provider(self, monkeypatch) -> None:
-        settings = _settings(monkeypatch, EXA_API_KEY="k1", TAVILY_API_KEY="k2")
-        assert resolve_provider_id(settings) == "exa"
+    def test_default_resolves_ddgs_and_legacy(self, monkeypatch) -> None:
+        settings = _settings(monkeypatch)
+        assert resolve_provider_id(settings) == "ddgs"
+        route = resolve_search_route(settings)
+        assert route.provider_ids == ("ddgs",)
+        assert route.use_legacy_scrape is True
+        assert route.disabled is False
 
-    def test_auto_honors_catalog_order(self, monkeypatch) -> None:
-        settings = _settings(monkeypatch, OLLAMA_SEARCH_API_KEY="k1", EXA_API_KEY="k2")
-        assert resolve_provider_id(settings) == "ollama"
-
-    def test_auto_falls_back_to_ddgs(self, monkeypatch) -> None:
-        assert resolve_provider_id(_settings(monkeypatch)) == "ddgs"
-
-    def test_auto_uses_configured_searxng(self, monkeypatch) -> None:
-        settings = _settings(monkeypatch, SEARXNG_BASE_URL="https://sx.test")
-        assert resolve_provider_id(settings) == "searxng"
-
-    def test_off_resolves_to_none(self, monkeypatch) -> None:
-        settings = _settings(monkeypatch, WEB_SEARCH_PROVIDER="off")
-        assert resolve_provider_id(settings) is None
-        assert active_provider(settings) is None
-
-    def test_disabled_resolves_to_none(self, monkeypatch) -> None:
-        settings = _settings(monkeypatch, WEB_SEARCH_PROVIDER="disabled")
-        assert resolve_provider_id(settings) is None
-        assert active_provider(settings) is None
-
-    def test_explicit_provider_builds(self, monkeypatch) -> None:
+    def test_configured_auto_select_ignores_manual_providers_and_legacy(
+        self, monkeypatch
+    ) -> None:
         settings = _settings(
-            monkeypatch, WEB_SEARCH_PROVIDER="exa", EXA_API_KEY="k1-aaaa1111bbbb"
+            monkeypatch,
+            OLLAMA_SEARCH_API_KEY="k0",
+            EXA_API_KEY="k1",
+            CONTEXT7_API_KEY="ctx7-1",
+            DEEPSEEK_SEARCH_API_KEY="ds-1",
+        )
+        assert registry.resolve_configured_auto_select(settings) == ("ollama", "exa")
+
+    def test_default_ddgs_legacy_chain_unaffected_by_ambient_keys(
+        self, monkeypatch
+    ) -> None:
+        settings = _settings(
+            monkeypatch, EXA_API_KEY="k1", SEARXNG_BASE_URL="https://sx.test"
+        )
+        assert resolve_provider_id(settings) == "ddgs"
+
+    def test_web_search_disabled_resolves_to_none(self, monkeypatch) -> None:
+        settings = _settings(monkeypatch, WEB_SEARCH_ENABLED="false")
+        assert resolve_provider_id(settings) is None
+        assert active_provider(settings) is None
+        route = resolve_search_route(settings)
+        assert route.disabled is True
+        assert route.provider_ids == ()
+        assert route.use_legacy_scrape is False
+
+    def test_legacy_off_and_disabled_envs_still_work_when_read_only(
+        self, monkeypatch
+    ) -> None:
+        off = _settings(monkeypatch, WEB_SEARCH_PROVIDER="off")
+        assert resolve_provider_id(off) is None
+        assert active_provider(off) is None
+
+        disabled = _settings(monkeypatch, WEB_SEARCH_PROVIDER="disabled")
+        assert resolve_provider_id(disabled) is None
+        assert active_provider(disabled) is None
+
+    def test_explicit_provider_in_chain_builds(self, monkeypatch) -> None:
+        settings = _settings(
+            monkeypatch, WEB_SEARCH_CHAIN="exa", EXA_API_KEY="k1-aaaa1111bbbb"
         )
         provider = active_provider(settings)
         assert provider is not None
         assert provider.provider_id == "exa"
 
     def test_explicit_unconfigured_provider_raises(self, monkeypatch) -> None:
-        settings = _settings(monkeypatch, WEB_SEARCH_PROVIDER="exa")
+        settings = _settings(monkeypatch, WEB_SEARCH_CHAIN="exa")
         with pytest.raises(WebSearchConfigError, match="EXA_API_KEY"):
             active_provider(settings)
+
+    def test_explicit_empty_chain_when_enabled_raises(self, monkeypatch) -> None:
+        settings = _settings(monkeypatch, WEB_SEARCH_CHAIN="")
+        with pytest.raises(WebSearchConfigError, match="Keep at least one provider"):
+            resolve_search_route(settings)
+
+    @pytest.mark.parametrize(
+        ("chain", "enabled", "expected_ids", "expected_legacy", "disabled"),
+        [
+            ("exa,ddgs,legacy", "true", ("exa", "ddgs"), True, False),
+            ("exa", "true", ("exa",), False, False),
+            ("exa,ddgs", "true", ("exa", "ddgs"), False, False),
+            ("ddgs", "true", ("ddgs",), False, False),
+            ("ddgs,legacy", "true", ("ddgs",), True, False),
+            ("legacy", "true", (), True, False),
+            ("exa,ddgs,legacy", "false", (), False, True),
+        ],
+    )
+    def test_search_route_semantics(
+        self,
+        monkeypatch,
+        chain: str,
+        enabled: str,
+        expected_ids: tuple[str, ...],
+        expected_legacy: bool,
+        disabled: bool,
+    ) -> None:
+        settings = _settings(
+            monkeypatch,
+            WEB_SEARCH_ENABLED=enabled,
+            WEB_SEARCH_CHAIN=chain,
+            EXA_API_KEY="k1",
+        )
+
+        route = resolve_search_route(settings)
+
+        assert route.provider_ids == expected_ids
+        assert route.use_legacy_scrape is expected_legacy
+        assert route.disabled is disabled
 
     @pytest.mark.parametrize(
         ("selection", "policy", "expected_ids", "expected_legacy", "disabled"),
@@ -164,7 +226,7 @@ class TestResolve:
             ("disabled", "legacy", (), False, True),
         ],
     )
-    def test_search_route_semantics(
+    def test_legacy_compat_route_semantics(
         self,
         monkeypatch,
         selection: str,
@@ -186,7 +248,9 @@ class TestResolve:
         assert route.use_legacy_scrape is expected_legacy
         assert route.disabled is disabled
 
-    def test_auto_route_without_credentials_starts_with_ddgs(self, monkeypatch) -> None:
+    def test_default_route_without_credentials_starts_with_ddgs(
+        self, monkeypatch
+    ) -> None:
         route = resolve_search_route(_settings(monkeypatch))
         assert route.provider_ids == ("ddgs",)
         assert route.use_legacy_scrape is True

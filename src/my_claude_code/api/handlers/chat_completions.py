@@ -136,7 +136,9 @@ class ChatCompletionsHandler:
         completion_id = self._chat_adapter.new_completion_id()
         wants_stream = bool(request_data.stream)
 
-        allow_web_search = bool(self._settings.web_search_chat_enabled)
+        allow_web_search = bool(
+            self._settings.web_search_enabled and self._settings.web_search_chat_enabled
+        )
 
         capture: RequestCapture | None = None
         try:

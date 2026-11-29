@@ -4,15 +4,27 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 
+from dotenv import dotenv_values
 from loguru import logger
 
 from .env_files import explicit_env_path, repo_env_path
 from .paths import managed_env_path
+from .websearch_catalog import (
+    LEGACY_WEB_SEARCH_FALLBACK_POLICIES,
+    LEGACY_WEB_SEARCH_PROVIDER_CHOICES,
+    configured_auto_select_websearch_providers,
+    resolve_legacy_websearch_route,
+)
 
 LEGACY_HUGGINGFACE_TOKEN_ENV = "HF_TOKEN"
 HUGGINGFACE_API_KEY_ENV = "HUGGINGFACE_API_KEY"
+LEGACY_WEB_SEARCH_PROVIDER_ENV = "WEB_SEARCH_PROVIDER"
+LEGACY_WEB_SEARCH_FALLBACK_POLICY_ENV = "WEB_SEARCH_FALLBACK_POLICY"
+WEB_SEARCH_ENABLED_ENV = "WEB_SEARCH_ENABLED"
+WEB_SEARCH_CHAIN_ENV = "WEB_SEARCH_CHAIN"
 
 _DOTENV_ASSIGNMENT_RE = re.compile(
     r"^(?P<prefix>\s*(?:export\s+)?)(?P<key>[A-Za-z_][A-Za-z0-9_]*)(?P<suffix>\s*(?:=|$))"
@@ -62,11 +74,29 @@ ENV_MIGRATIONS = (HUGGINGFACE_TOKEN_MIGRATION, *REASONING_MIGRATIONS)
 def migrate_owned_env_files() -> tuple[Path, ...]:
     """Apply key migrations to repo and managed dotenv files."""
 
+    paths = _unique_paths((repo_env_path(), managed_env_path()))
+    shared_values: dict[str, str] = {}
+    for path in paths:
+        if path.is_file():
+            try:
+                parsed = dotenv_values(
+                    stream=StringIO(path.read_text(encoding="utf-8")),
+                    interpolate=False,
+                )
+            except OSError:
+                continue
+            shared_values.update(
+                {key: value for key, value in parsed.items() if value is not None}
+            )
+
     changed_paths: list[Path] = []
-    for path in _unique_paths((repo_env_path(), managed_env_path())):
+    for path in paths:
         changed = False
         for migration in ENV_MIGRATIONS:
             changed = migrate_env_key_in_file(path, migration) or changed
+        changed = (
+            migrate_websearch_env_in_file(path, extra_values=shared_values) or changed
+        )
         if changed:
             changed_paths.append(path.resolve())
     return tuple(changed_paths)
@@ -86,15 +116,151 @@ def explicit_env_file_migration_warning(
         for migration in ENV_MIGRATIONS
         if env_text_needs_migration(text, migration)
     )
-    if not pending:
+    needs_ws = websearch_env_needs_migration(text)
+    if not pending and not needs_ws:
         return None
-    renames = ", ".join(
+    rename_parts = [
         f"{migration.old_key} to {migration.new_key}" for migration in pending
-    )
+    ]
+    if needs_ws:
+        rename_parts.append(
+            f"{LEGACY_WEB_SEARCH_PROVIDER_ENV} / {LEGACY_WEB_SEARCH_FALLBACK_POLICY_ENV} "
+            f"to {WEB_SEARCH_ENABLED_ENV} and {WEB_SEARCH_CHAIN_ENV}"
+        )
+    renames = ", ".join(rename_parts)
     return (
         f"Explicit MCC_ENV_FILE {path} uses retired settings. Rename {renames}; "
         "explicit env files are not rewritten automatically."
     )
+
+
+def websearch_env_needs_migration(text: str) -> bool:
+    """Return whether dotenv text defines retired websearch selection keys."""
+
+    return _defines_key(text, LEGACY_WEB_SEARCH_PROVIDER_ENV) or _defines_key(
+        text, LEGACY_WEB_SEARCH_FALLBACK_POLICY_ENV
+    )
+
+
+def migrate_websearch_env_in_file(
+    path: Path, *, extra_values: Mapping[str, str] | None = None
+) -> bool:
+    """Translate retired ``WEB_SEARCH_PROVIDER`` / ``WEB_SEARCH_FALLBACK_POLICY`` in ``path``."""
+
+    if not path.is_file():
+        return False
+    original = path.read_text(encoding="utf-8")
+    migrated, changed = migrate_websearch_env_in_text(
+        original, extra_values=extra_values
+    )
+    if not changed:
+        return False
+    if _has_unterminated_quote(original):
+        logger.warning(
+            "ENV MIGRATION: {} has an unterminated quoted value; migrate {} manually",
+            path,
+            LEGACY_WEB_SEARCH_PROVIDER_ENV,
+        )
+        return False
+    _write_text_atomically(path, migrated)
+    return True
+
+
+def migrate_websearch_env_in_text(
+    text: str,
+    *,
+    extra_values: Mapping[str, str] | None = None,
+) -> tuple[str, bool]:
+    """Translate retired websearch selection keys in dotenv text losslessly."""
+
+    if not websearch_env_needs_migration(text):
+        return text, False
+
+    parsed = {
+        key: ("" if value is None else value)
+        for key, value in dotenv_values(
+            stream=StringIO(text), interpolate=False
+        ).items()
+    }
+    raw_provider = parsed.get(LEGACY_WEB_SEARCH_PROVIDER_ENV)
+    raw_policy = parsed.get(LEGACY_WEB_SEARCH_FALLBACK_POLICY_ENV)
+    norm_provider = raw_provider.strip().lower() if raw_provider is not None else ""
+    norm_policy = raw_policy.strip().lower() if raw_policy is not None else ""
+    if norm_provider and norm_provider not in LEGACY_WEB_SEARCH_PROVIDER_CHOICES:
+        return text, False
+    if norm_policy and norm_policy not in LEGACY_WEB_SEARCH_FALLBACK_POLICIES:
+        return text, False
+
+    merged_values: dict[str, str] = dict(extra_values or {})
+    merged_values.update(parsed)
+    configured = configured_auto_select_websearch_providers(merged_values)
+    target_enabled, target_chain = resolve_legacy_websearch_route(
+        norm_provider or "auto",
+        norm_policy or "auto",
+        configured_auto_select=configured,
+    )
+
+    has_enabled = _defines_key(text, WEB_SEARCH_ENABLED_ENV)
+    has_chain = _defines_key(text, WEB_SEARCH_CHAIN_ENV)
+    existing_chain = (parsed.get(WEB_SEARCH_CHAIN_ENV) or "").strip()
+    chain_already_set = has_chain and bool(existing_chain)
+
+    lines = text.splitlines(keepends=True)
+    default_newline = "\r\n" if "\r\n" in text else "\n"
+    out_lines: list[str] = []
+    inserted = False
+    changed = False
+
+    for line in lines:
+        if line.lstrip().startswith("#"):
+            out_lines.append(line)
+            continue
+        match = _DOTENV_ASSIGNMENT_RE.match(line)
+        if match is None:
+            out_lines.append(line)
+            continue
+        key = match.group("key")
+        if key in (
+            LEGACY_WEB_SEARCH_PROVIDER_ENV,
+            LEGACY_WEB_SEARCH_FALLBACK_POLICY_ENV,
+        ):
+            changed = True
+            if not inserted:
+                inserted = True
+                line_body = line.rstrip("\r\n")
+                newline = line[len(line_body) :]
+                prefix = match.group("prefix")
+                emit_lines: list[str] = []
+                if not has_enabled:
+                    enabled_str = "true" if target_enabled else "false"
+                    emit_lines.append(f"{prefix}{WEB_SEARCH_ENABLED_ENV}={enabled_str}")
+                if not has_chain:
+                    emit_lines.append(f"{prefix}{WEB_SEARCH_CHAIN_ENV}={target_chain}")
+                for idx, entry_text in enumerate(emit_lines):
+                    end = (
+                        newline
+                        if idx == len(emit_lines) - 1
+                        else (newline or default_newline)
+                    )
+                    out_lines.append(f"{entry_text}{end}")
+            continue
+        if key == WEB_SEARCH_CHAIN_ENV and not chain_already_set:
+            line_body = line.rstrip("\r\n")
+            newline = line[len(line_body) :]
+            remainder = line_body[match.end() :]
+            _raw_val, sep, comment = remainder.partition("#")
+            comment_suffix = f" #{comment}" if sep else ""
+            out_lines.append(
+                f"{match.group('prefix')}{WEB_SEARCH_CHAIN_ENV}={target_chain}"
+                f"{comment_suffix}{newline}"
+            )
+            changed = True
+            continue
+        out_lines.append(line)
+
+    if not changed:
+        return text, False
+    return "".join(out_lines), True
 
 
 def migrate_env_key_in_file(path: Path, migration: EnvKeyMigration) -> bool:

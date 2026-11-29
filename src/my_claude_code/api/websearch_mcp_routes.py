@@ -365,13 +365,10 @@ async def _execute_mcp_tool(
     started_mono = time.monotonic()
 
     if tool_name in ("web_search", "search_docs"):
-        if (
-            not settings.enable_web_server_tools
-            or settings.web_search_provider == "disabled"
-        ):
+        if not settings.enable_web_server_tools or not settings.web_search_enabled:
             reason = (
                 "Web search is disabled on this MCC server "
-                "(ENABLE_WEB_SERVER_TOOLS=false or WEB_SEARCH_PROVIDER=disabled)."
+                "(ENABLE_WEB_SERVER_TOOLS=false or WEB_SEARCH_ENABLED=false)."
             )
             record_rest_web_tool_call(
                 settings,

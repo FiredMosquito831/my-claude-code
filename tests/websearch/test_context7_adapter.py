@@ -350,11 +350,14 @@ def test_its_rotation_setting_is_read_like_every_provider(monkeypatch) -> None:
 def test_auto_never_picks_it_but_a_name_does(monkeypatch) -> None:
     only = _settings(monkeypatch, CONTEXT7_API_KEY=KEY_1)
     assert resolve_provider_id(only) == "ddgs"
-    with_exa = _settings(monkeypatch, CONTEXT7_API_KEY=KEY_1, EXA_API_KEY="exa-k1")
-    assert resolve_provider_id(with_exa) == "exa"
-    named = _settings(
-        monkeypatch, CONTEXT7_API_KEY=KEY_1, WEB_SEARCH_PROVIDER="context7"
+    with_exa_legacy = _settings(
+        monkeypatch,
+        CONTEXT7_API_KEY=KEY_1,
+        EXA_API_KEY="exa-k1",
+        WEB_SEARCH_PROVIDER="auto",
     )
+    assert resolve_provider_id(with_exa_legacy) == "exa"
+    named = _settings(monkeypatch, CONTEXT7_API_KEY=KEY_1, WEB_SEARCH_CHAIN="context7")
     assert resolve_provider_id(named) == "context7"
     assert resolve_search_route(named).provider_ids == ("context7",)
 

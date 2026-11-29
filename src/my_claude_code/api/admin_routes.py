@@ -1002,6 +1002,16 @@ def _config_response() -> dict[str, Any]:
         for provider_id, descriptor in WEBSEARCH_CATALOG.items()
         if not descriptor.auto_select
     ]
+    payload["websearch_providers"] = [
+        {
+            "id": descriptor.provider_id,
+            "label": descriptor.display_name,
+            "auth_kind": descriptor.auth_kind,
+            "credential_env": descriptor.credential_env,
+            "auto_select": descriptor.auto_select,
+        }
+        for descriptor in WEBSEARCH_CATALOG.values()
+    ]
     payload["websearch_auth_kinds"] = {
         provider_id: descriptor.auth_kind
         for provider_id, descriptor in WEBSEARCH_CATALOG.items()

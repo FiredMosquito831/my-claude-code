@@ -205,10 +205,10 @@ export function prepareDesignSystemScenario({ window, ROUTES }) {  const doc = w
     // Messaging's container is filled by `renderSections()` from the settings
     // payload; this harness's payload carries no `messaging` section.
     messaging: "the harness payload carries no messaging section",
-    // `webSearchProviders()` reads `state.fields.get("WEB_SEARCH_PROVIDER")`;
-    // the fixture's fields list has no such entry, so it returns [] and the
+    // `webSearchProviders()` reads `state.config.websearch_providers`;
+    // the fixture's config payload has no such entries, so it returns [] and the
     // grid is cleared and left empty.
-    web_search: "the harness payload carries no WEB_SEARCH_PROVIDER field",
+    web_search: "the harness payload carries no websearch_providers list",
   };
   const VIEW_SETTLE_MS = 8000;
   /* The element each view's lazy load writes into, for EVERY view that has a

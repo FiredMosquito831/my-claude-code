@@ -4,7 +4,6 @@ import pytest
 from pydantic import ValidationError
 
 from my_claude_code.config.settings import Settings
-from my_claude_code.config.websearch_catalog import WEBSEARCH_CATALOG
 from tests.support.websearch_credentials import forget_web_search_credentials
 
 
@@ -19,14 +18,27 @@ def _settings(monkeypatch, **env: str) -> Settings:
 class TestWebSearchSettings:
     def test_defaults(self, monkeypatch) -> None:
         settings = _settings(monkeypatch)
-        assert settings.web_search_provider == "auto"
-        assert settings.web_search_fallback_policy == "auto"
+        assert settings.web_search_enabled is True
+        assert settings.web_search_chain == "ddgs,legacy"
+        assert not hasattr(settings, "web_search_provider")
+        assert not hasattr(settings, "web_search_fallback_policy")
         assert settings.exa_api_key is None
         assert settings.searxng_base_url is None
         assert settings.websearch_log_enabled is True
         assert settings.websearch_log_max_rows == 500000
         assert settings.websearch_log_capture_content is True
         assert settings.websearch_log_content_max_chars == 2_000_000
+
+    def test_explicit_empty_chain_is_preserved_distinct_from_default(
+        self, monkeypatch
+    ) -> None:
+        assert _settings(monkeypatch, WEB_SEARCH_CHAIN="").web_search_chain == ""
+        assert (
+            _settings(
+                monkeypatch, WEB_SEARCH_ENABLED="false", WEB_SEARCH_CHAIN=""
+            ).web_search_enabled
+            is False
+        )
 
     def test_credential_envs_load(self, monkeypatch) -> None:
         settings = _settings(
@@ -67,36 +79,61 @@ class TestWebSearchSettings:
         assert settings.searxng_base_url == "https://sx.test"
 
     @pytest.mark.parametrize(
-        "value",
-        ["auto", "off", "disabled", *WEBSEARCH_CATALOG.keys(), "AUTO", " Exa "],
+        ("provider", "policy", "env_extra", "expected_enabled", "expected_chain"),
+        [
+            ("disabled", "auto", {}, False, "ddgs,legacy"),
+            ("disabled", "none", {}, False, "ddgs,legacy"),
+            ("off", "auto", {}, True, "legacy"),
+            ("exa", "auto", {}, True, "exa"),
+            ("exa", "none", {}, True, "exa"),
+            ("exa", "ddgs", {}, True, "exa,ddgs"),
+            ("exa", "legacy", {}, True, "exa,ddgs,legacy"),
+            (" Exa ", " LEGACY ", {}, True, "exa,ddgs,legacy"),
+            ("auto", "auto", {}, True, "ddgs,legacy"),
+            ("auto", "auto", {"EXA_API_KEY": "k1"}, True, "exa,ddgs,legacy"),
+            ("auto", "ddgs", {"TAVILY_API_KEY": "k2"}, True, "tavily,ddgs"),
+        ],
     )
-    def test_web_search_provider_valid_values(self, monkeypatch, value: str) -> None:
-        settings = _settings(monkeypatch, WEB_SEARCH_PROVIDER=value)
-        assert settings.web_search_provider == value.strip().lower()
+    def test_legacy_websearch_compat_translates_to_enabled_and_chain(
+        self,
+        monkeypatch,
+        provider: str,
+        policy: str,
+        env_extra: dict[str, str],
+        expected_enabled: bool,
+        expected_chain: str,
+    ) -> None:
+        settings = _settings(
+            monkeypatch,
+            WEB_SEARCH_PROVIDER=provider,
+            WEB_SEARCH_FALLBACK_POLICY=policy,
+            **env_extra,
+        )
+        assert settings.web_search_enabled is expected_enabled
+        assert settings.web_search_chain == expected_chain
 
-    def test_web_search_provider_invalid_rejected(self, monkeypatch) -> None:
+    def test_legacy_websearch_compat_preserves_explicit_new_keys(
+        self, monkeypatch
+    ) -> None:
+        settings = _settings(
+            monkeypatch,
+            WEB_SEARCH_PROVIDER="disabled",
+            WEB_SEARCH_FALLBACK_POLICY="none",
+            WEB_SEARCH_ENABLED="true",
+            WEB_SEARCH_CHAIN="serper,ddgs",
+        )
+        assert settings.web_search_enabled is True
+        assert settings.web_search_chain == "serper,ddgs"
+
+    def test_legacy_web_search_provider_invalid_rejected(self, monkeypatch) -> None:
         monkeypatch.setitem(Settings.model_config, "env_file", ())
         monkeypatch.setenv("WEB_SEARCH_PROVIDER", "google")
         with pytest.raises(ValidationError, match="web_search_provider"):
             Settings()
 
-    @pytest.mark.parametrize(
-        ("value", "expected"),
-        [
-            ("auto", "auto"),
-            ("none", "none"),
-            ("ddgs", "ddgs"),
-            ("legacy", "legacy"),
-            (" LEGACY ", "legacy"),
-        ],
-    )
-    def test_web_search_fallback_policy_valid_values(
-        self, monkeypatch, value: str, expected: str
+    def test_legacy_web_search_fallback_policy_invalid_rejected(
+        self, monkeypatch
     ) -> None:
-        settings = _settings(monkeypatch, WEB_SEARCH_FALLBACK_POLICY=value)
-        assert settings.web_search_fallback_policy == expected
-
-    def test_web_search_fallback_policy_invalid_rejected(self, monkeypatch) -> None:
         monkeypatch.setitem(Settings.model_config, "env_file", ())
         monkeypatch.setenv("WEB_SEARCH_FALLBACK_POLICY", "always")
         with pytest.raises(ValidationError, match="web_search_fallback_policy"):
