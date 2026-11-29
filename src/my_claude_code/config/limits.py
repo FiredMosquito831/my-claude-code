@@ -376,6 +376,9 @@ LIMIT_RANGES: dict[str, LimitRange] = {
     "web_search_quota_cooldown_seconds": LimitRange(
         0.0, 86_400.0, "0 disables quota benching; default 1800s (30 min)"
     ),
+    "web_search_cache_ttl_seconds": LimitRange(
+        0, 3_600, "0 disables search deduplication cache; default 60s"
+    ),
     "web_search_tool_loop_max_steps": LimitRange(
         1, 25, "bounds multi-door web search tool loop steps"
     ),

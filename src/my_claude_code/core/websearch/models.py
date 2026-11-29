@@ -41,6 +41,7 @@ class WebSearchResponse:
     usage_credits: float | None = None
     images: tuple[str | dict[str, Any], ...] | None = None
     http_status: int | None = None
+    cache_hit: bool = False
 
 
 @dataclass(frozen=True, slots=True)

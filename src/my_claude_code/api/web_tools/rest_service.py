@@ -741,6 +741,7 @@ async def execute_websearch(
                 if response is not None and response.images is not None
                 else None
             ),
+            cache_hit=meta.cache_hit,
         )
         capture_status = "success"
         capture_output = digest_text or "\n".join(hit.url for hit in result_models)

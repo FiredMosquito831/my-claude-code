@@ -2336,6 +2336,10 @@
       "control": "field-WEB_SEARCH_ANTHROPIC_MULTI_TOOL_ENABLED",
       "page": "web_search"
     },
+    "WEB_SEARCH_CACHE_TTL_SECONDS": {
+      "control": "field-WEB_SEARCH_CACHE_TTL_SECONDS",
+      "page": "web_search"
+    },
     "WEB_SEARCH_CHAIN": {
       "control": "field-WEB_SEARCH_CHAIN",
       "page": "web_search"

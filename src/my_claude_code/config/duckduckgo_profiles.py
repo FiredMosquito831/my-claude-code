@@ -88,11 +88,20 @@ BROWSER_USER_AGENT = (
 )
 
 #: The ``ddgs`` provider's options each request forwards, as the page's own
-#: form fields (USER DECISIONS Q10).
+#: form fields (USER DECISIONS Q10; PR 40 adds SafeSearch ``kp``).
 _OPTION_FIELDS: tuple[tuple[str, str], ...] = (
     ("DDGS_REGION", "kl"),
     ("DDGS_TIMELIMIT", "df"),
+    ("DDGS_SAFESEARCH", "kp"),
 )
+
+#: DuckDuckGo HTML/Lite SafeSearch form values for ``DDGS_SAFESEARCH``.
+DDGS_SAFESEARCH_TO_KP: dict[str, str] = {
+    "on": "1",
+    "strict": "1",
+    "moderate": "-1",
+    "off": "-2",
+}
 
 HTML_REQUEST = DuckDuckGoRequest(
     kind="html",

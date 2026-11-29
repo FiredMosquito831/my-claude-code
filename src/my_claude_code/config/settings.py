@@ -282,6 +282,7 @@ from .constants import (
     VISION_ADAPTER_MODE_NAMES,
     WEB_FETCH_EXTRACTOR_DEFAULT,
     WEB_FETCH_EXTRACTOR_NAMES,
+    WEB_SEARCH_CACHE_TTL_SECONDS_DEFAULT,
     WEB_SEARCH_CHAIN_SKIP_KINDS_DEFAULT,
     WEB_SEARCH_CHAT_ENABLED_DEFAULT,
     WEB_SEARCH_DOOR_MODE_DEFAULT,
@@ -2275,6 +2276,12 @@ class Settings(BaseSettings):
     websearch_legacy_min_interval_seconds: float = Field(
         default=WEBSEARCH_LEGACY_MIN_INTERVAL_SECONDS_DEFAULT,
         validation_alias="WEBSEARCH_LEGACY_MIN_INTERVAL_SECONDS",
+    )
+    # Short-TTL in-memory deduplication cache for identical DuckDuckGo (ddgs
+    # and legacy) searches; 0 disables.
+    web_search_cache_ttl_seconds: int = Field(
+        default=WEB_SEARCH_CACHE_TTL_SECONDS_DEFAULT,
+        validation_alias="WEB_SEARCH_CACHE_TTL_SECONDS",
     )
     # One optional credential per provider; comma-separate multiple keys for rotation.
     ollama_search_api_key: str | None = Field(

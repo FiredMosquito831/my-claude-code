@@ -178,6 +178,8 @@ export function prepareWebSearchChainScenario({ window, ROUTES }) {
     '.field[data-key="WEB_SEARCH_CHAIN_SKIP_KINDS"]',
     '.field[data-key="WEB_SEARCH_QUOTA_COOLDOWN_SECONDS"]',
     '.field[data-key="WEB_SEARCH_FALLBACK_ON_EMPTY"]',
+    // 8.75.0: PR 40 short-TTL dedup cache control, additive.
+    '.field[data-key="WEB_SEARCH_CACHE_TTL_SECONDS"]',
     // 8.70.0: Opt-in ChatGPT OAuth standalone websearch card/options/toggle, additive.
     '[data-websearch-provider="chatgpt_oauth"]',
     'option[value="chatgpt_oauth"]',

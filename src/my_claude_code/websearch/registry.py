@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from urllib.parse import urlsplit, urlunsplit
 
@@ -24,10 +24,15 @@ from my_claude_code.config.constants import (
 )
 from my_claude_code.config.credentials import parse_credential_keys
 from my_claude_code.config.env_files import env_file_override
-from my_claude_code.config.settings import Settings
+from my_claude_code.config.settings import Settings, get_settings
 from my_claude_code.config.websearch_catalog import (
     WEBSEARCH_CATALOG,
     WebSearchDescriptor,
+)
+from my_claude_code.core.websearch.cache import (
+    SearchCacheKey,
+    build_search_cache_key,
+    get_search_dedup_cache,
 )
 from my_claude_code.core.websearch.models import (
     WebSearchRequestOptions,
@@ -366,6 +371,43 @@ class SearchRouteOutcome:
 SearchRouteRecorder = Callable[[SearchRouteOutcome], None]
 
 
+def ddgs_cache_key(
+    query: str,
+    *,
+    options: Mapping[str, str],
+    max_results: int,
+    allowed_domains: tuple[str, ...] = (),
+    blocked_domains: tuple[str, ...] = (),
+    request_options: WebSearchRequestOptions | None = None,
+    provider_id: str = "ddgs",
+) -> SearchCacheKey:
+    """Build a canonical dedup cache key for ``ddgs`` or ``legacy`` searches."""
+
+    backend = options.get("DDGS_BACKEND", "").strip().lower()
+    region = options.get("DDGS_REGION", "").strip().lower()
+    if not region and request_options is not None:
+        country = (request_options.country or "").strip().lower()
+        language = (request_options.language or "").strip().lower()
+        region = f"{country}-{language}" if (country and language) else country
+    time_range = (
+        (request_options.time_range or "").strip().lower()
+        if request_options is not None and request_options.time_range
+        else options.get("DDGS_TIMELIMIT", "").strip().lower()
+    )
+    safesearch = options.get("DDGS_SAFESEARCH", "").strip().lower()
+    provider_key = f"ddgs:{backend or 'auto'}" if provider_id == "ddgs" else provider_id
+    return build_search_cache_key(
+        provider_key,
+        query,
+        region=region,
+        time_range=time_range,
+        safesearch=safesearch,
+        allowed_domains=allowed_domains,
+        blocked_domains=blocked_domains,
+        max_results=max_results,
+    )
+
+
 async def search(
     provider: BaseWebSearchProvider,
     query: str,
@@ -382,6 +424,8 @@ async def search(
     mark_empty_outcome: bool = False,
     door: str | None = None,
     tool_kind: str | None = None,
+    bypass_cache: bool = False,
+    cache_ttl_seconds: int | None = None,
 ) -> WebSearchResponse:
     """Run ``provider.search`` and optionally record the outcome via ``recorder``.
 
@@ -404,6 +448,56 @@ async def search(
         request_options=request_options,
     )
     provider_config = _provider_config_snapshot(provider, route_context)
+    cache_key: SearchCacheKey | None = None
+    ttl = 0
+    if provider.provider_id == "ddgs" and not bypass_cache:
+        ttl = (
+            int(cache_ttl_seconds)
+            if cache_ttl_seconds is not None
+            else int(get_settings().web_search_cache_ttl_seconds)
+        )
+        if ttl > 0:
+            cache_key = ddgs_cache_key(
+                query,
+                options=provider.config.options,
+                max_results=max_results,
+                allowed_domains=allowed_domains,
+                blocked_domains=blocked_domains,
+                request_options=request_options,
+                provider_id=provider.provider_id,
+            )
+            cached = get_search_dedup_cache().get(cache_key, ttl)
+            if isinstance(cached, WebSearchResponse):
+                response = replace(cached, query=query, cache_hit=True)
+                _emit(
+                    recorder,
+                    SearchOutcome(
+                        ts_epoch=ts_epoch,
+                        ts_iso=_iso(ts_epoch),
+                        provider=provider.provider_id,
+                        key_index=response.key_index,
+                        key_label=provider.key_label(response.key_index),
+                        query=query[:_QUERY_LOG_CHARS],
+                        results_count=len(response.results),
+                        duration_ms=_elapsed_ms(started),
+                        status="success",
+                        error_kind=None,
+                        error_message=None,
+                        cost_usd=response.cost_usd,
+                        route_id=route_id,
+                        attempt_number=attempt_number,
+                        input_payload=input_payload,
+                        output_payload=_response_output_payload(response),
+                        provider_config=provider_config,
+                        outcome=None,
+                        tries_json=None,
+                        tool_kind=resolved_tool_kind,
+                        door=resolved_door,
+                        http_status=response.http_status,
+                        empty_results=(len(response.results) == 0),
+                    ),
+                )
+                return response
     tries: list[dict[str, object]] = []
     supports_tries = isinstance(provider, BaseWebSearchProvider)
     try:
@@ -507,6 +601,8 @@ async def search(
         if sink is not None:
             sink(rotations)
     empty_outcome = "empty" if (mark_empty_outcome and not response.results) else None
+    if cache_key is not None and ttl > 0 and response.results:
+        get_search_dedup_cache().put(cache_key, replace(response, cache_hit=False), ttl)
     _emit(
         recorder,
         SearchOutcome(
@@ -554,6 +650,8 @@ async def search_with_logging(
     mark_empty_outcome: bool = False,
     door: str | None = None,
     tool_kind: str | None = None,
+    bypass_cache: bool = False,
+    cache_ttl_seconds: int | None = None,
 ) -> WebSearchResponse:
     """Search with analytics recording; defaults to the shared attempt recorder."""
 
@@ -563,6 +661,8 @@ async def search_with_logging(
         and not mark_empty_outcome
         and door is None
         and tool_kind is None
+        and not bypass_cache
+        and cache_ttl_seconds is None
     ):
         return await search(
             provider,
@@ -591,6 +691,8 @@ async def search_with_logging(
         mark_empty_outcome=mark_empty_outcome,
         door=door,
         tool_kind=tool_kind,
+        bypass_cache=bypass_cache,
+        cache_ttl_seconds=cache_ttl_seconds,
     )
 
 
@@ -718,6 +820,8 @@ def _response_output_payload(response: WebSearchResponse) -> dict[str, object]:
         payload["usage_credits"] = response.usage_credits
     if response.images is not None:
         payload["images"] = list(response.images)
+    if response.cache_hit:
+        payload["cache_hit"] = True
     return payload
 
 

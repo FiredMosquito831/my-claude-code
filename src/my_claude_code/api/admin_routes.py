@@ -3351,6 +3351,7 @@ async def test_websearch_provider(
                 "web search",
                 max_results=3,
                 key_charge=no_chain_key_charge,
+                bypass_cache=True,
             )
     except WebSearchError as error:
         return {

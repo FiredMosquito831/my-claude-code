@@ -231,9 +231,14 @@ def test_websearch_provider_test_reports_latency_and_titles(monkeypatch, tmp_pat
     assert body["result_count"] == 3
     assert body["titles"] == ["Alpha", "Beta", "Gamma"]
     assert body["latency_ms"] >= 0
-    # 7.112.1: the Test button charges keys by the same rules as a search.
+    # 7.112.1: the Test button charges keys by the same rules as a search,
+    # and 8.75.0 (PR 40) always bypasses the short-TTL dedup cache on test.
     search_with_logging.assert_awaited_once_with(
-        provider, "web search", max_results=3, key_charge=no_chain_key_charge
+        provider,
+        "web search",
+        max_results=3,
+        key_charge=no_chain_key_charge,
+        bypass_cache=True,
     )
 
 

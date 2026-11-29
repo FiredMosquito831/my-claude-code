@@ -54,6 +54,7 @@ from my_claude_code.config.model_refs import (
     parse_model_ref_list,
 )
 from my_claude_code.config.settings import WEB_SEARCH_CHAIN_LEGACY_ENTRY, Settings
+from my_claude_code.config.websearch_catalog import WEBSEARCH_CATALOG
 from my_claude_code.core.credential_attribution import (
     NO_CREDENTIAL_INDEX,
     NO_CREDENTIAL_LABEL,
@@ -70,6 +71,7 @@ from my_claude_code.core.upstream_ladder import (
     install_ladder_trace,
     paused_ladder,
 )
+from my_claude_code.core.websearch.cache import SearchCacheKey, get_search_dedup_cache
 from my_claude_code.core.websearch.models import (
     WebSearchRequestOptions,
     WebSearchResponse,
@@ -85,15 +87,19 @@ from my_claude_code.websearch.errors import (
     WebSearchRateLimitError,
     WebSearchUpstreamError,
 )
+from my_claude_code.websearch.options import read_websearch_options
 from my_claude_code.websearch.registry import (
     SearchOutcome,
     _error_output_payload,
     _provider_config_snapshot,
     _response_output_payload,
+    _safe_config_url,
     _search_input_payload,
     current_telemetry_door,
     current_telemetry_tool_kind,
+    ddgs_cache_key,
     emit_search_outcome,
+    resolve_websearch_proxy,
 )
 
 from .constants import _MAX_SEARCH_RESULTS, _REQUEST_TIMEOUT_S
@@ -177,6 +183,7 @@ class EntryResult:
     skipped: str | None = None
     #: ``FALLBACK_TOTAL_TIMEOUT`` ran out inside this entry: the route ends.
     budget_spent: bool = False
+    cache_hit: bool = False
     tries: list[dict[str, object]] = field(default_factory=list)
 
     @property
@@ -196,6 +203,8 @@ async def run_search_chain(
     legacy_scrape: LegacyScrape,
     response_items: ResponseItems,
     on_response: Callable[[WebSearchResponse | None], None] | None = None,
+    bypass_cache: bool = False,
+    on_cache_hit: Callable[[bool], None] | None = None,
 ) -> list[dict[str, str]]:
     """Search along ``WEB_SEARCH_CHAIN``; the results, or the last failure raised."""
 
@@ -349,7 +358,20 @@ async def run_search_chain(
         attempt_number = trace.begin_attempt(entry)
         if provider is None:
             result = await _bounded(
-                _run_legacy(books, query, legacy_scrape), deadline, entry, settings
+                _run_legacy(
+                    books,
+                    query,
+                    legacy_scrape,
+                    max_results=max_results,
+                    allowed_domains=allowed_domains,
+                    blocked_domains=blocked_domains,
+                    request_options=request_options,
+                    bypass_cache=bypass_cache,
+                    cache_ttl_seconds=settings.web_search_cache_ttl_seconds,
+                ),
+                deadline,
+                entry,
+                settings,
             )
         else:
             result = await _bounded(
@@ -361,6 +383,8 @@ async def run_search_chain(
                     allowed_domains=allowed_domains,
                     blocked_domains=blocked_domains,
                     request_options=request_options,
+                    bypass_cache=bypass_cache,
+                    cache_ttl_seconds=settings.web_search_cache_ttl_seconds,
                 ),
                 deadline,
                 entry,
@@ -431,6 +455,8 @@ async def run_search_chain(
                 continue
             if on_response is not None:
                 on_response(won_response)
+            if on_cache_hit is not None:
+                on_cache_hit(result.cache_hit)
             _emit_row(
                 trace,
                 entry=entry,
@@ -504,7 +530,17 @@ async def run_search_chain(
             attempt_number = trace.begin_attempt(entry)
             if provider is None:
                 result = await _bounded(
-                    _run_legacy(books, query, legacy_scrape),
+                    _run_legacy(
+                        books,
+                        query,
+                        legacy_scrape,
+                        max_results=max_results,
+                        allowed_domains=allowed_domains,
+                        blocked_domains=blocked_domains,
+                        request_options=request_options,
+                        bypass_cache=bypass_cache,
+                        cache_ttl_seconds=settings.web_search_cache_ttl_seconds,
+                    ),
                     deadline,
                     entry,
                     settings,
@@ -519,6 +555,8 @@ async def run_search_chain(
                         allowed_domains=allowed_domains,
                         blocked_domains=blocked_domains,
                         request_options=request_options,
+                        bypass_cache=bypass_cache,
+                        cache_ttl_seconds=settings.web_search_cache_ttl_seconds,
                     ),
                     deadline,
                     entry,
@@ -561,6 +599,8 @@ async def run_search_chain(
                     won_response = result.value
                 if on_response is not None:
                     on_response(won_response)
+                if on_cache_hit is not None:
+                    on_cache_hit(result.cache_hit)
                 _emit_row(
                     trace,
                     entry=entry,
@@ -636,7 +676,27 @@ async def _run_provider(
     allowed_domains: tuple[str, ...],
     blocked_domains: tuple[str, ...],
     request_options: WebSearchRequestOptions | None = None,
+    bypass_cache: bool = False,
+    cache_ttl_seconds: int = 0,
 ) -> EntryResult:
+    cache_key: SearchCacheKey | None = None
+    if provider.provider_id == "ddgs" and not bypass_cache and cache_ttl_seconds > 0:
+        cache_key = ddgs_cache_key(
+            query,
+            options=provider.config.options,
+            max_results=max_results,
+            allowed_domains=allowed_domains,
+            blocked_domains=blocked_domains,
+            request_options=request_options,
+            provider_id="ddgs",
+        )
+        cached = get_search_dedup_cache().get(cache_key, cache_ttl_seconds)
+        if isinstance(cached, WebSearchResponse):
+            return EntryResult(
+                value=replace(cached, query=query, cache_hit=True),
+                cache_hit=True,
+            )
+
     async def one_try(index: int, key: str) -> WebSearchResponse:
         if request_options is None:
             return await provider.search_once(
@@ -657,16 +717,63 @@ async def _run_provider(
             request_options=request_options,
         )
 
-    return await drive_keys(books, one_try)
+    entry_result = await drive_keys(books, one_try)
+    if (
+        cache_key is not None
+        and cache_ttl_seconds > 0
+        and entry_result.ok
+        and isinstance(entry_result.value, WebSearchResponse)
+        and entry_result.value.results
+    ):
+        get_search_dedup_cache().put(
+            cache_key,
+            replace(entry_result.value, cache_hit=False),
+            cache_ttl_seconds,
+        )
+    return entry_result
 
 
 async def _run_legacy(
-    books: SearchKeyBooks, query: str, legacy_scrape: LegacyScrape
+    books: SearchKeyBooks,
+    query: str,
+    legacy_scrape: LegacyScrape,
+    *,
+    max_results: int = _MAX_SEARCH_RESULTS,
+    allowed_domains: tuple[str, ...] = (),
+    blocked_domains: tuple[str, ...] = (),
+    request_options: WebSearchRequestOptions | None = None,
+    bypass_cache: bool = False,
+    cache_ttl_seconds: int = 0,
 ) -> EntryResult:
+    cache_key: SearchCacheKey | None = None
+    if not bypass_cache and cache_ttl_seconds > 0:
+        ddgs_options = read_websearch_options("ddgs", WEBSEARCH_CATALOG["ddgs"])
+        cache_key = ddgs_cache_key(
+            query,
+            options=ddgs_options,
+            max_results=max_results,
+            allowed_domains=allowed_domains,
+            blocked_domains=blocked_domains,
+            request_options=request_options,
+            provider_id=WEB_SEARCH_CHAIN_LEGACY_ENTRY,
+        )
+        cached = get_search_dedup_cache().get(cache_key, cache_ttl_seconds)
+        if isinstance(cached, list):
+            return EntryResult(value=cached, cache_hit=True)
+
     async def one_try(_index: int, _key: str) -> list[dict[str, str]]:
         return await legacy_scrape(query)
 
-    return await drive_keys(books, one_try)
+    entry_result = await drive_keys(books, one_try)
+    if (
+        cache_key is not None
+        and cache_ttl_seconds > 0
+        and entry_result.ok
+        and isinstance(entry_result.value, list)
+        and entry_result.value
+    ):
+        get_search_dedup_cache().put(cache_key, entry_result.value, cache_ttl_seconds)
+    return entry_result
 
 
 def _has_other_key(books: SearchKeyBooks, attempted: set[int]) -> bool:
@@ -1122,9 +1229,9 @@ def _emit_row(
             "credential_rotation": "none",
             "credential_count": 0,
             "base_url": None,
-            "proxy": None,
+            "proxy": _safe_config_url(resolve_websearch_proxy()),
             "http_timeout_seconds": _REQUEST_TIMEOUT_S,
-            "supports_domain_filters": False,
+            "supports_domain_filters": True,
             "options": {},
             "route": dict(context),
         }
@@ -1160,7 +1267,7 @@ def _emit_row(
         else:
             rows = legacy_results or []
             results_count = len(rows)
-            output_payload = {
+            legacy_payload: dict[str, object] = {
                 "provider": WEB_SEARCH_CHAIN_LEGACY_ENTRY,
                 "query": query,
                 "answer": None,
@@ -1169,6 +1276,9 @@ def _emit_row(
                 "key_index": 0,
                 "cost_usd": None,
             }
+            if result.cache_hit:
+                legacy_payload["cache_hit"] = True
+            output_payload = legacy_payload
     else:
         assert result.error is not None
         status = "error"

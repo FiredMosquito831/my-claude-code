@@ -76,8 +76,18 @@ DDG4_AFTER = "v7.120.0"
 DDG5_KEY = "moved_by_ddg_5"
 DDG5_BEFORE = "v7.120.0"
 DDG5_AFTER = "v7.120.1"
+#: 8.75.0 (PR 40 / DDG-6) moves the nine non-empty error cells of ``search:ddgs``:
+#: the four bot-check challenge fixtures (200/202 HTML/Lite) now classify as
+#: ``rate_limit`` / ``challenge``, 403 maps to ``auth``, 429 maps to ``rate_limit``,
+#: and 500/502/503 map to ``upstream``/``overloaded`` instead of all collapsing into
+#: ``ddgs: ddgs search failed: No results found.``. Every other ``ddgs`` cell
+#: (the four 200 result fixtures, empty_200, timeout, refused), all 16 ``legacy``
+#: cells, and all 299 ``web_fetch`` cells remain byte-identical.
+DDG6_KEY = "moved_by_ddg_6"
+DDG6_BEFORE = "v7.120.1"
+DDG6_AFTER = "v8.75.0"
 #: Every moved-cells block, in file order. ``--write`` keeps each verbatim.
-MOVED_KEYS = (DDG2_KEY, DDG3_KEY, DDG3B_KEY, DDG4_KEY, DDG5_KEY)
+MOVED_KEYS = (DDG2_KEY, DDG3_KEY, DDG3B_KEY, DDG4_KEY, DDG5_KEY, DDG6_KEY)
 
 #: Cells whose answer depends on the HTML parser build inside lxml's wheel,
 #: with both real answers recorded (7.120.0). The extractor parses the page
