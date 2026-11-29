@@ -13704,6 +13704,40 @@ audio.req-media-preview {
   max-width: 72ch;
 }
 
+.ws-top-controls {
+  margin-bottom: 16px;
+}
+
+.ws-chain-validation {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.ws-settings-group {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  padding: 12px 16px;
+  margin-bottom: 16px;
+}
+
+.ws-settings-group > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 10px;
+}
+
+.ws-settings-group:not([open]) > summary {
+  margin-bottom: 0;
+}
+
 /* The hint takes a line of its own under the row, never a column of it. */
 .ws-chain-card .model-chain-row {
   flex-wrap: wrap;

@@ -63,7 +63,13 @@ def _home(monkeypatch, tmp_path: Path, env: str) -> TestClient:
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     forget_web_search_credentials(monkeypatch)
-    for key in ("WEB_SEARCH_PROVIDER", "WEB_SEARCH_CHAIN", "WEB_SEARCH_CHAIN_PAUSED"):
+    for key in (
+        "WEB_SEARCH_ENABLED",
+        "WEB_SEARCH_PROVIDER",
+        "WEB_SEARCH_FALLBACK_POLICY",
+        "WEB_SEARCH_CHAIN",
+        "WEB_SEARCH_CHAIN_PAUSED",
+    ):
         monkeypatch.delenv(key, raising=False)
     env_file = tmp_path / ".mcc" / ".env"
     env_file.parent.mkdir(parents=True, exist_ok=True)
@@ -125,7 +131,8 @@ def test_the_spelling_covers_every_pool_state_once() -> None:
 
 
 def test_chain_entries_read_the_chain_with_its_repeats() -> None:
-    assert chain_entries(_settings()) == ()
+    assert chain_entries(_settings()) == ("ddgs", "legacy")
+    assert chain_entries(_settings(WEB_SEARCH_CHAIN="")) == ()
     assert chain_entries(_settings(WEB_SEARCH_CHAIN="exa,tavily,exa")) == (
         "exa",
         "tavily",

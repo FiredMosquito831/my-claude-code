@@ -1372,6 +1372,8 @@ WEBSEARCH_LEGACY_MIN_INTERVAL_SECONDS_DEFAULT = 0.0
 # Track 5 PR2 (8.33.0, T5-Q1/T5-Q3/T5-Q5): dedicated search chain skip kinds
 # (decoupled from LLM FALLBACK_SKIP_KINDS), dedicated search quota cooldown
 # duration (1800s default for 402/432/433 exhaustion), and empty-200 fallback.
+WEB_SEARCH_ENABLED_DEFAULT = True
+WEB_SEARCH_CHAIN_DEFAULT = "ddgs,legacy"
 WEB_SEARCH_CHAIN_SKIP_KINDS_DEFAULT = ""
 WEB_SEARCH_QUOTA_COOLDOWN_SECONDS_DEFAULT = 1800.0
 WEB_SEARCH_FALLBACK_ON_EMPTY_DEFAULT = True

@@ -605,10 +605,7 @@ async def _execute_synthetic_call(
 
     if is_search:
         query = validated["query"]
-        if (
-            not settings.enable_web_server_tools
-            or settings.web_search_provider == "disabled"
-        ):
+        if not settings.enable_web_server_tools or not settings.web_search_enabled:
             return _error_tuple(
                 action={"type": "search", "query": query},
                 error_code="unavailable",

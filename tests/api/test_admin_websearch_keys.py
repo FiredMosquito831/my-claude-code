@@ -18,7 +18,10 @@ from my_claude_code.websearch.errors import (
 from tests.api.support import create_test_app
 
 _WEBSEARCH_ENV_KEYS = (
+    "WEB_SEARCH_ENABLED",
+    "WEB_SEARCH_CHAIN",
     "WEB_SEARCH_PROVIDER",
+    "WEB_SEARCH_FALLBACK_POLICY",
     "OLLAMA_SEARCH_API_KEY",
     "EXA_API_KEY",
     "TAVILY_API_KEY",

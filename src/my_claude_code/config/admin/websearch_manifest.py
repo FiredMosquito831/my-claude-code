@@ -33,8 +33,7 @@ def websearch_field_specs() -> tuple[dict[str, Any], ...]:
     """Return web search fields generated from the web search catalog."""
 
     return (
-        _provider_select_spec(),
-        _fallback_policy_spec(),
+        _web_search_enabled_spec(),
         *_search_chain_field_specs(),
         _legacy_interval_spec(),
         *_multi_door_and_mcp_field_specs(),
@@ -145,30 +144,20 @@ def _analytics_field_specs() -> tuple[dict[str, Any], ...]:
     )
 
 
-def _provider_select_spec() -> dict[str, Any]:
+def _web_search_enabled_spec() -> dict[str, Any]:
     return {
-        "key": "WEB_SEARCH_PROVIDER",
-        "label": "Web Search Provider",
+        "key": "WEB_SEARCH_ENABLED",
+        "label": "Enable Web Search",
         "section_id": "websearch",
-        "field_type": "select",
-        "settings_attr": "web_search_provider",
-        "default": "auto",
-        "options": (
-            ConfigOptionSpec("auto", "Auto-select (resilient by default)"),
-            ConfigOptionSpec("off", "Legacy DuckDuckGo scrape only"),
-            ConfigOptionSpec("disabled", "Disabled (reject web searches)"),
-            *(
-                ConfigOptionSpec(descriptor.provider_id, descriptor.display_name)
-                for descriptor in WEBSEARCH_CATALOG.values()
-            ),
-        ),
+        "field_type": "boolean",
+        "settings_attr": "web_search_enabled",
+        "default": "true",
+        "restart_required": False,
+        "affects_providers": False,
         "description": (
-            "Backend for Claude Code's web_search server tool. Auto selects the "
-            "first configured provider (or keyless DDGS). A named provider is "
-            "strict unless the fallback policy below explicitly allows fallback. "
-            "Legacy uses only the old HTML scrape; Disabled performs no search. "
-            "Not used for routing while a Search Chain is set (Disabled still "
-            "disables)."
+            "Master switch for MCC web search execution across Messages, "
+            "Responses, Chat Completions, Gemini, REST, and HTTP MCP doors. "
+            "Turning this off keeps web_fetch available while disabling web search."
         ),
     }
 
@@ -318,34 +307,8 @@ def _oauth_field_specs() -> tuple[dict[str, Any], ...]:
     )
 
 
-def _fallback_policy_spec() -> dict[str, Any]:
-    return {
-        "key": "WEB_SEARCH_FALLBACK_POLICY",
-        "label": "Fallback Policy",
-        "section_id": "websearch",
-        "field_type": "select",
-        "settings_attr": "web_search_fallback_policy",
-        "default": "auto",
-        "options": (
-            ConfigOptionSpec(
-                "auto",
-                "Context-aware (auto-select resilient, named provider strict)",
-            ),
-            ConfigOptionSpec("none", "Strict (no fallback)"),
-            ConfigOptionSpec("ddgs", "Fallback to DDGS only"),
-            ConfigOptionSpec("legacy", "Fallback to DDGS, then legacy scrape"),
-        ),
-        "description": (
-            "Controls failures after the selected provider. Auto preserves the "
-            "resilient DDGS-to-legacy chain only for auto-selection; a named "
-            "provider fails visibly. Missing credentials always fail visibly. "
-            "Not used while a Search Chain is set."
-        ),
-    }
-
-
 def _search_chain_field_specs() -> tuple[dict[str, Any], ...]:
-    """The search chain (7.112.0) and its pauses.
+    """The search chain (7.112.0; default ``ddgs,legacy`` since 8.77.0) and its pauses.
 
     Since 7.113.0 the chain is drawn by the model chain editor on the Web
     Search page's Search chain card (``websearch_chain``); the card's Pause
@@ -360,17 +323,16 @@ def _search_chain_field_specs() -> tuple[dict[str, Any], ...]:
             "section_id": "websearch",
             "field_type": "websearch_chain",
             "settings_attr": "web_search_chain",
+            "default": "ddgs,legacy",
             "description": (
-                "Optional ordered list of search services, comma-separated, "
-                "e.g. exa,tavily,ddgs,legacy; an entry listed twice is tried "
-                "again at its place. Empty keeps the route above exactly as it "
-                "is. Set, it replaces Web Search Provider and Fallback Policy "
-                "for routing (Disabled still disables), and each service's keys "
-                "follow your model providers' rules: a key is benched only for "
-                "a rejected key, a 429 or an out-of-credits message, a server "
-                "error or timeout moves to the next service without touching "
-                "the key, retries use PROVIDER_RETRY_ATTEMPTS, and an only key "
-                f"is never benched into an outage. Entries: {entries}."
+                "Ordered list of search services tried in sequence, comma-separated, "
+                "defaulting to ddgs,legacy; an entry listed twice is tried again at "
+                "its place. Keep at least one provider while Enable Web Search is on. "
+                "Each service's keys follow your model providers' rules: a key is "
+                "benched only for a rejected key, a 429 or an out-of-credits message, "
+                "a server error or timeout moves to the next service without touching "
+                "the key, retries use PROVIDER_RETRY_ATTEMPTS, and an only key is "
+                f"never benched into an outage. Entries: {entries}."
             ),
         },
         {
@@ -430,9 +392,9 @@ def _search_chain_field_specs() -> tuple[dict[str, Any], ...]:
             "affects_providers": False,
             "description": (
                 "When a search provider returns HTTP 200 with zero results and "
-                "another fallback service remains in WEB_SEARCH_CHAIN or an "
-                "auto/fallback route, continue to the next service without charging "
-                "key health. Explicit named provider overrides stay strict."
+                "another fallback service remains in WEB_SEARCH_CHAIN, continue "
+                "to the next service without charging key health. Explicit "
+                "per-request provider overrides stay strict."
             ),
         },
         {
@@ -471,13 +433,12 @@ def _legacy_interval_spec() -> dict[str, Any]:
         "affects_providers": False,
         "description": (
             "The least time between two requests of the keyless DuckDuckGo "
-            "scrape (the legacy entry: the last hop of Auto, or a place in "
-            "the Search Chain). A search's html request and the lite request "
-            "that may follow it count as two. 0 sends them back to back, as "
-            "before. For reference, other projects wait about 3 seconds "
-            "(octos) or a random 0.5 to 2 seconds (Crush); the value is "
-            "yours. Only this hop waits; every other search service is "
-            "unaffected. Takes effect on the next search."
+            "scrape (the legacy entry in the Search Chain, default ddgs,legacy). "
+            "A search's html request and the lite request that may follow it "
+            "count as two. 0 sends them back to back, as before. For reference, "
+            "other projects wait about 3 seconds (octos) or a random 0.5 to 2 "
+            "seconds (Crush); the value is yours. Only this hop waits; every "
+            "other search service is unaffected. Takes effect on the next search."
         ),
     }
 

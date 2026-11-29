@@ -14128,23 +14128,38 @@ const webSearchFaces = {};
   const page = window.eval("uxPassHarness")();
   const add = (field) => page.state.fields.set(field.key, field);
   add({
-    key: "WEB_SEARCH_PROVIDER",
-    label: "Web search provider",
+    key: "WEB_SEARCH_ENABLED",
+    label: "Enable Web Search",
     section: "websearch",
     provider: null,
-    type: "select",
-    value: "auto",
-    default: "auto",
+    type: "boolean",
+    value: "true",
+    default: "true",
     configured: true,
     secret: false,
     advanced: false,
     description: "",
-    options: [
-      { value: "auto", label: "Auto (first configured)" },
-      { value: "exa", label: "Exa" },
-      { value: "searxng", label: "SearXNG (self-hosted)" },
-    ],
+    options: [],
   });
+  add({
+    key: "WEB_SEARCH_CHAIN",
+    label: "Search chain",
+    section: "websearch",
+    provider: null,
+    type: "websearch_chain",
+    value: "ddgs,legacy",
+    default: "ddgs,legacy",
+    configured: true,
+    secret: false,
+    advanced: false,
+    description: "",
+    options: [],
+  });
+  page.state.config.websearch_providers = [
+    { id: "ddgs", label: "DuckDuckGo (ddgs)", auth_kind: "no_key" },
+    { id: "exa", label: "Exa", credential_env: "EXA_API_KEY", auth_kind: "api_key" },
+    { id: "searxng", label: "SearXNG (self-hosted)", auth_kind: "url" },
+  ];
   add({
     key: "EXA_API_KEY",
     label: "Exa API Key",
@@ -14204,20 +14219,6 @@ const webSearchFaces = {};
     description: "The address of the SearXNG instance MCC should query.",
     options: [],
   });
-  add({
-    key: "WEB_SEARCH_FALLBACK_POLICY",
-    label: "Fallback policy",
-    section: "websearch",
-    provider: null,
-    type: "select",
-    value: "legacy",
-    default: "legacy",
-    configured: true,
-    secret: false,
-    advanced: false,
-    description: "",
-    options: [{ value: "legacy", label: "Try each provider in turn" }],
-  });
   window.eval("renderWebSearchProviders")();
   await new Promise((resolve) => setTimeout(resolve, 120));
   // The dialog opens the pool eagerly (managing keys is the reason to open a
@@ -14230,22 +14231,15 @@ const webSearchFaces = {};
     health: { keys: [{ index: 0, state: "healthy", requests: 4, failures: 0 }] },
   };
 
-  // The real `WEB_SEARCH_PROVIDER` select lives in the config grid, which this
-  // harness's payload does not carry. `selectWebSearchProvider()` writes to
-  // it, so it is placed here in the shape the grid builds: one `[data-key]`
-  // select whose change event is what the cards listen for.
-  const providerSelect = doc.createElement("select");
-  providerSelect.dataset.key = "WEB_SEARCH_PROVIDER";
-  const autoOption = doc.createElement("option");
-  autoOption.value = "auto";
-  autoOption.textContent = "Auto";
-  const exaOption = doc.createElement("option");
-  exaOption.value = "exa";
-  exaOption.textContent = "Exa";
-  providerSelect.append(autoOption, exaOption);
-  providerSelect.value = "auto";
+  // The real `WEB_SEARCH_CHAIN` hidden input lives in the Search chain card,
+  // which this harness's stripped DOM does not draw. `selectWebSearchProvider()`
+  // promotes the clicked provider to the head of that chain input.
+  const chainInput = doc.createElement("input");
+  chainInput.type = "hidden";
+  chainInput.dataset.key = "WEB_SEARCH_CHAIN";
+  chainInput.value = "ddgs,legacy";
   const selectHost = doc.createElement("div");
-  selectHost.appendChild(providerSelect);
+  selectHost.appendChild(chainInput);
   doc.body.appendChild(selectHost);
 
   const list = Array.from(doc.querySelectorAll("#webSearchGrid .ws-card"));
@@ -14272,7 +14266,7 @@ const webSearchFaces = {};
     webSearchFaces.useProvider = {
       openedTheDialog: !doc.getElementById("providerDetailModal").hidden,
       wasClosedBefore: !wasOpen,
-      selection: doc.querySelector('select[data-key="WEB_SEARCH_PROVIDER"]').value,
+      selection: doc.querySelector('input[data-key="WEB_SEARCH_CHAIN"]').value,
       providerId: withKeys.dataset.websearchProvider,
     };
   } else {

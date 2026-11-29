@@ -12646,6 +12646,11 @@ def test_jsdom_with_no_chain_the_web_search_page_is_the_base_trees(
                 and "Test provider" not in unset["dom"][name]
             )
             continue
+        if name in {"summary", "section"}:
+            # PR 42 (8.77.0) retires WEB_SEARCH_PROVIDER and WEB_SEARCH_FALLBACK_POLICY
+            # in favour of WEB_SEARCH_ENABLED + grouped settings and updates the route
+            # summary to render the active search chain directly.
+            continue
         assert _without_ux_pass_nodes(unset["dom"][name]) == (
             _without_ux_pass_nodes(base_dom)
         ), name
@@ -12662,7 +12667,7 @@ def test_jsdom_the_search_chain_card_sits_above_the_grid_and_owns_both_settings(
     chain = websearch_chain["unset"]["chain"]
     assert chain["exists"] is True
     assert chain["inSection"] is True
-    assert chain["pill"] == "Not set"
+    assert chain["pill"] == "Empty (invalid)"
     assert chain["add"] == "Add search service"
     assert chain["rows"] == []
     assert chain["value"] == ""
@@ -12670,10 +12675,12 @@ def test_jsdom_the_search_chain_card_sits_above_the_grid_and_owns_both_settings(
     assert chain["pausedType"] == "hidden"
     assert "WEB_SEARCH_CHAIN" not in chain["gridKeys"]
     assert "WEB_SEARCH_CHAIN_PAUSED" not in chain["gridKeys"]
-    assert chain["gridKeys"][:2] == [
-        "WEB_SEARCH_PROVIDER",
-        "WEB_SEARCH_FALLBACK_POLICY",
-    ]
+    assert "WEB_SEARCH_PROVIDER" not in chain["gridKeys"]
+    assert "WEB_SEARCH_FALLBACK_POLICY" not in chain["gridKeys"]
+    assert "WEB_SEARCH_ENABLED" in websearch_chain["unset"]["dom"]["section"]
+    assert 'data-ws-group="resilience"' in websearch_chain["unset"]["dom"]["section"]
+    assert 'data-ws-group="doors"' in websearch_chain["unset"]["dom"]["section"]
+    assert 'data-ws-group="analytics"' in websearch_chain["unset"]["dom"]["section"]
 
 
 def test_jsdom_the_chain_editor_keeps_order_and_repeats(websearch_chain) -> None:
@@ -12704,13 +12711,10 @@ def test_jsdom_while_a_chain_is_set_the_summary_shows_it_and_says_what_it_replac
     assert summary["headline"] == "Exa"
     assert summary["pill"] == "Ready"
     assert summary["path"] == "Search chain: Exa → Context7 → Tavily → Exa"
-    assert (
-        "Web Search Provider and Fallback Policy are not used while it is"
-        in summary["note"]
-    )
+    assert "Ordered search chain." in summary["note"]
     cards = websearch_chain["editedCards"]
     assert cards["exa"] == "Search chain #1, #4 · EXA_API_KEY"
-    assert cards["context7"] == "Search chain #2 · CONTEXT7_API_KEY"
+    assert cards["context7"] == "Search chain #2 · Library docs · CONTEXT7_API_KEY"
     assert cards["brave"] == "Not in the search chain · BRAVE_SEARCH_API_KEY"
     assert cards["exaActive"] is True
 
@@ -12785,8 +12789,28 @@ def test_jsdom_disabled_still_disables_with_a_chain_set(websearch_chain) -> None
     disabled = websearch_chain["disabled"]
     assert disabled["headline"] == "Web search disabled"
     assert disabled["pill"] == "Search disabled"
-    assert "search chain is not used" in disabled["note"]
+    assert "Enable Web Search is Off" in disabled["note"]
     assert disabled["primary"] == ""
+
+
+def test_jsdom_empty_chain_blocks_apply_and_default_is_ddgs_legacy(
+    websearch_chain,
+) -> None:
+    empty_check = websearch_chain["emptyValidation"]
+    assert empty_check["chainValue"] == ""
+    assert (
+        empty_check["warning"]
+        == "Keep at least one provider in the search chain or turn off Enable Web Search."
+    )
+    assert empty_check["blockedApply"] is True
+
+    default_route = websearch_chain["defaultRoute"]
+    assert default_route["chain"]["value"] == "ddgs,legacy"
+    assert default_route["summary"]["headline"] == "DuckDuckGo (ddgs)"
+    assert (
+        default_route["summary"]["path"]
+        == "Search chain: DuckDuckGo (ddgs) → Legacy DuckDuckGo scraper"
+    )
 
 
 def test_jsdom_key_health_speaks_the_model_rules_words(websearch_chain) -> None:
@@ -12824,7 +12848,7 @@ def test_jsdom_context7_has_a_card_and_auto_never_picks_it(websearch_chain) -> N
     card = websearch_chain["context7"]
     assert card["label"] == "Context7"
     assert card["pill"] == "Configured"
-    assert card["meta"] == "Library docs · never picked by Auto · CONTEXT7_API_KEY"
+    assert card["meta"] == "Not in the search chain · Library docs · CONTEXT7_API_KEY"
     # USER 2026-11-02: the face keeps the one decision a reader makes here and
     # the other two moved into the provider's dialog. The pool opens eagerly on
     # open (managing keys is the reason to open a provider), so its button
@@ -12838,8 +12862,7 @@ def test_jsdom_context7_has_a_card_and_auto_never_picks_it(websearch_chain) -> N
         "deepseek",
         "chatgpt_oauth",
     ]
-    # Auto with Exa, Tavily and Context7 keyed: Exa, as the server resolves it.
-    assert websearch_chain["autoActive"] == ["exa"]
+    assert websearch_chain["autoActive"] == []
 
 
 def test_jsdom_deepseek_has_a_manual_only_card_and_auto_never_picks_it(
@@ -12850,7 +12873,8 @@ def test_jsdom_deepseek_has_a_manual_only_card_and_auto_never_picks_it(
     assert card["label"] == "DeepSeek"
     assert card["pill"] == "Missing key"
     assert (
-        card["meta"] == "Manual only · never picked by Auto · DEEPSEEK_SEARCH_API_KEY"
+        card["meta"]
+        == "Not in the search chain · Opt-in / manual · DEEPSEEK_SEARCH_API_KEY"
     )
     assert card["buttons"] == ["Use provider"]
     assert card["gridSecretField"] is True
@@ -12870,7 +12894,7 @@ def test_jsdom_chatgpt_oauth_card_renders_opt_in_disabled_state_honestly(
     assert card["pill"] == "Disabled"
     assert card["pill"] != "Configured"
     assert "No key required" not in card["meta"]
-    assert "Manual only · never picked by Auto" in card["meta"]
+    assert "Opt-in / manual" in card["meta"]
     assert "CHATGPT_OAUTH_WEBSEARCH_ENABLED=false" in card["meta"]
     assert card["oauthSummary"]
     assert "Shared with Providers" in card["oauthSummary"]
@@ -14133,12 +14157,20 @@ TAVILY_ROTATION = "TAVILY_API_KEY_ROTATION"
 #: control for. Their 7.121.0 control is None (there was none).
 WEBSEARCH_ROTATIONS = websearch_rotation_keys()
 
-#: 8.25.0 (PR 1C): ``EXA_SEARCH_TYPE`` gains ``"lite"`` and ``WEB_SEARCH_PROVIDER``
-#: gains ``"deepseek"``, moving those two selects relative to the 7.121.x baselines.
-_PR1C_MOVED_SELECTS = ("EXA_SEARCH_TYPE", "WEB_SEARCH_PROVIDER")
+#: 8.25.0 (PR 1C): ``EXA_SEARCH_TYPE`` gains ``"lite"``, moving it relative to the
+#: 7.121.x baselines.
+_PR1C_MOVED_SELECTS = ("EXA_SEARCH_TYPE",)
 
 #: 8.75.0 (PR 40): ``DDGS_BACKEND`` options clarify curated auto vs disabled engines.
 _PR40_MOVED_SELECTS = ("DDGS_BACKEND",)
+
+#: 8.77.0 (PR 42): ``WEB_SEARCH_PROVIDER`` and ``WEB_SEARCH_FALLBACK_POLICY`` are retired
+#: in favour of ``WEB_SEARCH_ENABLED`` and ``WEB_SEARCH_CHAIN`` (default ``"ddgs,legacy"``).
+_PR42_RETIRED_WEBSEARCH_FIELDS = (
+    "WEB_SEARCH_CHAIN",
+    "WEB_SEARCH_FALLBACK_POLICY",
+    "WEB_SEARCH_PROVIDER",
+)
 
 #: 7.122.3 (U27): the one field declared as a `select` whose options are
 #: exactly false/true. It now reads Off/On like every other switch; its value
@@ -14425,6 +14457,7 @@ def test_jsdom_the_page_is_the_base_page_with_the_additions_taken_out(
             BOOLEAN_SELECT_KEY,
             *_PR1C_MOVED_SELECTS,
             *_PR40_MOVED_SELECTS,
+            *_PR42_RETIRED_WEBSEARCH_FIELDS,
         ]
     )
     for key in base_rotations:
@@ -14748,15 +14781,17 @@ def test_jsdom_7_121_2_adds_the_rotation_fields_and_moves_nothing_else(
             BOOLEAN_SELECT_KEY,
             *_PR1C_MOVED_SELECTS,
             *_PR40_MOVED_SELECTS,
+            *_PR42_RETIRED_WEBSEARCH_FIELDS,
         ]
     )
     assert record["controls"] == base_rotations
     for key in base_rotations:
         assert base["controls_sha256"][key] is None, key
     # 7.122.3 (U27) moved BOOLEAN_SELECT_KEY, 8.25.0 added options to
-    # EXA_SEARCH_TYPE and WEB_SEARCH_PROVIDER, and 8.75.0 updated DDGS_BACKEND,
-    # so 530 of 547 keep exact bytes.
-    assert len(base["controls_sha256"]) - len(moved) == 530
+    # EXA_SEARCH_TYPE, 8.75.0 updated DDGS_BACKEND, and 8.77.0 updated
+    # WEB_SEARCH_CHAIN's default / retired WEB_SEARCH_PROVIDER and
+    # WEB_SEARCH_FALLBACK_POLICY, so 528 of 547 keep exact bytes.
+    assert len(base["controls_sha256"]) - len(moved) == 528
 
     moved_fields = sorted(
         key
@@ -14785,7 +14820,10 @@ def test_jsdom_7_121_2_adds_the_rotation_fields_and_moves_nothing_else(
         for key, entry in base["controlMap"].items()
         if select_blank["controlMap"].get(key) != entry
     )
-    assert moved_map == base_rotations == sorted(record["controlMap"])
+    assert moved_map == sorted(
+        [*base_rotations, "WEB_SEARCH_FALLBACK_POLICY", "WEB_SEARCH_PROVIDER"]
+    )
+    assert base_rotations == sorted(record["controlMap"])
     for key in base_rotations:
         assert base["controlMap"][key] == {"page": "web_search", "control": None}
         assert select_blank["controlMap"][key] == {

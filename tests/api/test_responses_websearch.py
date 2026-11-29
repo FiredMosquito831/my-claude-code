@@ -391,13 +391,13 @@ def test_responses_web_search_real_outbound_logs_websearch_db() -> None:
         ]
     )
     app = create_test_app(
-        Settings.model_validate(
-            {"WEB_SEARCH_PROVIDER": "ddgs", "WEB_SEARCH_FALLBACK_POLICY": "none"}
-        ),
+        Settings.model_validate({"WEB_SEARCH_CHAIN": "ddgs"}),
         providers={},
     )
 
-    async def fake_ddgs_search(self: Any, query: str, **_kw: Any) -> WebSearchResponse:
+    async def fake_ddgs_search(
+        self: Any, query: str, *_args: Any, **_kw: Any
+    ) -> WebSearchResponse:
         return WebSearchResponse(
             provider="ddgs",
             query=query,
@@ -417,6 +417,7 @@ def test_responses_web_search_real_outbound_logs_websearch_db() -> None:
     with (
         patch("my_claude_code.api.routes.resolve_provider", return_value=provider),
         patch.object(DdgsWebSearchProvider, "search", fake_ddgs_search),
+        patch.object(DdgsWebSearchProvider, "search_once", fake_ddgs_search),
         TestClient(app) as client,
     ):
         resp = client.post(

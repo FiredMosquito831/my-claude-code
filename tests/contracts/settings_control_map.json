@@ -2392,12 +2392,12 @@
       "control": "field-WEB_SEARCH_DOOR_MODE",
       "page": "web_search"
     },
-    "WEB_SEARCH_FALLBACK_ON_EMPTY": {
-      "control": "field-WEB_SEARCH_FALLBACK_ON_EMPTY",
+    "WEB_SEARCH_ENABLED": {
+      "control": "field-WEB_SEARCH_ENABLED",
       "page": "web_search"
     },
-    "WEB_SEARCH_FALLBACK_POLICY": {
-      "control": "field-WEB_SEARCH_FALLBACK_POLICY",
+    "WEB_SEARCH_FALLBACK_ON_EMPTY": {
+      "control": "field-WEB_SEARCH_FALLBACK_ON_EMPTY",
       "page": "web_search"
     },
     "WEB_SEARCH_GEMINI_ENABLED": {
@@ -2406,10 +2406,6 @@
     },
     "WEB_SEARCH_MCP_HTTP_ENABLED": {
       "control": "field-WEB_SEARCH_MCP_HTTP_ENABLED",
-      "page": "web_search"
-    },
-    "WEB_SEARCH_PROVIDER": {
-      "control": "field-WEB_SEARCH_PROVIDER",
       "page": "web_search"
     },
     "WEB_SEARCH_QUOTA_COOLDOWN_SECONDS": {

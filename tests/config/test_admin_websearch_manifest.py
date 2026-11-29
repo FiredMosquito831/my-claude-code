@@ -15,7 +15,6 @@ from my_claude_code.config.admin.websearch_manifest import (
     websearch_field_specs,
 )
 from my_claude_code.config.websearch_catalog import (
-    SUPPORTED_WEBSEARCH_PROVIDER_IDS,
     WEBSEARCH_CATALOG,
 )
 from my_claude_code.websearch.rotation import ROTATION_POLICIES
@@ -78,36 +77,15 @@ def test_websearch_section_follows_web_tools_section() -> None:
     assert section.label == "Web Search"
 
 
-def test_web_search_provider_select_lists_catalog_in_order() -> None:
-    field = FIELD_BY_KEY["WEB_SEARCH_PROVIDER"]
+def test_web_search_enabled_toggle_replaces_retired_selection_fields() -> None:
+    field = FIELD_BY_KEY["WEB_SEARCH_ENABLED"]
     assert field.section_id == "websearch"
-    assert field.field_type == "select"
-    assert field.settings_attr == "web_search_provider"
-    assert field.default == "auto"
-    assert _option_values(field) == (
-        "auto",
-        "off",
-        "disabled",
-        *SUPPORTED_WEBSEARCH_PROVIDER_IDS,
-    )
-    labels = {
-        option.value: option.label
-        for option in field.options
-        if isinstance(option, ConfigOptionSpec)
-    }
-    for provider_id, descriptor in WEBSEARCH_CATALOG.items():
-        assert labels[provider_id] == descriptor.display_name
-
-
-def test_web_search_fallback_policy_is_explicit() -> None:
-    field = FIELD_BY_KEY["WEB_SEARCH_FALLBACK_POLICY"]
-    assert field.section_id == "websearch"
-    assert field.field_type == "select"
-    assert field.settings_attr == "web_search_fallback_policy"
-    assert field.default == "auto"
-    assert _option_values(field) == ("auto", "none", "ddgs", "legacy")
-    assert "named provider" in field.description
-    assert "Missing credentials always fail visibly" in field.description
+    assert field.field_type == "boolean"
+    assert field.settings_attr == "web_search_enabled"
+    assert field.default == "true"
+    assert field.restart_required is False
+    assert "WEB_SEARCH_PROVIDER" not in FIELD_BY_KEY
+    assert "WEB_SEARCH_FALLBACK_POLICY" not in FIELD_BY_KEY
 
 
 def test_secret_fields_generated_for_every_keyed_catalog_provider() -> None:
@@ -159,11 +137,12 @@ def test_searxng_base_url_field() -> None:
     assert field.secret is False
 
 
-def test_the_search_chain_is_drawn_by_its_editor_and_may_be_emptied() -> None:
-    """7.113.0: the Search chain card; an empty value is a legal "no chain"."""
+def test_the_search_chain_is_drawn_by_its_editor_with_ddgs_legacy_default() -> None:
+    """8.77.0: Search chain defaults to ddgs,legacy while still using the chain editor."""
 
     chain = FIELD_BY_KEY["WEB_SEARCH_CHAIN"]
     assert chain.field_type == "websearch_chain"
+    assert chain.default == "ddgs,legacy"
     assert blank_is_accepted(chain)
     # Pauses are edited by the card's rows; the field itself stays plain text.
     assert FIELD_BY_KEY["WEB_SEARCH_CHAIN_PAUSED"].field_type == "text"
@@ -173,8 +152,7 @@ def test_the_search_chain_is_drawn_by_its_editor_and_may_be_emptied() -> None:
 def test_websearch_field_specs_cover_section_fields() -> None:
     keys = {spec["key"] for spec in websearch_field_specs()}
     expected = {
-        "WEB_SEARCH_PROVIDER",
-        "WEB_SEARCH_FALLBACK_POLICY",
+        "WEB_SEARCH_ENABLED",
         "WEB_SEARCH_CHAIN",
         "WEB_SEARCH_CHAIN_PAUSED",
         "WEB_SEARCH_CHAIN_SKIP_KINDS",
@@ -381,6 +359,8 @@ def test_descriptors_without_advanced_options_emit_no_advanced_fields(
 
     specs = websearch_field_specs()
     assert [spec for spec in specs if spec.get("advanced")] == []
-    # The legacy descriptor still participates in the provider select.
-    provider = next(spec for spec in specs if spec["key"] == "WEB_SEARCH_PROVIDER")
-    assert "legacy" in tuple(option.value for option in provider["options"])
+    keys = {spec["key"] for spec in specs}
+    assert "WEB_SEARCH_ENABLED" in keys
+    assert "WEB_SEARCH_CHAIN" in keys
+    assert "WEB_SEARCH_PROVIDER" not in keys
+    assert "WEB_SEARCH_FALLBACK_POLICY" not in keys

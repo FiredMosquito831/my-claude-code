@@ -307,7 +307,8 @@ def test_admin_static_exposes_professional_observability_controls():
     assert "stats.top_errors" in script
     assert "stats?.dropped_records" in script
     assert "effectiveWebSearchProvider" in script
-    assert "WEB_SEARCH_FALLBACK_POLICY" in script
+    assert "WEB_SEARCH_ENABLED" in script
+    assert "WEB_SEARCH_CHAIN" in script
     assert "ws-hero-path-primary" in script
     assert "ws-hero-path-fallback" in script
     assert '"Logical searches"' in script

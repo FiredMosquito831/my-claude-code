@@ -274,9 +274,7 @@ def _ending(error: BaseException | None) -> dict[str, Any]:
 async def run_cell(answer: Answer, setup: Setup) -> dict[str, Any]:
     world = await _world(answer, setup)
     provider_id = "exa" if world.keys else "searxng"
-    settings = Settings.model_validate(
-        {"WEB_SEARCH_PROVIDER": provider_id, "WEB_SEARCH_FALLBACK_POLICY": "none"}
-    )
+    settings = Settings.model_validate({})
     record: dict[str, Any] = {}
     with _route_to(world.provider):
         for label, at in SEARCH_TIMES:
@@ -285,7 +283,12 @@ async def run_cell(answer: Answer, setup: Setup) -> dict[str, Any]:
             before = len(world.calls)
             error: BaseException | None = None
             try:
-                await outbound._run_web_search("table query", settings)
+                await outbound._run_web_search_response(
+                    "table query",
+                    settings,
+                    provider_override=provider_id,
+                    capture_meta=False,
+                )
             except Exception as caught:
                 error = caught
             record[f"{label}_calls"] = world.calls[before:]

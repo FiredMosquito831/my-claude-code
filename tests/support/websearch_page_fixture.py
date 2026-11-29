@@ -18,6 +18,7 @@ from typing import Any
 
 from my_claude_code.config.admin.manifest import FIELDS, SECTIONS, ConfigOptionSpec
 from my_claude_code.config.admin.values import MASKED_SECRET
+from my_claude_code.config.websearch_catalog import WEBSEARCH_CATALOG
 
 #: The credentials the scenario shows as configured (the user's two, Q1, plus
 #: Context7 where the tree has it). Every other key field is "Missing key".
@@ -472,14 +473,24 @@ def websearch_page_fixture() -> dict[str, Any]:
     }
     return {
         "section": _section(),
-        "fields": websearch_fields(),
+        "fields": websearch_fields({"WEB_SEARCH_CHAIN": ""}),
+        "fields_default": websearch_fields(),
         "fields_chain_set": websearch_fields(
             {"WEB_SEARCH_CHAIN": "exa,context7,tavily", "WEB_SEARCH_CHAIN_PAUSED": ""}
         ),
         "fields_chain_disabled": websearch_fields(
-            {"WEB_SEARCH_CHAIN": "exa,tavily", "WEB_SEARCH_PROVIDER": "disabled"}
+            {"WEB_SEARCH_CHAIN": "exa,tavily", "WEB_SEARCH_ENABLED": "false"}
         ),
         "manual_only": ["context7", "deepseek", "chatgpt_oauth"],
+        "websearch_providers": [
+            {
+                "id": descriptor.provider_id,
+                "label": descriptor.display_name,
+                "credential_env": descriptor.credential_env,
+                "auth_kind": descriptor.auth_kind,
+            }
+            for descriptor in WEBSEARCH_CATALOG.values()
+        ],
         "keys": {
             "unused": exa_unused,
             "healthy": exa_healthy,

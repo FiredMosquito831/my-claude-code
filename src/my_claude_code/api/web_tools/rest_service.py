@@ -578,6 +578,14 @@ async def execute_websearch(
                 code="web_tools_disabled",
                 error_kind="config",
             )
+        if not settings.web_search_enabled:
+            raise WebSearchRestError(
+                status_code=503,
+                message="Web search is disabled by WEB_SEARCH_ENABLED=false",
+                error_type="service_unavailable_error",
+                code="web_search_disabled",
+                error_kind="config",
+            )
         if request_data.synthesize and services is None:
             raise WebSearchRestError(
                 status_code=503,

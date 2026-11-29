@@ -214,10 +214,10 @@ async def run_search_chain(
     if entries:
         trace.primary_provider = entries[0]
         trace.terminal_provider = entries[0]
-    if settings.web_search_provider == "disabled":
+    if not settings.web_search_enabled:
         error = WebSearchConfigError(
             "disabled",
-            "web search is disabled by WEB_SEARCH_PROVIDER=disabled",
+            "web search is disabled by WEB_SEARCH_ENABLED=false",
         )
         trace.fail(trace.terminal_provider, error)
         raise error
@@ -1118,11 +1118,10 @@ def _route_context(
     max_results: int = _MAX_SEARCH_RESULTS,
 ) -> dict[str, object]:
     return {
-        "selected_provider": settings.web_search_provider,
-        "fallback_policy": settings.web_search_fallback_policy,
+        "web_search_enabled": settings.web_search_enabled,
         "resolved_provider_path": list(entries),
         "legacy_fallback": WEB_SEARCH_CHAIN_LEGACY_ENTRY in entries,
-        "disabled": False,
+        "disabled": not settings.web_search_enabled,
         "max_results": max_results,
         "digest_chars": settings.websearch_digest_chars,
         "digest_answer": settings.websearch_digest_answer,

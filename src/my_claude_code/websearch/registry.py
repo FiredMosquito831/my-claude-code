@@ -29,6 +29,7 @@ from my_claude_code.config.credential_names import (
 )
 from my_claude_code.config.credentials import parse_credential_keys
 from my_claude_code.config.env_files import env_file_override
+from my_claude_code.config.model_refs import parse_model_ref_chain
 from my_claude_code.config.settings import Settings, get_settings
 from my_claude_code.config.websearch_catalog import (
     WEBSEARCH_CATALOG,
@@ -230,83 +231,51 @@ def build_provider(settings: Settings, provider_id: str) -> BaseWebSearchProvide
     )
 
 
-def resolve_provider_id(settings: Settings) -> str | None:
-    """Resolve the primary provider; ``off`` and ``disabled`` have no provider."""
+def resolve_configured_auto_select(settings: Settings) -> tuple[str, ...]:
+    """Return configured auto-selectable provider IDs in catalog order."""
 
-    selection = settings.web_search_provider
-    if selection in {"off", "disabled"}:
+    return tuple(
+        pid
+        for pid, descriptor in WEBSEARCH_CATALOG.items()
+        if pid != "ddgs"
+        and descriptor.auto_select
+        and _descriptor_is_configured(descriptor, settings)
+    )
+
+
+def resolve_provider_id(settings: Settings) -> str | None:
+    """Resolve the primary provider from ``WEB_SEARCH_CHAIN``; ``None`` when disabled or legacy-only."""
+
+    if not settings.web_search_enabled:
         return None
-    if selection != "auto":
-        if selection not in WEBSEARCH_CATALOG:
+    for entry in parse_model_ref_chain(settings.web_search_chain or ""):
+        if entry == "legacy":
+            continue
+        if entry not in WEBSEARCH_CATALOG:
             raise WebSearchConfigError(
-                selection,
-                f"unknown web search provider: {selection!r}",
+                entry,
+                f"unknown web search provider: {entry!r}",
             )
-        return selection
-    for provider_id in WEBSEARCH_CATALOG:
-        if provider_id == "ddgs":
-            continue
-        descriptor = WEBSEARCH_CATALOG[provider_id]
-        if not descriptor.auto_select:
-            # Manual-only providers (Context7 library docs; DeepSeek paid
-            # standalone Search API): chosen by name or as a chain entry only.
-            continue
-        if _descriptor_is_configured(descriptor, settings):
-            return provider_id
-    return "ddgs"
+        return entry
+    return None
 
 
 def resolve_search_route(settings: Settings) -> WebSearchRoute:
-    """Resolve the ordered attempts implied by provider selection and policy.
+    """Resolve the ordered attempts implied by ``WEB_SEARCH_ENABLED`` and ``WEB_SEARCH_CHAIN``."""
 
-    ``auto`` fallback policy is deliberately context-aware: automatic provider
-    selection cascades across all configured auto-selectable paid providers in
-    catalog order, then DDGS, then legacy scrape (``T5-Q6``), while a named
-    provider stays strict. Explicit policies override that default. Missing
-    configuration is still owned by :func:`build_provider` and must not be
-    converted into fallback by callers.
-    """
-
-    selection = settings.web_search_provider
-    if selection == "disabled":
+    if not settings.web_search_enabled:
         return WebSearchRoute((), use_legacy_scrape=False, disabled=True)
-    if selection == "off":
-        return WebSearchRoute((), use_legacy_scrape=True)
-
-    policy = settings.web_search_fallback_policy
-    if policy == "auto":
-        policy = "legacy" if selection == "auto" else "none"
-
-    if selection == "auto":
-        configured = [
-            pid
-            for pid, descriptor in WEBSEARCH_CATALOG.items()
-            if pid != "ddgs"
-            and descriptor.auto_select
-            and _descriptor_is_configured(descriptor, settings)
-        ]
-        if policy == "none":
-            provider_ids = [configured[0]] if configured else ["ddgs"]
-        else:
-            provider_ids = [*configured, "ddgs"]
-        return WebSearchRoute(
-            tuple(provider_ids),
-            use_legacy_scrape=policy == "legacy",
-        )
-
-    provider_id = resolve_provider_id(settings)
-    if provider_id is None:  # Defensive: handled by the branches above.
+    entries = parse_model_ref_chain(settings.web_search_chain or "")
+    if not entries:
         raise WebSearchConfigError(
-            selection,
-            f"web search provider {selection!r} did not resolve",
+            "WEB_SEARCH_CHAIN",
+            "Keep at least one provider in the search chain or turn off Enable Web Search.",
         )
-
-    provider_ids = [provider_id]
-    if policy in {"ddgs", "legacy"} and provider_id != "ddgs":
-        provider_ids.append("ddgs")
+    provider_ids = tuple(entry for entry in entries if entry != "legacy")
     return WebSearchRoute(
-        tuple(provider_ids),
-        use_legacy_scrape=policy == "legacy",
+        provider_ids,
+        use_legacy_scrape="legacy" in entries,
+        disabled=False,
     )
 
 

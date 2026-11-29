@@ -11695,6 +11695,10 @@ function getStartedSnapshot() {
         ? state.config.websearch_manual_only
         : [],
     ),
+    websearchProviders:
+      state.config && Array.isArray(state.config.websearch_providers)
+        ? state.config.websearch_providers
+        : [],
     websearchAuthKinds: (state.config && state.config.websearch_auth_kinds) || {},
     websearchOauthReady: (state.config && state.config.websearch_oauth_ready) || null,
     harnessTiers: state.harnessTiers,
@@ -11905,36 +11909,32 @@ const GET_STARTED_STATUS = {
     if (gsValue(snap, "ENABLE_WEB_SERVER_TOOLS").trim() !== "" && !gsIsOn(snap, "ENABLE_WEB_SERVER_TOOLS")) {
       return { state: "not_set_up", text: "Off" };
     }
-    const chain = gsChainIds(gsValue(snap, "WEB_SEARCH_CHAIN"));
-    if (chain.length) {
-      const labels = chain.slice(0, 2).map((id) => gsWebSearchLabel(snap, id));
-      const more = chain.length > 2 ? ` +${chain.length - 2}` : "";
-      return { state: "in_use", text: `Chain: ${labels.join(" → ")}${more}` };
+    if (gsValue(snap, "WEB_SEARCH_ENABLED").trim() !== "" && !gsIsOn(snap, "WEB_SEARCH_ENABLED")) {
+      return { state: "not_set_up", text: "Disabled" };
     }
-    const active = gsValue(snap, "WEB_SEARCH_PROVIDER").trim() || "auto";
-    if (active === "disabled") return { state: "not_set_up", text: "Disabled" };
-    if (active === "off") {
+    const rawChain = gsValue(snap, "WEB_SEARCH_CHAIN");
+    const chainField = gsFieldOf(snap, "WEB_SEARCH_CHAIN");
+    const effectiveChain =
+      chainField && chainField.set
+        ? rawChain
+        : rawChain.trim() || gsDefaultOf(snap, "WEB_SEARCH_CHAIN") || "ddgs,legacy";
+    const chain = gsChainIds(effectiveChain);
+    if (!chain.length) {
+      return { state: "not_set_up", text: "Needs configuration" };
+    }
+    if (
+      chain.length <= 2 &&
+      chain[0] === "ddgs" &&
+      (chain.length === 1 || chain[1] === "legacy")
+    ) {
+      return { state: "ready", text: "Ready · DuckDuckGo, no key" };
+    }
+    if (chain.length === 1 && chain[0] === "legacy") {
       return { state: "ready", text: "Ready · legacy DuckDuckGo, no key" };
     }
-    if (active !== "auto") {
-      const label = gsOptionLabel(snap, "WEB_SEARCH_PROVIDER", active);
-      if (gsWebSearchServiceReady(snap, active)) {
-        return { state: "ready", text: `Ready · ${label}` };
-      }
-      const isOAuth =
-        (snap.websearchAuthKinds && snap.websearchAuthKinds[active] === "oauth") ||
-        active === "chatgpt_oauth";
-      return {
-        state: "not_set_up",
-        text: isOAuth ? `${label}: opt-in or sign-in needed` : `${label}: no key yet`,
-      };
-    }
-    const configured = gsWebSearchServices(snap).find(
-      (service) =>
-        service.id !== "ddgs" && service.configured && !snap.manualOnly.has(service.id),
-    );
-    if (configured) return { state: "ready", text: `Ready · ${configured.label}` };
-    return { state: "ready", text: "Ready · DuckDuckGo, no key" };
+    const labels = chain.slice(0, 2).map((id) => gsWebSearchLabel(snap, id));
+    const more = chain.length > 2 ? ` +${chain.length - 2}` : "";
+    return { state: "in_use", text: `Chain: ${labels.join(" → ")}${more}` };
   },
   images(snap) {
     const vision = gsValue(snap, "MODEL_VISION").trim();
@@ -12054,58 +12054,63 @@ function webSearchOAuthState(
 }
 
 function gsWebSearchServices(snap) {
-  const field = gsFieldOf(snap, "WEB_SEARCH_PROVIDER");
-  if (!field) return [];
+  const catalog = Array.isArray(snap.websearchProviders) && snap.websearchProviders.length
+    ? snap.websearchProviders
+    : (gsFieldOf(snap, "WEB_SEARCH_PROVIDER")?.options || [])
+        .filter((option) => !["auto", "off", "disabled"].includes(option.value))
+        .map((option) => ({ id: option.value, label: option.label }));
+  if (!catalog.length) return [];
   const credentials = Array.from((snap.fields || new Map()).values()).filter(
     (candidate) => candidate.section === "websearch" && candidate.secret,
   );
   const authKinds = snap.websearchAuthKinds || {};
-  return (field.options || [])
-    .filter((option) => !["auto", "off", "disabled"].includes(option.value))
-    .map((option) => {
-      const credential = credentials.find(
-        (candidate) => candidate.label === `${option.label} API Key`,
+  return catalog.map((option) => {
+    const credential = credentials.find(
+      (candidate) =>
+        (option.credential_env && candidate.key === option.credential_env) ||
+        candidate.label === `${option.label} API Key`,
+    );
+    const baseUrl =
+      option.id === "searxng" ? gsFieldOf(snap, "SEARXNG_BASE_URL") : null;
+    const authKind =
+      option.auth_kind ||
+      authKinds[option.id] ||
+      (option.id === "chatgpt_oauth"
+        ? "oauth"
+        : credential || option.id === "deepseek"
+          ? "api_key"
+          : "no_key");
+    if (authKind === "oauth") {
+      const oauth = webSearchOAuthState(
+        option.id,
+        snap.fields,
+        snap.providerStatus,
+        snap.websearchOauthReady,
       );
-      const baseUrl =
-        option.value === "searxng" ? gsFieldOf(snap, "SEARXNG_BASE_URL") : null;
-      const authKind =
-        authKinds[option.value] ||
-        (option.value === "chatgpt_oauth"
-          ? "oauth"
-          : credential || option.value === "deepseek"
-            ? "api_key"
-            : "no_key");
-      if (authKind === "oauth") {
-        const oauth = webSearchOAuthState(
-          option.value,
-          snap.fields,
-          snap.providerStatus,
-          snap.websearchOauthReady,
-        );
-        return {
-          id: option.value,
-          label: option.label,
-          configured: oauth.configured,
-        };
-      }
-      const inferenceFallback =
-        option.value === "deepseek" &&
-        gsFieldOf(snap, "DEEPSEEK_SEARCH_USE_INFERENCE_KEY")?.value === "true" &&
-        Boolean(
-          gsFieldOf(snap, "DEEPSEEK_API_KEY")?.configured ||
-            gsFieldOf(snap, "DEEPSEEK_API_KEY")?.value,
-        );
       return {
-        id: option.value,
+        id: option.id,
         label: option.label,
-        configured:
-          (credential
-            ? Boolean(credential.configured)
-            : baseUrl
-              ? Boolean(baseUrl.configured)
-              : true) || inferenceFallback,
+        configured: oauth.configured,
       };
-    });
+    }
+    const inferenceFallback =
+      option.id === "deepseek" &&
+      gsFieldOf(snap, "DEEPSEEK_SEARCH_USE_INFERENCE_KEY")?.value === "true" &&
+      Boolean(
+        gsFieldOf(snap, "DEEPSEEK_API_KEY")?.configured ||
+          gsFieldOf(snap, "DEEPSEEK_API_KEY")?.value,
+      );
+    return {
+      id: option.id,
+      label: option.label,
+      configured:
+        (credential
+          ? Boolean(credential.configured)
+          : baseUrl
+            ? Boolean(baseUrl.configured)
+            : true) || inferenceFallback,
+    };
+  });
 }
 
 function gsWebSearchServiceReady(snap, id) {
@@ -18821,6 +18826,12 @@ function refreshActionBarVisibility() {
 }
 
 async function validate(showResult = true) {
+  const wsError = webSearchChainEmptyError();
+  if (wsError) {
+    const invalidResult = { valid: false, errors: [wsError], warnings: [] };
+    if (showResult) showValidationResult(invalidResult);
+    return invalidResult;
+  }
   const result = await api("/admin/api/config/validate", {
     method: "POST",
     body: JSON.stringify(configUpdateBody()),
@@ -18840,6 +18851,11 @@ function showValidationResult(result) {
 }
 
 async function apply() {
+  const wsError = webSearchChainEmptyError();
+  if (wsError) {
+    showMessage(wsError, "error");
+    return;
+  }
   const result = await api("/admin/api/config/apply", {
     method: "POST",
     body: JSON.stringify(configUpdateBody()),
@@ -24919,74 +24935,81 @@ function modelPickerKind(fieldKey) {
 }
 
 function webSearchProviders() {
-  const providerField = state.fields.get("WEB_SEARCH_PROVIDER");
-  if (!providerField) return [];
+  const catalog =
+    Array.isArray(state.config?.websearch_providers) &&
+    state.config.websearch_providers.length
+      ? state.config.websearch_providers
+      : (state.fields?.get?.("WEB_SEARCH_PROVIDER")?.options || [])
+          .filter((item) => !["auto", "off", "disabled"].includes(item.value))
+          .map((item) => ({ id: item.value, label: item.label }));
+  if (!catalog.length) return [];
   const credentialFields = Array.from(state.fields.values()).filter(
     (field) => field.section === "websearch" && field.secret,
   );
   const authKinds = state.config?.websearch_auth_kinds || {};
   const oauthReadyMap = state.config?.websearch_oauth_ready || null;
-  return providerField.options
-    .filter((item) => !["auto", "off", "disabled"].includes(item.value))
-    .map((item) => {
-      const credential = credentialFields.find(
-        (field) => field.label === `${item.label} API Key`,
+  return catalog.map((item) => {
+    const credential = credentialFields.find(
+      (field) =>
+        (item.credential_env && field.key === item.credential_env) ||
+        field.label === `${item.label} API Key`,
+    );
+    const baseUrlField =
+      item.id === "searxng" ? state.fields.get("SEARXNG_BASE_URL") : null;
+    const authKind =
+      item.auth_kind ||
+      authKinds[item.id] ||
+      (item.id === "chatgpt_oauth"
+        ? "oauth"
+        : credential || item.id === "deepseek"
+          ? "api_key"
+          : "no_key");
+    const inferenceFallback =
+      item.id === "deepseek" &&
+      state.fields.get("DEEPSEEK_SEARCH_USE_INFERENCE_KEY")?.value === "true" &&
+      Boolean(
+        state.fields.get("DEEPSEEK_API_KEY")?.configured ||
+          state.fields.get("DEEPSEEK_API_KEY")?.value,
       );
-      const baseUrlField =
-        item.value === "searxng" ? state.fields.get("SEARXNG_BASE_URL") : null;
-      const authKind =
-        authKinds[item.value] ||
-        (item.value === "chatgpt_oauth"
-          ? "oauth"
-          : credential || item.value === "deepseek"
-            ? "api_key"
-            : "no_key");
-      const inferenceFallback =
-        item.value === "deepseek" &&
-        state.fields.get("DEEPSEEK_SEARCH_USE_INFERENCE_KEY")?.value === "true" &&
-        Boolean(
-          state.fields.get("DEEPSEEK_API_KEY")?.configured ||
-            state.fields.get("DEEPSEEK_API_KEY")?.value,
-        );
-      if (authKind === "oauth") {
-        const oauth = webSearchOAuthState(
-          item.value,
-          state.fields,
-          state.config?.provider_status,
-          oauthReadyMap,
-          state.config?.websearch_oauth_summary,
-        );
-        return {
-          id: item.value,
-          label: item.label,
-          authKind,
-          enabled: oauth.enabled,
-          oauthSignedIn: oauth.oauthSignedIn,
-          accountCount: oauth.accountCount,
-          accountsSummary: oauth.accountsSummary,
-          credentialSource: oauth.credentialSource,
-          envKey: null,
-          rotationKey: null,
-          configured: oauth.configured,
-        };
-      }
-      const configured =
-        (credential
-          ? credential.configured
-          : baseUrlField
-            ? baseUrlField.configured
-            : true) || inferenceFallback;
+    if (authKind === "oauth") {
+      const oauth = webSearchOAuthState(
+        item.id,
+        state.fields,
+        state.config?.provider_status,
+        oauthReadyMap,
+        state.config?.websearch_oauth_summary,
+      );
       return {
-        id: item.value,
+        id: item.id,
         label: item.label,
         authKind,
-        enabled: true,
-        oauthSignedIn: false,
-        envKey: credential ? credential.key : null,
-        rotationKey: credential ? `${credential.key}_ROTATION` : null,
-        configured,
+        enabled: oauth.enabled,
+        oauthSignedIn: oauth.oauthSignedIn,
+        accountCount: oauth.accountCount,
+        accountsSummary: oauth.accountsSummary,
+        credentialSource: oauth.credentialSource,
+        envKey: null,
+        rotationKey: null,
+        configured: oauth.configured,
       };
-    });
+    }
+    const configured =
+      (credential
+        ? credential.configured
+        : baseUrlField
+          ? baseUrlField.configured
+          : true) || inferenceFallback;
+    return {
+      id: item.id,
+      label: item.label,
+      authKind,
+      enabled: true,
+      oauthSignedIn: false,
+      envKey: credential ? credential.key : null,
+      rotationKey: credential ? `${credential.key}_ROTATION` : null,
+      configured,
+    };
+  });
 }
 
 function webSearchProviderStatus(provider) {
@@ -25033,187 +25056,70 @@ function webSearchManualOnly() {
   return new Set(Array.isArray(ids) ? ids : []);
 }
 
-function effectiveWebSearchProvider(providers, activeSelection) {
-  if (activeSelection === "disabled") return null;
-  // 7.113.0: with a chain set, the card that serves first is the chain's.
-  const chain = webSearchChainState();
-  if (chain.entries.length) return chain.serving ? chain.serving.id : null;
-  if (activeSelection === "off") return "legacy";
-  if (activeSelection !== "auto") return activeSelection;
-  const manualOnly = webSearchManualOnly();
-  return (
-    providers.find(
-      (provider) =>
-        provider.id !== "ddgs" && provider.configured && !manualOnly.has(provider.id),
-    )?.id || "ddgs"
-  );
+function webSearchEnabledState() {
+  const control = document.querySelector('[data-key="WEB_SEARCH_ENABLED"]');
+  const field = state.fields ? state.fields.get("WEB_SEARCH_ENABLED") : null;
+  const raw =
+    control && control.value !== undefined && String(control.value).trim() !== ""
+      ? control.value
+      : field && String(field.value ?? "").trim() !== ""
+        ? field.value
+        : field?.default ?? "true";
+  return !["0", "false", "no", "off"].includes(String(raw).trim().toLowerCase());
 }
 
-function webSearchProviderMeta(provider, activeSelection, effectiveProvider) {
+function webSearchChainEmptyError() {
+  if (!state.fields || !state.fields.has(WEB_SEARCH_CHAIN_KEY)) return null;
+  if (!webSearchEnabledState()) return null;
+  const chainInput = document.querySelector(`input[data-key="${WEB_SEARCH_CHAIN_KEY}"]`);
+  const chainField = state.fields.get(WEB_SEARCH_CHAIN_KEY);
+  const raw =
+    chainInput && chainInput.value !== undefined
+      ? chainInput.value
+      : chainField
+        ? chainField.value
+        : "";
+  if (webSearchChainIds(raw).length === 0) {
+    return "Keep at least one provider in the search chain or turn off Enable Web Search.";
+  }
+  return null;
+}
+
+function effectiveWebSearchProvider() {
+  if (!webSearchEnabledState()) return null;
+  const chain = webSearchChainState();
+  return chain.serving ? chain.serving.id : null;
+}
+
+function webSearchProviderMeta(provider) {
   const parts = [];
   const chain = webSearchChainState();
-  if (chain.entries.length) {
-    // Where this service sits in the chain, which is all routing reads now.
-    const places = [];
-    chain.entries.forEach((entry, index) => {
-      if (entry.id === provider.id) places.push(`#${index + 1}`);
-    });
-    const paused = chain.entries.some((entry) => entry.id === provider.id && entry.paused);
-    parts.push(
-      places.length
-        ? `Search chain ${places.join(", ")}${paused ? " (paused)" : ""}`
-        : "Not in the search chain",
-    );
-    parts.push(webSearchProviderAuthLabel(provider));
-    return parts.join(" · ");
-  }
-  const manualOnly = webSearchManualOnly().has(provider.id);
-  if (manualOnly) {
+  const places = [];
+  chain.entries.forEach((entry, index) => {
+    if (entry.id === provider.id) places.push(`#${index + 1}`);
+  });
+  const paused = chain.entries.some((entry) => entry.id === provider.id && entry.paused);
+  parts.push(
+    places.length
+      ? `Search chain ${places.join(", ")}${paused ? " (paused)" : ""}`
+      : "Not in the search chain",
+  );
+  if (webSearchManualOnly().has(provider.id)) {
     parts.push(
       provider.id === "context7"
-        ? "Library docs · never picked by Auto"
-        : "Manual only · never picked by Auto",
+        ? "Library docs"
+        : "Opt-in / manual",
     );
-  }
-  if (effectiveProvider === provider.id) {
-    parts.push(activeSelection === "auto" ? "Effective via auto" : "Selected");
-  } else if (activeSelection === "auto" && provider.configured && !manualOnly) {
-    parts.push("Available");
   }
   parts.push(webSearchProviderAuthLabel(provider));
   return parts.join(" · ");
 }
 
-// "What should happen" -- the configured route, in try-order -- is needed by
-// both the hero headline and the observed-route line below it. Factored out
-// so the two can't drift into two slightly different definitions of "the
-// route" as the manifest evolves.
-function webSearchConfiguredRoute(providers, activeSelection, effectiveProvider) {
-  const fallbackPolicy =
-    state.fields.get("WEB_SEARCH_FALLBACK_POLICY")?.value || "auto";
-  const resolvedPolicy =
-    fallbackPolicy === "auto"
-      ? activeSelection === "auto"
-        ? "legacy"
-        : "none"
-      : fallbackPolicy;
-  const routeIds = [];
-  if (activeSelection === "disabled") {
-    routeIds.push("disabled");
-  } else if (activeSelection === "off") {
-    routeIds.push("legacy");
-  } else if (effectiveProvider) {
-    routeIds.push(effectiveProvider);
-    if (
-      (resolvedPolicy === "ddgs" || resolvedPolicy === "legacy") &&
-      effectiveProvider !== "ddgs"
-    ) {
-      routeIds.push("ddgs");
-    }
-    if (resolvedPolicy === "legacy") routeIds.push("legacy");
-  }
-  return { fallbackPolicy, resolvedPolicy, routeIds };
-}
-
-function renderWebSearchRouteSummary(providers, activeSelection, effectiveProvider) {
+function renderWebSearchRouteSummary() {
   const summary = byId("webSearchRouteSummary");
   if (!summary) return;
-  // 7.113.0: a set chain is the route; with none, everything below is the
-  // summary this page has always drawn.
   const chain = webSearchChainState();
-  if (chain.entries.length) {
-    renderWebSearchChainSummary(summary, activeSelection, chain);
-    return;
-  }
-  const effectiveDescriptor = providers.find(
-    (provider) => provider.id === effectiveProvider,
-  );
-  const providerLabel = (providerId) =>
-    providerId === "legacy"
-      ? "Legacy DuckDuckGo scraper"
-      : providers.find((provider) => provider.id === providerId)?.label || providerId;
-  const selectionLabel =
-    activeSelection === "auto"
-      ? "Auto"
-      : activeSelection === "off"
-        ? "Legacy compatibility"
-        : activeSelection === "disabled"
-          ? "Disabled"
-          : providers.find((provider) => provider.id === activeSelection)?.label ||
-            activeSelection;
-  const { fallbackPolicy, resolvedPolicy, routeIds } = webSearchConfiguredRoute(
-    providers,
-    activeSelection,
-    effectiveProvider,
-  );
-  const ready =
-    effectiveProvider === "legacy" ||
-    Boolean(effectiveDescriptor && effectiveDescriptor.configured);
-  // The headline is the one thing this bar has to answer at a glance: which
-  // provider is actually serving requests right now. Everything else --
-  // selection mode, fallback policy, the full chain -- is supporting detail.
-  const headline =
-    routeIds[0] === "disabled" ? "Web search disabled" : providerLabel(routeIds[0]);
-
-  summary.innerHTML = "";
-  const head = document.createElement("div");
-  head.className = "ws-hero-head";
-  const eyebrow = document.createElement("span");
-  eyebrow.className = "eyebrow";
-  eyebrow.textContent = "Active web search route";
-  const note = document.createElement("span");
-  note.className = `status-pill ${
-    ready ? "ok" : effectiveProvider ? "warn" : "neutral"
-  }`;
-  note.textContent = ready
-    ? "Ready"
-    : effectiveProvider
-      ? "Needs configuration"
-      : "Search disabled";
-  head.append(eyebrow, note);
-
-  const headlineEl = document.createElement("strong");
-  headlineEl.className = "ws-hero-provider";
-  headlineEl.textContent = headline;
-
-  const route = document.createElement("div");
-  route.className = "route-summary-main";
-  const path = document.createElement("span");
-  path.className = "ws-hero-path";
-  const pathLabel = document.createElement("span");
-  pathLabel.className = "ws-hero-path-label";
-  pathLabel.textContent = "Route: ";
-  path.appendChild(pathLabel);
-  // The headline already answers "which provider". This answers "and then
-  // what": the primary hop carries the visual weight, each fallback hop
-  // after it is quieter, so try-order is legible without reading the prose
-  // sentence below -- the one thing a picker UI for a single value has no
-  // equivalent of.
-  if (routeIds[0] === "disabled") {
-    path.appendChild(document.createTextNode("Disabled"));
-  } else {
-    routeIds.forEach((id, index) => {
-      if (index > 0) {
-        const arrow = document.createElement("span");
-        arrow.className = "ws-hero-path-arrow";
-        arrow.textContent = " → ";
-        path.appendChild(arrow);
-      }
-      const hop = document.createElement("span");
-      hop.className = index === 0 ? "ws-hero-path-primary" : "ws-hero-path-fallback";
-      hop.textContent = providerLabel(id);
-      path.appendChild(hop);
-    });
-  }
-  const detail = document.createElement("span");
-  detail.textContent =
-    `Selection: ${selectionLabel} · Fallback: ${fallbackPolicy}` +
-    (fallbackPolicy === "auto" ? ` (resolves to ${resolvedPolicy})` : "") +
-    " · Configuration errors stop the route";
-  route.append(path, detail);
-
-  summary.append(head, headlineEl, route);
-  renderWebSearchObservedRoute(state.webSearchLastRoute, routeIds);
+  renderWebSearchChainSummary(summary, webSearchEnabledState(), chain);
 }
 
 // configuredRouteIds is optional: renderWebSearchRouteSummary already has it
@@ -25237,26 +25143,12 @@ function renderWebSearchObservedRoute(lastRoute, configuredRouteIds = null) {
   const duration =
     lastRoute.duration_ms == null ? "unknown latency" : `${lastRoute.duration_ms} ms`;
 
-  // The configured route describes intent; this line describes what the
-  // last request actually did. When the two disagree on which provider goes
-  // first -- almost always because the config changed after that request
-  // ran -- that gap is the operationally true thing worth flagging here,
-  // not just a timestamped restatement of the same fact as the headline.
   let routeIds = configuredRouteIds;
   const chain = routeIds ? null : webSearchChainState();
   if (chain && chain.entries.length) {
     routeIds = chain.entries.filter((entry) => !entry.paused).map((entry) => entry.id);
   }
-  if (!routeIds) {
-    const allProviders = webSearchProviders();
-    const activeSelection = state.fields.get("WEB_SEARCH_PROVIDER")?.value || "auto";
-    const effectiveProvider = effectiveWebSearchProvider(allProviders, activeSelection);
-    routeIds = webSearchConfiguredRoute(
-      allProviders,
-      activeSelection,
-      effectiveProvider,
-    ).routeIds;
-  }
+  routeIds = routeIds || [];
   const observedPrimary = lastRoute.primary_provider || providers[0] || null;
   const configuredPrimary = routeIds[0] || null;
   const drifted = Boolean(
@@ -25283,14 +25175,41 @@ function populateWebSearchAnalyticsProviders(providers) {
 }
 
 function selectWebSearchProvider(providerId) {
-  const input = document.querySelector(
-    'select[data-key="WEB_SEARCH_PROVIDER"]',
+  const editor = state.routeRails?.get?.(WEB_SEARCH_CHAIN_KEY);
+  const input =
+    editor?.input || document.querySelector(`input[data-key="${WEB_SEARCH_CHAIN_KEY}"]`);
+  const field = state.fields?.get?.(WEB_SEARCH_CHAIN_KEY);
+  const currentIds = webSearchChainIds(
+    input?.value ?? field?.value ?? "",
   );
-  const field = state.fields.get("WEB_SEARCH_PROVIDER");
-  if (!input || !field) return;
-  input.value = providerId;
-  field.value = providerId;
-  input.dispatchEvent(new Event("change", { bubbles: true }));
+  const nextIds = [providerId, ...currentIds.filter((id) => id !== providerId)];
+  const nextChain = nextIds.join(",");
+
+  const pausedInput =
+    editor?.pausedInput ||
+    document.querySelector(`input[data-key="${WEB_SEARCH_CHAIN_KEY}_PAUSED"]`);
+  const pausedField = state.fields?.get?.(`${WEB_SEARCH_CHAIN_KEY}_PAUSED`);
+  if (pausedInput) {
+    const pausedIds = webSearchChainIds(pausedInput.value);
+    if (pausedIds.includes(providerId)) {
+      const nextPaused = pausedIds.filter((id) => id !== providerId).join(",");
+      pausedInput.value = nextPaused;
+      if (pausedField) pausedField.value = nextPaused;
+      pausedInput.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+
+  if (editor) {
+    editor.setValue(nextChain);
+  } else if (input) {
+    input.value = nextChain;
+    if (field) field.value = nextChain;
+    noteUserEdit(input);
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    updateDirtyState();
+  } else if (field) {
+    field.value = nextChain;
+  }
   updateWebSearchCardsFromState();
 }
 
@@ -25851,7 +25770,7 @@ function buildWebSearchOverlayBody(provider) {
   return body;
 }
 
-function openWebSearchOverlay(provider, active, effectiveProvider, card) {
+function openWebSearchOverlay(provider, _active, effectiveProvider, card) {
   const { modal, title, subtitle, body } = providerOverlayElements();
   if (!modal) return;
   // Same guard as openProviderOverlay: one open takes one lock, and one close
@@ -25867,7 +25786,7 @@ function openWebSearchOverlay(provider, active, effectiveProvider, card) {
     returnFocus: card || document.activeElement,
   };
   title.textContent = provider.label;
-  subtitle.textContent = webSearchOverlaySubtitle(provider, active, effectiveProvider);
+  subtitle.textContent = webSearchOverlaySubtitle(provider, null, effectiveProvider);
   body.textContent = "";
   body.appendChild(buildWebSearchOverlayBody(provider));
   applyParkedEdits(body);
@@ -25878,16 +25797,10 @@ function openWebSearchOverlay(provider, active, effectiveProvider, card) {
 }
 
 /** The dialog's caption for a search provider: status, then the key's name. */
-function webSearchOverlaySubtitle(provider, active, effectiveProvider) {
-  const selection =
-    active === undefined ? state.fields.get("WEB_SEARCH_PROVIDER")?.value || "auto" : active;
-  const effective =
-    effectiveProvider === undefined
-      ? effectiveWebSearchProvider(webSearchProviders(), selection)
-      : effectiveProvider;
+function webSearchOverlaySubtitle(provider) {
   return [
     webSearchProviderStatus(provider).label,
-    webSearchProviderMeta(provider, selection, effective),
+    webSearchProviderMeta(provider),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -25914,12 +25827,14 @@ function setWebSearchCardEffective(card, isEffective) {
 function renderWebSearchProviders() {
   const grid = byId("webSearchGrid");
   if (!grid) return;
-  grid.innerHTML = "";
-  const active = state.fields.get("WEB_SEARCH_PROVIDER")?.value || "auto";
+  grid.replaceChildren();
   const providers = webSearchProviders();
-  const effectiveProvider = effectiveWebSearchProvider(providers, active);
+  const effectiveProvider = effectiveWebSearchProvider();
+  const chain = webSearchChainState();
+  const primaryId =
+    chain.entries.length && !chain.entries[0].paused ? chain.entries[0].id : null;
   populateWebSearchAnalyticsProviders(providers);
-  renderWebSearchRouteSummary(providers, active, effectiveProvider);
+  renderWebSearchRouteSummary();
   providers.forEach((provider) => {
     const card = document.createElement("article");
     card.className = "provider-card ws-card";
@@ -25949,19 +25864,17 @@ function renderWebSearchProviders() {
 
     const meta = document.createElement("div");
     meta.className = "provider-meta";
-    meta.textContent = webSearchProviderMeta(provider, active, effectiveProvider);
+    meta.textContent = webSearchProviderMeta(provider);
 
     const actions = document.createElement("div");
     actions.className = "card-actions";
 
-    // "Use provider" stays on the face: it is the one decision a reader makes
-    // here, and it costs no height the card did not already have.
     const selectButton = document.createElement("button");
     selectButton.type = "button";
     selectButton.className = "ghost-button";
-    selectButton.textContent =
-      active === provider.id ? "Selected" : "Use provider";
-    selectButton.disabled = active === provider.id || !provider.configured;
+    const isPrimary = primaryId === provider.id;
+    selectButton.textContent = isPrimary ? "Selected" : "Use provider";
+    selectButton.disabled = isPrimary || !provider.configured;
     selectButton.addEventListener("click", (event) => {
       event.stopPropagation();
       selectWebSearchProvider(provider.id);
@@ -25971,38 +25884,30 @@ function renderWebSearchProviders() {
     card.append(title, meta, actions);
     renderWebSearchOAuthCardSummary(card, provider);
     setWebSearchCardEffective(card, effectiveProvider === provider.id);
-    // Everything below is the dialog's now: the rotation policy, the advanced
-    // options group and the key pool. Nothing is built here -- a `[data-key]`
-    // control left on the page behind `display: none` is still found by
-    // changedValues() and posted by Apply (see the note above the provider
-    // overlay), and a pool built here would be one request per search
-    // provider on every page load.
     card.addEventListener("click", (event) => {
       if (pressIsOnACardControl(event)) return;
-      openWebSearchOverlay(provider, active, effectiveProvider, card);
+      openWebSearchOverlay(provider, null, effectiveProvider, card);
     });
     card.addEventListener("keydown", (event) => {
       if (event.target !== card || !cardKeyOpens(event)) return;
-      // Space scrolls the page by default; a focused button does not.
       event.preventDefault();
-      openWebSearchOverlay(provider, active, effectiveProvider, card);
+      openWebSearchOverlay(provider, null, effectiveProvider, card);
     });
     grid.appendChild(card);
   });
-  ["WEB_SEARCH_PROVIDER", "WEB_SEARCH_FALLBACK_POLICY", "CHATGPT_OAUTH_WEBSEARCH_ENABLED"].forEach((key) => {
+  ["WEB_SEARCH_ENABLED", "CHATGPT_OAUTH_WEBSEARCH_ENABLED"].forEach((key) => {
     const input = document.querySelector(`select[data-key="${key}"]`);
     if (!input || input.dataset.routeSummaryWired === "true") return;
     input.dataset.routeSummaryWired = "true";
     input.addEventListener("change", () => {
       const field = state.fields.get(key);
       if (field) field.value = input.value;
+      paintWebSearchChain(state.routeRails?.get?.(WEB_SEARCH_CHAIN_KEY));
       updateWebSearchCardsFromState();
     });
   });
   applyWebSearchProviderFilter(byId("webSearchProviderSearch")?.value.trim().toLowerCase() || "");
   wireWebSearchProviderSearch();
-  // The grid was just rebuilt; a dialog opened from one of its cards is
-  // rebuilt from the same state for the same reason as the Providers grid.
   refreshProviderOverlay();
 }
 
@@ -26072,10 +25977,12 @@ function updateWebSearchCard(providerId, status, label, metaText) {
 }
 
 function updateWebSearchCardsFromState() {
-  const active = state.fields.get("WEB_SEARCH_PROVIDER")?.value || "auto";
   const providers = webSearchProviders();
-  const effectiveProvider = effectiveWebSearchProvider(providers, active);
-  renderWebSearchRouteSummary(providers, active, effectiveProvider);
+  const effectiveProvider = effectiveWebSearchProvider();
+  const chain = webSearchChainState();
+  const primaryId =
+    chain.entries.length && !chain.entries[0].paused ? chain.entries[0].id : null;
+  renderWebSearchRouteSummary();
   providers.forEach((provider) => {
     const card = document.querySelector(
       `[data-websearch-provider="${provider.id}"]`,
@@ -26086,19 +25993,16 @@ function updateWebSearchCardsFromState() {
     const pill = card.querySelector(".status-pill");
     pill.className = `status-pill ${status.cls}`;
     pill.textContent = status.label;
-    card.querySelector(".provider-meta").textContent = webSearchProviderMeta(
-      provider,
-      active,
-      effectiveProvider,
-    );
+    card.querySelector(".provider-meta").textContent = webSearchProviderMeta(provider);
     renderWebSearchOAuthCardSummary(card, provider);
     const selectButton = Array.from(card.querySelectorAll("button")).find(
       (button) =>
         button.textContent === "Selected" || button.textContent === "Use provider",
     );
     if (selectButton) {
-      selectButton.textContent = active === provider.id ? "Selected" : "Use provider";
-      selectButton.disabled = active === provider.id || !provider.configured;
+      const isPrimary = primaryId === provider.id;
+      selectButton.textContent = isPrimary ? "Selected" : "Use provider";
+      selectButton.disabled = isPrimary || !provider.configured;
     }
   });
 }
@@ -26288,15 +26192,24 @@ function paintWebSearchChain(editor) {
       `no key configured — a search skips this entry ("not configured") ` +
       `until ${choice.envKey || "its key"} is set`;
   });
-  const pill = editor.element.closest(".ws-chain-card")?.querySelector(".ws-chain-state");
+  const chainCardEl = editor.element.closest(".ws-chain-card");
+  const pill = chainCardEl?.querySelector(".ws-chain-state");
+  const errEl = chainCardEl?.querySelector(".ws-chain-validation");
+  const emptyErr = webSearchChainEmptyError();
+  if (errEl) {
+    errEl.textContent = emptyErr || "";
+    errEl.hidden = !emptyErr;
+  }
   if (pill) {
     const ids = webSearchChainIds(editor.input.value);
     const pausedCount = ids.filter((id) => paused.has(id)).length;
-    pill.className = `status-pill ${ids.length ? "ok" : "neutral"} ws-chain-state`;
-    pill.textContent = ids.length
-      ? `${ids.length} ${ids.length === 1 ? "entry" : "entries"}` +
-        (pausedCount ? ` · ${pausedCount} paused` : "")
-      : "Not set";
+    pill.className = `status-pill ${emptyErr ? "error" : ids.length ? "ok" : "neutral"} ws-chain-state`;
+    pill.textContent = emptyErr
+      ? "Empty (invalid)"
+      : ids.length
+        ? `${ids.length} ${ids.length === 1 ? "entry" : "entries"}` +
+          (pausedCount ? ` · ${pausedCount} paused` : "")
+        : "Not set";
   }
 }
 
@@ -26315,12 +26228,15 @@ function renderWebSearchChainCard(field, pausedField) {
   const lead = document.createElement("p");
   lead.className = "ws-chain-lead";
   lead.textContent =
-    "The search services a web search tries, top first; a service may be " +
-    "listed twice. Empty keeps the route above exactly as it is. Set, it " +
-    "replaces Web Search Provider and Fallback Policy (Disabled still " +
-    "disables), and each service's keys follow your model providers' rules.";
+    "The search services a web search tries in order (default: ddgs,legacy); " +
+    "a service may be listed twice. Keep at least one provider while Enable " +
+    "Web Search is on. Each service's keys follow your model providers' rules.";
+  const validationNote = document.createElement("p");
+  validationNote.className = "ws-chain-validation";
+  validationNote.setAttribute("role", "alert");
+  validationNote.hidden = true;
   const { control, editor } = buildFieldControl(field);
-  card.append(head, lead, control);
+  card.append(head, lead, validationNote, control);
   if (pausedField) {
     // The pause list has no control of its own: the rows' Pause buttons are
     // it. A hidden input keeps it on the one Apply path.
@@ -26342,53 +26258,140 @@ function renderWebSearchChainCard(field, pausedField) {
   return card;
 }
 
-/** The Web Search settings section: the Search chain card, then the grid
- *  every other field has always rendered in. */
+const WEB_SEARCH_SETTINGS_GROUPS = [
+  {
+    id: "resilience",
+    title: "Routing & Resilience",
+    keys: new Set([
+      "WEB_SEARCH_CHAIN_SKIP_KINDS",
+      "WEB_SEARCH_QUOTA_COOLDOWN_SECONDS",
+      "WEB_SEARCH_FALLBACK_ON_EMPTY",
+      "WEB_SEARCH_CACHE_TTL_SECONDS",
+      "WEBSEARCH_LEGACY_MIN_INTERVAL_SECONDS",
+    ]),
+  },
+  {
+    id: "doors",
+    title: "Doors & Protocol Exposure",
+    keys: new Set([
+      "WEB_SEARCH_RESPONSES_ENABLED",
+      "WEB_SEARCH_ANTHROPIC_MULTI_TOOL_ENABLED",
+      "WEB_SEARCH_GEMINI_ENABLED",
+      "WEB_SEARCH_CHAT_ENABLED",
+      "WEB_SEARCH_DOOR_MODE",
+      "WEB_SEARCH_TOOL_LOOP_MAX_STEPS",
+      "WEB_SEARCH_MCP_HTTP_ENABLED",
+    ]),
+  },
+  {
+    id: "analytics",
+    title: "Log & Analytics",
+    keys: new Set([
+      "WEBSEARCH_LOG_ENABLED",
+      "WEBSEARCH_LOG_CAPTURE_CONTENT",
+      "WEBSEARCH_LOG_CONTENT_MAX_CHARS",
+      "WEBSEARCH_LOG_MAX_ROWS",
+      "WEBSEARCH_DIGEST_CHARS",
+      "WEBSEARCH_DIGEST_CONTENT_CHARS",
+      "WEBSEARCH_DIGEST_ANSWER",
+    ]),
+  },
+];
+
+function renderWebSearchSettingsGroup(id, title, groupFields) {
+  if (!groupFields.length) return null;
+  const details = document.createElement("details");
+  details.className = "ws-settings-group";
+  details.dataset.wsGroup = id;
+  const scopeKey = `websearch:group:${id}`;
+  details.open = !advancedCollapsed(scopeKey);
+  details.addEventListener("toggle", () =>
+    rememberAdvancedCollapsed(scopeKey, !details.open),
+  );
+  const summary = document.createElement("summary");
+  summary.textContent = title;
+  const grid = document.createElement("div");
+  grid.className = "field-grid";
+  groupFields.forEach((field) => grid.appendChild(renderField(field)));
+  details.append(summary, grid);
+  return details;
+}
+
+/** The Web Search settings section: master switch, Search chain card, and grouped settings. */
 function renderWebSearchSettings(fields) {
   const fragment = document.createDocumentFragment();
+  const enabledField = fields.find((field) => field.key === "WEB_SEARCH_ENABLED") || null;
   const chainField = fields.find((field) => field.type === "websearch_chain") || null;
   const pausedField = chainField
     ? fields.find((field) => field.key === `${chainField.key}_PAUSED`) || null
     : null;
+  if (enabledField) {
+    const topGrid = document.createElement("div");
+    topGrid.className = "field-grid ws-top-controls";
+    topGrid.appendChild(renderField(enabledField));
+    fragment.appendChild(topGrid);
+  }
   if (chainField) fragment.appendChild(renderWebSearchChainCard(chainField, pausedField));
-  const grid = document.createElement("div");
-  grid.className = "field-grid";
-  fields
-    .filter((field) => field !== chainField && field !== pausedField)
-    .forEach((field) => grid.appendChild(renderField(field)));
-  fragment.appendChild(grid);
+
+  const claimed = new Set();
+  if (enabledField) claimed.add(enabledField.key);
+  if (chainField) claimed.add(chainField.key);
+  if (pausedField) claimed.add(pausedField.key);
+
+  WEB_SEARCH_SETTINGS_GROUPS.forEach((group) => {
+    const groupFields = fields.filter((field) => !claimed.has(field.key) && group.keys.has(field.key));
+    groupFields.forEach((field) => claimed.add(field.key));
+    const el = renderWebSearchSettingsGroup(group.id, group.title, groupFields);
+    if (el) fragment.appendChild(el);
+  });
+
+  const remaining = fields.filter((field) => !claimed.has(field.key));
+  if (remaining.length) {
+    const credGrid = document.createElement("div");
+    credGrid.className = "field-grid";
+    remaining.forEach((field) => credGrid.appendChild(renderField(field)));
+    fragment.appendChild(credGrid);
+  }
   return fragment;
 }
 
-/** The route summary while a chain is set: the chain, and what it replaces. */
-function renderWebSearchChainSummary(summary, activeSelection, chain) {
-  const disabled = activeSelection === "disabled";
+/** The route summary while a chain is set. */
+function renderWebSearchChainSummary(summary, enabledOrSelection, chain) {
+  const disabled =
+    typeof enabledOrSelection === "boolean"
+      ? !enabledOrSelection
+      : enabledOrSelection === "disabled";
   const serving = chain.serving;
-  summary.innerHTML = "";
+  summary.replaceChildren();
   const head = document.createElement("div");
   head.className = "ws-hero-head";
   const eyebrow = document.createElement("span");
   eyebrow.className = "eyebrow";
   eyebrow.textContent = "Active web search route";
   const note = document.createElement("span");
-  const allPaused = chain.entries.every((entry) => entry.paused);
+  const hasEntries = chain.entries.length > 0;
+  const allPaused = hasEntries && chain.entries.every((entry) => entry.paused);
   note.className = `status-pill ${disabled ? "neutral" : serving ? "ok" : "warn"}`;
   note.textContent = disabled
     ? "Search disabled"
-    : serving
-      ? "Ready"
-      : allPaused
-        ? "Every entry paused"
-        : "Needs configuration";
+    : !hasEntries
+      ? "Needs configuration"
+      : serving
+        ? "Ready"
+        : allPaused
+          ? "Every entry paused"
+          : "Needs configuration";
   head.append(eyebrow, note);
 
   const headlineEl = document.createElement("strong");
   headlineEl.className = "ws-hero-provider";
   headlineEl.textContent = disabled
     ? "Web search disabled"
-    : serving
-      ? serving.label
-      : "No chain entry can serve";
+    : !hasEntries
+      ? "Search chain is empty"
+      : serving
+        ? serving.label
+        : "No chain entry can serve";
 
   const route = document.createElement("div");
   route.className = "route-summary-main";
@@ -26398,33 +26401,38 @@ function renderWebSearchChainSummary(summary, activeSelection, chain) {
   pathLabel.className = "ws-hero-path-label";
   pathLabel.textContent = "Search chain: ";
   path.appendChild(pathLabel);
-  chain.entries.forEach((entry, index) => {
-    if (index > 0) {
-      const arrow = document.createElement("span");
-      arrow.className = "ws-hero-path-arrow";
-      arrow.textContent = " → ";
-      path.appendChild(arrow);
-    }
-    const hop = document.createElement("span");
-    hop.className =
-      !disabled && serving && entry === serving
-        ? "ws-hero-path-primary"
-        : entry.paused || !entry.configured
-          ? "ws-hero-path-skipped"
-          : "ws-hero-path-fallback";
-    hop.textContent =
-      entry.label +
-      (entry.paused ? " (paused)" : !entry.configured ? " (not configured)" : "");
-    path.appendChild(hop);
-  });
+  if (!hasEntries) {
+    path.appendChild(document.createTextNode("Empty"));
+  } else {
+    chain.entries.forEach((entry, index) => {
+      if (index > 0) {
+        const arrow = document.createElement("span");
+        arrow.className = "ws-hero-path-arrow";
+        arrow.textContent = " → ";
+        path.appendChild(arrow);
+      }
+      const hop = document.createElement("span");
+      hop.className =
+        !disabled && serving && entry === serving
+          ? "ws-hero-path-primary"
+          : entry.paused || !entry.configured
+            ? "ws-hero-path-skipped"
+            : "ws-hero-path-fallback";
+      hop.textContent =
+        entry.label +
+        (entry.paused ? " (paused)" : !entry.configured ? " (not configured)" : "");
+      path.appendChild(hop);
+    });
+  }
   const detail = document.createElement("span");
   detail.className = "ws-hero-chain-note";
   detail.textContent = disabled
-    ? "Web Search Provider is Disabled, so no search runs and the search chain is not used."
-    : "A search chain is set: Web Search Provider and Fallback Policy are not used " +
-      "while it is. Each service's keys follow your model providers' rules, a " +
-      "paused or unconfigured entry is skipped, and configuration errors skip " +
-      "the entry instead of stopping the route.";
+    ? "Enable Web Search is Off, so no search runs while web_fetch stays available."
+    : !hasEntries
+      ? "Keep at least one provider in the search chain or turn off Enable Web Search."
+      : "Ordered search chain. Each service's keys follow your model providers' rules, a " +
+        "paused or unconfigured entry is skipped, and configuration errors skip " +
+        "the entry instead of stopping the route.";
   route.append(path, detail);
   summary.append(head, headlineEl, route);
   renderWebSearchObservedRoute(
