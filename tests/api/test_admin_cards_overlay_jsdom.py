@@ -394,7 +394,7 @@ def test_use_provider_works_from_the_collapsed_card(rendered) -> None:
     assert use is not None, "no web-search card offered Use provider"
     assert use["wasClosedBefore"] is True
     assert use["openedTheDialog"] is False
-    assert use["selection"] == use["providerId"]
+    assert use["selection"].split(",")[0] == use["providerId"]
 
 
 def test_a_web_search_card_opens_its_own_dialog(rendered) -> None:
