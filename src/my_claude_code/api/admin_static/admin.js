@@ -25352,18 +25352,39 @@ function syncFieldControlAfterApply(key, value) {
   }
 }
 
-function populateWebSearchCodexModelDatalist(datalist, models) {
-  if (!datalist) return;
-  const list = Array.isArray(models) && models.length
-    ? models
-    : CHATGPT_OAUTH_WEBSEARCH_MODEL_FALLBACKS;
-  datalist.replaceChildren(
-    ...list.map((slug) => {
-      const opt = document.createElement("option");
-      opt.value = slug;
-      return opt;
-    }),
-  );
+function populateWebSearchCodexModelSuggestions(container, models, modelInput) {
+  if (!container) return;
+  const list =
+    Array.isArray(models) && models.length
+      ? models
+      : CHATGPT_OAUTH_WEBSEARCH_MODEL_FALLBACKS;
+  const current = String(modelInput?.value || "").trim();
+  const label = document.createElement("span");
+  label.className = "ws-oauth-model-presets-label";
+  label.textContent = "Codex presets:";
+  const chips = list.map((slug) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost-button ws-oauth-model-chip";
+    btn.dataset.modelSlug = slug;
+    btn.textContent = slug;
+    if ((current && current === slug) || (!current && slug === "gpt-6-luna")) {
+      btn.classList.add("is-selected");
+    }
+    btn.addEventListener("click", () => {
+      if (!modelInput) return;
+      modelInput.value = slug;
+      modelInput.dispatchEvent(new Event("input", { bubbles: true }));
+      modelInput.dispatchEvent(new Event("change", { bubbles: true }));
+      container
+        .querySelectorAll(".ws-oauth-model-chip")
+        .forEach((chip) =>
+          chip.classList.toggle("is-selected", chip.dataset.modelSlug === slug),
+        );
+    });
+    return btn;
+  });
+  container.replaceChildren(label, ...chips);
 }
 
 function formatOAuthAccountExpiry(expiresAt) {
@@ -25415,7 +25436,12 @@ function renderWebSearchOAuthCardSummary(card, provider) {
 
 function renderChatGPTOAuthAccountPanel(
   container,
-  { context = "websearch", onAuthChange = null, modelDatalist = null } = {},
+  {
+    context = "websearch",
+    onAuthChange = null,
+    modelSuggestionsContainer = null,
+    modelInput = null,
+  } = {},
 ) {
   const panel = document.createElement("div");
   panel.className = "ws-oauth-panel";
@@ -25605,8 +25631,12 @@ function renderChatGPTOAuthAccountPanel(
     const wsProvider = Array.isArray(wsPayload?.providers)
       ? wsPayload.providers.find((entry) => entry.provider_id === "chatgpt_oauth")
       : null;
-    if (modelDatalist) {
-      populateWebSearchCodexModelDatalist(modelDatalist, wsProvider?.codex_models);
+    if (modelSuggestionsContainer) {
+      populateWebSearchCodexModelSuggestions(
+        modelSuggestionsContainer,
+        wsProvider?.codex_models,
+        modelInput,
+      );
     }
 
     const accounts = Array.isArray(status.accounts) ? status.accounts : [];
@@ -25760,17 +25790,32 @@ function buildWebSearchOverlayBody(provider) {
   actions.appendChild(testButton);
   body.appendChild(actions);
 
-  let modelDatalist = null;
+  const rotationField = provider.rotationKey
+    ? state.fields.get(provider.rotationKey)
+    : null;
+  const advanced = renderWebSearchAdvanced(provider);
+  const modelInput = advanced
+    ? advanced.querySelector('input[data-key="CHATGPT_OAUTH_WEBSEARCH_MODEL"]')
+    : null;
+  const modelFieldRow = modelInput ? modelInput.closest(".field") : null;
+  let modelSuggestionsContainer = null;
   if (provider.authKind === "oauth" && provider.id === "chatgpt_oauth") {
-    modelDatalist = document.createElement("datalist");
-    modelDatalist.id = "wsChatGPTOAuthModelList";
-    populateWebSearchCodexModelDatalist(modelDatalist, null);
-    body.appendChild(modelDatalist);
+    if (modelFieldRow) {
+      modelSuggestionsContainer = document.createElement("div");
+      modelSuggestionsContainer.className = "ws-oauth-model-presets";
+      populateWebSearchCodexModelSuggestions(
+        modelSuggestionsContainer,
+        null,
+        modelInput,
+      );
+      modelFieldRow.appendChild(modelSuggestionsContainer);
+    }
     const oauthHost = document.createElement("div");
     oauthHost.className = "ws-oauth-host";
     renderChatGPTOAuthAccountPanel(oauthHost, {
       context: "websearch",
-      modelDatalist,
+      modelSuggestionsContainer,
+      modelInput,
       onAuthChange: async () => {
         await refreshConfigState();
       },
@@ -25782,20 +25827,8 @@ function buildWebSearchOverlayBody(provider) {
   // The generic grid skips every `_ROTATION` field because this dialog hosts
   // its own; renderField gives it what every field has -- its source, its
   // default, "Use default", its help -- and the same dirty/apply wiring.
-  const rotationField = provider.rotationKey
-    ? state.fields.get(provider.rotationKey)
-    : null;
   if (rotationField) body.appendChild(renderField(rotationField));
-  const advanced = renderWebSearchAdvanced(provider);
   if (advanced) {
-    if (modelDatalist) {
-      const modelInput = advanced.querySelector(
-        'input[data-key="CHATGPT_OAUTH_WEBSEARCH_MODEL"]',
-      );
-      if (modelInput) {
-        modelInput.setAttribute("list", modelDatalist.id);
-      }
-    }
     body.appendChild(advanced);
   }
   if (provider.envKey) {

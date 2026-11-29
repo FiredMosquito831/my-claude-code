@@ -489,10 +489,9 @@ export function prepareWebSearchChainScenario({ window, ROUTES }) {
             const oauthButtons = Array.from(
               body.querySelectorAll(".ws-oauth-panel button"),
             ).map(flat);
-            const datalist = body.querySelector("datalist");
-            const modelSuggestions = datalist
-              ? Array.from(datalist.querySelectorAll("option")).map((o) => o.value)
-              : [];
+            const modelSuggestions = Array.from(
+              body.querySelectorAll(".ws-oauth-model-chip"),
+            ).map((btn) => btn.dataset.modelSlug || flat(btn));
             closeDialog();
             return {
               keys,

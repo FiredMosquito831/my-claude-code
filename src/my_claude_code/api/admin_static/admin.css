@@ -13901,6 +13901,30 @@ audio.req-media-preview {
   color: var(--muted, #94a3b8);
 }
 
+.ws-oauth-model-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ws-oauth-model-presets-label {
+  font-size: 11px;
+  color: var(--muted, #94a3b8);
+}
+
+.ws-oauth-model-chip {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ws-oauth-model-chip.is-selected {
+  border-color: var(--accent, #22d3ee);
+  color: var(--accent, #22d3ee);
+}
+
 /* Web Search analytics: a chain row's per-key tries, drawn with the request
    ladder's own .req-chain-tries list. */
 .ws-tries summary {
