@@ -1,6 +1,6 @@
 {
  "about": "Equality baseline of the DDG harness (tests/support/ddg_harness/baseline.py): today's output of every search and fetch method on every fixture under tests/fixtures/ddg and tests/fixtures/extraction, as a readable shape and the sha256 of the canonical outcome JSON. Pinned by tests/contracts/test_ddg_harness_equality.py.",
- "generated_on": "ad901f76 (v7.119.1) + DDG-4 (v7.120.0) + DDG-5 (v7.120.1)",
+ "generated_on": "v8.75.0",
  "moved_by_ddg_2": {
   "search:ddgs live_html_200": {
    "v7.118.1": {
@@ -9213,6 +9213,566 @@
    }
   }
  },
+ "moved_by_ddg_6": {
+  "search:ddgs challenge_html_200": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs bot check encountered (duckduckgo: challenge detected (HTTP 200; anomaly-modal, anomaly.js, challenge-form, bots use DuckDuckGo))",
+     "kind": "rate_limit",
+     "kind_detail": "challenge",
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "6be3d0419e924ca5f22abe00195e4ed0805658fdabcbf982deb2110bc5b43df8"
+   }
+  },
+  "search:ddgs challenge_html_202": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs bot check encountered (HTTP 202; anomaly-modal, anomaly.js, challenge-form, bots use DuckDuckGo)",
+     "kind": "rate_limit",
+     "kind_detail": "challenge",
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a9daa7040b77162a2dbec79067d1489254dec6cc75cbc79b69fae22f6941514c"
+   }
+  },
+  "search:ddgs challenge_lite_200": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs bot check encountered (duckduckgo: challenge detected (HTTP 200; anomaly-modal, anomaly.js, challenge-form, bots use DuckDuckGo))",
+     "kind": "rate_limit",
+     "kind_detail": "challenge",
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "6be3d0419e924ca5f22abe00195e4ed0805658fdabcbf982deb2110bc5b43df8"
+   }
+  },
+  "search:ddgs challenge_lite_202": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs bot check encountered (HTTP 202; anomaly-modal, anomaly.js, challenge-form, bots use DuckDuckGo)",
+     "kind": "rate_limit",
+     "kind_detail": "challenge",
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a9daa7040b77162a2dbec79067d1489254dec6cc75cbc79b69fae22f6941514c"
+   }
+  },
+  "search:ddgs http_403": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchAuthError",
+     "error_text": "ddgs: ddgs engine refused access (HTTP 403)",
+     "kind": "auth",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "8bdc6035bdfa23e142dc091333970a5bf132477aec4571f6d87c99f1009cd340"
+   }
+  },
+  "search:ddgs http_429": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs engine rate limited (HTTP 429)",
+     "kind": "rate_limit",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a85b89f0631ecd8368d52d47caec0c810be0670f357e6fcdef85ac11a72ac6a9"
+   }
+  },
+  "search:ddgs http_500": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: HTTP 500",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "23fceb24ad1b46e059e0c83068f06af7ff40c306bc3be9fa98178bb9fd9e3e7c"
+   }
+  },
+  "search:ddgs http_502": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: HTTP 502",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "064fa6d9a94a01be42f0418e5c6c449965f7cd6e442e0c050baae9d24c8a5756"
+   }
+  },
+  "search:ddgs http_503": {
+   "v7.120.1": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: No results found.",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+   },
+   "v8.75.0": {
+    "shape": {
+     "error_class": "WebSearchUpstreamError",
+     "error_text": "ddgs: ddgs search failed: HTTP 503",
+     "kind": "upstream",
+     "kind_detail": null,
+     "outcome": "error",
+     "requests": [
+      {
+       "method": "POST",
+       "url": "https://html.duckduckgo.com/html/",
+       "form": [
+        [
+         "b",
+         ""
+        ],
+        [
+         "l",
+         "us-en"
+        ],
+        [
+         "q",
+         "omarchy linux"
+        ]
+       ]
+      }
+     ]
+    },
+    "digest": "ca0f8eab8015111340fc0d62d068fc2ae3a0a8dff4f980add641e5735dca9045"
+   }
+  }
+ },
  "platform_variants": {
   "fetch:web_fetch readability/jcharum/cnet-001": {
    "libxml2-2.11": {
@@ -9422,10 +9982,10 @@
    },
    "challenge_html_202": {
     "shape": {
-     "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
-     "kind": "upstream",
-     "kind_detail": null,
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs bot check encountered (HTTP 202; anomaly-modal, anomaly.js, challenge-form, bots use DuckDuckGo)",
+     "kind": "rate_limit",
+     "kind_detail": "challenge",
      "outcome": "error",
      "requests": [
       {
@@ -9448,14 +10008,14 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "a9daa7040b77162a2dbec79067d1489254dec6cc75cbc79b69fae22f6941514c"
    },
    "challenge_html_200": {
     "shape": {
-     "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
-     "kind": "upstream",
-     "kind_detail": null,
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs bot check encountered (duckduckgo: challenge detected (HTTP 200; anomaly-modal, anomaly.js, challenge-form, bots use DuckDuckGo))",
+     "kind": "rate_limit",
+     "kind_detail": "challenge",
      "outcome": "error",
      "requests": [
       {
@@ -9478,14 +10038,14 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "6be3d0419e924ca5f22abe00195e4ed0805658fdabcbf982deb2110bc5b43df8"
    },
    "challenge_lite_202": {
     "shape": {
-     "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
-     "kind": "upstream",
-     "kind_detail": null,
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs bot check encountered (HTTP 202; anomaly-modal, anomaly.js, challenge-form, bots use DuckDuckGo)",
+     "kind": "rate_limit",
+     "kind_detail": "challenge",
      "outcome": "error",
      "requests": [
       {
@@ -9508,14 +10068,14 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "a9daa7040b77162a2dbec79067d1489254dec6cc75cbc79b69fae22f6941514c"
    },
    "challenge_lite_200": {
     "shape": {
-     "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
-     "kind": "upstream",
-     "kind_detail": null,
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs bot check encountered (duckduckgo: challenge detected (HTTP 200; anomaly-modal, anomaly.js, challenge-form, bots use DuckDuckGo))",
+     "kind": "rate_limit",
+     "kind_detail": "challenge",
      "outcome": "error",
      "requests": [
       {
@@ -9538,13 +10098,13 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "6be3d0419e924ca5f22abe00195e4ed0805658fdabcbf982deb2110bc5b43df8"
    },
    "http_403": {
     "shape": {
-     "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
-     "kind": "upstream",
+     "error_class": "WebSearchAuthError",
+     "error_text": "ddgs: ddgs engine refused access (HTTP 403)",
+     "kind": "auth",
      "kind_detail": null,
      "outcome": "error",
      "requests": [
@@ -9568,13 +10128,13 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "8bdc6035bdfa23e142dc091333970a5bf132477aec4571f6d87c99f1009cd340"
    },
    "http_429": {
     "shape": {
-     "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
-     "kind": "upstream",
+     "error_class": "WebSearchRateLimitError",
+     "error_text": "ddgs: ddgs engine rate limited (HTTP 429)",
+     "kind": "rate_limit",
      "kind_detail": null,
      "outcome": "error",
      "requests": [
@@ -9598,12 +10158,12 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "a85b89f0631ecd8368d52d47caec0c810be0670f357e6fcdef85ac11a72ac6a9"
    },
    "http_500": {
     "shape": {
      "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
+     "error_text": "ddgs: ddgs search failed: HTTP 500",
      "kind": "upstream",
      "kind_detail": null,
      "outcome": "error",
@@ -9628,12 +10188,12 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "23fceb24ad1b46e059e0c83068f06af7ff40c306bc3be9fa98178bb9fd9e3e7c"
    },
    "http_502": {
     "shape": {
      "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
+     "error_text": "ddgs: ddgs search failed: HTTP 502",
      "kind": "upstream",
      "kind_detail": null,
      "outcome": "error",
@@ -9658,12 +10218,12 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "064fa6d9a94a01be42f0418e5c6c449965f7cd6e442e0c050baae9d24c8a5756"
    },
    "http_503": {
     "shape": {
      "error_class": "WebSearchUpstreamError",
-     "error_text": "ddgs: ddgs search failed: No results found.",
+     "error_text": "ddgs: ddgs search failed: HTTP 503",
      "kind": "upstream",
      "kind_detail": null,
      "outcome": "error",
@@ -9688,7 +10248,7 @@
       }
      ]
     },
-    "digest": "a0c88c29a6e874a36cef98814aa0bc91d126c69ac2bdf521054ae1c5546be8c3"
+    "digest": "ca0f8eab8015111340fc0d62d068fc2ae3a0a8dff4f980add641e5735dca9045"
    },
    "empty_200": {
     "shape": {

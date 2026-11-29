@@ -51,16 +51,14 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, urljoin, urlsplit
 
 import httpx
 
 from my_claude_code.config.duckduckgo_profiles import (
-    AD_LINK,
     CHALLENGE_MARKERS,
     CHALLENGE_STATUSES,
+    DDGS_SAFESEARCH_TO_KP,
     PAGE_PROFILES,
-    REDIRECT,
     REQUESTS,
     DuckDuckGoPageProfile,
     DuckDuckGoRequest,
@@ -68,6 +66,12 @@ from my_claude_code.config.duckduckgo_profiles import (
 from my_claude_code.config.settings import WEB_SEARCH_CHAIN_LEGACY_ENTRY
 from my_claude_code.config.websearch_catalog import WEBSEARCH_CATALOG
 from my_claude_code.core.rate_limit import retry_after_seconds
+from my_claude_code.core.websearch.hygiene import (
+    inject_site_operators,
+    sanitize_ddg_query,
+    unwrap_ddg_redirect,
+    url_matches_domain_filters,
+)
 from my_claude_code.websearch.adapters.http import map_status_error
 from my_claude_code.websearch.errors import (
     KIND_DETAIL_CHALLENGE,
@@ -114,7 +118,13 @@ def request_fields(
     fields.update(request.fixed_fields)
     for option, page_field in request.option_fields:
         value = options.get(option, "").strip()
-        if value:
+        if not value:
+            continue
+        if option == "DDGS_SAFESEARCH":
+            mapped = DDGS_SAFESEARCH_TO_KP.get(value.lower())
+            if mapped:
+                fields[page_field] = mapped
+        else:
             fields[page_field] = value
     return fields
 
@@ -424,42 +434,15 @@ PROFILES: tuple[PageProfile, ...] = tuple(
 )
 
 
-def _is_http_url(value: str) -> bool:
-    try:
-        parts = urlsplit(value)
-    except ValueError:
-        return False
-    return parts.scheme in {"http", "https"} and bool(parts.hostname)
-
-
 def destination(href: str, page_url: str) -> str | None:
     """Where a result link leads, or ``None`` for an ad or an unusable link.
 
-    A DuckDuckGo redirect names the destination in its ``uddg`` parameter,
-    which the page percent-encodes once and which is decoded exactly once
-    here. Any other link is made absolute against the page's own URL.
+    Delegates to :func:`my_claude_code.core.websearch.hygiene.unwrap_ddg_redirect`
+    so both ``ddgs`` and ``legacy`` unwrap ``/l/?uddg=...`` (including unencoded
+    ``&`` parameters) and reject ``/y.js`` ad links identically.
     """
 
-    href = href.strip()
-    if not href:
-        return None
-    try:
-        absolute = urljoin(page_url, href)
-        parts = urlsplit(absolute)
-    except ValueError:
-        return None
-    host = (parts.hostname or "").lower()
-    if host == AD_LINK.host and parts.path == AD_LINK.path:
-        return None
-    if host == REDIRECT.host and parts.path == REDIRECT.path:
-        values = [
-            value
-            for name, value in parse_qsl(parts.query, keep_blank_values=True)
-            if name == REDIRECT.parameter
-        ]
-        target = values[0].strip() if values else ""
-        return target if _is_http_url(target) else None
-    return absolute if _is_http_url(absolute) else None
+    return unwrap_ddg_redirect(href, page_url=page_url)
 
 
 def _result(link: Node, page_url: str) -> dict[str, str] | None:
@@ -670,6 +653,9 @@ async def search(
     *,
     interval: float,
     options: Mapping[str, str] | None = None,
+    allowed_domains: tuple[str, ...] = (),
+    blocked_domains: tuple[str, ...] = (),
+    max_results: int = _MAX_SEARCH_RESULTS,
 ) -> list[dict[str, str]]:
     """The hop's answer for ``query``: its requests in the declared order.
 
@@ -695,10 +681,12 @@ async def search(
 
     if options is None:
         options = read_options()
+    clean_query = sanitize_ddg_query(query) or query
+    upstream_query = inject_site_operators(clean_query, allowed_domains)
     unreadable: WebSearchUpstreamError | None = None
     for request in REQUESTS:
         await pace(interval)
-        page = await fetch(request, request_fields(request, query, options))
+        page = await fetch(request, request_fields(request, upstream_query, options))
         try:
             results = read_answer(
                 kind=request.kind,
@@ -713,8 +701,18 @@ async def search(
             if unreadable is None:
                 unreadable = error
             continue
+        if allowed_domains or blocked_domains:
+            results = [
+                row
+                for row in results
+                if url_matches_domain_filters(
+                    row.get("url", ""),
+                    allowed_domains=allowed_domains,
+                    blocked_domains=blocked_domains,
+                )
+            ]
         if results:
-            return results
+            return results[:max_results]
     if unreadable is not None:
         raise unreadable
     return []

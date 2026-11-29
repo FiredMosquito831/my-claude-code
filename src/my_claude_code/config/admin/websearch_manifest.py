@@ -435,6 +435,22 @@ def _search_chain_field_specs() -> tuple[dict[str, Any], ...]:
                 "key health. Explicit named provider overrides stay strict."
             ),
         },
+        {
+            "key": "WEB_SEARCH_CACHE_TTL_SECONDS",
+            "label": "Search Deduplication Cache TTL (s)",
+            "section_id": "websearch",
+            "field_type": "number",
+            "settings_attr": "web_search_cache_ttl_seconds",
+            "default": "60",
+            "restart_required": False,
+            "affects_providers": False,
+            "description": (
+                "Seconds to reuse identical successful DuckDuckGo (ddgs and "
+                "legacy) search results in memory so repeated agent retry loops "
+                "avoid burning rate limits; 0 disables caching and manual "
+                "provider tests always bypass it."
+            ),
+        },
     )
 
 

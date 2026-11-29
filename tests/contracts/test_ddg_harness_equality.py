@@ -155,6 +155,24 @@ MOVED_BY_DDG_3B = tuple(
 #: the library's own timeout wrapper, which changed transport with the bump.
 MOVED_BY_DDG_5 = ("search:ddgs transport_timeout",)
 
+#: The cells 8.75.0 moves (PR 40 / DDG-6): the 9 non-empty ``search:ddgs`` error
+#: cells (now classified by HTTP status / challenge markers instead of generic
+#: ``No results found.``). Every ``legacy`` and ``web_fetch`` cell stays byte-identical.
+MOVED_BY_DDG_6 = tuple(
+    f"search:ddgs {key}"
+    for key in (
+        "challenge_html_200",
+        "challenge_html_202",
+        "challenge_lite_200",
+        "challenge_lite_202",
+        "http_403",
+        "http_429",
+        "http_500",
+        "http_502",
+        "http_503",
+    )
+)
+
 
 def _answer_of(document: dict, label: str, release: str) -> dict:
     """A cell's pinned answer as of ``release`` (7.119.0 or 7.119.1)."""
@@ -245,13 +263,32 @@ def test_the_baseline_records_todays_findings_as_they_are() -> None:
         row["url"].startswith("https://")
         for row in legacy["live_html_200"]["shape"]["results"]
     )
-    # D2: every non-transport failure of the ddgs path is the same upstream error.
-    for scenario in ("challenge_html_202", "http_403", "http_429", "empty_200"):
-        shape = ddgs[scenario]["shape"]
-        assert (shape["kind"], shape["error_text"]) == (
+    # D2: before 8.75.0 (PR 40), every non-transport failure of the ddgs path
+    # was the same upstream error ("No results found."); now empty_200 keeps it
+    # while challenges/403/429 classify accurately (kept as before-answers in
+    # moved_by_ddg_6).
+    for scenario in ("challenge_html_202", "http_403", "http_429"):
+        before_shape = document[baseline.DDG6_KEY][f"search:ddgs {scenario}"][
+            baseline.DDG6_BEFORE
+        ]["shape"]
+        assert (before_shape["kind"], before_shape["error_text"]) == (
             "upstream",
             "ddgs: ddgs search failed: No results found.",
         )
+    empty_shape = ddgs["empty_200"]["shape"]
+    assert (empty_shape["kind"], empty_shape["error_text"]) == (
+        "upstream",
+        "ddgs: ddgs search failed: No results found.",
+    )
+    assert (
+        ddgs["challenge_html_202"]["shape"]["kind"],
+        ddgs["challenge_html_202"]["shape"]["kind_detail"],
+    ) == (
+        "rate_limit",
+        "challenge",
+    )
+    assert ddgs["http_403"]["shape"]["kind"] == "auth"
+    assert ddgs["http_429"]["shape"]["kind"] == "rate_limit"
     # D3: the legacy scraper of 7.118.2 and before answered a challenge page
     # with an empty success and surfaced 403/429 as a raw httpx error, its
     # results carrying no snippet (title and url only) -- kept as the
@@ -739,6 +776,57 @@ def test_7_120_1_leaves_every_other_search_and_fetch_cell_byte_identical() -> No
         "fetch:web_fetch",
     }
     assert not any(label.startswith(("search:legacy", "fetch:")) for label in moved)
+
+
+# -------------------------------------------------------------- 8.75.0 DDG-6
+
+
+def test_8_75_0_moves_only_the_nine_ddgs_cells_it_names() -> None:
+    """PR 40 moves the 9 non-empty ``search:ddgs`` error cells (now classified
+    via real HTTP status + challenge markers); every ``legacy`` and ``web_fetch``
+    cell stays byte-identical."""
+
+    document = baseline.load_baseline()
+    moved = document[baseline.DDG6_KEY]
+    assert tuple(sorted(moved)) == tuple(sorted(MOVED_BY_DDG_6))
+    for label, entry in moved.items():
+        method, key = label.split(" ", 1)
+        assert set(entry) == {baseline.DDG6_BEFORE, baseline.DDG6_AFTER}, label
+        assert entry[baseline.DDG6_AFTER] == document["cells"][method][key], label
+        assert (
+            entry[baseline.DDG6_BEFORE]["digest"]
+            != entry[baseline.DDG6_AFTER]["digest"]
+        ), label
+    assert not any(label.startswith(("search:legacy", "fetch:")) for label in moved)
+
+
+def test_8_75_0_classifies_ddgs_challenges_and_statuses() -> None:
+    """Every ``search:ddgs`` challenge/403/429/5xx maps accurately instead of
+    collapsing into ``No results found.``."""
+
+    moved = baseline.load_baseline()[baseline.DDG6_KEY]
+    for label, entry in moved.items():
+        before = entry[baseline.DDG6_BEFORE]["shape"]
+        after = entry[baseline.DDG6_AFTER]["shape"]
+        scenario = label.removeprefix("search:ddgs ")
+        assert (before["kind"], before["error_text"]) == (
+            "upstream",
+            "ddgs: ddgs search failed: No results found.",
+        ), label
+        if scenario.startswith("challenge_"):
+            assert (after["kind"], after["kind_detail"]) == (
+                "rate_limit",
+                "challenge",
+            ), label
+        elif scenario == "http_403":
+            assert after["kind"] == "auth"
+        elif scenario == "http_429":
+            assert after["kind"] == "rate_limit"
+        elif scenario == "http_503":
+            assert after["kind"] == "upstream"
+            assert "503" in after["error_text"]
+        else:
+            assert after["kind"] == "upstream", label
 
 
 @pytest.mark.local_serial

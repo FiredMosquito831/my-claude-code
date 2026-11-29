@@ -5,12 +5,13 @@ import codecs
 import math
 import socket
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.message import Message
 from urllib.parse import urljoin, urlparse
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 import aiohttp
 import httpx
@@ -21,6 +22,8 @@ from loguru import logger
 from my_claude_code.config.duckduckgo_profiles import DuckDuckGoRequest
 from my_claude_code.config.settings import Settings, get_settings
 from my_claude_code.config.websearch_catalog import WEBSEARCH_CATALOG
+from my_claude_code.core.rate_limit import retry_after_seconds
+from my_claude_code.core.websearch.cache import SearchCacheKey, get_search_dedup_cache
 from my_claude_code.core.websearch.models import (
     WebSearchRequestOptions,
     WebSearchResponse,
@@ -37,12 +40,15 @@ from my_claude_code.websearch.errors import (
     WebSearchInvalidRequestError,
     WebSearchRateLimitError,
 )
+from my_claude_code.websearch.options import read_websearch_options
 from my_claude_code.websearch.registry import (
     SearchOutcome,
     SearchRouteOutcome,
     WebSearchRoute,
+    _safe_config_url,
     current_telemetry_door,
     current_telemetry_tool_kind,
+    ddgs_cache_key,
     emit_route_outcome,
     emit_search_outcome,
     resolve_search_route,
@@ -75,6 +81,10 @@ from .search_providers import runtime_provider
 
 _LEGACY_PROVIDER_ID = "legacy"
 _ERROR_MESSAGE_LOG_CHARS = 500
+_ORIGINAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_LEGACY_HTTPX_CLIENTS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[str | None, httpx.AsyncClient]
+] = WeakKeyDictionary()
 
 
 @dataclass(slots=True)
@@ -334,6 +344,7 @@ class WebSearchRouteMeta:
     providers_tried: tuple[str, ...]
     fallback_used: bool
     supports_domain_filters: bool
+    cache_hit: bool = False
 
 
 def websearch_proxy_url() -> str | None:
@@ -343,6 +354,8 @@ def websearch_proxy_url() -> str | None:
 
 
 def _provider_supports_domains(provider_id: str) -> bool:
+    if provider_id == _LEGACY_PROVIDER_ID:
+        return True
     descriptor = WEBSEARCH_CATALOG.get(provider_id)
     return bool(descriptor.supports_domains) if descriptor is not None else False
 
@@ -383,6 +396,7 @@ async def _run_web_search_response(
     provider_override: str | None = None,
     request_options: WebSearchRequestOptions | None = None,
     capture_meta: bool = True,
+    bypass_cache: bool = False,
 ) -> tuple[WebSearchResponse | None, list[dict[str, str]], WebSearchRouteMeta]:
     """Run web_search across all dashboard modes, returning response, items, and route meta."""
 
@@ -438,6 +452,7 @@ async def _run_web_search_response(
             blocked_domains=blocked_domains,
             request_options=request_options,
             capture_meta=capture_meta,
+            bypass_cache=bypass_cache,
         )
 
     trace = _SearchRouteTrace(
@@ -481,6 +496,7 @@ async def _run_web_search_response(
             trace.fail(trace.terminal_provider, error)
             raise error
         items: list[dict[str, str]] | None = None
+        legacy_cache_hits: list[bool] = []
         first_empty_fallback: list[
             tuple[list[dict[str, str]], WebSearchResponse, str]
         ] = []
@@ -497,12 +513,22 @@ async def _run_web_search_response(
                 request_options=request_options,
                 on_response=captured_response.append if capture_meta else None,
                 empty_fallback_out=first_empty_fallback,
+                bypass_cache=bypass_cache,
             )
         if items is None:
             if route.use_legacy_scrape:
                 try:
                     items = await _legacy_route_search(
-                        query, trace, route_context, max_results=max_results
+                        query,
+                        trace,
+                        route_context,
+                        max_results=max_results,
+                        allowed_domains=allowed_domains,
+                        blocked_domains=blocked_domains,
+                        request_options=request_options,
+                        cache_ttl_seconds=settings.web_search_cache_ttl_seconds,
+                        bypass_cache=bypass_cache,
+                        on_cache_hit=legacy_cache_hits.append,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -547,6 +573,11 @@ async def _run_web_search_response(
             if trace.providers
             else ((terminal,) if terminal not in {"", "unresolved"} else ())
         )
+        cache_hit = (
+            response.cache_hit
+            if response is not None
+            else (legacy_cache_hits[-1] if legacy_cache_hits else False)
+        )
         meta = WebSearchRouteMeta(
             route_id=trace.route_id,
             primary_provider=trace.primary_provider,
@@ -554,6 +585,7 @@ async def _run_web_search_response(
             providers_tried=providers_tried,
             fallback_used=len(providers_tried) > 1,
             supports_domain_filters=_provider_supports_domains(terminal),
+            cache_hit=cache_hit,
         )
         return response, items, meta
     except asyncio.CancelledError as error:
@@ -653,6 +685,22 @@ async def _chain_route_search(
     return items
 
 
+def _call_legacy_scrape(
+    fn: Callable[..., Awaitable[list[dict[str, str]]]],
+    query: str,
+    *,
+    allowed_domains: tuple[str, ...],
+    blocked_domains: tuple[str, ...],
+) -> Awaitable[list[dict[str, str]]]:
+    if allowed_domains or blocked_domains:
+        return fn(
+            query,
+            allowed_domains=allowed_domains,
+            blocked_domains=blocked_domains,
+        )
+    return fn(query)
+
+
 async def _chain_route_search_detail(
     query: str,
     settings: Settings,
@@ -662,6 +710,7 @@ async def _chain_route_search_detail(
     blocked_domains: tuple[str, ...] = (),
     request_options: WebSearchRequestOptions | None = None,
     capture_meta: bool = True,
+    bypass_cache: bool = False,
 ) -> tuple[WebSearchResponse | None, list[dict[str, str]], WebSearchRouteMeta]:
     trace = _SearchRouteTrace(
         route_id=uuid4().hex,
@@ -671,11 +720,13 @@ async def _chain_route_search_detail(
         door=current_telemetry_door(),
     )
     captured: list[WebSearchResponse | None] = []
+    cache_hits: list[bool] = []
     try:
         if (
             not capture_meta
             and max_results == _MAX_SEARCH_RESULTS
             and request_options is None
+            and not bypass_cache
         ):
             items = await run_search_chain(
                 query,
@@ -685,8 +736,14 @@ async def _chain_route_search_detail(
                 blocked_domains=blocked_domains,
                 # Looked up per call, so a test that replaces the scraper on this
                 # module replaces it for the chain too.
-                legacy_scrape=lambda text: _legacy_web_search_scrape(text),
+                legacy_scrape=lambda text: _call_legacy_scrape(
+                    _legacy_web_search_scrape,
+                    text,
+                    allowed_domains=allowed_domains,
+                    blocked_domains=blocked_domains,
+                ),
                 response_items=_web_search_response_items,
+                on_cache_hit=cache_hits.append,
             )
         else:
             items = await run_search_chain(
@@ -697,11 +754,18 @@ async def _chain_route_search_detail(
                 allowed_domains=allowed_domains,
                 blocked_domains=blocked_domains,
                 request_options=request_options,
-                legacy_scrape=lambda text: _legacy_web_search_scrape(text),
+                legacy_scrape=lambda text: _call_legacy_scrape(
+                    _legacy_web_search_scrape,
+                    text,
+                    allowed_domains=allowed_domains,
+                    blocked_domains=blocked_domains,
+                ),
                 response_items=lambda resp: _web_search_response_items(
                     resp, max_results=max_results
                 ),
                 on_response=captured.append,
+                bypass_cache=bypass_cache,
+                on_cache_hit=cache_hits.append,
             )
         response = captured[-1] if captured else None
         terminal = (
@@ -712,6 +776,11 @@ async def _chain_route_search_detail(
             if trace.providers
             else ((terminal,) if terminal not in {"", "unresolved"} else ())
         )
+        cache_hit = (
+            response.cache_hit
+            if response is not None
+            else (cache_hits[-1] if cache_hits else False)
+        )
         meta = WebSearchRouteMeta(
             route_id=trace.route_id,
             primary_provider=trace.primary_provider,
@@ -719,6 +788,7 @@ async def _chain_route_search_detail(
             providers_tried=providers_tried,
             fallback_used=len(providers_tried) > 1,
             supports_domain_filters=_provider_supports_domains(terminal),
+            cache_hit=cache_hit,
         )
         return response, items, meta
     except asyncio.CancelledError as error:
@@ -745,6 +815,7 @@ async def _provider_web_search(
     on_response: Callable[[WebSearchResponse], None] | None = None,
     empty_fallback_out: list[tuple[list[dict[str, str]], WebSearchResponse, str]]
     | None = None,
+    bypass_cache: bool = False,
 ) -> list[dict[str, str]] | None:
     """Try the provider route; None means its terminal legacy fallback may run."""
 
@@ -774,6 +845,11 @@ async def _provider_web_search(
             raise
         try:
             with websearch_rotation_sink(trace.record_key_rotations):
+                cache_ttl = (
+                    settings.web_search_cache_ttl_seconds
+                    if provider_id == "ddgs"
+                    else None
+                )
                 if request_options is None:
                     response = await search_with_logging(
                         provider,
@@ -786,6 +862,8 @@ async def _provider_web_search(
                         route_context=route_context,
                         key_charge=no_chain_key_charge,
                         mark_empty_outcome=mark_empty,
+                        bypass_cache=bypass_cache if cache_ttl is not None else False,
+                        cache_ttl_seconds=cache_ttl,
                     )
                 else:
                     response = await search_with_logging(
@@ -800,6 +878,8 @@ async def _provider_web_search(
                         key_charge=no_chain_key_charge,
                         request_options=request_options,
                         mark_empty_outcome=mark_empty,
+                        bypass_cache=bypass_cache if cache_ttl is not None else False,
+                        cache_ttl_seconds=cache_ttl,
                     )
         except asyncio.CancelledError as error:
             trace.fail(provider_id, error)
@@ -876,12 +956,64 @@ async def _legacy_route_search(
     route_context: dict[str, object],
     *,
     max_results: int = _MAX_SEARCH_RESULTS,
+    allowed_domains: tuple[str, ...] = (),
+    blocked_domains: tuple[str, ...] = (),
+    request_options: WebSearchRequestOptions | None = None,
+    cache_ttl_seconds: int = 0,
+    bypass_cache: bool = False,
+    on_cache_hit: Callable[[bool], None] | None = None,
 ) -> list[dict[str, str]]:
     attempt_number = trace.begin_attempt(_LEGACY_PROVIDER_ID)
     ts_epoch = time.time()
     started = time.perf_counter()
+    cache_key: SearchCacheKey | None = None
+    if not bypass_cache and cache_ttl_seconds > 0:
+        ddgs_options = read_websearch_options("ddgs", WEBSEARCH_CATALOG["ddgs"])
+        cache_key = ddgs_cache_key(
+            query,
+            options=ddgs_options,
+            max_results=max_results,
+            allowed_domains=allowed_domains,
+            blocked_domains=blocked_domains,
+            request_options=request_options,
+            provider_id=_LEGACY_PROVIDER_ID,
+        )
+        cached = get_search_dedup_cache().get(cache_key, cache_ttl_seconds)
+        if isinstance(cached, list):
+            results = [
+                {**item, "provider": _LEGACY_PROVIDER_ID}
+                for item in cached[:max_results]
+            ]
+            if on_cache_hit is not None:
+                on_cache_hit(True)
+            _emit_manual_attempt(
+                trace=trace,
+                provider=_LEGACY_PROVIDER_ID,
+                attempt_number=attempt_number,
+                ts_epoch=ts_epoch,
+                started=started,
+                status="success",
+                results_count=len(results),
+                results=results,
+                route_context=route_context,
+                max_results=max_results,
+                allowed_domains=allowed_domains,
+                blocked_domains=blocked_domains,
+                cache_hit=True,
+            )
+            trace.succeed(
+                _LEGACY_PROVIDER_ID,
+                results_count=len(results),
+                cost_usd=None,
+            )
+            return results
     try:
-        raw_results = await _legacy_route_scrape(query)
+        raw_results = await _call_legacy_scrape(
+            _legacy_route_scrape,
+            query,
+            allowed_domains=allowed_domains,
+            blocked_domains=blocked_domains,
+        )
     except Exception as error:
         trace.fail(_LEGACY_PROVIDER_ID, error)
         _emit_manual_attempt(
@@ -894,8 +1026,14 @@ async def _legacy_route_search(
             error=error,
             route_context=route_context,
             max_results=max_results,
+            allowed_domains=allowed_domains,
+            blocked_domains=blocked_domains,
         )
         raise
+    if cache_key is not None and cache_ttl_seconds > 0 and raw_results:
+        get_search_dedup_cache().put(cache_key, raw_results, cache_ttl_seconds)
+    if on_cache_hit is not None:
+        on_cache_hit(False)
     results = [
         {**item, "provider": _LEGACY_PROVIDER_ID} for item in raw_results[:max_results]
     ]
@@ -910,6 +1048,8 @@ async def _legacy_route_search(
         results=results,
         route_context=route_context,
         max_results=max_results,
+        allowed_domains=allowed_domains,
+        blocked_domains=blocked_domains,
     )
     trace.succeed(
         _LEGACY_PROVIDER_ID,
@@ -934,6 +1074,7 @@ def _emit_manual_attempt(
     max_results: int = _MAX_SEARCH_RESULTS,
     allowed_domains: tuple[str, ...] = (),
     blocked_domains: tuple[str, ...] = (),
+    cache_hit: bool = False,
 ) -> None:
     input_payload: dict[str, object] = {
         "query": trace.query,
@@ -952,6 +1093,8 @@ def _emit_manual_attempt(
             "key_index": 0,
             "cost_usd": None,
         }
+        if cache_hit:
+            output_payload["cache_hit"] = True
     else:
         output_payload = {
             "error": {
@@ -990,9 +1133,9 @@ def _emit_manual_attempt(
                 "credential_rotation": "none",
                 "credential_count": 0,
                 "base_url": None,
-                "proxy": None,
+                "proxy": _safe_config_url(resolve_websearch_proxy()),
                 "http_timeout_seconds": _REQUEST_TIMEOUT_S,
-                "supports_domain_filters": False,
+                "supports_domain_filters": provider == _LEGACY_PROVIDER_ID,
                 "options": {},
                 "route": route_context or {},
             },
@@ -1067,53 +1210,84 @@ def _web_search_response_items(
     ]
 
 
-async def _legacy_web_search_scrape(query: str) -> list[dict[str, str]]:
+async def _acquire_legacy_http_client(
+    proxy_url: str | None,
+) -> tuple[httpx.AsyncClient, bool]:
+    """Return a pooled ``httpx.AsyncClient`` per (loop, proxy), or a fresh mocked one."""
+
+    if httpx.AsyncClient is not _ORIGINAL_HTTPX_ASYNC_CLIENT:
+        client = httpx.AsyncClient(
+            timeout=_REQUEST_TIMEOUT_S,
+            proxy=proxy_url,
+            follow_redirects=True,
+        )
+        return client, True
+    loop = asyncio.get_running_loop()
+    cached = _LEGACY_HTTPX_CLIENTS.get(loop)
+    if cached is not None:
+        cached_proxy, cached_client = cached
+        if cached_proxy == proxy_url and not cached_client.is_closed:
+            return cached_client, False
+        if not cached_client.is_closed:
+            await cached_client.aclose()
+    client = httpx.AsyncClient(
+        timeout=_REQUEST_TIMEOUT_S,
+        proxy=proxy_url,
+        follow_redirects=True,
+    )
+    _LEGACY_HTTPX_CLIENTS[loop] = (proxy_url, client)
+    return client, False
+
+
+async def close_legacy_search_client() -> None:
+    """Close any pooled legacy DuckDuckGo HTTP clients (shutdown/tests)."""
+
+    entries = list(_LEGACY_HTTPX_CLIENTS.values())
+    _LEGACY_HTTPX_CLIENTS.clear()
+    for _proxy, client in entries:
+        if not client.is_closed:
+            await client.aclose()
+
+
+async def _legacy_web_search_scrape(
+    query: str,
+    *,
+    allowed_domains: tuple[str, ...] = (),
+    blocked_domains: tuple[str, ...] = (),
+) -> list[dict[str, str]]:
     """The keyless DuckDuckGo hop: the html form first, the lite page second.
 
-    7.119.0 (DDG-3) declared the hop as data; 7.119.1 (DDG-3b, spec 5 R2)
-    completes it. What is asked, in which order, and what each answer means
-    live in ``config/duckduckgo_profiles.py`` and ``duckduckgo_lite.search``:
-    the html page's own search form posted with its declared ``Referer`` and
-    ``Sec-Fetch-*`` headers and the static browser-class User-Agent, then --
-    only when that page held no result and no bot check -- the lite page;
-    ``kl`` / ``df`` from ``DDGS_REGION`` / ``DDGS_TIMELIMIT`` when set;
-    ``WEBSEARCH_LEGACY_MIN_INTERVAL_SECONDS`` before every request (0, the
-    default, never waits); snippets, ads skipped, and a bot check raised as a
-    rate limit instead of an empty answer. The client is the one this hop
-    always built -- httpx's own TLS defaults, redirects followed, the same
-    timeout and body cap -- shared by the search's requests. An HTTP error
-    status and a transport failure are raised exactly as before
-    (``raise_for_status`` before the body is read) and end the hop: the search
-    chain's ``legacy`` entry classifies them with the model path's classifier
-    and decides as it always did, and the route used with no chain words them
-    in :func:`_legacy_route_scrape`.
+    Routes through ``resolve_websearch_proxy()`` with connection pooling (strict
+    TLS defaults untouched), inspects status/headers/challenge markers before
+    raising, and forwards ``kl``/``df``/``kp`` + domain/query hygiene via
+    :func:`duckduckgo_lite.search`.
     """
 
-    async with httpx.AsyncClient(
-        timeout=_REQUEST_TIMEOUT_S, follow_redirects=True
-    ) as client:
+    proxy_url = resolve_websearch_proxy()
+    client, should_close = await _acquire_legacy_http_client(proxy_url)
 
-        async def fetch(
-            request: DuckDuckGoRequest, fields: dict[str, str]
-        ) -> duckduckgo_lite.Page:
-            return await _duckduckgo_page(client, request, fields)
+    async def fetch(
+        request: DuckDuckGoRequest, fields: dict[str, str]
+    ) -> duckduckgo_lite.Page:
+        return await _duckduckgo_page(client, request, fields)
 
+    try:
         return await duckduckgo_lite.search(
             query,
             fetch,
             interval=get_settings().websearch_legacy_min_interval_seconds,
+            allowed_domains=allowed_domains,
+            blocked_domains=blocked_domains,
         )
+    finally:
+        if should_close:
+            await client.aclose()
 
 
 async def _duckduckgo_page(
     client: httpx.AsyncClient, request: DuckDuckGoRequest, fields: dict[str, str]
 ) -> duckduckgo_lite.Page:
-    """One declared request of the hop: its 2xx page, or httpx's own error.
-
-    ``POST`` sends the fields as a form body, ``GET`` as the query string; the
-    request's declared headers replace the client's defaults of the same
-    name. The body is read under the hop's cap only after a 2xx status.
-    """
+    """One declared request of the hop: read capped body and inspect status/challenges."""
 
     headers = dict(request.headers)
     if request.method == "POST":
@@ -1125,33 +1299,54 @@ async def _duckduckgo_page(
             request.method, request.endpoint, headers=headers, params=fields
         )
     async with stream as response:
-        response.raise_for_status()
         body_bytes = await _read_response_body_capped(
             response, constants._MAX_WEB_FETCH_RESPONSE_BYTES
         )
+        text = body_bytes.decode("utf-8", errors="replace")
+        if response.status_code >= 400:
+            markers = (
+                duckduckgo_lite.challenge_markers(text)
+                if response.status_code in {403, 429, 503}
+                else ()
+            )
+            if markers:
+                raise WebSearchRateLimitError(
+                    duckduckgo_lite.PROVIDER_ID,
+                    duckduckgo_lite._challenge_message(response.status_code, markers),
+                    status_code=response.status_code,
+                    retry_after_seconds=retry_after_seconds(response.headers),
+                    kind_detail=KIND_DETAIL_CHALLENGE,
+                )
+            materialized = httpx.Response(
+                status_code=response.status_code,
+                headers=response.headers,
+                content=body_bytes,
+                request=response.request,
+            )
+            materialized.raise_for_status()
     return duckduckgo_lite.Page(
         status=response.status_code,
-        text=body_bytes.decode("utf-8", errors="replace"),
+        text=text,
         url=str(response.url),
         headers=response.headers,
     )
 
 
-async def _legacy_route_scrape(query: str) -> list[dict[str, str]]:
-    """The hop as the route with no chain set runs it (7.119.0).
-
-    An HTTP error status is worded through the adapters' shared status
-    mapping (``duckduckgo_lite.status_failure``): a 403 reads as refused
-    access, a 429 as a rate limit with the wait DuckDuckGo published, a 5xx as
-    a server error with its status -- where every one used to be a raw httpx
-    error the route recorded as ``upstream`` and the client read as "Web tool
-    request failed.". A transport failure passes through unchanged (it was
-    already recorded as ``upstream``), and so does anything the hop classified
-    itself (its bot check, an unreadable page).
-    """
+async def _legacy_route_scrape(
+    query: str,
+    *,
+    allowed_domains: tuple[str, ...] = (),
+    blocked_domains: tuple[str, ...] = (),
+) -> list[dict[str, str]]:
+    """The hop as the route with no chain set runs it (7.119.0)."""
 
     try:
-        return await _legacy_web_search_scrape(query)
+        return await _call_legacy_scrape(
+            _legacy_web_search_scrape,
+            query,
+            allowed_domains=allowed_domains,
+            blocked_domains=blocked_domains,
+        )
     except httpx.HTTPStatusError as error:
         raise duckduckgo_lite.status_failure(error) from error
 

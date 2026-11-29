@@ -54,6 +54,7 @@ def test_the_requests_forward_only_options_the_ddgs_provider_has() -> None:
     for request in profiles.REQUESTS:
         assert dict(request.option_fields) == {
             "DDGS_REGION": "kl",
+            "DDGS_SAFESEARCH": "kp",
             "DDGS_TIMELIMIT": "df",
         }, request.kind
         assert {option for option, _ in request.option_fields} <= declared

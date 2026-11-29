@@ -14117,6 +14117,9 @@ WEBSEARCH_ROTATIONS = websearch_rotation_keys()
 #: gains ``"deepseek"``, moving those two selects relative to the 7.121.x baselines.
 _PR1C_MOVED_SELECTS = ("EXA_SEARCH_TYPE", "WEB_SEARCH_PROVIDER")
 
+#: 8.75.0 (PR 40): ``DDGS_BACKEND`` options clarify curated auto vs disabled engines.
+_PR40_MOVED_SELECTS = ("DDGS_BACKEND",)
+
 #: 7.122.3 (U27): the one field declared as a `select` whose options are
 #: exactly false/true. It now reads Off/On like every other switch; its value
 #: is untouched, so only the option text moves.
@@ -14396,7 +14399,13 @@ def test_jsdom_the_page_is_the_base_page_with_the_additions_taken_out(
         key for key in WEBSEARCH_ROTATIONS if key != "DEEPSEEK_SEARCH_API_KEY_ROTATION"
     ]
     assert moved == sorted(
-        [SAVED_NUMBER_KEY, *base_rotations, BOOLEAN_SELECT_KEY, *_PR1C_MOVED_SELECTS]
+        [
+            SAVED_NUMBER_KEY,
+            *base_rotations,
+            BOOLEAN_SELECT_KEY,
+            *_PR1C_MOVED_SELECTS,
+            *_PR40_MOVED_SELECTS,
+        ]
     )
     for key in base_rotations:
         assert base["controls"][key] is None, key
@@ -14438,9 +14447,26 @@ def test_jsdom_only_the_cells_this_release_names_moved(select_blank) -> None:
     )
     assert moved == sorted([*UNLISTED_SAVED, SAVED_NUMBER_KEY, TAVILY_ROTATION])
     assert sorted(record["fields"]) == sorted([*UNLISTED_SAVED, SAVED_NUMBER_KEY])
+    _ddgs_option_keys = frozenset({"optionValues", "optionLabels", "selectedIndex"})
     for key, entry in record["fields"].items():
         assert entry["before"] == base["fields"][key], key
-        assert entry["after"] == select_blank["fields"][key], key
+        if key in _PR40_MOVED_SELECTS:
+            # 8.75.0 (PR 40) updates DDGS_BACKEND option list (curated auto vs
+            # disabled engines); its saved unlisted value/state stays identical.
+            assert {
+                k: v for k, v in entry["after"].items() if k not in _ddgs_option_keys
+            } == {
+                k: v
+                for k, v in select_blank["fields"][key].items()
+                if k not in _ddgs_option_keys
+            }, key
+            assert "duckduckgo" in select_blank["fields"][key]["optionValues"]
+            assert (
+                "bing (disabled in ddgs 9.16.1 -> auto)"
+                in select_blank["fields"][key]["optionLabels"]
+            )
+        else:
+            assert entry["after"] == select_blank["fields"][key], key
     assert base["fields"][TAVILY_ROTATION] == {"present": False}
     tavily = select_blank["fields"][TAVILY_ROTATION]
     assert tavily["savedOption"] == _marked_label("on_error")
@@ -14696,20 +14722,38 @@ def test_jsdom_7_121_2_adds_the_rotation_fields_and_moves_nothing_else(
     base_rotations = [
         key for key in WEBSEARCH_ROTATIONS if key != "DEEPSEEK_SEARCH_API_KEY_ROTATION"
     ]
-    assert moved == sorted([*base_rotations, BOOLEAN_SELECT_KEY, *_PR1C_MOVED_SELECTS])
+    assert moved == sorted(
+        [
+            *base_rotations,
+            BOOLEAN_SELECT_KEY,
+            *_PR1C_MOVED_SELECTS,
+            *_PR40_MOVED_SELECTS,
+        ]
+    )
     assert record["controls"] == base_rotations
     for key in base_rotations:
         assert base["controls_sha256"][key] is None, key
-    # 7.122.3 (U27) moved BOOLEAN_SELECT_KEY and 8.25.0 added options to
-    # EXA_SEARCH_TYPE and WEB_SEARCH_PROVIDER, so 531 of 547 keep exact bytes.
-    assert len(base["controls_sha256"]) - len(moved) == 531
+    # 7.122.3 (U27) moved BOOLEAN_SELECT_KEY, 8.25.0 added options to
+    # EXA_SEARCH_TYPE and WEB_SEARCH_PROVIDER, and 8.75.0 updated DDGS_BACKEND,
+    # so 530 of 547 keep exact bytes.
+    assert len(base["controls_sha256"]) - len(moved) == 530
 
     moved_fields = sorted(
         key
         for key, cell in base["fields"].items()
         if select_blank["fields"].get(key) != cell
     )
-    assert moved_fields == [TAVILY_ROTATION] == sorted(record["fields"])
+    assert moved_fields == sorted([TAVILY_ROTATION, *_PR40_MOVED_SELECTS])
+    assert sorted(record["fields"]) == [TAVILY_ROTATION]
+    _ddgs_option_keys = frozenset({"optionValues", "optionLabels", "selectedIndex"})
+    for key in _PR40_MOVED_SELECTS:
+        assert {
+            k: v for k, v in base["fields"][key].items() if k not in _ddgs_option_keys
+        } == {
+            k: v
+            for k, v in select_blank["fields"][key].items()
+            if k not in _ddgs_option_keys
+        }, key
     assert record["fields"][TAVILY_ROTATION]["before"] == {"present": False}
     assert (
         record["fields"][TAVILY_ROTATION]["after"]

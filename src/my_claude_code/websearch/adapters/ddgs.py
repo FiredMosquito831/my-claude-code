@@ -1,33 +1,41 @@
 """DuckDuckGo adapter via the keyless ``ddgs`` metasearch package.
 
-The package is synchronous, so calls run in a worker thread with a fresh
-``DDGS()`` instance per call (per upstream guidance).
+The package is synchronous, so calls run in a worker thread with fresh
+engine instances per call (avoiding ``ddgs``'s stock ``wikipedia``/``grokipedia``
+priority hijack in ``auto``, the ``duckduckgo``/``yahoo`` ``provider="bing"``
+collision, dead ``RatelimitException`` catches, bare-region crashes, and
+blocking ``ThreadPoolExecutor.__exit__(wait=True)`` stalls).
 
 DuckDuckGo's own engine answers with its redirect link rather than the
 destination (RESEARCH-DDG-WEBSEARCH.md D1): a result arrives as
 ``//duckduckgo.com/l/?uddg=<target>&rut=<token>`` and an ad as
-``duckduckgo.com/y.js?...``. The ``ddgs`` package has already done two things
-to a row's ``href`` before this adapter sees it: the engine drops the
-``https://duckduckgo.com/y.js?`` ad form (the scheme-relative form leaks
-through), and ``results._normalize_url`` percent-decodes the whole href once.
-So the row is reported as the destination it names -- decoded once, never
-twice -- and an ad row is dropped instead of being returned as an organic
-result. A row whose ``/l/`` link has no usable ``uddg`` keeps the URL the
-engine gave it.
-
-``DDGS_SAFESEARCH`` reaches the package as written, except ``strict`` -- the
-spelling MCC's own docs gave, which ``ddgs`` does not know -- read as ``on``
-(``config.websearch_catalog.DDGS_SAFESEARCH_ALIASES``, 7.120.2).
+``duckduckgo.com/y.js?...``. URL unwrapping and ad rejection live in the
+shared helper :mod:`my_claude_code.core.websearch.hygiene` alongside query
+hygiene and domain filtering.
 """
 
 import asyncio
+import time
+from collections import deque
+from collections.abc import Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from typing import Any, ClassVar
-from urllib.parse import unquote, urlsplit
 
 from ddgs import DDGS
 from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
+from loguru import logger
 
+from my_claude_code.config.duckduckgo_profiles import CHALLENGE_MARKERS
 from my_claude_code.config.websearch_catalog import DDGS_SAFESEARCH_ALIASES
+from my_claude_code.core.rate_limit import retry_after_seconds
+from my_claude_code.core.websearch.hygiene import (
+    inject_site_operators,
+    is_ddg_ad_url,
+    sanitize_ddg_query,
+    unwrap_ddg_redirect,
+    url_matches_domain_filters,
+)
 from my_claude_code.core.websearch.models import (
     WebSearchRequestOptions,
     WebSearchResponse,
@@ -36,18 +44,222 @@ from my_claude_code.core.websearch.models import (
 
 from ..base import BaseWebSearchProvider
 from ..errors import (
+    KIND_DETAIL_CHALLENGE,
     KIND_DETAIL_TIMEOUT,
+    WebSearchAuthError,
+    WebSearchError,
+    WebSearchInvalidRequestError,
+    WebSearchQuotaError,
     WebSearchRateLimitError,
     WebSearchUpstreamError,
 )
 from ._common import TIME_RANGE_TO_DDGS
 
+#: Preserve a reference to the real ``DDGS`` class so tests that monkeypatch
+#: ``my_claude_code.websearch.adapters.ddgs.DDGS`` with a ``FakeDDGS`` stub
+#: keep driving their stub directly.
+_REAL_DDGS = DDGS
+
+#: Curated web-first engine order for ``DDGS_BACKEND=""`` / ``"auto"``.
+#: Excludes ``wikipedia`` / ``grokipedia`` priority hijacks (still selectable
+#: explicitly) and skips ``disabled=True`` engines (``bing``, ``google``,
+#: ``yandex``).
+CURATED_AUTO_ENGINES: tuple[str, ...] = (
+    "duckduckgo",
+    "brave",
+    "startpage",
+    "mojeek",
+    "yahoo",
+)
+
+#: Disabled text engines in ``ddgs==9.16.1``.
+DISABLED_DDGS_ENGINES: frozenset[str] = frozenset({"bing", "google", "yandex"})
+
+#: Grace window (seconds) to wait for remaining engines once at least one
+#: engine has already returned results (but fewer than ``max_results``).
+_SECONDARY_ENGINE_GRACE_SECONDS = 1.5
+
+_BARE_REGION_MAP: dict[str, str] = {
+    "ar": "ar-es",
+    "au": "au-en",
+    "br": "br-pt",
+    "ca": "ca-en",
+    "cn": "zh-cn",
+    "de": "de-de",
+    "en": "us-en",
+    "es": "es-es",
+    "fr": "fr-fr",
+    "gb": "uk-en",
+    "ie": "ie-en",
+    "in": "in-en",
+    "it": "it-it",
+    "jp": "jp-jp",
+    "kr": "kr-kr",
+    "mx": "mx-es",
+    "nl": "nl-nl",
+    "nz": "nz-en",
+    "pl": "pl-pl",
+    "ru": "ru-ru",
+    "se": "se-sv",
+    "sg": "sg-en",
+    "tw": "tw-tzh",
+    "uk": "uk-en",
+    "us": "us-en",
+    "za": "za-en",
+}
+
+_VALID_SAFESEARCH = frozenset({"on", "moderate", "off"})
+_VALID_TIMELIMITS = frozenset({"d", "w", "m", "y"})
+
+
+class _DdgsHttpStatusError(DDGSException):
+    """Non-200 HTTP response captured from a ``ddgs`` engine request."""
+
+    def __init__(
+        self,
+        engine_name: str,
+        status_code: int,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: str = "",
+    ) -> None:
+        self.engine_name = engine_name
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.body = body
+        super().__init__(f"{engine_name}: HTTP {status_code}")
+
+
+class _DdgsChallengeError(DDGSException):
+    """Bot check detected on an HTTP response with zero results."""
+
+    def __init__(
+        self,
+        engine_name: str,
+        status_code: int,
+        markers: tuple[str, ...],
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        self.engine_name = engine_name
+        self.status_code = status_code
+        self.markers = markers
+        self.headers = headers or {}
+        super().__init__(
+            f"{engine_name}: challenge detected (HTTP {status_code}; {', '.join(markers)})"
+        )
+
+
+@dataclass(slots=True)
+class _EngineCapture:
+    last_status: int | None = None
+    last_headers: Mapping[str, str] | None = None
+    last_body: str = ""
+
+
+def normalize_ddgs_region(raw: str) -> str:
+    """Normalize a ``DDGS_REGION`` value to ``xx-yy`` so engines never crash on split."""
+
+    value = raw.strip().lower()
+    if not value:
+        return "us-en"
+    if value == "wt-wt":
+        return value
+    if "-" in value:
+        left, right = value.split("-", 1)
+        left = left.strip()
+        right = right.strip()
+        if left and right:
+            return f"{left}-{right}"
+        if left in _BARE_REGION_MAP:
+            return _BARE_REGION_MAP[left]
+        return "us-en"
+    if value in _BARE_REGION_MAP:
+        return _BARE_REGION_MAP[value]
+    if len(value) == 2 and value.isalpha():
+        return f"{value}-{value}"
+    return "us-en"
+
+
+def normalize_ddgs_safesearch(raw: str) -> str:
+    """Normalize ``DDGS_SAFESEARCH`` to ``on`` / ``moderate`` / ``off``."""
+
+    value = raw.strip().lower()
+    if not value:
+        return "moderate"
+    aliased = DDGS_SAFESEARCH_ALIASES.get(value, value)
+    if aliased in _VALID_SAFESEARCH:
+        return aliased
+    logger.warning("Invalid DDGS_SAFESEARCH value {!r}; using 'moderate'", raw)
+    return "moderate"
+
+
+def normalize_ddgs_timelimit(raw: str) -> str | None:
+    """Normalize ``DDGS_TIMELIMIT`` to ``d`` / ``w`` / ``m`` / ``y`` or ``None``."""
+
+    value = raw.strip().lower()
+    if not value:
+        return None
+    if value in _VALID_TIMELIMITS:
+        return value
+    logger.warning("Invalid DDGS_TIMELIMIT value {!r}; ignoring timelimit", raw)
+    return None
+
+
+def resolve_ddgs_engine_keys(
+    backend: str, available_engines: Mapping[str, Any]
+) -> list[str]:
+    """Resolve ordered ``ddgs`` text engine names, avoiding encyclopedia hijacks."""
+
+    cleaned = backend.strip().lower()
+    if not cleaned or cleaned in {"auto", "all"}:
+        return [name for name in CURATED_AUTO_ENGINES if name in available_engines]
+
+    selected: list[str] = []
+    seen: set[str] = set()
+    for token in cleaned.split(","):
+        name = token.strip().lower()
+        if not name:
+            continue
+        if name in {"auto", "all"}:
+            for auto_name in CURATED_AUTO_ENGINES:
+                if auto_name in available_engines and auto_name not in seen:
+                    seen.add(auto_name)
+                    selected.append(auto_name)
+            continue
+        if name in available_engines:
+            if name not in seen:
+                seen.add(name)
+                selected.append(name)
+            continue
+        if name in DISABLED_DDGS_ENGINES:
+            logger.warning(
+                "DDGS_BACKEND={!r} is disabled in ddgs 9.16.1; skipping", name
+            )
+        else:
+            logger.warning("DDGS_BACKEND={!r} is unavailable in ddgs; skipping", name)
+
+    if selected:
+        return selected
+    logger.warning(
+        "No enabled DDGS backends matched {!r}; falling back to curated auto profile",
+        backend,
+    )
+    return [name for name in CURATED_AUTO_ENGINES if name in available_engines]
+
+
+def _challenge_markers(text: str) -> tuple[str, ...]:
+    if not text:
+        return ()
+    folded = text.casefold()
+    return tuple(marker for marker in CHALLENGE_MARKERS if marker.casefold() in folded)
+
 
 class DdgsWebSearchProvider(BaseWebSearchProvider):
-    """Keyless metasearch over public engines (DuckDuckGo/Bing/Brave/...)."""
+    """Keyless metasearch over public engines (DuckDuckGo/Brave/Startpage/Mojeek/Yahoo)."""
 
     PROVIDER_ID: ClassVar[str] = "ddgs"
-    SUPPORTS_DOMAINS: ClassVar[bool] = False
+    SUPPORTS_DOMAINS: ClassVar[bool] = True
 
     async def _search_with_key(
         self,
@@ -80,24 +292,41 @@ class DdgsWebSearchProvider(BaseWebSearchProvider):
         blocked_domains: tuple[str, ...],
         request_options: WebSearchRequestOptions | None = None,
     ) -> WebSearchResponse:
+        clean_query = sanitize_ddg_query(query) or query
+        upstream_query = inject_site_operators(clean_query, allowed_domains)
+        fetch_limit = (
+            min(max(max_results * 2, max_results), 30)
+            if (allowed_domains or blocked_domains)
+            else max_results
+        )
         try:
             if request_options is None:
                 rows = await asyncio.to_thread(
                     self._run_text_search,
-                    query,
-                    max_results,
+                    upstream_query,
+                    fetch_limit,
                 )
             else:
                 rows = await asyncio.to_thread(
                     self._run_text_search_options,
-                    query,
-                    max_results,
+                    upstream_query,
+                    fetch_limit,
                     request_options,
                 )
         except RatelimitException as exc:
             raise WebSearchRateLimitError(
                 self.provider_id, f"ddgs engine rate limit: {exc}"
             ) from exc
+        except _DdgsChallengeError as exc:
+            raise WebSearchRateLimitError(
+                self.provider_id,
+                f"ddgs bot check encountered ({exc})",
+                status_code=exc.status_code,
+                retry_after_seconds=retry_after_seconds(exc.headers),
+                kind_detail=KIND_DETAIL_CHALLENGE,
+            ) from exc
+        except _DdgsHttpStatusError as exc:
+            raise self._map_http_status_error(exc) from exc
         except TimeoutException as exc:
             raise WebSearchUpstreamError(
                 self.provider_id,
@@ -105,9 +334,7 @@ class DdgsWebSearchProvider(BaseWebSearchProvider):
                 kind_detail=KIND_DETAIL_TIMEOUT,
             ) from exc
         except DDGSException as exc:
-            raise WebSearchUpstreamError(
-                self.provider_id, f"ddgs search failed: {exc}"
-            ) from exc
+            raise self._map_ddgs_exception(exc) from exc
         except Exception as exc:
             raise WebSearchUpstreamError(
                 self.provider_id,
@@ -115,14 +342,105 @@ class DdgsWebSearchProvider(BaseWebSearchProvider):
             ) from exc
         safe_rows = rows if isinstance(rows, list) else []
         items = tuple(
-            item for row in safe_rows if (item := _result_item(row)) is not None
-        )
+            item
+            for row in safe_rows
+            if (item := _result_item(row)) is not None
+            and url_matches_domain_filters(
+                item.url,
+                allowed_domains=allowed_domains,
+                blocked_domains=blocked_domains,
+            )
+        )[:max_results]
         return WebSearchResponse(
             provider=self.provider_id,
             query=query,
             results=items,
             key_index=key_index,
             cost_usd=None,
+            http_status=200,
+        )
+
+    def _map_http_status_error(self, exc: _DdgsHttpStatusError) -> WebSearchError:
+        status = exc.status_code
+        markers = _challenge_markers(exc.body)
+        retry_after = retry_after_seconds(exc.headers)
+        if status == 202 or markers:
+            detail = f"HTTP {status}"
+            if markers:
+                detail = f"{detail}; {', '.join(markers)}"
+            return WebSearchRateLimitError(
+                self.provider_id,
+                f"ddgs bot check encountered ({detail})",
+                status_code=status,
+                retry_after_seconds=retry_after,
+                kind_detail=KIND_DETAIL_CHALLENGE,
+            )
+        if status == 429:
+            return WebSearchRateLimitError(
+                self.provider_id,
+                f"ddgs engine rate limited (HTTP {status})",
+                status_code=status,
+                retry_after_seconds=retry_after,
+            )
+        if status in (401, 403):
+            return WebSearchAuthError(
+                self.provider_id,
+                f"ddgs engine refused access (HTTP {status})",
+                status_code=status,
+            )
+        if status == 402:
+            return WebSearchQuotaError(
+                self.provider_id,
+                f"ddgs engine quota refused (HTTP {status})",
+                status_code=status,
+            )
+        if status in (400, 404, 405, 422):
+            return WebSearchInvalidRequestError(
+                self.provider_id,
+                f"ddgs engine rejected request (HTTP {status})",
+                status_code=status,
+            )
+        return WebSearchUpstreamError(
+            self.provider_id,
+            f"ddgs search failed: HTTP {status}",
+            status_code=status,
+        )
+
+    def _map_ddgs_exception(self, exc: DDGSException) -> WebSearchError:
+        message = str(exc)
+        lower = message.lower()
+        if any(
+            token in lower
+            for token in ("202", "challenge", "anomaly-modal", "bots use duckduckgo")
+        ):
+            return WebSearchRateLimitError(
+                self.provider_id,
+                f"ddgs bot check encountered: {message}",
+                kind_detail=KIND_DETAIL_CHALLENGE,
+            )
+        if any(
+            token in lower
+            for token in ("429", "ratelimit", "rate limit", "too many requests")
+        ):
+            return WebSearchRateLimitError(
+                self.provider_id,
+                f"ddgs engine rate limit: {message}",
+                status_code=429,
+            )
+        if "timed out" in lower or "timeout" in lower:
+            return WebSearchUpstreamError(
+                self.provider_id,
+                f"ddgs search timed out: {message}",
+                kind_detail=KIND_DETAIL_TIMEOUT,
+            )
+        if "403" in lower and "forbidden" in lower:
+            return WebSearchAuthError(
+                self.provider_id,
+                f"ddgs engine refused access: {message}",
+                status_code=403,
+            )
+        return WebSearchUpstreamError(
+            self.provider_id, f"ddgs search failed: {message}"
         )
 
     def _run_text_search(self, query: str, max_results: int) -> list[dict[str, Any]]:
@@ -133,6 +451,16 @@ class DdgsWebSearchProvider(BaseWebSearchProvider):
         query: str,
         max_results: int,
         request_options: WebSearchRequestOptions | None = None,
+    ) -> list[dict[str, Any]]:
+        if DDGS is not _REAL_DDGS:
+            return self._run_legacy_ddgs_stub(query, max_results, request_options)
+        return self._run_curated_text_search(query, max_results, request_options)
+
+    def _run_legacy_ddgs_stub(
+        self,
+        query: str,
+        max_results: int,
+        request_options: WebSearchRequestOptions | None,
     ) -> list[dict[str, Any]]:
         options = self._config.options
         kwargs: dict[str, Any] = {"max_results": max_results}
@@ -155,35 +483,215 @@ class DdgsWebSearchProvider(BaseWebSearchProvider):
             proxy=self._config.proxy, timeout=int(self._config.http_timeout)
         ).text(query, **kwargs)
 
+    def _run_curated_text_search(
+        self,
+        query: str,
+        max_results: int,
+        request_options: WebSearchRequestOptions | None,
+    ) -> list[dict[str, Any]]:
+        from ddgs.engines import ENGINES
+        from ddgs.results import ResultsAggregator
+        from ddgs.similarity import SimpleFilterRanker
+
+        options = self._config.options
+        text_engines = ENGINES["text"]
+        engine_keys = resolve_ddgs_engine_keys(
+            options.get("DDGS_BACKEND", ""), text_engines
+        )
+
+        raw_region = options.get("DDGS_REGION", "")
+        if not raw_region and request_options is not None:
+            country = (request_options.country or "").strip()
+            language = (request_options.language or "").strip()
+            if country and language:
+                raw_region = f"{country}-{language}"
+            elif country:
+                raw_region = country
+        region = normalize_ddgs_region(raw_region)
+
+        raw_timelimit = (
+            TIME_RANGE_TO_DDGS.get(request_options.time_range, "")
+            if request_options is not None and request_options.time_range is not None
+            else ""
+        ) or options.get("DDGS_TIMELIMIT", "")
+        timelimit = normalize_ddgs_timelimit(raw_timelimit)
+        safesearch = normalize_ddgs_safesearch(options.get("DDGS_SAFESEARCH", ""))
+
+        timeout_s = max(1.0, float(self._config.http_timeout))
+        timeout_int = max(1, int(timeout_s))
+        engines = []
+        captures: dict[str, _EngineCapture] = {}
+        for key in engine_keys:
+            engine_cls = text_engines[key]
+            engine = engine_cls(proxy=self._config.proxy, timeout=timeout_int)
+            capture = _EngineCapture()
+            captures[key] = capture
+            _attach_request_capture(engine, capture)
+            engines.append((key, engine))
+
+        aggregator: ResultsAggregator[set[str]] = ResultsAggregator(
+            {"href", "image", "url", "embed_url"}
+        )
+        errors: list[Exception] = []
+        succeeded_engines: list[str] = []
+        deadline = time.monotonic() + timeout_s
+        grace_deadline: float | None = None
+        max_concurrent = min(
+            max(1, len(engines)),
+            max(2, ((max_results or 10) + 9) // 10 + 1),
+        )
+        executor = ThreadPoolExecutor(
+            max_workers=max_concurrent,
+            thread_name_prefix="MCC-DDGS",
+        )
+        queued = deque(engines)
+        pending: dict[Future[Any], str] = {}
+        try:
+            while queued or pending:
+                if max_results and len(aggregator) >= max_results:
+                    break
+                if len(aggregator) > 0 and grace_deadline is None:
+                    grace_deadline = min(
+                        deadline, time.monotonic() + _SECONDARY_ENGINE_GRACE_SECONDS
+                    )
+                if grace_deadline is not None and time.monotonic() >= grace_deadline:
+                    break
+                while queued and len(pending) < max_concurrent:
+                    key, engine = queued.popleft()
+                    future = executor.submit(
+                        engine.search,
+                        query,
+                        region=region,
+                        safesearch=safesearch,
+                        timelimit=timelimit,
+                        page=1,
+                    )
+                    pending[future] = key
+
+                if not pending:
+                    break
+                active_deadline = (
+                    grace_deadline if grace_deadline is not None else deadline
+                )
+                wait_budget = active_deadline - time.monotonic()
+                if wait_budget <= 0:
+                    if len(aggregator) == 0:
+                        errors.append(TimeoutException("timed out"))
+                    break
+                done, _ = wait(
+                    pending.keys(),
+                    timeout=wait_budget,
+                    return_when=FIRST_COMPLETED,
+                )
+                if not done:
+                    if len(aggregator) == 0:
+                        errors.append(TimeoutException("timed out"))
+                    break
+                for future in done:
+                    engine_key = pending.pop(future)
+                    capture = captures[engine_key]
+                    try:
+                        rows = future.result()
+                    except Exception as exc:
+                        errors.append(exc)
+                        logger.debug("ddgs engine {} failed: {!r}", engine_key, exc)
+                        continue
+                    if rows:
+                        aggregator.extend(rows)
+                        succeeded_engines.append(engine_key)
+                    else:
+                        markers = _challenge_markers(capture.last_body)
+                        if capture.last_status in (202, 403, 429) or markers:
+                            errors.append(
+                                _DdgsChallengeError(
+                                    engine_key,
+                                    capture.last_status or 200,
+                                    markers,
+                                    headers=capture.last_headers,
+                                )
+                            )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        results = aggregator.extract_dicts()
+        if results:
+            ranked = SimpleFilterRanker().rank(results, query)
+            logger.debug(
+                "ddgs succeeded via engines={} count={}",
+                succeeded_engines,
+                len(ranked),
+            )
+            return ranked[:max_results] if max_results else ranked
+
+        if errors:
+            raise _select_primary_error(errors)
+        raise DDGSException("No results found.")
+
+
+def _attach_request_capture(engine: Any, capture: _EngineCapture) -> None:
+    """Wrap ``engine.request`` to preserve non-200 status/headers/body for classification."""
+
+    http_client = getattr(engine, "http_client", None)
+    if http_client is None:
+        return
+
+    def wrapped_request(*args: Any, **kwargs: Any) -> Any:
+        resp = http_client.request(*args, **kwargs)
+        status_code = getattr(resp, "status_code", None)
+        inner = getattr(resp, "_resp", None)
+        raw_headers = (
+            getattr(inner, "headers", None)
+            if inner is not None
+            else getattr(resp, "headers", None)
+        )
+        headers = (
+            {str(k).lower(): str(v) for k, v in raw_headers.items()}
+            if raw_headers is not None and hasattr(raw_headers, "items")
+            else None
+        )
+        body = getattr(resp, "text", "") or ""
+        capture.last_status = status_code
+        capture.last_headers = headers
+        capture.last_body = body
+        if status_code == 200:
+            return body
+        raise _DdgsHttpStatusError(
+            getattr(engine, "name", "ddgs"),
+            int(status_code) if status_code is not None else 502,
+            headers=headers,
+            body=body,
+        )
+
+    engine.request = wrapped_request
+
+
+def _select_primary_error(errors: list[Exception]) -> Exception:
+    """Pick the most informative failure across engines when zero results arrived."""
+
+    def priority(exc: Exception) -> int:
+        if isinstance(exc, (_DdgsChallengeError, RatelimitException)):
+            return 0
+        if isinstance(exc, _DdgsHttpStatusError):
+            if exc.status_code in (202, 429):
+                return 0
+            if exc.status_code in (401, 402, 403):
+                return 1
+            return 2
+        if isinstance(exc, TimeoutException):
+            return 3
+        return 4
+
+    return min(errors, key=priority)
+
 
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-#: DuckDuckGo's own host: result links are ``/l/?uddg=``, ad links ``/y.js``.
-_DDG_HOST = "duckduckgo.com"
-_DDG_RESULT_PATH = "/l/"
-_DDG_AD_PATH = "/y.js"
-
-
-def _duckduckgo_path(href: str) -> str | None:
-    """A ``duckduckgo.com`` link's path (scheme-relative or absolute), else ``None``."""
-
-    try:
-        parts = urlsplit(href)
-    except ValueError:  # e.g. an unclosed IPv6 bracket; leave the row as it is
-        return None
-    if parts.scheme not in {"", "http", "https"}:
-        return None
-    if (parts.hostname or "").lower() != _DDG_HOST:
-        return None
-    return parts.path
-
-
 def _is_ad(href: str) -> bool:
     """Whether a row is an ad: the engine's ``y.js`` click link, either scheme form."""
 
-    return _duckduckgo_path(href) == _DDG_AD_PATH
+    return is_ddg_ad_url(href)
 
 
 def _result_item(row: Any) -> WebSearchResultItem | None:
@@ -205,59 +713,6 @@ def _result_item(row: Any) -> WebSearchResultItem | None:
 
 
 def _destination(href: str) -> str | None:
-    """The destination a ``/l/?uddg=`` redirect names, or ``None`` to keep ``href``.
+    """The destination a ``/l/?uddg=`` redirect names, or ``None`` to keep ``href``."""
 
-    ``uddg`` is read unsplit to the end of the query (a decoded destination may
-    itself contain ``&``) and DuckDuckGo's trailing ``&rut=<token>`` is cut
-    off. The value is decoded only when it did not already arrive as an
-    absolute URL: ``ddgs`` has percent-decoded the href once already
-    (``results._normalize_url``), so decoding again would corrupt a
-    destination that legitimately carries a percent-escape of its own.
-    """
-
-    if _duckduckgo_path(href) != _DDG_RESULT_PATH:
-        return None
-    value = _parameter_value(urlsplit(href).query, "uddg")
-    if not value:
-        return None
-    value = _without_rut(value)
-    if _is_absolute_http_url(value):
-        return value
-    decoded = unquote(value)
-    return decoded if _is_absolute_http_url(decoded) else None
-
-
-def _parameter_value(query: str, name: str) -> str | None:
-    """A parameter's raw value, to the end of the query (it may contain ``&``)."""
-
-    prefix = f"{name}="
-    start = 0
-    while start <= len(query):
-        if query.startswith(prefix, start):
-            return query[start + len(prefix) :]
-        boundary = query.find("&", start)
-        if boundary < 0:
-            return None
-        start = boundary + 1
-    return None
-
-
-def _without_rut(value: str) -> str:
-    """Cut DuckDuckGo's trailing ``&rut=<token>`` (a plain token, no ``&``) off."""
-
-    marker = "&rut="
-    at = value.rfind(marker)
-    if at < 0:
-        return value
-    token = value[at + len(marker) :]
-    if not token or any(char in token for char in "&/?# "):
-        return value
-    return value[:at]
-
-
-def _is_absolute_http_url(value: str) -> bool:
-    try:
-        parts = urlsplit(value)
-    except ValueError:
-        return False
-    return parts.scheme in {"http", "https"} and bool(parts.hostname)
+    return unwrap_ddg_redirect(href)

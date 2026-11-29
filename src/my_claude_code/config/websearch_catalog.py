@@ -101,9 +101,12 @@ WEBSEARCH_CATALOG: dict[str, WebSearchDescriptor] = {
         base_url_attr=None,
         requires_key=False,
         auth_kind="keyless",
-        supports_domains=False,
+        supports_domains=True,
         free_tier="Free, keyless (unofficial metasearch)",
-        notes="Uses the ddgs package (DDGS().text()); engines may IP-rate-limit.",
+        notes=(
+            "Uses the ddgs package with a curated web-first auto profile "
+            "(duckduckgo, brave, startpage, mojeek, yahoo); engines may IP-rate-limit."
+        ),
         advanced_options=(
             WebSearchOptionSpec(
                 env="DDGS_BACKEND",
@@ -111,19 +114,21 @@ WEBSEARCH_CATALOG: dict[str, WebSearchDescriptor] = {
                 field_type="select",
                 default="",
                 options=(
-                    ("", "auto (default)"),
-                    ("bing", "bing"),
-                    ("brave", "brave"),
+                    ("", "auto (web-first default)"),
                     ("duckduckgo", "duckduckgo"),
-                    ("google", "google"),
-                    ("mojeek", "mojeek"),
+                    ("brave", "brave"),
                     ("startpage", "startpage"),
-                    ("yandex", "yandex"),
+                    ("mojeek", "mojeek"),
                     ("yahoo", "yahoo"),
                     ("wikipedia", "wikipedia"),
+                    ("grokipedia", "grokipedia"),
+                    ("bing", "bing (disabled in ddgs 9.16.1 -> auto)"),
+                    ("google", "google (disabled in ddgs 9.16.1 -> auto)"),
+                    ("yandex", "yandex (disabled in ddgs 9.16.1 -> auto)"),
                 ),
                 cost_note=(
                     "free; pin one engine to dodge per-engine rate limits. "
+                    "auto uses MCC's web-first engines (duckduckgo, brave, startpage, mojeek, yahoo). "
                     "bing, google and yandex are switched off inside ddgs "
                     "9.16.1, the version MCC ships: choosing one runs auto."
                 ),
@@ -173,7 +178,8 @@ WEBSEARCH_CATALOG: dict[str, WebSearchDescriptor] = {
                 cost_note=(
                     "Empty = moderate, the DDGS default. Only the engines that "
                     "read it apply it (Brave, Mojeek and Startpage in ddgs "
-                    "9.16.1); DuckDuckGo's own engine ignores it. strict, the "
+                    "9.16.1); DuckDuckGo's own engine ignores it, while the "
+                    "keyless DuckDuckGo hop forwards it as kp. strict, the "
                     "spelling older MCC docs gave, is read as on."
                 ),
             ),

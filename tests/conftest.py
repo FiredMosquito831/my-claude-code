@@ -119,6 +119,20 @@ def _reset_seen_settings_files():
 
 
 @pytest.fixture(autouse=True)
+def _reset_search_dedup_cache():
+    """8.75.0: the short-TTL search dedup cache is process-wide.
+
+    Reset between tests so one test's ddgs/legacy response is never served to an
+    unrelated test that reuses the same sample query.
+    """
+    from my_claude_code.core.websearch.cache import reset_search_dedup_cache
+
+    reset_search_dedup_cache()
+    yield
+    reset_search_dedup_cache()
+
+
+@pytest.fixture(autouse=True)
 def _reset_websearch_telemetry_context():
     """Ensure websearch telemetry ContextVars never leak across tests."""
     from my_claude_code.websearch.errors import reset_last_http_status

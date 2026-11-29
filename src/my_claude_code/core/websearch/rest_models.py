@@ -225,6 +225,7 @@ class WebSearchRestResponse(BaseModel):
     request_id: str | None = None
     usage: WebSearchRestUsage
     images: list[str | dict[str, Any]] | None = Field(default=None, exclude=True)
+    cache_hit: bool = False
 
 
 class WebFetchRestRequest(BaseModel):
