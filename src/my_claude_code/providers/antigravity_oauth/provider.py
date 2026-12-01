@@ -111,6 +111,8 @@ _ZERO_OUTPUT_MESSAGE = (
 class AntigravityUnavailableError(AntigravityOAuthError):
     """No usable Antigravity credential exists for this request."""
 
+    safe_message = True
+
 
 # ---------------------------------------------------------------------------
 # Usage
@@ -1099,8 +1101,9 @@ class AntigravityOAuthProvider(BaseProvider):
 
         try:
             parse = await self._fetch_roster()
-        except Exception:
-            return listing.model_infos(listing.RosterParse())
+        except Exception as error:
+            logger.warning("Antigravity model list declined: {}", error)
+            raise
         return listing.model_infos(parse)
 
     def output_cap_for_model(self, model_id: str) -> int | None:

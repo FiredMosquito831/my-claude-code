@@ -69,6 +69,17 @@ class AdminRuntimePort(Protocol):
 
     def catalogue_refresh_status(self) -> dict[str, Any]: ...
 
+    def discovery_status(self) -> dict[str, Any]: ...
+
+    async def sync_connected_provider(
+        self,
+        provider_id: str,
+        *,
+        connected: bool | None = None,
+        rebuild: bool = True,
+        refresh: bool = True,
+    ) -> ProviderModelRefreshResult: ...
+
     async def refresh_models(self) -> ProviderModelRefreshResult: ...
 
     async def marketplace_reads(

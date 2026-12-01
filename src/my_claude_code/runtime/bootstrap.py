@@ -17,6 +17,7 @@ from my_claude_code.messaging.transcription import TranscriptionService
 from my_claude_code.messaging.voice import Transcriber
 from my_claude_code.providers.media.registry import MEDIA_REGISTRY
 from my_claude_code.providers.nvidia_nim.voice import NvidiaNimTranscriber
+from my_claude_code.providers.runtime.discovery import live_connected_provider_ids
 
 from .application import ApplicationRuntime, RestartCallback
 from .asgi import RuntimeASGIApp
@@ -61,6 +62,7 @@ def build_asgi_app(
     install_keep_accepting()
     provider_manager = ProviderRuntimeManager(
         settings,
+        connected_provider_ids=live_connected_provider_ids,
         model_catalog_publisher=HarnessCatalogueFanoutPublisher(),
     )
     remote_hub = RemoteRuntimeHub(settings)

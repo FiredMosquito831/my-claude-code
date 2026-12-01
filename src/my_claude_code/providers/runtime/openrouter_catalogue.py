@@ -84,6 +84,7 @@ from my_claude_code.providers.model_listing import (
 )
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
+from .catalogue_refresh import CatalogueRefreshCoordinator
 from .config import masked_exit_for, string_setting
 
 #: The one provider whose own list this IS: its rows feed no existing field.
@@ -572,16 +573,22 @@ async def fetch_openrouter_live(url: str, *, proxy: str | None, timeout: float) 
         await client.aclose()
 
 
-async def refresh_openrouter_live(
-    settings: Settings,
-    path: Path | None = None,
-    url: str = OPENROUTER_LIVE_URL,
-) -> OpenRouterLiveRefresh:
-    """Fetch through the ``open_router`` chain, check, and store; never raises."""
+_refresh_coordinator: CatalogueRefreshCoordinator[OpenRouterLiveRefresh] = (
+    CatalogueRefreshCoordinator()
+)
 
-    if not openrouter_live_enabled(settings):
-        return OpenRouterLiveRefresh(status="off")
-    cache_path = path if path is not None else openrouter_live_cache_path()
+
+def reset_openrouter_live_refresh_state() -> None:
+    """Clear OpenRouter live-list single-flight & failure backoff state. Tests only."""
+
+    _refresh_coordinator.reset()
+
+
+async def _refresh_openrouter_live_once(
+    settings: Settings,
+    cache_path: Path,
+    url: str,
+) -> OpenRouterLiveRefresh:
     descriptor = PROVIDER_CATALOG[OPENROUTER_PROVIDER_ID]
     try:
         exit_ = masked_exit_for(
@@ -592,6 +599,7 @@ async def refresh_openrouter_live(
         )
     except Exception as exc:
         logger.debug("OpenRouter live list: no exit resolved: {}", type(exc).__name__)
+        _refresh_coordinator.record_failure(cache_path, type(exc).__name__)
         return OpenRouterLiveRefresh(status="failed", detail=type(exc).__name__)
     if exit_.refused:
         logger.info("OpenRouter live model list not fetched: {}", exit_.refused)
@@ -606,6 +614,7 @@ async def refresh_openrouter_live(
         raise
     except Exception as exc:
         logger.debug("OpenRouter live list fetch failed: {}", type(exc).__name__)
+        _refresh_coordinator.record_failure(cache_path, type(exc).__name__)
         return OpenRouterLiveRefresh(
             status="failed", detail=type(exc).__name__, proxy_exit=exit_.label
         )
@@ -617,15 +626,18 @@ async def refresh_openrouter_live(
             "OpenRouter live model list rejected by the integrity check; "
             "the copy on disk is kept"
         )
+        _refresh_coordinator.record_failure(cache_path, "integrity_rejected")
         return OpenRouterLiveRefresh(status="rejected", proxy_exit=exit_.label)
     rows = payload["data"]
     try:
         write_openrouter_live_cache(rows, cache_path, url)
     except OSError as exc:
         logger.debug("OpenRouter live list write failed: {}", type(exc).__name__)
+        _refresh_coordinator.record_failure(cache_path, type(exc).__name__)
         return OpenRouterLiveRefresh(
             status="failed", detail=type(exc).__name__, proxy_exit=exit_.label
         )
+    _refresh_coordinator.record_success(cache_path)
     logger.info(
         "OpenRouter live model list stored: {} models (exit: {})",
         len(rows),
@@ -634,6 +646,73 @@ async def refresh_openrouter_live(
     return OpenRouterLiveRefresh(
         status="fetched", proxy_exit=exit_.label, rows=len(rows)
     )
+
+
+async def refresh_openrouter_live(
+    settings: Settings,
+    path: Path | None = None,
+    url: str = OPENROUTER_LIVE_URL,
+    *,
+    force: bool = False,
+) -> OpenRouterLiveRefresh:
+    """Fetch through the ``open_router`` chain with single-flight & backoff; never raises."""
+
+    if not openrouter_live_enabled(settings):
+        return OpenRouterLiveRefresh(status="off")
+    cache_path = path if path is not None else openrouter_live_cache_path()
+    return await _refresh_coordinator.run(
+        cache_path,
+        lambda: _refresh_openrouter_live_once(settings, cache_path, url),
+        respect_backoff=not force,
+        backoff_result=OpenRouterLiveRefresh(status="failed", detail="backoff"),
+    )
+
+
+def schedule_openrouter_live_refresh(
+    settings: Settings,
+    path: Path | None = None,
+    url: str = OPENROUTER_LIVE_URL,
+) -> asyncio.Task[OpenRouterLiveRefresh] | None:
+    """Fire-and-forget single-flight refresh; respects toggle and backoff."""
+
+    if not openrouter_live_enabled(settings):
+        return None
+    cache_path = path if path is not None else openrouter_live_cache_path()
+    return _refresh_coordinator.schedule(
+        cache_path,
+        lambda: _refresh_openrouter_live_once(settings, cache_path, url),
+        respect_backoff=True,
+    )
+
+
+def openrouter_live_refresh_status(
+    settings: Settings, path: Path | None = None
+) -> dict[str, Any]:
+    """Return non-blocking freshness and single-flight/backoff status."""
+
+    enabled = openrouter_live_enabled(settings)
+    cache_path = path if path is not None else openrouter_live_cache_path()
+    try:
+        mtime = cache_path.stat().st_mtime
+    except OSError:
+        mtime = None
+    present = mtime is not None
+    fresh = (
+        present
+        and mtime is not None
+        and (datetime.now(UTC).timestamp() - mtime)
+        < float(settings.models_dev_cache_ttl_seconds)
+    )
+    status = _refresh_coordinator.status(cache_path)
+    status.update(
+        {
+            "enabled": enabled,
+            "present": present,
+            "fresh": fresh,
+            "validated_at": mtime,
+        }
+    )
+    return status
 
 
 __all__ = [
@@ -652,11 +731,14 @@ __all__ = [
     "openrouter_live_catalogue",
     "openrouter_live_enabled",
     "openrouter_live_is_due",
+    "openrouter_live_refresh_status",
     "openrouter_live_rows",
     "openrouter_live_write_1h_price",
     "payload_passes_integrity",
     "read_openrouter_live_rows",
     "refresh_openrouter_live",
     "reset_openrouter_live_cache",
+    "reset_openrouter_live_refresh_state",
+    "schedule_openrouter_live_refresh",
     "write_openrouter_live_cache",
 ]

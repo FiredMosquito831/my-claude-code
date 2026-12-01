@@ -355,13 +355,28 @@ def _is_token_expired(token: str, expires_at: object, now: float) -> bool:
     return False
 
 
-def chatgpt_s1_discovery_accounts(
-    *, explicit_api_key: str = "", explicit_account_id: str = ""
-) -> list[tuple[str, str, str]]:
-    """Collect non-expired ``(access_token, account_id, plan_type)`` tuples read-only.
+def _needs_discovery_refresh(token: str, expires_at: object, now: float) -> bool:
+    if _is_token_expired(token, expires_at, now):
+        return True
+    remaining = _access_token_seconds_remaining(token)
+    if remaining is not None and remaining <= REFRESH_LEEWAY_SECONDS:
+        return True
+    if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+        return (float(expires_at) - now) <= REFRESH_LEEWAY_SECONDS
+    return False
 
-    Never refreshes, migrates, rotates, or follows Codex CLI files: model
-    discovery must never spend a refresh token or bench a credential.
+
+def chatgpt_s1_discovery_accounts(
+    *,
+    explicit_api_key: str = "",
+    explicit_account_id: str = "",
+    refresh_native: bool = True,
+) -> list[tuple[str, str, str]]:
+    """Collect ``(access_token, account_id, plan_type)`` tuples for S1 discovery.
+
+    Proactively refreshes expired or near-expiry native MCC-managed tokens via
+    ``purpose="background"`` so S1 discovery stays live across idle periods,
+    while never mutating externally owned shared Codex CLI credentials.
     """
     try:
         records = load_chatgpt_accounts(migrate=False)
@@ -379,11 +394,36 @@ def chatgpt_s1_discovery_accounts(
             if not isinstance(raw_token, str) or not raw_token.strip():
                 continue
             token = raw_token.strip()
-            if _is_token_expired(token, record.tokens.get("expires_at"), now):
-                continue
+            id_token = record.tokens.get("id_token")
             record_acct = str(
                 record.tokens.get("account_id") or record.id or ""
             ).strip()
+            if _needs_discovery_refresh(token, record.tokens.get("expires_at"), now):
+                if (
+                    refresh_native
+                    and not record.is_shared
+                    and record.tokens.get("refresh_token")
+                ):
+                    try:
+                        refreshed = load_chatgpt_oauth_credentials(
+                            pinned_account_id=record.id,
+                            purpose="background",
+                        )
+                    except ChatGPTOAuthError, OSError:
+                        refreshed = None
+                    if refreshed is not None and refreshed.access_token.strip():
+                        token = refreshed.access_token.strip()
+                        record_acct = (refreshed.account_id or record_acct).strip()
+                        refreshed_records = load_chatgpt_accounts(migrate=False)
+                        updated = next(
+                            (r for r in refreshed_records if r.id == record.id), None
+                        )
+                        if updated is not None:
+                            id_token = updated.tokens.get("id_token")
+                    elif _is_token_expired(token, record.tokens.get("expires_at"), now):
+                        continue
+                elif _is_token_expired(token, record.tokens.get("expires_at"), now):
+                    continue
             if total_records == 1 or record.ordinal == 1:
                 acct = (explicit_account_id or "").strip() or record_acct
             else:
@@ -395,7 +435,7 @@ def chatgpt_s1_discovery_accounts(
                 continue
             seen_keys.add(dedupe_key)
             plan_type = ""
-            for candidate_token in (record.tokens.get("id_token"), token):
+            for candidate_token in (id_token, token):
                 if isinstance(candidate_token, str) and candidate_token.strip():
                     plan_type = _extract_plan_type_from_claims(
                         _decode_jwt_claims(candidate_token)

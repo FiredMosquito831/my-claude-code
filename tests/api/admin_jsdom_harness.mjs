@@ -12757,6 +12757,38 @@ const catalogueReadout = {};
       .replace(/\s+/g, " ")
       .trim();
   }
+  MODEL_ADMIN_PAGE.catalogue_refresh = {
+    enabled: true,
+    last_refreshed_at: seconds - 120,
+    next_refresh_at: seconds + 3480,
+    refreshing: false,
+    from_stored_catalogue: false,
+    failed_providers: ["groq"],
+    providers: {
+      groq: {
+        state: "failed",
+        message: "query failure: ConnectError <script>alert(1)</script>",
+      },
+    },
+    retry_queue: { groq: seconds + 25 },
+    catalogues: {
+      models_dev: { enabled: true, present: true, fresh: true },
+      litellm: { enabled: false },
+      openrouter: { enabled: true, present: true, fresh: false, backed_off: true },
+    },
+  };
+  await window.eval("loadModelsView(true)");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const detailNode = doc.getElementById("modelsDiscoveryReadout");
+  catalogueReadout.detailHidden = Boolean(detailNode && detailNode.hidden);
+  catalogueReadout.detailChips = detailNode
+    ? Array.from(detailNode.children).map((chip) => ({
+        text: chip.textContent,
+        title: chip.title,
+        className: chip.className,
+        htmlTags: chip.querySelectorAll("*").length,
+      }))
+    : [];
 }
 
 /* ------------------------------------------------------- latency views

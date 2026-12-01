@@ -68,12 +68,14 @@ from my_claude_code.providers.runtime import ProviderRuntime
 from my_claude_code.providers.runtime.discovery import (
     ProviderModelDiscovery,
     model_cache_provider_ids_for_settings,
+    model_list_provider_ids_for_settings,
 )
 from my_claude_code.providers.runtime.litellm_prices import (
     litellm_cache_path,
     litellm_model_catalogue,
     litellm_model_entries,
     litellm_refresh_is_due,
+    litellm_refresh_status,
     refresh_litellm_cache,
 )
 from my_claude_code.providers.runtime.marketplace_market import (
@@ -89,13 +91,16 @@ from my_claude_code.providers.runtime.models_dev import (
     model_tool_call_tiered,
     model_vision_tiered,
     models_dev_cache_generation,
+    models_dev_refresh_status,
     models_dev_type_lookup,
+    register_on_refresh,
     resolve_model_reasoning_capability,
 )
 from my_claude_code.providers.runtime.openrouter_catalogue import (
     openrouter_live_cache_path,
     openrouter_live_catalogue,
     openrouter_live_is_due,
+    openrouter_live_refresh_status,
     openrouter_live_rows,
     refresh_openrouter_live,
 )
@@ -209,6 +214,14 @@ class ProviderRuntimeManager:
             model_cache_provider_ids_for_settings(settings, connected_provider_ids())
         )
         self._refresh_task: asyncio.Task[None] | None = None
+        self._sweep_in_flight = False
+        self._discovery_status: dict[str, dict[str, Any]] = {}
+        self._discovery_result_listener: (
+            Callable[[ProviderModelRefreshResult], None] | None
+        ) = None
+        self._unregister_models_dev_refresh = register_on_refresh(
+            self._on_models_dev_refreshed
+        )
         # OpenRouter's live model list, fetched in the background after a
         # sweep when it is due (7.84.0). Held so a second sweep never starts a
         # second download and a close can cancel it.
@@ -937,14 +950,96 @@ class ProviderRuntimeManager:
         finally:
             await lease.release()
 
+    def _on_models_dev_refreshed(self, _path: Path) -> None:
+        if self._closing or self._closed:
+            return
+        self._publish_model_catalog()
+
+    def set_discovery_result_listener(
+        self, listener: Callable[[ProviderModelRefreshResult], None] | None
+    ) -> None:
+        """Register a listener notified after discovery sweeps or retries."""
+
+        self._discovery_result_listener = listener
+
+    def is_provider_connected(self, provider_id: str) -> bool:
+        """Return whether ``provider_id`` is currently reported connected."""
+
+        return provider_id in self._connected_provider_ids()
+
+    def _prune_discovery_status(self, available_ids: Iterable[str]) -> None:
+        allowed = set(available_ids)
+        for provider_id in list(self._discovery_status):
+            if provider_id not in allowed:
+                self._discovery_status.pop(provider_id, None)
+
+    def _record_discovery_results(
+        self,
+        result: ProviderModelRefreshResult,
+        *,
+        at: float | None = None,
+        notify: bool = True,
+    ) -> None:
+        now = time.time() if at is None else float(at)
+        counts = self._model_cache.cached_model_ids()
+        for provider_id in result.refreshed_provider_ids:
+            self._discovery_status[provider_id] = {
+                "state": "ok",
+                "model_count": len(counts.get(provider_id, frozenset())),
+                "error_type": "",
+                "message": "",
+                "status_code": None,
+                "updated_at": now,
+            }
+        for failure in result.failures:
+            self._discovery_status[failure.provider_id] = {
+                "state": "failed",
+                "model_count": len(counts.get(failure.provider_id, frozenset())),
+                "error_type": failure.error_type,
+                "message": failure.message,
+                "status_code": failure.status_code,
+                "updated_at": now,
+            }
+        if notify and self._discovery_result_listener is not None:
+            try:
+                self._discovery_result_listener(result)
+            except Exception as exc:
+                logger.debug(
+                    "Discovery result listener failed: exc_type={}",
+                    type(exc).__name__,
+                )
+
+    def discovery_status_snapshot(self) -> dict[str, Any]:
+        """Return per-provider discovery states and external catalogue freshness."""
+
+        providers = {
+            provider_id: dict(entry)
+            for provider_id, entry in sorted(self._discovery_status.items())
+        }
+        failed_providers = [
+            provider_id
+            for provider_id, entry in providers.items()
+            if entry.get("state") == "failed"
+        ]
+        settings = self._current.settings
+        return {
+            "providers": providers,
+            "failed_providers": failed_providers,
+            "catalogues": {
+                "models_dev": models_dev_refresh_status(),
+                "litellm": litellm_refresh_status(settings),
+                "openrouter": openrouter_live_refresh_status(settings),
+            },
+        }
+
     def _synchronize_model_cache_scope(self) -> None:
         """Drop metadata whose settings or connected account is no longer usable."""
 
-        self._model_cache.set_available_providers(
-            model_cache_provider_ids_for_settings(
-                self._current.settings, self._connected_provider_ids()
-            )
+        available = model_cache_provider_ids_for_settings(
+            self._current.settings, self._connected_provider_ids()
         )
+        self._model_cache.set_available_providers(available)
+        self._prune_discovery_status(available)
 
     async def connected_provider_changed(
         self, provider_id: str, *, connected: bool
@@ -956,6 +1051,7 @@ class ProviderRuntimeManager:
                 raise ApplicationUnavailableError("Provider runtime is shutting down.")
             if not connected:
                 self._model_cache.remove_provider(provider_id)
+                self._discovery_status.pop(provider_id, None)
                 self._publish_model_catalog()
                 return ProviderModelRefreshResult()
             self._model_cache.add_provider(provider_id)
@@ -966,7 +1062,39 @@ class ProviderRuntimeManager:
                 self._connected_provider_ids(),
             )
             result = await discovery.refresh_provider(provider_id)
+            self._record_discovery_results(result)
             self._publish_model_catalog()
+            return result
+
+    async def refresh_providers(
+        self, provider_ids: tuple[str, ...], *, quiet: bool = True
+    ) -> ProviderModelRefreshResult:
+        """Refresh a targeted subset of providers for bounded transient retries."""
+
+        if self._closing or self._closed or self.refresh_in_flight or not provider_ids:
+            return ProviderModelRefreshResult()
+        async with self._replace_lock:
+            if self._closing or self._closed:
+                return ProviderModelRefreshResult()
+            active = set(
+                model_list_provider_ids_for_settings(
+                    self._current.settings, self._connected_provider_ids()
+                )
+            )
+            targets = tuple(pid for pid in provider_ids if pid in active)
+            if not targets:
+                return ProviderModelRefreshResult()
+            discovery = ProviderModelDiscovery(
+                self._current.settings,
+                self._current.runtime.resolve_provider,
+                self._model_cache,
+                self._connected_provider_ids(),
+                quiet=quiet,
+            )
+            result = await discovery._refresh_model_infos(targets)
+            self._record_discovery_results(result, notify=False)
+            if result.refreshed_provider_ids:
+                self._publish_model_catalog()
             return result
 
     async def refresh_provider_models(
@@ -1001,6 +1129,7 @@ class ProviderRuntimeManager:
                 result = await discovery.refresh_provider(provider_id)
                 if not result.failed_provider_ids:
                     break
+            self._record_discovery_results(result)
             self._publish_model_catalog()
             return result
 
@@ -1081,7 +1210,9 @@ class ProviderRuntimeManager:
     def refresh_in_flight(self) -> bool:
         """Whether a background sweep is running right now."""
 
-        return self._refresh_task is not None and not self._refresh_task.done()
+        return self._sweep_in_flight or (
+            self._refresh_task is not None and not self._refresh_task.done()
+        )
 
     @property
     def catalogue_from_store(self) -> bool:
@@ -1119,6 +1250,17 @@ class ProviderRuntimeManager:
             self._model_cache.cache_model_infos(provider_id, infos)
             if self._model_cache.has_provider(provider_id):
                 loaded += len(infos)
+                self._discovery_status.setdefault(
+                    provider_id,
+                    {
+                        "state": "stored",
+                        "model_count": len(infos),
+                        "error_type": "",
+                        "message": "",
+                        "status_code": None,
+                        "updated_at": written_at,
+                    },
+                )
         if not loaded:
             return 0
         self._sync_declared_endpoints_snapshot()
@@ -1280,11 +1422,11 @@ class ProviderRuntimeManager:
             # would clean up, and nothing can observe a half-carried runtime.
             carried = self._carry_providers(previous, candidate, rebuild_provider_ids)
             self._current = candidate
-            self._model_cache.set_available_providers(
-                model_cache_provider_ids_for_settings(
-                    settings, self._connected_provider_ids()
-                )
+            available = model_cache_provider_ids_for_settings(
+                settings, self._connected_provider_ids()
             )
+            self._model_cache.set_available_providers(available)
+            self._prune_discovery_status(available)
             self._publish_model_catalog()
             previous.retired = True
             self._retired[previous.generation_id] = previous
@@ -1314,6 +1456,8 @@ class ProviderRuntimeManager:
                 return
             async with self._replace_lock:
                 self._closing = True
+                self._unregister_models_dev_refresh()
+                self._discovery_result_listener = None
                 await self._cancel_refresh()
                 await self._cancel_openrouter_live()
                 await self._cancel_litellm()
@@ -1392,6 +1536,7 @@ class ProviderRuntimeManager:
             return ProviderModelRefreshResult()
         generation.active_leases += 1
         generation.drained.clear()
+        self._sweep_in_flight = True
         try:
             discovery = ProviderModelDiscovery(
                 generation.settings,
@@ -1405,6 +1550,7 @@ class ProviderRuntimeManager:
             )
             self._last_refresh_at = time.time()
             self._catalogue_from_store = False
+            self._record_discovery_results(result, at=self._last_refresh_at)
             self._publish_model_catalog()
             # On a worker thread: a 1 MB document written under the event loop
             # is a stall on every configured provider's behalf, and nothing
@@ -1419,6 +1565,7 @@ class ProviderRuntimeManager:
             self.schedule_market_snapshot_refresh(generation.settings)
             return result
         finally:
+            self._sweep_in_flight = False
             await self._release(generation)
 
     async def _refresh_generation_in_background(

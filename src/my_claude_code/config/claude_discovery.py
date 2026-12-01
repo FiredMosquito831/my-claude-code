@@ -24,8 +24,9 @@ import contextlib
 import os
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import Literal
 
@@ -89,19 +90,59 @@ def _exists(path: Path) -> bool:
         return False
 
 
-@cache
-def wsl_distributions() -> tuple[str, ...]:
-    """Return the installed WSL distribution names, empty when unavailable.
+WSL_DISTRIBUTIONS_CACHE_TTL_SECONDS = 30.0
+_wsl_cache_lock = threading.Lock()
+_wsl_cache_entry: tuple[float, tuple[str, ...]] | None = None
 
-    Only meaningful on Windows. ``wsl.exe -l -q`` is used rather than listing
-    the UNC root, because enumerating ``\\\\wsl.localhost`` blocks for as long
-    as the service takes to answer when no distribution is running, and this
-    runs while a page is loading.
-    """
 
-    if sys.platform != "win32":
-        return ()
+def clear_wsl_distributions_cache() -> None:
+    """Invalidate the bounded WSL distribution cache."""
 
+    global _wsl_cache_entry
+    with _wsl_cache_lock:
+        _wsl_cache_entry = None
+
+
+class _CachedWslDistributions:
+    """Thread-safe short-TTL cache for ``wsl.exe --list --quiet``."""
+
+    def __call__(self) -> tuple[str, ...]:
+        """Return the installed WSL distribution names, empty when unavailable.
+
+        Only meaningful on Windows. ``wsl.exe -l -q`` is used rather than listing
+        the UNC root, because enumerating ``\\\\wsl.localhost`` blocks for as
+        long as the service takes to answer when no distribution is running, and
+        this runs while a page is loading. Cached with a short bounded TTL so
+        new WSL distributions become visible without a server restart.
+        """
+
+        global _wsl_cache_entry
+        if sys.platform != "win32":
+            return ()
+
+        now = time.monotonic()
+        with _wsl_cache_lock:
+            if (
+                _wsl_cache_entry is not None
+                and (now - _wsl_cache_entry[0]) < WSL_DISTRIBUTIONS_CACHE_TTL_SECONDS
+            ):
+                return _wsl_cache_entry[1]
+
+            found = _probe_wsl_distributions()
+            _wsl_cache_entry = (time.monotonic(), found)
+            return found
+
+    @staticmethod
+    def cache_clear() -> None:
+        """Clear the cached WSL distribution list."""
+
+        clear_wsl_distributions_cache()
+
+
+wsl_distributions = _CachedWslDistributions()
+
+
+def _probe_wsl_distributions() -> tuple[str, ...]:
     try:
         completed = subprocess.run(
             ["wsl.exe", "--list", "--quiet"],

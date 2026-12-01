@@ -736,6 +736,38 @@ class UsageReadStore:
                         ):
                             self._records[key] = record
 
+    def invalidate(self, provider_id: str, account_id: str = "") -> bool:
+        """Remove stored readings/records for ``provider_id`` (or one account)."""
+
+        pid = (provider_id or "").strip()
+        aid = (account_id or "").strip()
+        if not pid:
+            return False
+        removed = False
+        callback: Callable[[], None] | None = None
+        with self._lock:
+            if aid:
+                target_keys = [(pid, aid)]
+            else:
+                target_keys = [
+                    key
+                    for key in (*self._readings, *self._records, *self._in_flight)
+                    if key[0] == pid
+                ]
+            for key in target_keys:
+                if self._readings.pop(key, None) is not None:
+                    removed = True
+                if self._records.pop(key, None) is not None:
+                    removed = True
+                if key in self._in_flight:
+                    self._in_flight.discard(key)
+                    removed = True
+            if removed:
+                callback = self._on_change
+        if callback is not None:
+            callback()
+        return removed
+
     def reset(self) -> None:
         """Forget everything. Tests and a process restart only."""
 

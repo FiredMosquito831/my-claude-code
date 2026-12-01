@@ -1218,11 +1218,12 @@ class ChatGPTOAuthProvider(BaseProvider):
         dict[str, CodexCatalogueEntry],
         CodexCatalogue | None,
     ]:
-        accounts = await asyncio.to_thread(
-            chatgpt_s1_discovery_accounts,
-            explicit_api_key=self._api_key,
-            explicit_account_id=self._account_id,
-        )
+        with refresh_exit(self._config.proxy):
+            accounts = await asyncio.to_thread(
+                chatgpt_s1_discovery_accounts,
+                explicit_api_key=self._api_key,
+                explicit_account_id=self._account_id,
+            )
         if not accounts:
             return {}, {}, None
         client_version = await asyncio.to_thread(resolve_codex_client_version)
