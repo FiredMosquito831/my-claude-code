@@ -15,6 +15,7 @@ R14 precedence:
 """
 
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,25 @@ from urllib.parse import urlsplit
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8082
+
+
+def configure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 with replacement on Windows consoles."""
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        encoding = str(getattr(stream, "encoding", "") or "").lower()
+        if encoding in {"utf-8", "utf8"}:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            continue
+
+
+configure_utf8_stdio()
 
 
 class MccEnvError(RuntimeError):

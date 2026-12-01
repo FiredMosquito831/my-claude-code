@@ -9,18 +9,18 @@ All requests travel over loopback (or `MCC_BASE_URL`) with proxy bypass
 |---|---|---|---|
 | `models` | `GET /v1/media/models` | Query/JSON | `--model`, `--op` |
 | `voices` | `GET /v1/audio/voices` | Query/JSON | `--provider`, `--model` |
-| `image-gen` | `POST /v1/images/generations` | JSON | `prompt`, `--model`, `--size`, `--quality`, `--background`, `--output-format`, `--n`, `--style`, `--moderation` |
-| `image-edit` | `POST /v1/images/edits` | `multipart/form-data` | `prompt`, `--image` (repeatable -> `image` / `image[]`), `--mask`, `--size`, `--quality`, `--background`, `--input-fidelity`, `--output-format`, `--n` |
-| `image-variation` | `POST /v1/images/variations` | `multipart/form-data` | `--image` (single file), `--model`, `--n`, `--size` |
-| `speak` | `POST /v1/audio/speech` | JSON -> audio bytes | `text` -> `input`, `--model`, `--voice`, `--instructions`, `--response-format`, `--speed` |
-| `transcribe` | `POST /v1/audio/transcriptions` | `multipart/form-data` | `file`, `--model`, `--language`, `--prompt`, `--response-format`, `--temperature`, `--timestamp-granularity` |
-| `translate` | `POST /v1/audio/translations` | `multipart/form-data` | `file`, `--model`, `--prompt`, `--response-format`, `--temperature` |
-| `video-create` | `POST /v1/videos` | `multipart/form-data` | `prompt`, `--input-reference`, `--seconds`, `--size`, `--aspect-ratio`, `--resolution`, `--negative-prompt`, `--seed`, `--wait` |
-| `video-edit` | `POST /v1/videos/edits` | `multipart/form-data` | `prompt`, `--video` / `--video-url`, `--input-reference`, `--seconds`, `--size`, `--aspect-ratio`, `--resolution`, `--negative-prompt`, `--seed`, `--wait` |
+| `image-gen` | `POST /v1/images/generations` | JSON | `prompt`, `--model`, `--size`, `--quality`, `--background`, `--output-format`, `--output-compression`, `--n`, `--style`, `--moderation`, `--extra-json` |
+| `image-edit` | `POST /v1/images/edits` | `multipart/form-data` | `prompt`, `--image` (repeatable -> `image` / `image[]`), `--mask`, `--size`, `--quality`, `--background`, `--input-fidelity`, `--output-format`, `--output-compression`, `--n`, `--extra-json` |
+| `image-variation` | `POST /v1/images/variations` | `multipart/form-data` | `--image` (single file), `--model`, `--n`, `--size`, `--extra-json` |
+| `speak` | `POST /v1/audio/speech` | JSON -> audio bytes | `text` -> `input`, `--model`, `--voice`, `--instructions`, `--response-format`, `--speed`, `--extra-json` |
+| `transcribe` | `POST /v1/audio/transcriptions` | `multipart/form-data` | `file`, `--model`, `--language`, `--prompt`, `--response-format`, `--temperature`, `--timestamp-granularity`, `--extra-json` |
+| `translate` | `POST /v1/audio/translations` | `multipart/form-data` | `file`, `--model`, `--prompt`, `--response-format`, `--temperature`, `--extra-json` |
+| `video-create` | `POST /v1/videos` | `multipart/form-data` | `prompt`, `--input-reference`, `--seconds`, `--size`, `--aspect-ratio`, `--resolution`, `--negative-prompt`, `--seed`, `--wait`, `--extra-json` |
+| `video-edit` | `POST /v1/videos/edits` | `multipart/form-data` | `prompt`, `--video` / `--video-url`, `--input-reference`, `--seconds`, `--size`, `--aspect-ratio`, `--resolution`, `--negative-prompt`, `--seed`, `--wait`, `--extra-json` |
 | `video-status` | `GET /v1/videos/{id}` & `/content` | JSON / video bytes | `video_id`, `--wait`, `--wait-seconds`, `--poll-interval`, `--variant` |
 | `video-list` | `GET /v1/videos` | Query/JSON | `--limit`, `--after`, `--order` (`asc`/`desc`) |
 | `video-delete` | `DELETE /v1/videos/{id}` | JSON | `video_id`, `--yes` (required) |
-| `ocr` | `POST /v1/ocr` | Multipart (file) or JSON (URL) | `[file]` or `--document-url` / `--image-url`, `--pages`, `--prompt`, `--include-image-base64`, `--output-format`, `--save-to`, `--save-images` |
+| `ocr` | `POST /v1/ocr` | Multipart (file) or JSON (URL) | `[file]` or `--document-url` / `--image-url`, `--pages`, `--prompt`, `--include-image-base64`, `--output-format`, `--save-to`, `--save-images`, `--out`, `--extra-json` |
 
 ## IP Masking (`X-MCC-Inline-Images: 1`)
 
@@ -36,9 +36,10 @@ from connecting directly to third-party image CDNs.
   files via `multipart/form-data`.
 - `video-edit`: accepts a local `--video <path>` upload or `--video-url <url>`.
 - `ocr`: pass a local `FILE` (uploaded as multipart `file`) OR `--document-url`
-  / `--image-url` (sent as JSON). Passing `--save-to` writes extracted markdown;
-  passing `--save-images` (or `--include-image-base64`) writes `pages[].images`
-  next to the output.
+  / `--image-url` (sent as JSON). Passing `--save-to` or `--out` writes
+  extracted markdown and auto-enables `include_image_base64=true` to save
+  `pages[].images` next to the output unless `--no-save-images` or
+  `--no-include-image-base64` is passed. Pass `--pages 0,1` or `--pages 0-2`.
 
 ## Async Video Lifecycle & `variant`
 

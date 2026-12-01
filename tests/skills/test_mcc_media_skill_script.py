@@ -1,16 +1,20 @@
 """Unit and fake-server integration tests for ``skills/mcc-media/scripts/``."""
 
+import ast
 import base64
 import importlib.util
+import io
 import json
 import subprocess
 import sys
 import threading
+import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENV_SCRIPT = REPO_ROOT / "skills" / "mcc-media" / "scripts" / "_mcc_env.py"
@@ -395,3 +399,310 @@ def test_all_14_skill_subcommands_against_fake_server(
         assert all(h.get("x-mcc-inline-images") == "1" for h in img_reqs)
     finally:
         server.stop()
+
+
+def test_skill_scripts_python_310_ast_compatibility() -> None:
+    """S1: Zero Python >=3.14-only syntax (e.g. PEP 758) in skills/mcc-media/scripts/."""
+
+    scripts_dir = REPO_ROOT / "skills" / "mcc-media" / "scripts"
+    py_files = sorted(scripts_dir.glob("*.py"))
+    assert py_files
+    for script in py_files:
+        source = script.read_text(encoding="utf-8")
+        for version in ((3, 10), (3, 11)):
+            ast.parse(source, filename=str(script), feature_version=version)
+
+
+def test_skill_version_matches_skill_md_and_pyproject() -> None:
+    """S2 (Q5=Opt A): SKILL_VERSION in mcc_media.py stays synced with SKILL.md."""
+
+    cli_mod = _load_module("mcc_media_skill_version_test", CLI_SCRIPT)
+    skill_md = (REPO_ROOT / "skills" / "mcc-media" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    lines = skill_md.splitlines()
+    closing = lines.index("---", 1)
+    frontmatter = yaml.safe_load("\n".join(lines[1:closing]))
+    pyproject = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+
+    skill_version = cli_mod.SKILL_VERSION
+    assert skill_version == frontmatter["metadata"]["version"]
+    assert skill_version == pyproject["project"]["version"]
+
+
+def test_skill_docs_windows_invocation_and_utf8_stdio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S3: Windows python/py -3 invocation guidance & UTF-8 stdout/stderr reconfiguration."""
+
+    skill_md = (REPO_ROOT / "skills" / "mcc-media" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    models_ref = (
+        REPO_ROOT / "skills" / "mcc-media" / "references" / "models-and-capabilities.md"
+    ).read_text(encoding="utf-8")
+    assert "Windows" in skill_md and "py -3" in skill_md
+    assert "Windows" in models_ref and "py -3" in models_ref
+    for doc_path in sorted((REPO_ROOT / "skills" / "mcc-media").rglob("*.md")):
+        content = doc_path.read_text(encoding="utf-8")
+        assert "python3 scripts/" not in content, f"python3-only command in {doc_path}"
+
+    cli_mod = _load_module("mcc_media_skill_utf8_test", CLI_SCRIPT)
+    out_buf = io.BytesIO()
+    err_buf = io.BytesIO()
+    fake_out = io.TextIOWrapper(out_buf, encoding="cp1252")
+    fake_err = io.TextIOWrapper(err_buf, encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", fake_out)
+    monkeypatch.setattr(sys, "stderr", fake_err)
+
+    server = _FakeMediaServer(token="utf8-tok").start()
+    try:
+        cfg_dir = tmp_path / "mcc"
+        cfg_dir.mkdir()
+        (cfg_dir / ".env").write_text(
+            f"MCC_BASE_URL={server.url}\nANTHROPIC_AUTH_TOKEN=utf8-tok\n",
+            encoding="utf-8",
+        )
+        aud_in = tmp_path / "in.mp3"
+        aud_in.write_bytes(MP3)
+        monkeypatch.setenv("MCC_CONFIG_DIR", str(cfg_dir))
+        # Fake server returns JSON; pass non-ASCII UTF-8 via --prompt to verify
+        # cp1252 stdio reconfiguration never crashes on non-ASCII output.
+        code = cli_mod.main(["models", "--model", "fake/img", "--json"])
+        assert code == 0
+        fake_out.flush()
+        assert fake_out.encoding.lower() == "utf-8"
+        assert fake_err.encoding.lower() == "utf-8"
+        # Directly verify non-ASCII output succeeds on the reconfigured stream.
+        print("café — ✓")
+        fake_out.flush()
+        assert "café — ✓" in out_buf.getvalue().decode("utf-8")
+    finally:
+        server.stop()
+
+
+def test_skill_multipart_lists_ocr_save_to_out_pages_models_and_extra_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """S4, S5, S6, S7 & image-gen/image-edit/extra_json parity."""
+
+    cli_mod = _load_module("mcc_media_skill_parity_test", CLI_SCRIPT)
+    server = _FakeMediaServer(token="parity-tok").start()
+    try:
+        cfg_dir = tmp_path / "mcc"
+        cfg_dir.mkdir()
+        out_dir = tmp_path / "out"
+        (cfg_dir / ".env").write_text(
+            f"MCC_BASE_URL={server.url}\n"
+            f"ANTHROPIC_AUTH_TOKEN=parity-tok\n"
+            f"MCC_MEDIA_OUTPUT_DIR={out_dir}\n",
+            encoding="utf-8",
+        )
+        aud_in = tmp_path / "in.mp3"
+        aud_in.write_bytes(MP3)
+        img_in = tmp_path / "in.png"
+        img_in.write_bytes(PNG)
+        pdf_in = tmp_path / "in.pdf"
+        pdf_in.write_bytes(PDF)
+
+        monkeypatch.setenv("MCC_CONFIG_DIR", str(cfg_dir))
+
+        # S4: repeated multipart form parts for timestamp_granularities & extra_json lists
+        assert (
+            cli_mod.main(
+                [
+                    "transcribe",
+                    str(aud_in),
+                    "--timestamp-granularity",
+                    "word",
+                    "--timestamp-granularity",
+                    "segment",
+                    "--extra-json",
+                    '{"include": ["logprobs"], "keywords": ["alpha", "beta"]}',
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        _m, _p, _h, trn_body = next(
+            req for req in server.seen if req[1] == "/v1/audio/transcriptions"
+        )
+        trn_text = trn_body.decode("latin-1")
+        assert trn_text.count('name="timestamp_granularities"') == 2
+        assert '["word"' not in trn_text
+        assert trn_text.count('name="keywords"') == 2
+        assert 'name="include"\r\n\r\nlogprobs' in trn_text
+
+        # S5: --save-to without --save-images auto-enables include_image_base64=true
+        save_to_md = tmp_path / "ocr_auto" / "auto.md"
+        assert (
+            cli_mod.main(["ocr", str(pdf_in), "--save-to", str(save_to_md), "--json"])
+            == 0
+        )
+        capsys.readouterr()
+        assert save_to_md.read_text(encoding="utf-8") == "# OCR Markdown"
+        assert (save_to_md.parent / "page0-fig1.png").read_bytes() == PNG
+
+        # S5 + S6: --out writes .md to exact requested path & multipart pages emit repeated parts
+        out_md = tmp_path / "ocr_via_out" / "exact.md"
+        assert (
+            cli_mod.main(
+                ["ocr", str(pdf_in), "--out", str(out_md), "--pages", "0,1", "--json"]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert out_md.read_text(encoding="utf-8") == "# OCR Markdown"
+        assert (out_md.parent / "page0-fig1.png").read_bytes() == PNG
+        ocr_mp_reqs = [
+            body.decode("latin-1")
+            for method, path, _, body in server.seen
+            if method == "POST" and path == "/v1/ocr"
+        ]
+        assert 'name="include_image_base64"\r\n\r\ntrue' in ocr_mp_reqs[0]
+        assert ocr_mp_reqs[1].count('name="pages"') == 2
+
+        # S6: OCR JSON mode parses --pages into list[int]
+        assert (
+            cli_mod.main(
+                [
+                    "ocr",
+                    "--document-url",
+                    "https://example.test/doc.pdf",
+                    "--pages",
+                    "0,2-3",
+                    "--save-images",
+                    "--no-include-image-base64",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        captured_warn = capsys.readouterr()
+        assert "warning:" in captured_warn.err.lower()
+        ocr_json_req = json.loads(server.seen[-1][3].decode("utf-8"))
+        assert ocr_json_req["pages"] == [0, 2, 3]
+        assert ocr_json_req["include_image_base64"] is False
+
+        # image-gen & image-edit --output-compression + --extra-json parity
+        assert (
+            cli_mod.main(
+                [
+                    "image-gen",
+                    "kite",
+                    "--output-compression",
+                    "80",
+                    "--extra-json",
+                    '{"aspect_ratio": "16:9"}',
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        igen_body = json.loads(server.seen[-1][3].decode("utf-8"))
+        assert igen_body["output_compression"] == 80
+        assert igen_body["aspect_ratio"] == "16:9"
+
+        assert (
+            cli_mod.main(
+                [
+                    "image-edit",
+                    "blue",
+                    "--image",
+                    str(img_in),
+                    "--output-compression",
+                    "75",
+                    "--extra-json",
+                    '{"aspect_ratio": "4:3"}',
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        iedit_body = server.seen[-1][3].decode("latin-1")
+        assert 'name="output_compression"\r\n\r\n75' in iedit_body
+        assert 'name="aspect_ratio"\r\n\r\n4:3' in iedit_body
+    finally:
+        server.stop()
+
+
+def test_skill_cmd_models_buckets_by_xmcc_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """S7: _cmd_models buckets schema properties by x-mcc.state instead of dumping all keys."""
+
+    cli_mod = _load_module("mcc_media_skill_models_s7", CLI_SCRIPT)
+    catalogue_payload = {
+        "data": [
+            {
+                "id": "fake/img",
+                "provider": "fake",
+                "operations": {
+                    "image_generate": {
+                        "endpoint": "/v1/images/generations",
+                        "capabilities": {"accepted_sizes": ["1024x1024"]},
+                        "request_schema": {
+                            "required": ["prompt"],
+                            "properties": {
+                                "model": {
+                                    "type": "string",
+                                    "x-mcc": {"state": "stated"},
+                                },
+                                "prompt": {
+                                    "type": "string",
+                                    "x-mcc": {"state": "required (stated)"},
+                                },
+                                "size": {
+                                    "type": "string",
+                                    "enum": ["1024x1024"],
+                                    "x-mcc": {"state": "stated"},
+                                },
+                                "quality": {
+                                    "type": "string",
+                                    "default": "high",
+                                    "x-mcc": {"state": "stated"},
+                                },
+                                "seed": {
+                                    "type": "integer",
+                                    "x-mcc": {"state": "forwarded, not known"},
+                                },
+                                "style": {
+                                    "not": {},
+                                    "x-mcc": {"state": "refused (learned)"},
+                                },
+                                "user": {
+                                    "type": "string",
+                                    "x-mcc": {"state": "not forwarded by MCC"},
+                                },
+                            },
+                        },
+                    }
+                },
+            }
+        ],
+        "rails": [],
+    }
+
+    class _FakeResp:
+        def json(self) -> dict[str, Any]:
+            return catalogue_payload
+
+    class _FakeClient:
+        def request(self, _method: str, _path: str) -> _FakeResp:
+            return _FakeResp()
+
+    args = cli_mod.build_parser().parse_args(["models", "--model", "fake/img"])
+    cli_mod._cmd_models(_FakeClient(), args, as_json=False)
+    out = capsys.readouterr().out
+    assert "supported: prompt, size" in out
+    assert "defaulted: quality=high" in out
+    assert "not_known: seed" in out
+    assert "refused: style" in out
+    assert "not_forwarded: user" in out
+    assert "supported: model" not in out
+    assert "fields: model," not in out

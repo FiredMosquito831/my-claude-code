@@ -10,7 +10,7 @@ license: AGPL-3.0-or-later AND MIT
 compatibility: Requires a running MCC proxy and Python 3.10+ (standard library only).
 metadata:
   author: my-claude-code
-  version: "8.80.0"
+  version: "8.81.0"
 ---
 
 # MCC Media Skill (`mcc-media`)
@@ -42,20 +42,25 @@ secrets from `~/.mcc/.env`.
 
 1. **Preflight before spending (`models` / `voices`):**
    ```bash
-   python3 scripts/mcc_media.py models --op image_generate
-   python3 scripts/mcc_media.py models --model <model_ref> --op image_edit
+   # Use `python` or `py -3` on Windows; `python3` on macOS/Linux.
+   python scripts/mcc_media.py models --op image_generate
+   python scripts/mcc_media.py models --model <model_ref> --op image_edit
    ```
-   Check `required_fields`, `supported_fields`, `refused_fields`, and
+   Check `required`, `supported`, `refused`, `not_forwarded`, and
    `capabilities` (`accepted_sizes`, `accepted_aspect_ratios`,
    `accepted_durations`, `supports_mask`, `max_input_images`) before issuing a
    paid call. For speech, run `voices` first when unsure of voice IDs.
 
 2. **Execute with `scripts/mcc_media.py`:**
    - Pass `--json` on any subcommand for machine-readable output.
+   - Pass `--extra-json '{...}'` on spending subcommands to forward custom
+     provider fields advertised by `models` (e.g. `aspect_ratio`, `seed`,
+     `include`, `keywords`).
    - For video jobs, prefer `--wait` (default 120s window, 5s poll) or poll with
      `video-status <id> --wait`.
-   - For OCR, pass `--save-to <path>` to write markdown and `--save-images`
-     (with `--include-image-base64`) to save extracted page images.
+   - For OCR, pass `--save-to <path>` or `--out <path>` to write markdown
+     (and auto-enable `include_image_base64=true` to save extracted page images
+     unless `--no-save-images` / `--no-include-image-base64` is passed).
 
 3. **Output files (collision-safe):**
    - Outputs never overwrite existing files (`-1`, `-2`, ... suffixing).

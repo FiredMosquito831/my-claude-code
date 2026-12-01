@@ -405,3 +405,6 @@ def test_file_fields_are_local_paths_and_server_owned_fields_are_not_offered() -
 
     video = _tool(_catalogue(video_models=(V,)), "create_video")
     assert video["inputSchema"]["required"] == ["prompt", "mode"]
+    get_video = _tool(_catalogue(video_models=(V,)), "get_video")
+    assert "create_video" in get_video["description"]
+    assert "edit_video" in get_video["description"]

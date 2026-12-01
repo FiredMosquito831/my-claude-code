@@ -31,7 +31,9 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -276,13 +278,38 @@ def _text(
 
 
 def _field_value(value: Any) -> str:
-    """A form field's text: strings as they are, anything else as JSON."""
+    """A scalar form field's text: strings as they are, bools lowercase, else JSON."""
 
     if isinstance(value, str):
         return value
     if isinstance(value, bool):
         return "true" if value else "false"
     return json.dumps(value, ensure_ascii=False)
+
+
+def _multipart_fields(body: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Convert body fields into repeated ``(key, scalar)`` multipart form pairs."""
+
+    fields: list[tuple[str, str]] = []
+    for name, value in body.items():
+        if value is None:
+            continue
+        if isinstance(value, Sequence) and not isinstance(
+            value, str | bytes | bytearray
+        ):
+            fields.extend(
+                (name, _field_value(item)) for item in value if item is not None
+            )
+        else:
+            fields.append((name, _field_value(value)))
+    return fields
+
+
+def _first_field(fields: Sequence[tuple[str, str]], key: str) -> str | None:
+    for name, value in fields:
+        if name == key and value:
+            return value
+    return None
 
 
 def _local_file(state: ServerState, raw: object, argument: str) -> Path:
@@ -304,9 +331,18 @@ def _upload(path: Path, door_field: str) -> FilePart:
 def _catalogue_param_hint(
     state: ServerState, operation: str, model: str | None, param: str
 ) -> str:
-    if not operation or state.catalogue is None or not param:
+    if not operation or state.catalogue is None:
         return ""
     notes: list[str] = []
+    cap_key_map = {
+        "size": "accepted_sizes",
+        "aspect_ratio": "accepted_aspect_ratios",
+        "resolution": "accepted_resolutions",
+        "seconds": "accepted_durations",
+        "response_format": "accepted_formats",
+        "output_format": "accepted_formats",
+        "voice": "accepted_voices",
+    }
     for entry in state.catalogue.get("data") or ():
         if not isinstance(entry, Mapping):
             continue
@@ -315,25 +351,36 @@ def _catalogue_param_hint(
         op_info = (entry.get("operations") or {}).get(operation)
         if not isinstance(op_info, Mapping):
             continue
+        entry_id = entry.get("id")
         caps = op_info.get("capabilities")
-        if not isinstance(caps, Mapping):
-            continue
-        refused = caps.get("refused_params")
-        if isinstance(refused, list) and param in refused:
-            notes.append(f"{param} is refused by {entry.get('id')}")
-        cap_key_map = {
-            "size": "accepted_sizes",
-            "aspect_ratio": "accepted_aspect_ratios",
-            "resolution": "accepted_resolutions",
-            "seconds": "accepted_durations",
-            "response_format": "accepted_formats",
-            "output_format": "accepted_formats",
-            "voice": "accepted_voices",
-        }
-        cap_key = cap_key_map.get(param)
-        if cap_key and isinstance(caps.get(cap_key), list) and caps[cap_key]:
-            vals = ", ".join(str(v) for v in caps[cap_key][:10])
-            notes.append(f"{entry.get('id')} accepts {param}: {vals}")
+        if isinstance(caps, Mapping):
+            refused = caps.get("refused_params")
+            if param:
+                if isinstance(refused, list) and param in refused:
+                    notes.append(f"{param} is refused by {entry_id}")
+                cap_key = cap_key_map.get(param)
+                if cap_key and isinstance(caps.get(cap_key), list) and caps[cap_key]:
+                    vals = ", ".join(str(v) for v in caps[cap_key][:10])
+                    notes.append(f"{entry_id} accepts {param}: {vals}")
+            else:
+                if isinstance(refused, list) and refused:
+                    notes.append(
+                        f"{entry_id} refuses: {', '.join(str(p) for p in refused[:10])}"
+                    )
+                seen_cap_keys: set[str] = set()
+                for param_name, cap_key in cap_key_map.items():
+                    if cap_key in seen_cap_keys:
+                        continue
+                    raw_vals = caps.get(cap_key)
+                    if isinstance(raw_vals, list) and raw_vals:
+                        seen_cap_keys.add(cap_key)
+                        vals = ", ".join(str(v) for v in raw_vals[:10])
+                        notes.append(f"{entry_id} accepts {param_name}: {vals}")
+        if not param:
+            schema = op_info.get("request_schema")
+            req = schema.get("required") if isinstance(schema, Mapping) else None
+            if isinstance(req, list) and req:
+                notes.append(f"{entry_id} requires: {', '.join(str(r) for r in req)}")
     return f" ({'; '.join(notes)})" if notes else ""
 
 
@@ -354,10 +401,14 @@ def _refused(
         if param and param not in msg:
             msg += f" (parameter: {param})"
         if tool.operation:
-            msg += _catalogue_param_hint(state, tool.operation, model, param)
+            resolved_model = model or (tool.models[0] if tool.models else None)
+            hint = _catalogue_param_hint(state, tool.operation, resolved_model, param)
+            if not hint and model is None and resolved_model is not None:
+                hint = _catalogue_param_hint(state, tool.operation, None, param)
+            msg += hint
             target = f"operation='{tool.operation}'"
-            if model:
-                target += f" and model='{model}'"
+            if resolved_model:
+                target += f" and model='{resolved_model}'"
             msg += (
                 f" Hint: call media_status with {target} to see accepted "
                 "parameters and learned constraints."
@@ -406,11 +457,11 @@ def _multipart(
     arguments: Mapping[str, Any],
     *,
     require_files: bool = True,
-) -> tuple[dict[str, str], list[FilePart], list[str]]:
+) -> tuple[list[tuple[str, str]], list[FilePart], list[str]]:
     """Form fields, uploads, and the local files read (named in the result, R10)."""
 
     body, _save_to = _split_arguments(tool, arguments)
-    data = {name: _field_value(value) for name, value in body.items()}
+    data = _multipart_fields(body)
     files: list[FilePart] = []
     read: list[str] = []
     provided: set[str] = set()
@@ -605,7 +656,7 @@ async def _transcript(
     data, files, read = _multipart(state, tool, arguments)
     if not files:
         raise ToolFailure(f"{tool.name} needs audio_path: the audio file to read.")
-    model_arg = data.get(MODEL_ARGUMENT) or None
+    model_arg = _first_field(data, MODEL_ARGUMENT)
     response = await state.client.request("POST", tool.endpoint, data=data, files=files)
     if response.status != 200:
         raise _refused(state, tool, response, model=model_arg)
@@ -756,7 +807,7 @@ async def _create_video(
     # Multipart, as the OpenAI SDK always sends a create: the form every
     # declared video host was proven on.
     data, files, read = _multipart(state, tool, arguments)
-    model_arg = data.get(MODEL_ARGUMENT) or None
+    model_arg = _first_field(data, MODEL_ARGUMENT)
     response = await state.client.request(
         "POST", tool.endpoint, data=data, files=files, multipart=True
     )
@@ -808,7 +859,9 @@ async def _get_video(
 ) -> Outcome:
     job_id = arguments.get(VIDEO_ID_ARGUMENT)
     if not isinstance(job_id, str) or not job_id.strip():
-        raise ToolFailure("get_video needs the video_id create_video returned.")
+        raise ToolFailure(
+            "get_video needs the video_id create_video or edit_video returned."
+        )
     wait_seconds = _parse_wait_seconds(arguments)
     poll_interval = _parse_poll_interval(arguments)
     raw_save_to = arguments.get(SAVE_TO_ARGUMENT)
@@ -915,9 +968,30 @@ def _ocr_image_filename(image_entry: Mapping[str, Any], mime: str, index: int) -
 async def _ocr_document(
     state: ServerState, tool: MediaTool, arguments: Mapping[str, Any]
 ) -> Outcome:
+    raw_save_images = arguments.get(SAVE_IMAGES_ARGUMENT)
+    raw_include_b64 = arguments.get("include_image_base64")
     body, save_to = _split_arguments(tool, arguments)
+    should_save_images = (
+        bool(raw_save_images)
+        if raw_save_images is not None
+        else bool((save_to and save_to.strip()) or raw_include_b64)
+    )
+    warning: str | None = None
+    effective_arguments = dict(arguments)
+    if raw_include_b64 is False:
+        if raw_save_images is True:
+            warning = (
+                "Warning: save_images=True was requested with include_image_base64=False; "
+                "upstream may omit image_base64 bytes needed to save extracted images."
+            )
+    elif should_save_images and "include_image_base64" not in body:
+        body["include_image_base64"] = True
+        effective_arguments["include_image_base64"] = True
+
     model_arg = str(body.get(MODEL_ARGUMENT)) if body.get(MODEL_ARGUMENT) else None
-    data, files, read = _multipart(state, tool, arguments, require_files=False)
+    data, files, read = _multipart(
+        state, tool, effective_arguments, require_files=False
+    )
     if not files:
         has_json_source = any(
             (isinstance(body.get(key), str) and str(body[key]).strip())
@@ -967,14 +1041,6 @@ async def _ocr_document(
         )
         saved_paths.append(str(md_path))
 
-    raw_save_images = arguments.get(SAVE_IMAGES_ARGUMENT)
-    should_save_images = (
-        bool(raw_save_images)
-        if raw_save_images is not None
-        else bool(
-            (save_to and save_to.strip()) or arguments.get("include_image_base64")
-        )
-    )
     if (
         should_save_images
         and payload is not None
@@ -1015,9 +1081,16 @@ async def _ocr_document(
     }
     if model_arg:
         structured["model"] = model_arg
-    if not saved_paths:
+    if warning:
+        structured["warning"] = warning
+    prefix_parts: list[str] = []
+    if warning:
+        prefix_parts.append(warning)
+    if saved_paths:
+        prefix_parts.append("Saved OCR output:\n" + "\n".join(saved_paths))
+    if not prefix_parts:
         return Outcome(_text(text, structured_content=structured), summary)
-    output_text = "Saved OCR output:\n" + "\n".join(saved_paths) + "\n\n" + text
+    output_text = "\n\n".join([*prefix_parts, text])
     return Outcome(
         _text(output_text, structured_content=structured),
         summary,
@@ -1387,6 +1460,59 @@ def _inline_images_enabled(environ: Mapping[str, str]) -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def _is_unusable_system_cwd(directory: Path) -> bool:
+    """True for filesystem roots and Windows protected OS/Program directories."""
+
+    resolved = directory.resolve()
+    if resolved == Path(resolved.anchor):
+        return True
+    if sys.platform != "win32":
+        return False
+    norm = Path(os.path.normcase(str(resolved)))
+    for env_key, default_dir in (
+        ("SYSTEMROOT", r"C:\Windows"),
+        ("WINDIR", r"C:\Windows"),
+        ("PROGRAMFILES", r"C:\Program Files"),
+        ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+    ):
+        raw_root = (os.environ.get(env_key) or default_dir).strip()
+        if not raw_root:
+            continue
+        protected = Path(os.path.normcase(str(Path(raw_root).resolve())))
+        if norm == protected or norm.is_relative_to(protected):
+            return True
+    return False
+
+
+def _is_writable_dir(directory: Path) -> bool:
+    """True when ``directory`` exists and a file can actually be created inside it."""
+
+    if _is_unusable_system_cwd(directory):
+        return False
+    if not directory.is_dir() or not os.access(directory, os.W_OK):
+        return False
+    probe = directory / f".mcc-write-probe-{os.getpid()}-{secrets.token_hex(6)}"
+    try:
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+    finally:
+        probe.unlink(missing_ok=True)
+    return True
+
+
+def _can_write_under(path: Path) -> bool:
+    probe = path
+    while not probe.exists():
+        parent = probe.parent
+        if parent == probe:
+            return False
+        probe = parent
+    return _is_writable_dir(probe)
+
+
 def build_state(
     *,
     app_id: str,
@@ -1403,10 +1529,14 @@ def build_state(
         out = Path(os.path.expanduser(out_dir)).resolve()
     elif env_out:
         out = Path(os.path.expanduser(env_out)).resolve()
-    elif here == Path(here.anchor) and not os.access(here, os.W_OK):
-        out = mcp_media_output_dir()
-    else:
+    elif not _is_unusable_system_cwd(here) and _is_writable_dir(here):
         out = here
+    else:
+        preferred = mcp_media_output_dir()
+        if _can_write_under(preferred):
+            out = preferred
+        else:
+            out = Path(tempfile.gettempdir()).resolve() / "mcc-media"
     return ServerState(
         app_id=app_id,
         address=address,

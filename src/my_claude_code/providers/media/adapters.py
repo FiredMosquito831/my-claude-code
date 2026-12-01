@@ -738,6 +738,16 @@ def _gemini_veo_lro_body(
 
 
 def _parse_ocr_pages_form(value: Any) -> Any:
+    if isinstance(value, list):
+        parsed_items: list[int] = []
+        for item in value:
+            if isinstance(item, int) and not isinstance(item, bool):
+                parsed_items.append(item)
+            elif isinstance(item, str) and item.strip().isdigit():
+                parsed_items.append(int(item.strip()))
+            else:
+                return value
+        return parsed_items
     if not isinstance(value, str):
         return value
     stripped = value.strip()

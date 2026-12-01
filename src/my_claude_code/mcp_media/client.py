@@ -207,7 +207,7 @@ class MccClient:
         path: str,
         *,
         json_body: Mapping[str, Any] | None = None,
-        data: Mapping[str, str] | None = None,
+        data: Mapping[str, Any] | Sequence[tuple[str, str]] | None = None,
         files: Sequence[FilePart] | None = None,
         headers: Mapping[str, str] | None = None,
         multipart: bool = False,
@@ -222,13 +222,39 @@ class MccClient:
         if not path.startswith("/") or path.startswith("//"):
             raise ValueError("mcc-mcp sends requests to MCC's own paths only")
         parts: list[FilePart] = list(files or ())
-        form = dict(data) if data is not None else None
-        if multipart and not parts and form:
-            parts = [
-                (name, (None, value.encode("utf-8"), None))
-                for name, value in form.items()
-            ]
-            form = None
+        form: dict[str, Any] | None = None
+        if data is not None:
+            pairs: list[tuple[str, str]] = []
+            if isinstance(data, Mapping):
+                for name, value in data.items():
+                    if isinstance(value, Sequence) and not isinstance(
+                        value, str | bytes | bytearray
+                    ):
+                        pairs.extend(
+                            (str(name), str(item)) for item in value if item is not None
+                        )
+                    elif value is not None:
+                        pairs.append((str(name), str(value)))
+            else:
+                pairs = [(str(name), str(value)) for name, value in data]
+            if multipart or parts:
+                field_parts: list[FilePart] = [
+                    (name, (None, value.encode("utf-8"), None)) for name, value in pairs
+                ]
+                parts = [*field_parts, *parts]
+            else:
+                grouped: dict[str, Any] = {}
+                for name, value in pairs:
+                    if name in grouped:
+                        existing = grouped[name]
+                        grouped[name] = (
+                            [*existing, value]
+                            if isinstance(existing, list)
+                            else [existing, value]
+                        )
+                    else:
+                        grouped[name] = value
+                form = grouped
         target = f"{self._base_path}{path}" if self._base_path else path
         try:
             response = await self._client.request(

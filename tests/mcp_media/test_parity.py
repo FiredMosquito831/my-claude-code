@@ -2,7 +2,9 @@
 
 import base64
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,7 @@ from my_claude_code.config.mcp_media import (
     opencode_permission_keys,
 )
 from my_claude_code.config.settings import Settings
+from my_claude_code.mcp_media import server as mcp_server
 from my_claude_code.mcp_media.client import MccAddress, MccClient, resolve_address
 from my_claude_code.mcp_media.server import (
     ServerState,
@@ -891,3 +894,170 @@ def test_real_media_catalogue_derives_full_parity_tools(
         TOOL_DELETE_VIDEO,
     ):
         assert expected in derived_names
+    # Q6=Opt A: web search/fetch remain outside mcp_media tool surface.
+    assert not any("web" in name or "search" in name for name in derived_names)
+
+
+def test_multipart_list_fields_emit_repeated_form_parts(tmp_path: Path) -> None:
+    """M1: sequence fields like timestamp_granularities/include/keywords repeat form parts."""
+
+    cat = _full_catalogue()
+    asr = "fake_asr/whisper"
+    cat["data"].append(
+        {
+            "id": asr,
+            "object": "media.model",
+            "provider": "fake_asr",
+            "operations": {
+                "transcribe": {
+                    "endpoint": "/v1/audio/transcriptions",
+                    "request_schema": _schema(
+                        asr,
+                        {
+                            "file": {"type": "string"},
+                            "timestamp_granularities": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "include": {"type": "array", "items": {"type": "string"}},
+                            "keywords": {"type": "array", "items": {"type": "string"}},
+                        },
+                    ),
+                }
+            },
+        }
+    )
+    cat["rails"].append(
+        {
+            "rail": "asr",
+            "label": "Transcription",
+            "models": [asr],
+            "operations": {
+                "transcribe": {
+                    "endpoint": "/v1/audio/transcriptions",
+                    "models": [asr],
+                    "fields": {
+                        "file": _field(required=(asr,)),
+                        "timestamp_granularities": _field(accepted=(asr,)),
+                        "include": _field(accepted=(asr,)),
+                        "keywords": _field(accepted=(asr,)),
+                    },
+                }
+            },
+        }
+    )
+
+    audio_file = tmp_path / "clip.mp3"
+    audio_file.write_bytes(b"ID3\x04" + b"\x01" * 16)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/media/models":
+            return httpx.Response(200, json=cat)
+        if request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": "ok"})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    state, transport = _state(tmp_path, handler)
+
+    async def run() -> Any:
+        await load_catalogue(state)
+        return await call_tool(
+            state,
+            "transcribe",
+            {
+                "audio_path": str(audio_file),
+                "timestamp_granularities": ["word", "segment"],
+                "include": ["logprobs"],
+                "keywords": ["alpha", "beta"],
+            },
+        )
+
+    res = anyio.run(run)
+    assert res.is_error is False
+    req = next(
+        r for r in transport.requests if r.url.path == "/v1/audio/transcriptions"
+    )
+    wire = req.content.decode("latin-1")
+    assert wire.count('name="timestamp_granularities"') == 2
+    assert '["word"' not in wire
+    assert wire.count('name="keywords"') == 2
+    assert 'name="include"\r\n\r\nlogprobs' in wire
+
+
+def test_build_state_unwritable_non_root_cwd_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: non-writable non-root cwd (e.g. System32/Program Files) falls back safely."""
+
+    locked_cwd = tmp_path / "locked_dir"
+    locked_cwd.mkdir()
+    fallback_dir = tmp_path / "cfg" / "mcp-media"
+    monkeypatch.setenv("MCC_CONFIG_DIR", str(tmp_path / "cfg"))
+    (tmp_path / "cfg").mkdir()
+
+    real_os_open = os.open
+
+    def fake_os_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        if Path(path).parent.resolve() == locked_cwd.resolve():
+            raise PermissionError("simulated read-only directory")
+        return real_os_open(path, flags, mode)
+
+    monkeypatch.setattr(mcp_server.os, "open", fake_os_open)
+
+    state = build_state(app_id="app", out_dir=None, environ={}, cwd=locked_cwd)
+    assert state.cwd == locked_cwd.resolve()
+    assert state.out_dir == fallback_dir.resolve()
+
+    if sys.platform == "win32":
+        sys32 = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        if sys32.is_dir():
+            assert mcp_server._is_unusable_system_cwd(sys32) is True
+            state_sys = build_state(app_id="app", out_dir=None, environ={}, cwd=sys32)
+            assert state_sys.out_dir == fallback_dir.resolve()
+
+    # If preferred config output dir is also unwritable, falls back to system temp dir.
+    real_access = os.access
+
+    def fake_access(path: Any, mode: int) -> bool:
+        resolved = Path(path).resolve()
+        if resolved in {locked_cwd.resolve(), (tmp_path / "cfg").resolve()}:
+            return False
+        return real_access(path, mode)
+
+    monkeypatch.setattr(mcp_server.os, "access", fake_access)
+    state_tmp = build_state(app_id="app", out_dir=None, environ={}, cwd=locked_cwd)
+    assert state_tmp.out_dir == Path(tempfile.gettempdir()).resolve() / "mcc-media"
+
+
+def test_refused_hint_without_param_or_model_and_get_video_edit_copy(
+    tmp_path: Path,
+) -> None:
+    """M4 & M5: _refused queries default model even when param/model omitted; get_video mentions edit_video."""
+
+    cat = _full_catalogue()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/media/models":
+            return httpx.Response(200, json=cat)
+        if request.url.path == "/v1/images/generations":
+            return httpx.Response(422, json={"error": {"message": "validation failed"}})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    state, _transport = _state(tmp_path, handler)
+
+    async def run() -> tuple[Any, Any]:
+        await load_catalogue(state)
+        refused = await call_tool(state, "generate_image", {"prompt": "kite"})
+        bad_get = await call_tool(state, TOOL_GET_VIDEO, {"video_id": ""})
+        return refused, bad_get
+
+    refused, bad_get = anyio.run(run)
+    assert refused.is_error is True
+    refused_txt = _text(refused)
+    assert "fake_img/artist" in refused_txt
+    assert "1024x1024" in refused_txt
+    assert "model='fake_img/artist'" in refused_txt
+
+    assert bad_get.is_error is True
+    assert "create_video" in _text(bad_get)
+    assert "edit_video" in _text(bad_get)
