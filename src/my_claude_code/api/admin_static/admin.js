@@ -101,6 +101,7 @@ const state = {
   // with it before load() has answered -- the first paint is the page the
   // server will most likely ask for, not the Providers grid.
   activeView: "get_started",
+  webSearchSubTab: "configuration",
   webSearchStatsPeriod: "daily",
   webSearchAnalyticsStats: null,
   webSearchAnalyticsStatsKey: "",
@@ -799,11 +800,25 @@ const inflightPoller = createPoller(inflightPollMs, (timeoutMs) => pollInflight(
 const requestsPoller = createPoller(requestsAutoRefreshMs, (timeoutMs) =>
   pollRequestPulse({ timeoutMs }),
 );
+const webSearchPoller = createPoller(webSearchAutoRefreshMs, async () => {
+  if (!webSearchAutoRefreshEnabled()) return { clean: true };
+  if (state.activeView !== "web_search" || state.webSearchSubTab !== "analytics") {
+    return { clean: true };
+  }
+  if (document.visibilityState === "hidden") return { clean: true };
+  try {
+    await loadWebSearchAnalytics();
+    return { clean: true };
+  } catch (_) {
+    return { clean: false };
+  }
+});
 
 /** A tab that has just become the polling tab catches up at once. */
 function kickDashboardPollers() {
   inflightPoller.now();
   requestsPoller.now();
+  webSearchPoller.now();
 }
 
 function applySavedDashboardControls(savedState) {
@@ -830,6 +845,7 @@ function applySavedDashboardControls(savedState) {
     const periodSelect = byId("webSearchStatsPeriod");
     if (periodSelect) periodSelect.value = savedState.webSearchStatsPeriod;
   }
+  paintWindowControls("ws");
   if (savedState.reqFilters) restoreReqFilters(savedState.reqFilters);
   else paintWindowControls("req");
   if (savedState.reqOffset) {
@@ -1113,8 +1129,21 @@ function setActiveView(
     });
   }
 
+  if (activeView.id === "web_search") {
+    const hash = String((window.location && window.location.hash) || "");
+    const hashParams = hash.startsWith("#") ? new URLSearchParams(hash.slice(1)) : null;
+    const wantedTab =
+      hashParams && hashParams.get("view") === "web_search" && hashParams.get("tab") === "analytics"
+        ? "analytics"
+        : "configuration";
+    setWebSearchSubTab(wantedTab, { skipHistory: true });
+  }
+
   if (!skipViewLoads && activeView.id === "web_search") {
     loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error"));
+  }
+  if (!skipViewLoads) {
+    webSearchPoller.restart();
   }
 
   if (!skipViewLoads && activeView.id === "claude") {
@@ -26785,9 +26814,9 @@ function asAnalyticsRows(value, keyName) {
   return [];
 }
 
-function analyticsTable(headers, rows, emptyText) {
+function analyticsTable(headers, rows, emptyText, { extraClass = "" } = {}) {
   const table = document.createElement("table");
-  table.className = "analytics-table";
+  table.className = extraClass ? `analytics-table ${extraClass}` : "analytics-table";
   const thead = document.createElement("thead");
   const headRow = document.createElement("tr");
   headers.forEach((header) => {
@@ -26852,25 +26881,65 @@ function formatAnalyticsCost(value) {
   return `$${Number(value).toFixed(Number(value) < 0.01 ? 4 : 2)}`;
 }
 
-function analyticsMetricCards(metrics) {
-  const container = document.createElement("div");
-  container.className = "requests-cards";
-  metrics.forEach(([label, value, detail = ""]) => {
-    const card = document.createElement("div");
-    card.className = "requests-card";
-    const valueElement = document.createElement("strong");
-    valueElement.textContent = value;
-    const labelElement = document.createElement("span");
-    labelElement.textContent = label;
-    card.append(valueElement, labelElement);
-    if (detail) {
-      const detailElement = document.createElement("small");
-      detailElement.textContent = detail;
-      card.appendChild(detailElement);
-    }
-    container.appendChild(card);
+function formatWsLatency(ms) {
+  if (ms == null || Number.isNaN(Number(ms))) return "—";
+  return formatChainDuration(ms) || `${Math.round(Number(ms))} ms`;
+}
+
+function makeWebSearchSectionHeading(id, title) {
+  const heading = document.createElement("h4");
+  heading.id = id;
+  heading.className = "analytics-section-heading";
+  heading.textContent = title;
+  return heading;
+}
+
+function makeWebSearchKpiGroup(title, cards, { headingId = "" } = {}) {
+  const group = document.createElement("div");
+  group.className = "ws-kpi-group";
+  const label = document.createElement("h5");
+  if (headingId) label.id = headingId;
+  label.className = "ws-kpi-group-title";
+  label.textContent = title;
+  const grid = document.createElement("div");
+  grid.className = "requests-cards";
+  renderStatCards(grid, cards);
+  group.append(label, grid);
+  return group;
+}
+
+function makeWebSearchChartCard(titleText, legendItems, canvasId, ariaLabel) {
+  const wrapper = document.createElement("section");
+  wrapper.className = "requests-chart chart-card analytics-panel";
+  const heading = document.createElement("div");
+  heading.className = "chart-heading";
+  const title = document.createElement("h4");
+  title.textContent = titleText;
+  const legend = document.createElement("div");
+  legend.className = "chart-legend";
+  legendItems.forEach(([labelText, swatchClass]) => {
+    const item = document.createElement("span");
+    const swatch = document.createElement("i");
+    swatch.className = `legend-swatch ${swatchClass}`;
+    item.append(swatch, document.createTextNode(labelText));
+    legend.appendChild(item);
   });
-  return container;
+  heading.append(title, legend);
+  const canvas = document.createElement("canvas");
+  canvas.id = canvasId;
+  canvas.className = "chart-canvas";
+  canvas.width = 640;
+  canvas.height = 180;
+  canvas.tabIndex = 0;
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", ariaLabel);
+  canvas.setAttribute("aria-describedby", `${canvasId}Readout`);
+  const readout = document.createElement("p");
+  readout.id = `${canvasId}Readout`;
+  readout.className = "chart-readout";
+  readout.setAttribute("aria-live", "polite");
+  wrapper.append(heading, canvas, readout);
+  return wrapper;
 }
 
 function aggregateWebSearchSeries(series) {
@@ -26880,12 +26949,30 @@ function aggregateWebSearchSeries(series) {
     const aggregate = buckets.get(bucket) || {
       bucket,
       requests: 0,
+      succeeded: 0,
+      empty: 0,
       errors: 0,
       results: 0,
+      durations: [],
     };
-    aggregate.requests += Number(entry.searches ?? entry.requests ?? 0);
-    aggregate.errors += Number(entry.errors || 0);
+    const total = Number(entry.searches ?? entry.requests ?? 0);
+    const errors = Number(entry.errors || 0);
+    const empty = Number(entry.empty || 0);
+    const succeeded =
+      entry.succeeded != null
+        ? Number(entry.succeeded)
+        : Math.max(0, total - errors - empty);
+    aggregate.requests += total;
+    aggregate.succeeded += succeeded;
+    aggregate.empty += empty;
+    aggregate.errors += errors;
     aggregate.results += Number(entry.results || 0);
+    if (entry.p50_latency_ms != null && entry.p95_latency_ms != null) {
+      aggregate.durations.push({
+        p50: Number(entry.p50_latency_ms),
+        p95: Number(entry.p95_latency_ms),
+      });
+    }
     buckets.set(bucket, aggregate);
   });
   return Array.from(buckets.values()).sort((left, right) =>
@@ -26893,42 +26980,38 @@ function aggregateWebSearchSeries(series) {
   );
 }
 
-function webSearchSeriesChart(series) {
-  const wrapper = document.createElement("section");
-  wrapper.className = "requests-chart analytics-panel";
-  const heading = document.createElement("div");
-  heading.className = "chart-heading";
-  const title = document.createElement("h4");
-  title.textContent = "Search volume and errors";
-  const legend = document.createElement("div");
-  legend.className = "chart-legend";
-  legend.innerHTML =
-    '<span><i class="legend-swatch requests"></i>Logical searches</span>' +
-    '<span><i class="legend-swatch errors"></i>Errors</span>';
-  heading.append(title, legend);
-  const canvas = document.createElement("canvas");
-  canvas.id = "wsSeriesChart";
-  canvas.width = 960;
-  canvas.height = 220;
-  canvas.tabIndex = 0;
-  canvas.setAttribute("role", "img");
-  canvas.setAttribute("aria-label", "Logical web searches and errors over time");
-  canvas.setAttribute("aria-describedby", "wsSeriesChartReadout");
-  const readout = document.createElement("p");
-  readout.id = "wsSeriesChartReadout";
-  readout.className = "chart-readout";
-  readout.setAttribute("aria-live", "polite");
-  wrapper.append(heading, canvas, readout);
+function webSearchSeriesChart(series, { routesView = false } = {}) {
+  const legendItems = routesView
+    ? [
+        ["Succeeded", "requests"],
+        ["Empty", "warn"],
+        ["Errors", "errors"],
+      ]
+    : [
+        ["Succeeded", "requests"],
+        ["Empty", "warn"],
+        ["Errors", "errors"],
+      ];
+  const wrapper = makeWebSearchChartCard(
+    routesView ? "Logical searches over time" : "Search volume and outcomes",
+    legendItems,
+    "wsSeriesChart",
+    "Web searches, empty results, and errors over time",
+  );
   const aggregate = aggregateWebSearchSeries(series);
-  // Once the wrapper is in the document, so the canvas has a box to size to.
   requestAnimationFrame(() => {
     renderChart("wsSeriesChart", {
       kind: "v-bars",
       labels: aggregate.map((entry) => entry.bucket),
       series: [
         {
-          label: "Logical searches",
-          values: aggregate.map((entry) => entry.requests),
+          label: "Succeeded",
+          values: aggregate.map((entry) => entry.succeeded),
+        },
+        {
+          label: "Empty",
+          values: aggregate.map((entry) => entry.empty),
+          tone: "warn",
         },
         {
           label: "Errors",
@@ -26940,6 +27023,186 @@ function webSearchSeriesChart(series) {
     });
   });
   return wrapper;
+}
+
+function webSearchLatencyChart(byProvider, series) {
+  const wrapper = makeWebSearchChartCard(
+    "Latency range, p50 to p95",
+    [["p50 → p95", "requests"]],
+    "wsLatencyChart",
+    "Web search latency p50 to p95 by provider",
+  );
+  const providerRows = asAnalyticsRows(byProvider, "provider")
+    .filter((row) => row.p50_latency_ms != null || row.p95_latency_ms != null)
+    .slice(0, 10)
+    .map((row) => ({
+      label: row.provider || "unknown",
+      p50: Number(row.p50_latency_ms ?? row.avg_duration_ms ?? 0),
+      p95: Number(row.p95_latency_ms ?? row.max_latency_ms ?? row.avg_duration_ms ?? 0),
+    }));
+  const rows =
+    providerRows.length > 0
+      ? providerRows
+      : aggregateWebSearchSeries(series)
+          .filter((entry) => entry.durations.length > 0)
+          .slice(-10)
+          .map((entry) => {
+            const p50 =
+              entry.durations.reduce((acc, item) => acc + item.p50, 0) /
+              entry.durations.length;
+            const p95 = Math.max(...entry.durations.map((item) => item.p95));
+            return { label: entry.bucket, p50, p95 };
+          });
+  requestAnimationFrame(() => {
+    renderChart("wsLatencyChart", {
+      kind: "range",
+      rows: rows.map((row) => ({
+        ...row,
+        readout: (item) =>
+          `${item.label} — p50 ${formatWsLatency(item.p50)} · p95 ${formatWsLatency(item.p95)}`,
+      })),
+      format: (value) => formatWsLatency(value),
+    });
+  });
+  return wrapper;
+}
+
+function webSearchProviderChart(byProvider) {
+  const wrapper = makeWebSearchChartCard(
+    "Provider request share",
+    [["Attempts", "requests"]],
+    "wsProviderChart",
+    "Web search requests by provider",
+  );
+  const rows = asAnalyticsRows(byProvider, "provider")
+    .slice(0, 10)
+    .map((row) => ({
+      label: row.provider || "unknown",
+      value: Number(row.requests || 0),
+      readout: (item) => `${item.label}: ${formatAnalyticsNumber(item.value)} attempts`,
+    }));
+  requestAnimationFrame(() => {
+    renderChart("wsProviderChart", {
+      kind: "h-bars",
+      rows,
+      format: formatChartCount,
+    });
+  });
+  return wrapper;
+}
+
+function webSearchErrorChart(byErrorKind, byHttpStatus) {
+  const wrapper = makeWebSearchChartCard(
+    "Failure kinds & HTTP errors",
+    [["Count", "errors"]],
+    "wsErrorChart",
+    "Web search error kinds and non-2xx HTTP statuses",
+  );
+  const rows = [];
+  asAnalyticsRows(byErrorKind, "error_kind")
+    .slice(0, 6)
+    .forEach((row) => {
+      rows.push({
+        label: row.error_kind || "unknown",
+        value: Number(row.count || 0),
+        tone: "error",
+        readout: (item) => `${item.label}: ${formatAnalyticsNumber(item.value)} errors`,
+      });
+    });
+  (byHttpStatus || [])
+    .filter((row) => Number(row.http_status) >= 400)
+    .slice(0, 4)
+    .forEach((row) => {
+      rows.push({
+        label: `HTTP ${row.http_status}`,
+        value: Number(row.count || 0),
+        tone: "error",
+        readout: (item) => `${item.label}: ${formatAnalyticsNumber(item.value)} responses`,
+      });
+    });
+  requestAnimationFrame(() => {
+    renderChart("wsErrorChart", {
+      kind: "h-bars",
+      rows: rows.slice(0, 10),
+      format: formatChartCount,
+    });
+  });
+  return wrapper;
+}
+
+function renderWebSearchConfigSummaryBar(stats) {
+  const textEl = byId("webSearchConfigSummaryText");
+  if (!textEl) return;
+  if (!stats) {
+    textEl.textContent = "Search window summary unavailable.";
+    return;
+  }
+  const routeTotals = stats.routes?.totals || null;
+  const attemptTotals = stats.attempts?.totals || stats.totals || {};
+  const useRoutes = stats.routes_applicable !== false && routeTotals && Number(routeTotals.searches || 0) > 0;
+  const totals = useRoutes ? routeTotals : attemptTotals;
+  const totalCount = Number(totals.searches ?? totals.requests ?? 0);
+  if (totalCount === 0) {
+    textEl.textContent = "No searches recorded in the selected window.";
+    return;
+  }
+  const errors = Number(totals.errors || 0);
+  const emptyCount = Number(totals.empty_results ?? attemptTotals.empty_results ?? 0);
+  const successRate = (((totalCount - errors) / totalCount) * 100).toFixed(1);
+  const emptyRate = ((emptyCount / totalCount) * 100).toFixed(1);
+  const p50 = formatWsLatency(totals.p50_latency_ms ?? attemptTotals.p50_latency_ms);
+  const p95 = formatWsLatency(totals.p95_latency_ms ?? attemptTotals.p95_latency_ms);
+  const cost = formatAnalyticsCost(totals.cost_usd ?? attemptTotals.cost_usd);
+  textEl.textContent =
+    `Total searches: ${formatAnalyticsNumber(totalCount)} · ` +
+    `Success rate: ${successRate}% · ` +
+    `p50/p95: ${p50} / ${p95} · ` +
+    `Empty rate: ${emptyRate}% · ` +
+    `Est. cost: ${cost}`;
+}
+
+function setWebSearchSubTab(tabName, { skipHistory = false } = {}) {
+  const normalized = tabName === "analytics" ? "analytics" : "configuration";
+  state.webSearchSubTab = normalized;
+  const configBtn = byId("webSearchTabConfig");
+  const analyticsBtn = byId("webSearchTabAnalytics");
+  const configPanel = byId("webSearchConfigPanel");
+  const analyticsPanel = byId("webSearchAnalyticsPanel");
+  if (configBtn) {
+    const active = normalized === "configuration";
+    configBtn.classList.toggle("is-active", active);
+    configBtn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  if (analyticsBtn) {
+    const active = normalized === "analytics";
+    analyticsBtn.classList.toggle("is-active", active);
+    analyticsBtn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  if (configPanel) configPanel.hidden = normalized !== "configuration";
+  if (analyticsPanel) analyticsPanel.hidden = normalized !== "analytics";
+  if (!skipHistory) {
+    try {
+      const targetHash = normalized === "analytics" ? "#view=web_search&tab=analytics" : "#view=web_search";
+      if (window.history && typeof window.history.replaceState === "function") {
+        window.history.replaceState(null, "", targetHash);
+      }
+    } catch (_) {
+      /* ignore sandboxed history errors */
+    }
+  }
+  if (normalized === "analytics") {
+    requestAnimationFrame(() => {
+      ["wsSeriesChart", "wsLatencyChart", "wsProviderChart", "wsErrorChart"].forEach(
+        (canvasId) => {
+          const redraw = chartRedrawers.get(canvasId);
+          if (typeof redraw === "function") redraw();
+        },
+      );
+      const container = byId("webSearchAnalytics");
+      if (container) fitStatValues(container);
+    });
+  }
+  webSearchPoller.restart();
 }
 
 function openWebSearchProviderPool(providerId) {
@@ -27012,16 +27275,31 @@ function renderWebSearchAnalytics(
   stale = {},
   routes = null,
 ) {
-  container.innerHTML = "";
-  const routeTotals = stats?.routes?.totals || stats?.route_totals || null;
+  container.textContent = "";
+  const routesApplicable = stats?.routes_applicable !== false;
+  const routeTotals = routesApplicable ? stats?.routes?.totals || stats?.route_totals || null : null;
   const attemptStats = stats?.attempts || stats || {};
-  const totals = routeTotals || attemptStats.totals || {};
+  const attemptTotals = attemptStats.totals || {};
+  const viewMode = byId("webSearchFilterView")?.value || "attempts";
+  const preferRoutes =
+    routesApplicable &&
+    routeTotals &&
+    (viewMode === "routes" || Number(routeTotals.searches || 0) > 0);
+  const totals = preferRoutes ? routeTotals : attemptTotals;
   const totalRequests = Number(totals.searches ?? totals.requests ?? 0);
   const totalErrors = Number(totals.errors || 0);
+  const totalEmpty = Number(totals.empty_results ?? attemptTotals.empty_results ?? 0);
+  const totalSucceeded =
+    totals.succeeded != null
+      ? Number(totals.succeeded)
+      : Math.max(0, totalRequests - totalErrors - totalEmpty);
   const successRate =
     totalRequests > 0 ? ((totalRequests - totalErrors) / totalRequests) * 100 : 0;
+  const emptyRate = totalRequests > 0 ? (totalEmpty / totalRequests) * 100 : 0;
   const resultsPerSearch =
     totalRequests > 0 ? Number(totals.results || 0) / totalRequests : 0;
+
+  renderWebSearchConfigSummaryBar(stats);
 
   if (partialErrors.length) {
     const warning = document.createElement("div");
@@ -27036,11 +27314,16 @@ function renderWebSearchAnalytics(
         : ".");
     container.appendChild(warning);
   }
-  if (
+  if (stats && !routesApplicable && stats.routes_note) {
+    const routeNote = document.createElement("div");
+    routeNote.className = "analytics-warning";
+    routeNote.textContent = stats.routes_note;
+    container.appendChild(routeNote);
+  } else if (
     stats &&
     routeTotals &&
-    totalRequests === 0 &&
-    Number(attemptStats.totals?.requests || 0) > 0
+    Number(routeTotals.searches || 0) === 0 &&
+    Number(attemptTotals.requests || 0) > 0
   ) {
     const migrationNote = document.createElement("div");
     migrationNote.className = "analytics-warning";
@@ -27051,40 +27334,94 @@ function renderWebSearchAnalytics(
 
   const metricValue = (value, formatter = formatAnalyticsNumber) =>
     stats ? formatter(value) : "Unavailable";
+
+  container.appendChild(makeWebSearchSectionHeading("wsOverviewHeading", "Overview"));
+  const routeSuccessRate =
+    routeTotals && Number(routeTotals.searches || 0) > 0
+      ? (
+          ((Number(routeTotals.searches) - Number(routeTotals.errors || 0)) /
+            Number(routeTotals.searches)) *
+          100
+        ).toFixed(1)
+      : successRate.toFixed(1);
   container.appendChild(
-    analyticsMetricCards([
+    makeWebSearchKpiGroup("Volume & Outcomes", [
       [
         "Logical searches",
-        metricValue(totals.searches ?? totals.requests ?? 0),
+        metricValue(routeTotals ? routeTotals.searches ?? 0 : totals.requests ?? 0),
       ],
-      ["Route success rate", stats ? `${successRate.toFixed(1)}%` : "Unavailable"],
+      ["Attempt requests", metricValue(attemptTotals.requests ?? 0)],
+      ["Succeeded", metricValue(totalSucceeded)],
+      ["Empty results", metricValue(totalEmpty)],
+      ["Failed", metricValue(totalErrors)],
+      ["Route success rate", stats ? `${routeSuccessRate}%` : "Unavailable"],
+      ["Empty rate", stats ? `${emptyRate.toFixed(1)}%` : "Unavailable"],
+    ]),
+  );
+
+  container.appendChild(
+    makeWebSearchKpiGroup(
+      "Latency",
+      [
+        [
+          "p50 latency",
+          stats
+            ? formatWsLatency(totals.p50_latency_ms ?? attemptTotals.p50_latency_ms)
+            : "Unavailable",
+        ],
+        [
+          "p95 latency",
+          stats
+            ? formatWsLatency(totals.p95_latency_ms ?? attemptTotals.p95_latency_ms)
+            : "Unavailable",
+        ],
+        [
+          "Avg latency",
+          stats
+            ? formatWsLatency(totals.avg_duration_ms ?? attemptTotals.avg_duration_ms)
+            : "Unavailable",
+        ],
+        [
+          "Max latency",
+          stats
+            ? formatWsLatency(totals.max_latency_ms ?? attemptTotals.max_latency_ms)
+            : "Unavailable",
+        ],
+      ],
+      { headingId: "wsLatencyHeading" },
+    ),
+  );
+
+  container.appendChild(
+    makeWebSearchKpiGroup("Routing & Yield", [
       [
         "Fallback rate",
         stats
-          ? `${(Number(totals.fallback_rate || 0) * 100).toFixed(1)}%`
+          ? `${(Number(routeTotals?.fallback_rate || 0) * 100).toFixed(1)}%`
           : "Unavailable",
       ],
+      ["Fallbacks", metricValue(routeTotals?.fallbacks ?? 0)],
+      ["Key rotations", metricValue(routeTotals?.key_rotations ?? 0)],
       [
         "Average attempts",
-        stats ? formatAnalyticsNumber(totals.avg_attempts, 2) : "Unavailable",
-      ],
-      ["Failed searches", metricValue(totals.errors ?? 0)],
-      [
-        "End-to-end latency",
-        !stats
-          ? "Unavailable"
-          : totals.avg_duration_ms == null
-          ? "—"
-          : `${formatAnalyticsNumber(totals.avg_duration_ms)} ms`,
+        stats ? formatAnalyticsNumber(routeTotals?.avg_attempts ?? 1, 2) : "Unavailable",
       ],
       ["Results", metricValue(totals.results ?? 0)],
       [
         "Results / search",
         stats ? formatAnalyticsNumber(resultsPerSearch, 2) : "Unavailable",
       ],
+    ]),
+  );
+
+  container.appendChild(
+    makeWebSearchKpiGroup("Usage & Spend", [
+      ["web_search", metricValue(attemptTotals.web_search_count ?? attemptTotals.requests ?? 0)],
+      ["web_fetch", metricValue(attemptTotals.web_fetch_count ?? 0)],
+      ["search_docs", metricValue(attemptTotals.search_docs_count ?? 0)],
       [
         "Known spend",
-        stats ? formatAnalyticsCost(totals.cost_usd) : "Unavailable",
+        stats ? formatAnalyticsCost(totals.cost_usd ?? attemptTotals.cost_usd) : "Unavailable",
         "Best-effort provider-reported cost; unavailable costs are excluded",
       ],
       [
@@ -27095,11 +27432,66 @@ function renderWebSearchAnalytics(
     ]),
   );
 
-  const routeSeries = stats?.routes?.series || stats?.route_series || stats?.series;
-  if (stats && Array.isArray(routeSeries)) {
-    container.appendChild(webSearchSeriesChart(routeSeries));
+  const lifetime = stats?.lifetime || null;
+  if (lifetime) {
+    const lifetimeSection = document.createElement("div");
+    lifetimeSection.className = "requests-lifetime";
+    const ltHead = document.createElement("div");
+    ltHead.className = "chart-heading";
+    const ltTitle = document.createElement("h4");
+    ltTitle.textContent = "All time";
+    const ltSpan = document.createElement("span");
+    ltSpan.className = "requests-indicator";
+    if (lifetime.first_ts != null && lifetime.last_ts != null) {
+      const firstDay = new Date(Number(lifetime.first_ts) * 1000).toISOString().slice(0, 10);
+      const lastDay = new Date(Number(lifetime.last_ts) * 1000).toISOString().slice(0, 10);
+      ltSpan.textContent = `${firstDay} to ${lastDay}`;
+    } else {
+      ltSpan.textContent = "nothing recorded yet";
+    }
+    ltHead.append(ltTitle, ltSpan);
+    const ltNote = document.createElement("p");
+    ltNote.className = "requests-retention";
+    ltNote.textContent =
+      "Counted across all stored non-skipped rows regardless of the window and filters above.";
+    const ltCards = document.createElement("div");
+    ltCards.className = "requests-cards";
+    renderStatCards(ltCards, [
+      ["Requests", formatAnalyticsNumber(lifetime.requests ?? 0)],
+      ["Succeeded", formatAnalyticsNumber(lifetime.succeeded ?? 0)],
+      ["Empty", formatAnalyticsNumber(lifetime.empty_results ?? 0)],
+      ["Errors", formatAnalyticsNumber(lifetime.errors ?? 0)],
+      ["Results", formatAnalyticsNumber(lifetime.results ?? 0)],
+      ["Known spend", formatAnalyticsCost(lifetime.cost_usd)],
+    ]);
+    lifetimeSection.append(ltHead, ltNote, ltCards);
+    container.appendChild(lifetimeSection);
   }
 
+  const routeSeries = stats?.routes?.series || stats?.route_series || stats?.series;
+  const chartSeries =
+    routesApplicable && viewMode === "routes" && Array.isArray(routeSeries)
+      ? routeSeries
+      : attemptStats.series || routeSeries || [];
+  if (stats) {
+    container.appendChild(makeWebSearchSectionHeading("wsChartsHeading", "Charts"));
+    const chartsGrid = document.createElement("div");
+    chartsGrid.className = "requests-charts";
+    chartsGrid.append(
+      webSearchSeriesChart(chartSeries, {
+        routesView: routesApplicable && viewMode === "routes",
+      }),
+      webSearchLatencyChart(attemptStats.by_provider, chartSeries),
+      webSearchProviderChart(attemptStats.by_provider),
+      webSearchErrorChart(
+        stats.by_error_kind || attemptStats.by_error_kind,
+        stats.by_http_status || attemptStats.by_http_status,
+      ),
+    );
+    container.appendChild(chartsGrid);
+  }
+
+  container.appendChild(makeWebSearchSectionHeading("wsProvidersHeading", "Providers"));
   const terminalRows = asAnalyticsRows(
     stats?.routes?.by_terminal_provider,
     "provider",
@@ -27111,9 +27503,7 @@ function renderWebSearchAnalytics(
       formatAnalyticsNumber(searches),
       searches ? `${(((searches - errors) / searches) * 100).toFixed(1)}%` : "0%",
       formatAnalyticsNumber(row.fallbacks ?? 0),
-      row.avg_duration_ms != null
-        ? `${formatAnalyticsNumber(row.avg_duration_ms)} ms`
-        : "—",
+      row.avg_duration_ms != null ? formatWsLatency(row.avg_duration_ms) : "—",
       formatAnalyticsNumber(row.results ?? 0),
       formatAnalyticsCost(row.cost_usd),
     ];
@@ -27133,36 +27523,61 @@ function renderWebSearchAnalytics(
         ],
         terminalRows,
         stats ? "No completed search routes yet." : "Route metrics unavailable.",
+        { extraClass: "data-table" },
       ),
     ),
   );
 
-  const providerRows = asAnalyticsRows(
-    attemptStats.by_provider,
-    "provider",
-  ).map(
-    (row) => {
-      const requestsCount = Number(row.requests || 0);
-      const errorsCount = Number(row.errors || 0);
-      return [
-        row.provider || "—",
-        formatAnalyticsNumber(requestsCount),
-        requestsCount ? `${((errorsCount / requestsCount) * 100).toFixed(1)}%` : "0%",
-        row.avg_duration_ms != null
-          ? `${formatAnalyticsNumber(row.avg_duration_ms)} ms`
-          : "—",
-        formatAnalyticsNumber(row.results ?? 0),
-        formatAnalyticsCost(row.cost_usd),
-      ];
-    },
-  );
+  const providerRows = asAnalyticsRows(attemptStats.by_provider, "provider").map((row) => {
+    const requestsCount = Number(row.requests || 0);
+    const errorsCount = Number(row.errors || 0);
+    const filterBtn = document.createElement("button");
+    filterBtn.type = "button";
+    filterBtn.className = "secondary-button";
+    filterBtn.textContent = "Filter";
+    filterBtn.addEventListener("click", () => {
+      const sel = byId("webSearchFilterProvider");
+      if (sel) sel.value = row.provider || "";
+      loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error"));
+    });
+    return [
+      row.provider || "—",
+      formatAnalyticsNumber(requestsCount),
+      formatAnalyticsNumber(row.succeeded ?? Math.max(0, requestsCount - errorsCount)),
+      formatAnalyticsNumber(row.empty ?? 0),
+      requestsCount ? `${((errorsCount / requestsCount) * 100).toFixed(1)}%` : "0%",
+      formatWsLatency(row.p50_latency_ms),
+      formatWsLatency(row.p95_latency_ms),
+      row.avg_duration_ms != null ? formatWsLatency(row.avg_duration_ms) : "—",
+      formatWsLatency(row.max_latency_ms),
+      formatAnalyticsNumber(row.results ?? 0),
+      row.avg_results != null ? formatAnalyticsNumber(row.avg_results, 2) : "—",
+      formatAnalyticsCost(row.cost_usd),
+      row.provider ? filterBtn : "—",
+    ];
+  });
   container.appendChild(
     analyticsBlock(
       "Provider attempt performance",
       analyticsTable(
-        ["Provider", "Attempts", "Error rate", "Avg latency", "Results", "Cost"],
+        [
+          "Provider",
+          "Attempts",
+          "Succeeded",
+          "Empty",
+          "Error rate",
+          "p50",
+          "p95",
+          "Avg",
+          "Max",
+          "Results",
+          "Avg results",
+          "Cost",
+          "Filter",
+        ],
         providerRows,
         stats ? "No provider attempts recorded yet." : "Provider metrics unavailable.",
+        { extraClass: "data-table" },
       ),
     ),
   );
@@ -27203,6 +27618,162 @@ function renderWebSearchAnalytics(
     ),
   );
 
+  container.appendChild(
+    makeWebSearchSectionHeading("wsDoorsToolsHeading", "Doors & Tools"),
+  );
+  const doorsAndToolsGrid = document.createElement("div");
+  doorsAndToolsGrid.className = "requests-breakdowns";
+  const doorRows = asAnalyticsRows(
+    stats?.by_door || attemptStats.by_door,
+    "door",
+  ).map((row) => [
+    row.door || "unknown",
+    formatAnalyticsNumber(row.requests ?? 0),
+    formatAnalyticsNumber(row.succeeded ?? 0),
+    formatAnalyticsNumber(row.empty ?? 0),
+    formatAnalyticsNumber(row.errors ?? 0),
+    formatWsLatency(row.p50_latency_ms),
+    formatWsLatency(row.p95_latency_ms),
+    formatWsLatency(row.avg_duration_ms),
+    formatAnalyticsCost(row.cost_usd),
+  ]);
+  doorsAndToolsGrid.appendChild(
+    analyticsBlock(
+      "By Door",
+      analyticsTable(
+        ["Door", "Requests", "Succeeded", "Empty", "Errors", "p50", "p95", "Avg", "Cost"],
+        doorRows,
+        stats ? "No doors recorded in this window." : "Door metrics unavailable.",
+        { extraClass: "data-table" },
+      ),
+    ),
+  );
+  const toolRows = asAnalyticsRows(
+    stats?.by_tool_kind || attemptStats.by_tool_kind,
+    "tool_kind",
+  ).map((row) => [
+    row.tool_kind || "web_search",
+    formatAnalyticsNumber(row.requests ?? 0),
+    formatAnalyticsNumber(row.succeeded ?? 0),
+    formatAnalyticsNumber(row.errors ?? 0),
+    formatWsLatency(row.avg_duration_ms),
+    formatAnalyticsCost(row.cost_usd),
+  ]);
+  doorsAndToolsGrid.appendChild(
+    analyticsBlock(
+      "By Tool Kind",
+      analyticsTable(
+        ["Tool kind", "Requests", "Succeeded", "Errors", "Avg latency", "Cost"],
+        toolRows,
+        stats ? "No tool kinds recorded in this window." : "Tool metrics unavailable.",
+        { extraClass: "data-table" },
+      ),
+    ),
+  );
+  container.appendChild(doorsAndToolsGrid);
+
+  container.appendChild(
+    makeWebSearchSectionHeading("wsDomainsQueriesHeading", "Domains & Queries"),
+  );
+  const domainsAndQueriesGrid = document.createElement("div");
+  domainsAndQueriesGrid.className = "requests-breakdowns";
+  const domainRows = (stats?.top_domains || attemptStats.top_domains || []).map((row) => [
+    row.domain || "—",
+    formatAnalyticsNumber(row.count ?? 0),
+    Array.isArray(row.providers) && row.providers.length
+      ? row.providers.join(", ")
+      : "—",
+  ]);
+  domainsAndQueriesGrid.appendChild(
+    analyticsBlock(
+      "Top Cited Domains",
+      analyticsTable(
+        ["Domain", "Citations", "Providers"],
+        domainRows,
+        stats ? "No cited domains captured in this window." : "Domain metrics unavailable.",
+        { extraClass: "data-table" },
+      ),
+    ),
+  );
+
+  const bodiesEnabled = stats?.log_bodies_enabled ?? stats?.capture_content;
+  if (bodiesEnabled === false) {
+    const privacyPanel = document.createElement("div");
+    privacyPanel.className = "analytics-block analytics-panel";
+    const privacyHead = document.createElement("h4");
+    privacyHead.textContent = "Top Queries";
+    const privacyNote = document.createElement("p");
+    privacyNote.className = "analytics-footnote";
+    privacyNote.textContent =
+      "Top queries are disabled because WEBSEARCH_LOG_CAPTURE_CONTENT is off (query strings are never exposed).";
+    privacyPanel.append(privacyHead, privacyNote);
+    domainsAndQueriesGrid.appendChild(privacyPanel);
+  } else {
+    const queryRows = (stats?.top_queries || attemptStats.top_queries || []).map((row) => [
+      row.query || "—",
+      formatAnalyticsNumber(row.count ?? 0),
+      formatAnalyticsNumber(row.results ?? 0),
+      row.last_ts != null
+        ? new Date(Number(row.last_ts) * 1000).toLocaleString()
+        : "—",
+    ]);
+    domainsAndQueriesGrid.appendChild(
+      analyticsBlock(
+        "Top Queries",
+        analyticsTable(
+          ["Query", "Searches", "Total results", "Last seen"],
+          queryRows,
+          stats ? "No queries recorded in this window." : "Query metrics unavailable.",
+          { extraClass: "data-table" },
+        ),
+      ),
+    );
+  }
+  container.appendChild(domainsAndQueriesGrid);
+
+  container.appendChild(makeWebSearchSectionHeading("wsErrorsHeading", "Errors"));
+  const errorDimsGrid = document.createElement("div");
+  errorDimsGrid.className = "requests-breakdowns";
+  const errorKindRows = asAnalyticsRows(
+    stats?.by_error_kind || attemptStats.by_error_kind,
+    "error_kind",
+  ).map((row) => [
+    row.error_kind || "unknown",
+    formatAnalyticsNumber(row.count ?? 0),
+    row.latest_ts != null
+      ? new Date(Number(row.latest_ts) * 1000).toLocaleString()
+      : "—",
+  ]);
+  errorDimsGrid.appendChild(
+    analyticsBlock(
+      "Failure Kinds",
+      analyticsTable(
+        ["Error kind", "Count", "Latest seen"],
+        errorKindRows,
+        stats ? "No failures recorded in this window." : "Failure metrics unavailable.",
+        { extraClass: "data-table" },
+      ),
+    ),
+  );
+  const httpStatusRows = (
+    stats?.by_http_status || attemptStats.by_http_status || []
+  ).map((row) => [
+    String(row.http_status ?? "—"),
+    formatAnalyticsNumber(row.count ?? 0),
+  ]);
+  errorDimsGrid.appendChild(
+    analyticsBlock(
+      "HTTP Statuses",
+      analyticsTable(
+        ["HTTP status", "Count"],
+        httpStatusRows,
+        stats ? "No HTTP status codes recorded." : "HTTP status metrics unavailable.",
+        { extraClass: "data-table" },
+      ),
+    ),
+  );
+  container.appendChild(errorDimsGrid);
+
   const routeErrorRows = asAnalyticsRows(
     stats?.routes?.top_errors,
     "error_kind",
@@ -27242,6 +27813,7 @@ function renderWebSearchAnalytics(
     ),
   );
 
+  container.appendChild(makeWebSearchSectionHeading("wsRecentHeading", "Recent"));
   const routeItems = routes && Array.isArray(routes.items) ? routes.items : [];
   const routeRows = routeItems.map((entry) => {
     const pathText =
@@ -27363,6 +27935,21 @@ function renderWebSearchAnalytics(
       ),
     ),
   );
+
+  const retentionReadout = byId("wsRetentionReadout");
+  if (retentionReadout) {
+    const maxRows = stats?.retention_max_rows;
+    const retentionText =
+      maxRows != null
+        ? `Retention cap: ${formatAnalyticsNumber(maxRows)} rows (WEBSEARCH_LOG_MAX_ROWS). `
+        : "";
+    const bodyText =
+      stats?.log_bodies_enabled === false
+        ? "Content & query capture is disabled (WEBSEARCH_LOG_CAPTURE_CONTENT=false)."
+        : "Content & query capture is enabled (WEBSEARCH_LOG_CAPTURE_CONTENT=true).";
+    retentionReadout.textContent =
+      `${retentionText}${bodyText} Clearing deletes every stored web-search attempt and logical route record locally.`;
+  }
 
   const periodLabel = {
     hourly: "hour",
@@ -27997,6 +28584,84 @@ function closeWebSearchDetail() {
   state.webSearchDetailReturnFocus = null;
 }
 
+function wsWindowParams(now = Date.now() / 1000) {
+  const value = byId("webSearchFilterWindow")?.value || "";
+  if (value === "custom-relative") {
+    return windowParams(
+      value,
+      byId("wsWindowAmount")?.value || "",
+      byId("wsWindowUnit")?.value || "days",
+      "",
+      "",
+      now,
+    );
+  }
+  if (value === "custom-calendar") {
+    const shape = byId("wsWindowShape")?.value || "month";
+    const from =
+      shape === "month"
+        ? byId("wsWindowMonth")?.value || ""
+        : shape === "months"
+          ? byId("wsWindowFrom")?.value || ""
+          : shape === "year"
+            ? byId("wsWindowYear")?.value || ""
+            : byId("wsWindowFromTime")?.value || "";
+    const to =
+      shape === "months"
+        ? byId("wsWindowTo")?.value || ""
+        : shape === "exact"
+          ? byId("wsWindowUntilTime")?.value || ""
+          : "";
+    return windowParams(value, "", "", from, to, now, shape);
+  }
+  return windowParams(value, "", "", "", "", now);
+}
+
+function populateWebSearchProviderOptions(stats) {
+  const select = byId("webSearchFilterProvider");
+  if (!select) return;
+  const previous = select.value || "";
+  const seen = new Set();
+  const ids = [];
+  const addId = (id) => {
+    const clean = String(id || "").trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    ids.push(clean);
+  };
+  webSearchProviders().forEach((item) => addId(item.id));
+  asAnalyticsRows(stats?.by_provider, "provider").forEach((row) => addId(row.provider));
+  if (previous) addId(previous);
+
+  select.textContent = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "all providers";
+  select.appendChild(allOpt);
+  ids.forEach((id) => {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = id;
+    select.appendChild(opt);
+  });
+  select.value = previous;
+}
+
+function webSearchAutoRefreshEnabled() {
+  return (
+    Boolean(byId("webSearchAutoRefresh")?.checked) &&
+    Number(byId("webSearchAutoRefreshInterval")?.value || 0) > 0
+  );
+}
+
+function webSearchAutoRefreshMs() {
+  if (!webSearchAutoRefreshEnabled()) return 0;
+  if (state.activeView !== "web_search") return 0;
+  if (state.webSearchSubTab !== "analytics") return 0;
+  if (document.visibilityState === "hidden") return 0;
+  return Number(byId("webSearchAutoRefreshInterval")?.value) || 15000;
+}
+
 function webSearchAnalyticsParams({
   includePeriod = false,
   limit = null,
@@ -28009,13 +28674,13 @@ function webSearchAnalyticsParams({
   const door = byId("webSearchFilterDoor")?.value || "";
   const emptyOnly = Boolean(byId("webSearchFilterEmptyOnly")?.checked);
   const query = byId("webSearchFilterQuery")?.value.trim() || "";
-  const windowSeconds = byId("webSearchFilterWindow")?.value || "";
   if (includePeriod) {
     params.set("period", state.webSearchStatsPeriod);
   }
   if (provider) params.set("provider", provider);
   if (forRoutes) {
     if (status === "success" || status === "error") params.set("status", status);
+    if (toolKind) params.set("tool_kind", toolKind);
   } else {
     if (status) params.set("status", status);
     if (toolKind) params.set("tool_kind", toolKind);
@@ -28026,11 +28691,12 @@ function webSearchAnalyticsParams({
   if (door) params.set("door", door);
   if (emptyOnly) params.set("empty_only", "true");
   if (query) params.set("q", query);
-  if (windowSeconds) {
-    params.set(
-      "since",
-      new Date(Date.now() - Number(windowSeconds) * 1000).toISOString(),
-    );
+  const windowBounds = wsWindowParams();
+  if (windowBounds.since !== undefined) {
+    params.set("since", windowBounds.since.toFixed(0));
+  }
+  if (windowBounds.until !== undefined) {
+    params.set("until", windowBounds.until.toFixed(0));
   }
   if (limit != null) params.set("limit", String(limit));
   return params;
@@ -28064,6 +28730,7 @@ async function loadWebSearchAnalytics() {
     stats = statsResult.value;
     state.webSearchAnalyticsStats = stats;
     state.webSearchAnalyticsStatsKey = statsKey;
+    populateWebSearchProviderOptions(stats);
     state.webSearchLastRoute =
       stats?.last_route || stats?.routes?.last_route || null;
     renderWebSearchObservedRoute(state.webSearchLastRoute);
@@ -34968,18 +35635,101 @@ byId("validateButton").addEventListener("click", () =>
 byId("applyButton").addEventListener("click", () =>
   apply().catch((error) => showMessage(error.message, "error")),
 );
+byId("webSearchTabConfig")?.addEventListener("click", () =>
+  setWebSearchSubTab("configuration"),
+);
+byId("webSearchTabAnalytics")?.addEventListener("click", () =>
+  setWebSearchSubTab("analytics"),
+);
+byId("webSearchViewFullAnalyticsBtn")?.addEventListener("click", () =>
+  setWebSearchSubTab("analytics"),
+);
+byId("wsJumpBar")?.addEventListener("click", (event) => {
+  const link = event.target instanceof Element ? event.target.closest("a[href^='#']") : null;
+  if (!link) return;
+  const href = link.getAttribute("href");
+  if (!href) return;
+  const target = document.querySelector(href);
+  if (!target) return;
+  event.preventDefault();
+  if (state.webSearchSubTab !== "analytics") setWebSearchSubTab("analytics");
+  target.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+  target.focus({ preventScroll: true });
+});
+byId("webSearchAutoRefresh")?.addEventListener("change", () => {
+  webSearchPoller.restart();
+  if (webSearchAutoRefreshEnabled()) webSearchPoller.now();
+});
+byId("webSearchAutoRefreshInterval")?.addEventListener("change", () => {
+  if (Number(byId("webSearchAutoRefreshInterval")?.value || 0) <= 0) {
+    const box = byId("webSearchAutoRefresh");
+    if (box) box.checked = false;
+  }
+  webSearchPoller.restart();
+});
 byId("webSearchStatsApply").addEventListener("click", () =>
   loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error")),
 );
-byId("webSearchFilterToolKind").addEventListener("change", () =>
-  loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error")),
-);
-byId("webSearchFilterDoor").addEventListener("change", () =>
-  loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error")),
-);
+byId("webSearchStatsClearFilters")?.addEventListener("click", () => {
+  if (byId("webSearchFilterProvider")) byId("webSearchFilterProvider").value = "";
+  if (byId("webSearchFilterStatus")) byId("webSearchFilterStatus").value = "";
+  if (byId("webSearchFilterToolKind")) byId("webSearchFilterToolKind").value = "";
+  if (byId("webSearchFilterDoor")) byId("webSearchFilterDoor").value = "";
+  if (byId("webSearchFilterView")) byId("webSearchFilterView").value = "attempts";
+  if (byId("webSearchFilterEmptyOnly")) byId("webSearchFilterEmptyOnly").checked = false;
+  if (byId("webSearchFilterQuery")) byId("webSearchFilterQuery").value = "";
+  if (byId("webSearchFilterWindow")) byId("webSearchFilterWindow").value = "604800";
+  if (byId("wsWindowAmount")) byId("wsWindowAmount").value = "7";
+  if (byId("wsWindowUnit")) byId("wsWindowUnit").value = "days";
+  if (byId("wsWindowShape")) byId("wsWindowShape").value = "month";
+  ["wsWindowMonth", "wsWindowFrom", "wsWindowTo", "wsWindowYear", "wsWindowFromTime", "wsWindowUntilTime"].forEach(
+    (id) => {
+      if (byId(id)) byId(id).value = "";
+    },
+  );
+  paintWindowControls("ws");
+  state.webSearchFilterRouteId = "";
+  loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error"));
+});
+[
+  "webSearchFilterProvider",
+  "webSearchFilterStatus",
+  "webSearchFilterToolKind",
+  "webSearchFilterDoor",
+  "webSearchFilterView",
+].forEach((id) => {
+  byId(id)?.addEventListener("change", () =>
+    loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error")),
+  );
+});
 byId("webSearchFilterEmptyOnly").addEventListener("change", () =>
   loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error")),
 );
+byId("webSearchFilterWindow")?.addEventListener("change", () => {
+  paintWindowControls("ws");
+  loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error"));
+});
+byId("wsWindowShape")?.addEventListener("change", () => {
+  paintWindowControls("ws");
+  loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error"));
+});
+byId("wsWindowUnit")?.addEventListener("change", () =>
+  loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error")),
+);
+[
+  "wsWindowAmount",
+  "wsWindowMonth",
+  "wsWindowFrom",
+  "wsWindowTo",
+  "wsWindowYear",
+  "wsWindowFromTime",
+  "wsWindowUntilTime",
+].forEach((id) => {
+  byId(id)?.addEventListener("change", () =>
+    loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error")),
+  );
+});
 byId("webSearchStatsRefresh").addEventListener("click", () =>
   loadWebSearchAnalytics().catch((error) => showMessage(error.message, "error")),
 );
@@ -35348,7 +36098,13 @@ function reqWindowCalendarInputs(shape) {
  * shape, kept where it has always been.
  */
 function paintWindowControls(prefix) {
-  const value = byId(prefix === "req" ? "reqFilterWindow" : "exportPeriod").value;
+  const selectId =
+    prefix === "req"
+      ? "reqFilterWindow"
+      : prefix === "ws"
+        ? "webSearchFilterWindow"
+        : "exportPeriod";
+  const value = byId(selectId)?.value || "";
   const relative = value === "custom-relative";
   const calendar = value === "custom-calendar";
   const legacyExact = prefix === "export" && value === "custom";
@@ -45216,6 +45972,14 @@ document.addEventListener("visibilitychange", () => {
     // Catch up immediately instead of waiting out the rest of the interval.
     requestsPoller.now();
   }
+  if (
+    document.visibilityState === "visible" &&
+    webSearchAutoRefreshEnabled() &&
+    state.activeView === "web_search" &&
+    state.webSearchSubTab === "analytics"
+  ) {
+    webSearchPoller.now();
+  }
 });
 
 byId("reqDetailClose").addEventListener("click", closeRequestDetail);
@@ -53774,6 +54538,10 @@ function viewIdLabel(viewId) {
 function jumpToSection(nav, button, selector) {
   const target = document.querySelector(selector);
   if (!target) return;
+  const wsTabPanel = target.closest("[data-ws-tabpanel]");
+  if (wsTabPanel && wsTabPanel.hidden) {
+    setWebSearchSubTab(wsTabPanel.dataset.wsTabpanel, { skipHistory: true });
+  }
   const reduced =
     window.matchMedia &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;

@@ -2724,151 +2724,323 @@
             ></div>
           </section>
           <section id="view-web_search" class="admin-view" data-view="web_search" hidden>
-            <section id="webSearchRouteSummary" class="route-summary" aria-live="polite">
-              Resolving the effective web-search route…
-            </section>
-            <section class="provider-strip" aria-label="Web search providers">
-              <div class="strip-header">
-                <h3>Web Search Providers</h3>
-              </div>
-              <label class="pv-search" for="webSearchProviderSearch">
-                <span class="pv-search-label">Search providers<span
-                  id="webSearchProviderCount" class="pv-search-count"></span></span>
-                <input
-                  id="webSearchProviderSearch"
-                  type="search"
-                  autocomplete="off"
-                  placeholder="Search by name, service or key…"
-                />
-              </label>
-              <!-- 7.122.3 (U6): the no-match sentence Providers has had all
-                   along. The box used to match the whole card's text, so
-                   "rotation" -- a control every keyed card carries since
-                   7.121.2 -- kept 13 of 15 cards and said nothing. The count
-                   rides on the label line so the page gains no row; this
-                   sentence only appears when a query is matching nothing. -->
-              <p id="webSearchNoMatch" class="pv-filter-status" hidden>
-                No search service matches that. The box matches a service's
-                name, its id, its key's variable or its URL &mdash; not the text
-                of its card.
-              </p>
-              <div id="webSearchGrid" class="provider-grid"></div>
-            </section>
-            <!-- 7.113.0: what a drag or a Pause on the Search chain card did,
-                 and its Undo -- the Model Config rails' panel, on this page. -->
-            <div id="webSearchChainStatus" class="route-status" role="status"
-              aria-live="polite" aria-atomic="true" hidden></div>
             <div
-              id="webSearchSections"
-              class="form-sections"
-              aria-label="Web search configuration"
-            ></div>
-            <section class="settings-section" aria-label="Web search analytics">
-              <div class="section-heading">
-                <div>
-                  <h3>Analytics</h3>
-                  <p>
-                    Provider reliability, latency, key health, result yield, and known
-                    spend from the local log.
-                  </p>
-                </div>
-                <div class="observability-actions">
-                  <button
-                    id="webSearchStatsRefresh"
-                    class="secondary-button"
-                    type="button"
-                  >
-                    Refresh
-                  </button>
-                  <span id="webSearchLastUpdated" class="last-updated">Not loaded</span>
-                </div>
-              </div>
-              <div class="requests-toolbar websearch-analytics-toolbar">
-                <label>
-                  Provider
-                  <select id="webSearchFilterProvider">
-                    <option value="">all providers</option>
-                  </select>
-                </label>
-                <label>
-                  Status
-                  <select id="webSearchFilterStatus">
-                    <option value="">any</option>
-                    <option value="success">success</option>
-                    <option value="error">error</option>
-                    <option value="skipped">skipped</option>
-                  </select>
-                </label>
-                <label>
-                  Tool
-                  <select id="webSearchFilterToolKind">
-                    <option value="">web search</option>
-                    <option value="all">all tools</option>
-                    <option value="web_search">web_search</option>
-                    <option value="web_fetch">web_fetch</option>
-                    <option value="search_docs">search_docs</option>
-                  </select>
-                </label>
-                <label>
-                  Door
-                  <select id="webSearchFilterDoor">
-                    <option value="">all doors</option>
-                    <option value="anthropic_stream">anthropic_stream</option>
-                    <option value="tool_loop">tool_loop</option>
-                    <option value="rest">rest</option>
-                    <option value="mcp">mcp</option>
-                    <option value="admin_test">admin_test</option>
-                  </select>
-                </label>
-                <label class="ws-filter-checkbox">
-                  <input id="webSearchFilterEmptyOnly" type="checkbox" />
-                  Empty results only
-                </label>
-                <label>
-                  Search input/output
-                  <input
-                    id="webSearchFilterQuery"
-                    type="text"
-                    placeholder="query or captured output contains…"
-                  />
-                </label>
-                <label>
-                  Window
-                  <select id="webSearchFilterWindow">
-                    <option value="">all time</option>
-                    <option value="3600">last hour</option>
-                    <option value="86400">last 24h</option>
-                    <option value="604800" selected>last 7d</option>
-                    <option value="2592000">last 30d</option>
-                  </select>
-                </label>
-                <label>
-                  Bucket
-                  <select id="webSearchStatsPeriod">
-                    <option value="hourly">hour</option>
-                    <option value="daily" selected>day</option>
-                    <option value="weekly">week</option>
-                    <option value="monthly">month</option>
-                  </select>
-                </label>
+              id="webSearchSubTabs"
+              class="ws-subtabs"
+              role="tablist"
+              aria-label="Web search sections"
+            >
+              <button
+                id="webSearchTabConfig"
+                type="button"
+                role="tab"
+                class="ws-subtab is-active"
+                aria-selected="true"
+                aria-controls="webSearchConfigPanel"
+                data-ws-tab="configuration"
+              >
+                Configuration
+              </button>
+              <button
+                id="webSearchTabAnalytics"
+                type="button"
+                role="tab"
+                class="ws-subtab"
+                aria-selected="false"
+                aria-controls="webSearchAnalyticsPanel"
+                data-ws-tab="analytics"
+              >
+                Analytics
+              </button>
+            </div>
+            <div
+              id="webSearchConfigPanel"
+              role="tabpanel"
+              aria-labelledby="webSearchTabConfig"
+              data-ws-tabpanel="configuration"
+            >
+              <section id="webSearchRouteSummary" class="route-summary" aria-live="polite">
+                Resolving the effective web-search route…
+              </section>
+              <div
+                id="webSearchConfigSummaryBar"
+                class="ws-config-summary-bar"
+                aria-live="polite"
+              >
+                <span id="webSearchConfigSummaryText" class="ws-config-summary-text">
+                  Loading search window summary…
+                </span>
                 <button
-                  id="webSearchStatsApply"
+                  id="webSearchViewFullAnalyticsBtn"
                   class="secondary-button"
                   type="button"
                 >
-                  Apply filters
-                </button>
-                <button id="webSearchExportButton" class="secondary-button" type="button">Export</button>
-                <button
-                  id="webSearchClearButton"
-                  class="secondary-button danger"
-                  type="button"
-                >
-                  Clear log
+                  View full analytics →
                 </button>
               </div>
-              <div id="webSearchAnalytics" class="analytics-body"></div>
-            </section>
+              <section class="provider-strip" aria-label="Web search providers">
+                <div class="strip-header">
+                  <h3>Web Search Providers</h3>
+                </div>
+                <label class="pv-search" for="webSearchProviderSearch">
+                  <span class="pv-search-label">Search providers<span
+                    id="webSearchProviderCount" class="pv-search-count"></span></span>
+                  <input
+                    id="webSearchProviderSearch"
+                    type="search"
+                    autocomplete="off"
+                    placeholder="Search by name, service or key…"
+                  />
+                </label>
+                <!-- 7.122.3 (U6): the no-match sentence Providers has had all
+                     along. The box used to match the whole card's text, so
+                     "rotation" -- a control every keyed card carries since
+                     7.121.2 -- kept 13 of 15 cards and said nothing. The count
+                     rides on the label line so the page gains no row; this
+                     sentence only appears when a query is matching nothing. -->
+                <p id="webSearchNoMatch" class="pv-filter-status" hidden>
+                  No search service matches that. The box matches a service's
+                  name, its id, its key's variable or its URL &mdash; not the text
+                  of its card.
+                </p>
+                <div id="webSearchGrid" class="provider-grid"></div>
+              </section>
+              <!-- 7.113.0: what a drag or a Pause on the Search chain card did,
+                   and its Undo -- the Model Config rails' panel, on this page. -->
+              <div id="webSearchChainStatus" class="route-status" role="status"
+                aria-live="polite" aria-atomic="true" hidden></div>
+              <div
+                id="webSearchSections"
+                class="form-sections"
+                aria-label="Web search configuration"
+              ></div>
+            </div>
+            <div
+              id="webSearchAnalyticsPanel"
+              role="tabpanel"
+              aria-labelledby="webSearchTabAnalytics"
+              data-ws-tabpanel="analytics"
+              hidden
+            >
+              <section id="wsAnalyticsSection" class="settings-section" aria-label="Web search analytics">
+                <div class="observability-heading">
+                  <div>
+                    <p class="eyebrow">Local observability</p>
+                    <h3>Web search analytics</h3>
+                    <p>
+                      Provider reliability, latency percentiles, cited domains, key
+                      health, and known spend from the local log.
+                    </p>
+                  </div>
+                  <div class="observability-actions">
+                    <label class="toggle-control">
+                      <input id="webSearchAutoRefresh" type="checkbox" />
+                      Auto-refresh
+                    </label>
+                    <select id="webSearchAutoRefreshInterval" aria-label="Web search auto-refresh interval">
+                      <option value="0">off</option>
+                      <option value="5000">5s</option>
+                      <option value="15000" selected>15s</option>
+                      <option value="30000">30s</option>
+                    </select>
+                    <button
+                      id="webSearchStatsRefresh"
+                      class="secondary-button"
+                      type="button"
+                    >
+                      Refresh
+                    </button>
+                    <span id="webSearchLastUpdated" class="last-updated">Not loaded</span>
+                  </div>
+                </div>
+                <nav id="wsJumpBar" class="jump-bar" aria-label="Web search analytics sections">
+                  <span class="jump-bar-label">On this page</span>
+                  <a href="#wsOverviewHeading">Overview</a>
+                  <a href="#wsChartsHeading">Charts</a>
+                  <a href="#wsLatencyHeading">Latency</a>
+                  <a href="#wsProvidersHeading">Providers</a>
+                  <a href="#wsDoorsToolsHeading">Doors &amp; Tools</a>
+                  <a href="#wsDomainsQueriesHeading">Domains &amp; Queries</a>
+                  <a href="#wsErrorsHeading">Errors</a>
+                  <a href="#wsRecentHeading">Recent</a>
+                  <a href="#wsDangerFooter">Maintenance</a>
+                </nav>
+                <div class="requests-toolbar websearch-analytics-toolbar">
+                  <label>
+                    Provider
+                    <select id="webSearchFilterProvider">
+                      <option value="">all providers</option>
+                    </select>
+                  </label>
+                  <label>
+                    Status
+                    <select id="webSearchFilterStatus">
+                      <option value="">any</option>
+                      <option value="success">success</option>
+                      <option value="error">error</option>
+                      <option value="skipped">skipped</option>
+                    </select>
+                  </label>
+                  <label>
+                    Tool
+                    <select id="webSearchFilterToolKind">
+                      <option value="">web search</option>
+                      <option value="all">all tools</option>
+                      <option value="web_search">web_search</option>
+                      <option value="web_fetch">web_fetch</option>
+                      <option value="search_docs">search_docs</option>
+                    </select>
+                  </label>
+                  <label>
+                    Door
+                    <select id="webSearchFilterDoor">
+                      <option value="">all doors</option>
+                      <option value="anthropic_stream">anthropic_stream</option>
+                      <option value="tool_loop">tool_loop</option>
+                      <option value="rest">rest</option>
+                      <option value="mcp">mcp</option>
+                      <option value="admin_test">admin_test</option>
+                    </select>
+                  </label>
+                  <label>
+                    View
+                    <select id="webSearchFilterView">
+                      <option value="attempts" selected>Attempts</option>
+                      <option value="routes">Routes</option>
+                    </select>
+                  </label>
+                  <label class="ws-filter-checkbox">
+                    <input id="webSearchFilterEmptyOnly" type="checkbox" />
+                    Empty results only
+                  </label>
+                  <label>
+                    Search input/output
+                    <input
+                      id="webSearchFilterQuery"
+                      type="text"
+                      placeholder="query or captured output contains…"
+                    />
+                  </label>
+                  <label>
+                    Window
+                    <select id="webSearchFilterWindow">
+                      <option value="">all time</option>
+                      <option value="3600">last hour</option>
+                      <option value="86400">last 24h</option>
+                      <option value="604800" selected>last 7d</option>
+                      <option value="2592000">last 30d</option>
+                      <option value="custom-relative">last N&hellip;</option>
+                      <option value="custom-calendar">calendar&hellip;</option>
+                    </select>
+                  </label>
+                  <label id="wsWindowCustomWrap" class="window-custom" hidden>
+                    Last
+                    <span class="window-custom-row">
+                      <input
+                        id="wsWindowAmount"
+                        type="number"
+                        min="1"
+                        step="1"
+                        value="7"
+                        inputmode="numeric"
+                        aria-label="How many"
+                      />
+                      <select id="wsWindowUnit" aria-label="Hours, days or weeks">
+                        <option value="hours">hours</option>
+                        <option value="days" selected>days</option>
+                        <option value="weeks">weeks</option>
+                      </select>
+                    </span>
+                  </label>
+                  <span id="wsWindowRange" class="window-range" hidden>
+                    <label>
+                      Shape
+                      <select id="wsWindowShape">
+                        <option value="month" selected>a month</option>
+                        <option value="months">months</option>
+                        <option value="year">a year</option>
+                        <option value="exact">exact times</option>
+                      </select>
+                    </label>
+                    <label id="wsWindowMonthWrap">
+                      Month
+                      <input id="wsWindowMonth" type="month" aria-label="Month" />
+                    </label>
+                    <label id="wsWindowFromWrap" hidden>
+                      From month
+                      <input id="wsWindowFrom" type="month" aria-label="From month" />
+                    </label>
+                    <label id="wsWindowToWrap" hidden>
+                      To month (included whole)
+                      <input id="wsWindowTo" type="month" aria-label="To month, included whole" />
+                    </label>
+                    <label id="wsWindowYearWrap" hidden>
+                      Year
+                      <input
+                        id="wsWindowYear"
+                        type="number"
+                        min="1970"
+                        max="9999"
+                        step="1"
+                        inputmode="numeric"
+                        aria-label="Year"
+                      />
+                    </label>
+                    <label id="wsWindowExactWrap" class="window-exact" hidden>
+                      Exact times
+                      <span class="window-exact-row">
+                        <input id="wsWindowFromTime" type="datetime-local" aria-label="From" />
+                        <input id="wsWindowUntilTime" type="datetime-local" aria-label="To" />
+                      </span>
+                    </label>
+                  </span>
+                  <label>
+                    Bucket
+                    <select id="webSearchStatsPeriod">
+                      <option value="hourly">hour</option>
+                      <option value="daily" selected>day</option>
+                      <option value="weekly">week</option>
+                      <option value="monthly">month</option>
+                    </select>
+                  </label>
+                  <button
+                    id="webSearchStatsApply"
+                    class="secondary-button"
+                    type="button"
+                  >
+                    Apply filters
+                  </button>
+                  <button
+                    id="webSearchStatsClearFilters"
+                    class="secondary-button"
+                    type="button"
+                  >
+                    Clear filters
+                  </button>
+                  <button id="webSearchExportButton" class="secondary-button" type="button">Export</button>
+                </div>
+                <div id="webSearchAnalytics" class="analytics-body"></div>
+                <section
+                  id="wsDangerFooter"
+                  class="analytics-panel maintenance-panel danger-footer"
+                  aria-labelledby="wsMaintenanceHeading"
+                >
+                  <h4 id="wsMaintenanceHeading">Maintenance</h4>
+                  <p id="wsRetentionReadout" class="analytics-footnote">
+                    Clearing deletes every stored web-search attempt and logical route record locally.
+                  </p>
+                  <div class="maintenance-actions">
+                    <button
+                      id="webSearchClearButton"
+                      class="secondary-button danger"
+                      type="button"
+                    >
+                      Clear log
+                    </button>
+                  </div>
+                </section>
+              </section>
+            </div>
             <div
               id="webSearchDetailModal"
               class="requests-modal"
