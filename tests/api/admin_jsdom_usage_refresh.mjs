@@ -67,6 +67,33 @@ function row(overrides) {
 
 export function prepareUsageRefreshScenario({ window, ROUTES, fetchBodies, fetchUrls }) {
   const doc = window.document;
+  // Install a lightweight BroadcastChannel bus BEFORE admin.js evaluates so
+  // pollLeadership wires up its cross-tab channel and we can verify U10 sync.
+  const busMembers = [];
+  class ScenarioBroadcastChannel {
+    constructor(name) {
+      this.name = String(name);
+      this.onmessage = null;
+      this.closed = false;
+      busMembers.push(this);
+    }
+    postMessage(data) {
+      if (this.closed) return;
+      const copy = JSON.parse(JSON.stringify(data));
+      for (const member of busMembers) {
+        if (member === this || member.closed || member.name !== this.name) continue;
+        queueMicrotask(() => {
+          if (!member.closed && typeof member.onmessage === "function") {
+            member.onmessage({ data: JSON.parse(JSON.stringify(copy)) });
+          }
+        });
+      }
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  window.BroadcastChannel = ScenarioBroadcastChannel;
   const flat = (node) =>
     node ? String(node.textContent || "").replace(/\s+/g, " ").trim() : "";
 
@@ -298,6 +325,228 @@ export function prepareUsageRefreshScenario({ window, ROUTES, fetchBodies, fetch
         return button ? flat(button) : null;
       })(),
     };
+
+    // ── 6. U5: bounded concurrency on visible pollUsageReads ────────────
+    out.concurrency = await (async () => {
+      PAGE.state.config.provider_status = [
+        { provider_id: "deepseek", display_name: "DeepSeek", kind: "remote", status: "configured", key_count: 1 },
+        { provider_id: "open_router", display_name: "OpenRouter", kind: "remote", status: "configured", key_count: 1 },
+        { provider_id: "commandcode", display_name: "Command Code", kind: "remote", status: "configured", key_count: 1 },
+      ];
+      const threeDue = usagePayloadWith([
+        row({ provider_id: "deepseek", display_name: "DeepSeek", next_read_in_seconds: null }),
+        row({ provider_id: "open_router", display_name: "OpenRouter", next_read_in_seconds: null }),
+        row({ provider_id: "commandcode", display_name: "Command Code", next_read_in_seconds: null }),
+      ]);
+      ROUTES["/admin/api/usage"] = threeDue;
+      PAGE.rememberUsageCaptured(threeDue);
+      window.setActiveView("usage");
+      const baseFetch = window.fetch;
+      let activeReads = 0;
+      let peakConcurrent = 0;
+      const resolvers = [];
+      const askedOrder = [];
+      window.fetch = async (url, opts) => {
+        const target = String(url).split("?")[0];
+        if (target === "/admin/api/usage/read") {
+          activeReads += 1;
+          peakConcurrent = Math.max(peakConcurrent, activeReads);
+          const body = opts && opts.body ? JSON.parse(opts.body) : {};
+          askedOrder.push(body.provider_id);
+          await new Promise((resolve) => resolvers.push(resolve));
+          activeReads -= 1;
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            headers: new Map(),
+            json: async () => ({
+              ...ROUTES["/admin/api/usage/read"],
+              provider_id: body.provider_id,
+            }),
+          };
+        }
+        return baseFetch(url, opts);
+      };
+      const passPromise = PAGE.pollUsageReads();
+      const gotThree = await waitFor(() => resolvers.length === 3, 1200);
+      const peakWhileHeld = peakConcurrent;
+      let drainTimer = null;
+      if (!gotThree) {
+        drainTimer = window.setInterval(() => {
+          while (resolvers.length) resolvers.shift()();
+        }, 20);
+      }
+      while (resolvers.length) resolvers.shift()();
+      await passPromise;
+      if (drainTimer != null) window.clearInterval(drainTimer);
+      window.fetch = baseFetch;
+      return { peakConcurrent: peakWhileHeld, askedOrder };
+    })();
+
+    // ── 7. U3 + U11 + IV.22: foreground staleness catch-up & mutation invalidation ─
+    out.foregroundCatchUp = await (async () => {
+      const zeroPayload = {
+        observed_at: Math.floor(Date.now() / 1000),
+        stale_after_seconds: 1800,
+        minimum_interval_seconds: 1800,
+        auto_refresh_seconds: 0,
+        read_interval_seconds: 1800,
+        providers: [
+          row({ provider_id: "deepseek", display_name: "DeepSeek", next_read_in_seconds: null }),
+        ],
+        coverage: [
+          {
+            provider_id: "deepseek",
+            display_name: "DeepSeek",
+            credentials: 1,
+            state: "measured",
+            stage: "read",
+            recognised: "",
+            sentence: "",
+            readable: true,
+            mechanisms: ["provider-endpoint"],
+            detail: "",
+            needs_credential: "",
+            reading: null,
+            fetched_at: Math.floor(Date.now() / 1000),
+            observed_at: Math.floor(Date.now() / 1000),
+            attempted_at: Math.floor(Date.now() / 1000),
+            read_error: "",
+            not_sent: false,
+            retry_in_seconds: null,
+            next_read_in_seconds: null,
+            consecutive_failures: 0,
+            interval_seconds: 1800,
+            values: {},
+            endpoint: null,
+          },
+        ],
+        sources: {
+          anthropic_oauth: {
+            observed_at: Math.floor(Date.now() / 1000),
+            status_code: 200,
+            values: { "anthropic-ratelimit-unified-5h-utilization": "44.0" },
+            accounts: {},
+          },
+        },
+      };
+      ROUTES["/admin/api/usage"] = zeroPayload;
+      PAGE.usageSources.anthropic_oauth = { state: "pending", payload: null, error: "" };
+      PAGE.rememberUsageCaptured(zeroPayload);
+      window.setActiveView("providers");
+      await wait(40);
+      const urlsBeforeInvalidate = fetchUrls.length;
+      PAGE.invalidateUsageSnapshot();
+      await wait(40);
+      const fetchesWhileAway = fetchUrls.slice(urlsBeforeInvalidate);
+
+      // Returning to Usage while invalidated immediately triggers 1 GET /admin/api/usage
+      // even when auto_refresh_seconds === 0, and hydrates usageSources from payload.sources.
+      window.setActiveView("usage");
+      await waitFor(() => !PAGE.usageCaptured.invalidated && !PAGE.usageCaptured.inFlight, 2000);
+      await wait(40);
+      const fetchesOnReturn = fetchUrls
+        .slice(urlsBeforeInvalidate + fetchesWhileAway.length)
+        .filter((u) => String(u).startsWith("/admin/api/usage"));
+
+      // Hidden tab must still make ZERO usage requests even when invalidated / loaded / refreshed.
+      Object.defineProperty(doc, "visibilityState", {
+        configurable: true,
+        get: () => "hidden",
+      });
+      const hiddenStart = fetchUrls.length;
+      PAGE.invalidateUsageSnapshot();
+      await PAGE.loadUsageCaptured();
+      await PAGE.pollUsageReads();
+      const hiddenFetches = fetchUrls
+        .slice(hiddenStart)
+        .filter((u) => String(u).startsWith("/admin/api/usage"));
+
+      // Returning visible while invalidated catches up even with auto_refresh_seconds === 0.
+      Object.defineProperty(doc, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      const visibleStart = fetchUrls.length;
+      doc.dispatchEvent(new window.Event("visibilitychange"));
+      await waitFor(() => !PAGE.usageCaptured.invalidated && !PAGE.usageCaptured.inFlight, 2000);
+      await wait(40);
+      const fetchesOnVisible = fetchUrls
+        .slice(visibleStart)
+        .filter((u) => String(u).startsWith("/admin/api/usage"));
+
+      return {
+        fetchesWhileAway,
+        fetchesOnReturn,
+        hiddenFetches,
+        fetchesOnVisible,
+        hydratedAnthropicState: PAGE.usageSources.anthropic_oauth.state,
+      };
+    })();
+
+    // ── 8. U10: BroadcastChannel snapshot sync across tabs ──────────────
+    out.broadcastSync = await (async () => {
+      const peer = new ScenarioBroadcastChannel("mcc-admin-polls");
+      const received = [];
+      peer.onmessage = (event) => {
+        if (event && event.data) received.push(event.data);
+      };
+      const beforeBroadcastUrls = fetchUrls.length;
+      const incomingPayload = usagePayloadWith([
+        row({
+          provider_id: "deepseek",
+          display_name: "DeepSeek",
+          state: "measured",
+          reading: {
+            fetched_at: Math.floor(Date.now() / 1000),
+            plan: "team-broadcast",
+            available: true,
+            unavailable_reason: "",
+            windows: [],
+            balances: [
+              { id: "total_balance-USD", label: "Balance (USD)", amount: "77.77", currency: "USD", kind: "available" },
+            ],
+            notes: [],
+          },
+        }),
+      ]);
+      // Simulate leader tab on another view ("requests"): leadingUsage() must stay true
+      peer.postMessage({ type: "claim", id: "other-tab", at: Date.now() + 10000, usage: false });
+      await wait(20);
+      const leadingUsageWhenOtherOnRequests = PAGE.pollLeadership.leadingUsage();
+
+      // Simulate leader broadcasting a fresh usage snapshot to this visible Usage tab
+      peer.postMessage({
+        type: "usage_snapshot",
+        id: "other-tab",
+        payload: incomingPayload,
+        loadedAt: Date.now(),
+        invalidated: false,
+      });
+      await wait(40);
+      const domAfterReceive = flat(doc.getElementById("usageLayoutRoot"));
+      const fetchesOnReceive = fetchUrls
+        .slice(beforeBroadcastUrls)
+        .filter((u) => String(u).startsWith("/admin/api/usage"));
+
+      // Trigger local rememberUsageReadAnswer -> must emit usage_snapshot broadcast
+      const countBeforeSend = received.length;
+      PAGE.rememberUsageReadAnswer("deepseek", {
+        ...ROUTES["/admin/api/usage/read"],
+        provider_id: "deepseek",
+        state: "measured",
+      });
+      await wait(20);
+      const emittedTypes = received.slice(countBeforeSend).map((m) => m.type);
+      peer.close();
+      return {
+        leadingUsageWhenOtherOnRequests,
+        adoptedFromBroadcast: domAfterReceive.includes("77.77"),
+        fetchesOnReceive,
+        emittedTypes,
+      };
+    })();
 
     return out;
   }

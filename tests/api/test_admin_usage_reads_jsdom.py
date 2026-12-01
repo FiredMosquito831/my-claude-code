@@ -288,3 +288,41 @@ def test_the_scenario_declares_a_dom_baseline_for_the_page_it_changes() -> None:
     )
     assert "usage" in baseline["views"]
     assert len(baseline["views"]["usage"]["sha256"]) == 64
+
+
+# ------------------------------------------- PR 48: U2 coverage sync & U12 stale/retry
+
+
+def test_single_provider_read_syncs_coverage_and_providers(reads: dict) -> None:
+    """U2: rememberUsageReadAnswer updates both providers[] and coverage[]."""
+
+    sync = reads["coverageSync"]
+    assert sync["coverageState"] == "measured"
+    assert sync["providerState"] == "measured"
+    assert sync["modelState"] == "measured"
+    assert sync["modelBalances"] == ["88.25"]
+    assert sync["cardChipState"] == "measured"
+    assert "$88.25" in sync["cardText"]
+    assert sync["accountCount"] == 1
+    assert isinstance(sync["serverNow"], int)
+    assert isinstance(sync["nextEligibleAt"], int)
+
+
+def test_failed_read_preserves_last_good_with_stale_badge_and_retry_countdown(
+    reads: dict,
+) -> None:
+    """U12: failed reads keep last_good figures, mark stale, and show Retry-After."""
+
+    stale = reads["lastGoodAndRetry"]
+    assert stale["chipState"] == "failed"
+    assert "HTTP 503 upstream busy" in stale["stateNote"]
+    assert "Showing last known reading" in stale["stateNote"]
+    assert "stale" in stale["stateNote"]
+    assert stale["staleBadge"].startswith("Last good ")
+    assert "(stale)" in stale["staleBadge"]
+    assert stale["detailStaleAttr"] == "true"
+    assert stale["retryWait"].startswith("Retry-After: ")
+    assert "$3.00 of $10.00" in stale["cardText"]
+    assert "$19.50" in stale["cardText"]
+    assert stale["button"] is not None
+    assert stale["button"]["disabled"] is True

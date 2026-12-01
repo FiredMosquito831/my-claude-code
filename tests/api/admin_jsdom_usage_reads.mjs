@@ -649,6 +649,165 @@ export function prepareUsageReadsScenario({ window, ROUTES, fetchBodies }) {
       ) || /Nothing available/i.test(flat(doc.querySelector("#usageLayoutRoot"))),
     };
 
+    // ── 9. U2: single-provider read syncs BOTH providers[] and coverage[] ─
+    const coverageSyncPayload = {
+      observed_at: nowSeconds - 120,
+      server_now: nowSeconds - 120,
+      stale_after_seconds: 1800,
+      minimum_interval_seconds: 1800,
+      providers: [readableRow({ state: "not_measured", reading: null, fetched_at: null })],
+      coverage: [
+        {
+          ...readableRow({ state: "not_measured", reading: null, fetched_at: null }),
+          credentials: 2,
+          stage: "read",
+          recognised: "",
+          sentence: "",
+          needs_credential: "",
+        },
+      ],
+    };
+    PAGE.rememberUsageCaptured(coverageSyncPayload);
+    PAGE.rememberUsageReadAnswer("deepseek", {
+      provider_id: "deepseek",
+      requested: true,
+      refusal: "",
+      message: "",
+      attempted_at: nowSeconds,
+      server_now: nowSeconds,
+      observed_at: nowSeconds,
+      next_read_in_seconds: 1800,
+      retry_in_seconds: null,
+      next_eligible_at: nowSeconds + 1800,
+      consecutive_failures: 0,
+      state: "measured",
+      stale: false,
+      fetched_at: nowSeconds,
+      last_good_at: nowSeconds,
+      last_good: {
+        fetched_at: nowSeconds,
+        plan: "",
+        available: true,
+        unavailable_reason: "",
+        windows: [],
+        balances: [
+          { id: "total_balance-USD", label: "Balance (USD)", amount: "88.25", currency: "USD", kind: "available" },
+        ],
+        notes: [],
+      },
+      reading: {
+        fetched_at: nowSeconds,
+        plan: "",
+        available: true,
+        unavailable_reason: "",
+        windows: [],
+        balances: [
+          { id: "total_balance-USD", label: "Balance (USD)", amount: "88.25", currency: "USD", kind: "available" },
+        ],
+        notes: [],
+      },
+      read_error: "",
+      error: "",
+      not_sent: false,
+      accounts: [
+        {
+          account_id: "key-1",
+          label: "Primary key",
+          state: "measured",
+          fetched_at: nowSeconds,
+          last_good_at: nowSeconds,
+          stale: false,
+          reading: {
+            fetched_at: nowSeconds,
+            plan: "",
+            available: true,
+            unavailable_reason: "",
+            windows: [],
+            balances: [
+              { id: "total_balance-USD", label: "Balance (USD)", amount: "88.25", currency: "USD", kind: "available" },
+            ],
+            notes: [],
+          },
+        },
+      ],
+    });
+    PAGE.paintUsageView();
+    openAllRows();
+    await wait(30);
+    const syncedModel = PAGE.usageLayoutModel();
+    const syncedRow = syncedModel.rows.find((entry) => entry.id === "deepseek");
+    const syncedCard = cards().find((card) => card.title === "DeepSeek");
+    out.coverageSync = {
+      coverageState: coverageSyncPayload.coverage[0].state,
+      providerState: coverageSyncPayload.providers[0].state,
+      serverNow: coverageSyncPayload.server_now,
+      nextEligibleAt: coverageSyncPayload.coverage[0].next_eligible_at,
+      accountCount: coverageSyncPayload.coverage[0].accounts.length,
+      modelState: syncedRow ? syncedRow.state : null,
+      modelBalances: syncedRow ? syncedRow.balances.map((b) => b.amount) : [],
+      cardChipState: syncedCard ? syncedCard.chipState : null,
+      cardText: syncedCard ? syncedCard.text : "",
+    };
+
+    // ── 10. U12: failed read preserves last_good + stale badge + Retry-After ─
+    const staleAt = nowSeconds - 3600;
+    PAGE.rememberUsageCaptured({
+      ...ROUTES["/admin/api/usage"],
+      providers: [],
+      coverage: [
+        {
+          ...readableRow({
+            state: "failed",
+            read_error: "HTTP 503 upstream busy",
+            error: "HTTP 503 upstream busy",
+            stale: true,
+            fetched_at: staleAt,
+            observed_at: staleAt,
+            last_good_at: staleAt,
+            retry_in_seconds: 125,
+            next_read_in_seconds: 125,
+            next_eligible_at: nowSeconds + 125,
+            consecutive_failures: 2,
+            reading: null,
+            last_good: {
+              fetched_at: staleAt,
+              plan: "pay-as-you-go",
+              available: true,
+              unavailable_reason: "",
+              windows: [
+                { id: "fiveHour", label: "5-hour window", used: "3.00", limit: "10", unit: "usd", resets_at: "" },
+              ],
+              balances: [
+                { id: "total_balance-USD", label: "Balance (USD)", amount: "19.50", currency: "USD", kind: "available" },
+              ],
+              notes: [],
+            },
+          }),
+          credentials: 1,
+          stage: "read",
+          recognised: "",
+          sentence: "",
+          needs_credential: "",
+        },
+      ],
+    });
+    PAGE.paintUsageView();
+    openAllRows();
+    await wait(30);
+    const staleEl = doc.querySelector('#usageLayoutRoot [data-provider="deepseek"]');
+    const staleCard = cards().find((card) => card.title === "DeepSeek");
+    out.lastGoodAndRetry = {
+      chipState: staleCard ? staleCard.chipState : null,
+      stateNote: staleCard ? staleCard.stateNote : "",
+      staleBadge: staleEl ? flat(staleEl.querySelector(".usage-stale-badge")) : "",
+      retryWait: staleEl ? flat(staleEl.querySelector(".usage-retry-wait")) : "",
+      detailStaleAttr: staleEl && staleEl.querySelector(".usage-detail-body")
+        ? staleEl.querySelector(".usage-detail-body").dataset.stale || null
+        : null,
+      cardText: staleCard ? staleCard.text : "",
+      button: staleCard ? staleCard.button : null,
+    };
+
     out.scriptErrorsSeen = scriptErrors;
     return out;
   }

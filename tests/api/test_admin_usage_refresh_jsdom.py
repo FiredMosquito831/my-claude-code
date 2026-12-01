@@ -177,3 +177,35 @@ def test_zero_leaves_the_page_on_its_read_now_button(refresh: dict) -> None:
     # ask".
     assert off["readNowButtons"] >= 1
     assert off["buttonText"].startswith("Read now")
+
+
+# ------------------------------------------- PR 48: U5, U3/U11, U10 reactivity
+
+
+def test_visible_poll_runs_due_providers_concurrently(refresh: dict) -> None:
+    """U5: pollUsageReads issues due /admin/api/usage/read calls concurrently."""
+
+    conc = refresh["concurrency"]
+    assert conc["peakConcurrent"] == 3
+    assert conc["askedOrder"] == ["deepseek", "open_router", "commandcode"]
+
+
+def test_foreground_staleness_catchup_and_iv22_silence(refresh: dict) -> None:
+    """U3 + U11 + IV.22: view-switch and visibility catch-up without hidden fetches."""
+
+    catchup = refresh["foregroundCatchUp"]
+    assert catchup["fetchesWhileAway"] == []
+    assert catchup["fetchesOnReturn"] == ["/admin/api/usage"]
+    assert catchup["hiddenFetches"] == []
+    assert catchup["fetchesOnVisible"] == ["/admin/api/usage"]
+    assert catchup["hydratedAnthropicState"] == "ready"
+
+
+def test_broadcast_channel_syncs_usage_across_tabs(refresh: dict) -> None:
+    """U10: BroadcastChannel adopts snapshots without extra HTTP and tracks leader view."""
+
+    sync = refresh["broadcastSync"]
+    assert sync["leadingUsageWhenOtherOnRequests"] is True
+    assert sync["adoptedFromBroadcast"] is True
+    assert sync["fetchesOnReceive"] == []
+    assert "usage_snapshot" in sync["emittedTypes"]
