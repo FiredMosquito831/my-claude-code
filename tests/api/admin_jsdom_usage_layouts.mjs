@@ -1452,6 +1452,141 @@ export function prepareUsageLayoutsScenario({ window, ROUTES, fetchBodies }) {  
       return root ? root.dataset.layout : null;
     })();
 
+    // ── 11. U7: multi-account ChatGPT + per-account breakdown across all 5 layouts ─
+    out.multiAccountChatGPT = (() => {
+      const multiReading = PAGE.usageChatGPTPayloadReading({
+        plan_type: "plus",
+        accounts: [
+          {
+            account_id: "acct_work",
+            name: "work@example.com",
+            plan_type: "pro",
+            windows: {
+              observed: true,
+              observed_at: FIXTURE_NOW - 30,
+              primary_used_percent: "22",
+              secondary_used_percent: "8",
+              credits_balance: "14.50",
+            },
+          },
+          {
+            account_id: "acct_personal",
+            email: "personal@example.com",
+            plan_type: "plus",
+            windows: {
+              observed: true,
+              observed_at: FIXTURE_NOW - 45,
+              primary_used_percent: "61",
+              secondary_used_percent: "19",
+              credits_balance: "0",
+            },
+          },
+        ],
+        windows: { observed: false },
+      });
+      return {
+        plan: multiReading.plan,
+        windowLabels: multiReading.windows.map((w) => w.label),
+        windowValues: multiReading.windows.map((w) => w.used),
+        balanceLabels: multiReading.balances.map((b) => b.label),
+        balanceAmounts: multiReading.balances.map((b) => b.amount),
+      };
+    })();
+
+    out.multiAccountLayouts = (() => {
+      const multiPayload = {
+        ...payload,
+        providers: [],
+        coverage: [
+          coverage({
+            provider_id: "chatgpt_oauth",
+            display_name: "ChatGPT / Codex subscription",
+            credentials: 2,
+            state: "measured",
+            readable: true,
+            mechanisms: ["provider-endpoint"],
+            reading: reading({
+              plan: "pro",
+              windows: [
+                { id: "primary_window", label: "Primary window", used: "22", limit: "", remaining: "", unit: "percent", resets_at: "2026-11-02T21:12:00Z" },
+              ],
+            }),
+            accounts: [
+              {
+                account_id: "acct_work",
+                label: "work@example.com",
+                state: "measured",
+                stale: false,
+                fetched_at: FIXTURE_NOW - 30,
+                last_good_at: FIXTURE_NOW - 30,
+                reading: reading({
+                  plan: "pro",
+                  windows: [
+                    { id: "primary_window", label: "Primary window", used: "22", limit: "", remaining: "", unit: "percent", resets_at: "2026-11-02T21:12:00Z" },
+                  ],
+                }),
+              },
+              {
+                account_id: "acct_personal",
+                label: "personal@example.com",
+                state: "failed",
+                stale: true,
+                read_error: "429 rate limited",
+                retry_in_seconds: 90,
+                fetched_at: FIXTURE_NOW - 3600,
+                last_good_at: FIXTURE_NOW - 3600,
+                last_good: reading({
+                  plan: "plus",
+                  windows: [
+                    { id: "primary_window", label: "Primary window", used: "61", limit: "", remaining: "", unit: "percent", resets_at: "2026-11-02T22:00:00Z" },
+                  ],
+                }),
+                reading: null,
+              },
+            ],
+          }),
+        ],
+      };
+      PAGE.rememberUsagePayload("chatgpt_oauth", {
+        plan_type: "pro",
+        accounts: [
+          { account_id: "acct_work", name: "work@example.com", plan_type: "pro" },
+          { account_id: "acct_personal", name: "personal@example.com", plan_type: "plus" },
+        ],
+        windows: { observed: false },
+      });
+      PAGE.rememberUsageCaptured(multiPayload);
+      const modelMulti = PAGE.usageLayoutModel();
+      const results = {};
+      ["one_screen", "ledger_rows", "meter_board", "dial_cards", "master_detail"].forEach(
+        (layoutId) => {
+          const root = doc.createElement("div");
+          doc.body.appendChild(root);
+          PAGE.USAGE_LAYOUTS.find((row) => row.id === layoutId).render(root, modelMulti);
+          if (layoutId === "one_screen") {
+            root.querySelectorAll(".usage-srow-button").forEach((btn) => btn.click());
+          }
+          if (layoutId === "master_detail") {
+            const rowBtn = root.querySelector('.usage-master-row[data-provider="chatgpt_oauth"]');
+            if (rowBtn) rowBtn.click();
+          }
+          const text = flat(root);
+          results[layoutId] = {
+            accountItems: root.querySelectorAll(".usage-account-item").length,
+            hasWork: text.includes("work@example.com"),
+            hasPersonal: text.includes("personal@example.com"),
+            has22: text.includes("22%"),
+            has61: text.includes("61%"),
+            hasError: text.includes("429 rate limited"),
+            hasRetry: text.includes("Retry-After:"),
+            hasStale: root.querySelectorAll(".usage-stale-badge").length >= 1,
+          };
+          root.remove();
+        },
+      );
+      return results;
+    })();
+
     return out;
   }
 

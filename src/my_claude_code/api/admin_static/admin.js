@@ -602,8 +602,12 @@ function pollBackoffDelay(base, failures) {
  * a fixed clock is what makes overlap impossible: a server that holds a request
  * for twenty seconds used to collect six more from each tab, all answered in
  * the same second. A busy answer, an error or a timeout doubles the wait. */
-function createPoller(intervalMs, run) {
+function createPoller(intervalMs, run, options = {}) {
   const poller = { timer: null, pending: false, failures: 0, delay: 0 };
+  const isLeader =
+    typeof options.isLeader === "function"
+      ? options.isLeader
+      : () => pollLeadership.leading();
   const schedule = (delay) => {
     if (poller.timer != null) window.clearTimeout(poller.timer);
     poller.delay = delay;
@@ -615,7 +619,7 @@ function createPoller(intervalMs, run) {
     if (base <= 0) return;
     // A hidden tab, a tab another tab polls for, or the last poll still out:
     // no request this time, and the same cadence.
-    if (document.visibilityState === "hidden" || !pollLeadership.leading() || poller.pending) {
+    if (document.visibilityState === "hidden" || !isLeader() || poller.pending) {
       schedule(base);
       return;
     }
@@ -673,11 +677,13 @@ const pollLeadership = (() => {
   } catch (_) {
     channel = null;
   }
-  const lead = { id: channel ? null : id, at: 0, seen: 0 };
+  const lead = { id: channel ? null : id, at: 0, seen: 0, usage: false };
   // What the other visible tabs show: id -> { limit, ms, seen }.
   const wants = new Map();
   const visible = () => document.visibilityState !== "hidden";
+  const isUsageVisible = () => Boolean(state && state.activeView === "usage" && visible());
   const leading = () => !channel || lead.id === id;
+  const leadingUsage = () => !channel || lead.id === id || !lead.usage;
   const post = (message) => {
     try {
       channel.postMessage({ ...message, id });
@@ -690,6 +696,7 @@ const pollLeadership = (() => {
     lead.id = null;
     lead.at = 0;
     lead.seen = 0;
+    lead.usage = false;
   };
   function claim({ kick = true } = {}) {
     if (!channel || !visible()) return;
@@ -697,7 +704,8 @@ const pollLeadership = (() => {
     lead.id = id;
     lead.at = Math.max(Date.now(), lead.at + 1);
     lead.seen = Date.now();
-    post({ type: "claim", at: lead.at });
+    lead.usage = isUsageVisible();
+    post({ type: "claim", at: lead.at, usage: lead.usage });
     if (kick && !was) kickDashboardPollers();
   }
   function resign() {
@@ -709,6 +717,11 @@ const pollLeadership = (() => {
   function announceNeed() {
     if (!channel || leading() || !visible()) return;
     post({ type: "need", limit: inflightFetchLimit(), ms: inflightOwnPollMs() });
+  }
+  function notifyViewChange() {
+    if (!channel || !leading() || !visible()) return;
+    lead.usage = isUsageVisible();
+    post({ type: "beat", at: lead.at, usage: lead.usage });
   }
   function shared() {
     const now = Date.now();
@@ -733,6 +746,7 @@ const pollLeadership = (() => {
         if (message.id === lead.id) {
           lead.seen = Date.now();
           lead.at = Math.max(lead.at, at);
+          lead.usage = Boolean(message.usage);
           return;
         }
         if (lead.id === null || outranks(at, message.id) || Date.now() - lead.seen > POLL_LEASE_MS) {
@@ -740,12 +754,13 @@ const pollLeadership = (() => {
           lead.id = message.id;
           lead.at = at;
           lead.seen = Date.now();
+          lead.usage = Boolean(message.usage);
           wants.clear();
           if (was) announceNeed();
           return;
         }
         // Two tabs claimed together and this one outranks the other: say so.
-        if (leading()) post({ type: "beat", at: lead.at });
+        if (leading()) post({ type: "beat", at: lead.at, usage: isUsageVisible() });
         return;
       }
       if (message.type === "resign" && message.id === lead.id) {
@@ -766,12 +781,24 @@ const pollLeadership = (() => {
       }
       if (message.type === "inflight" && message.id === lead.id && !leading()) {
         adoptSharedInflight(message);
+        return;
+      }
+      if (message.type === "usage_snapshot") {
+        adoptSharedUsageSnapshot(message);
+        return;
+      }
+      if (message.type === "usage_invalidate") {
+        adoptSharedUsageInvalidation(message);
       }
     };
     window.setInterval(() => {
       if (leading()) {
-        if (visible()) post({ type: "beat", at: lead.at });
-        else resign();
+        if (visible()) {
+          lead.usage = isUsageVisible();
+          post({ type: "beat", at: lead.at, usage: lead.usage });
+        } else {
+          resign();
+        }
         return;
       }
       if (!visible()) return;
@@ -788,10 +815,15 @@ const pollLeadership = (() => {
   }
   return {
     leading,
+    leadingUsage,
     announceNeed,
+    notifyViewChange,
     shared,
     share(type, payload) {
       if (channel && leading()) post({ type, ...payload });
+    },
+    broadcast(type, payload) {
+      if (channel) post({ type, ...payload });
     },
   };
 })();
@@ -1163,6 +1195,7 @@ function setActiveView(
   if (!skipViewLoads) {
     inflightPoller.restart();
     pollLeadership.announceNeed();
+    pollLeadership.notifyViewChange();
   }
 
   if (!skipViewLoads && activeView.id === "usage") {
@@ -11605,6 +11638,16 @@ function usageHarness() {
     usageStateSentence,
     usageNoteParts,
     usageVisibilityHeader,
+    invalidateUsageSnapshot,
+    usageSnapshotNeedsRefresh,
+    usageStalenessThresholdMs,
+    usageChatGPTPayloadReading,
+    usageNormalizeAccount,
+    usageAccountsBlock,
+    usageStaleBadge,
+    usageRetryWaitEl,
+    usageWaitRemainingSeconds,
+    pollLeadership,
   };
 }
 
@@ -17402,6 +17445,7 @@ async function renameKeyInPool(pool, id, value, previous, input) {
       method: "PUT",
       body: JSON.stringify({ name: next }),
     });
+    invalidateUsageSnapshot();
   } catch (error) {
     if (input) input.value = previous || "";
     announceKeyPool(panel, `Could not rename: ${error.message}`);
@@ -17813,6 +17857,7 @@ async function addCredentialKey(field, input, button, nameInput) {
       field,
       `Added key ${result.added} (${result.count} configured). Applied.${called}`,
     );
+    invalidateUsageSnapshot();
   } catch (error) {
     button.disabled = false;
     showMessage(`Could not add key: ${error.message}`, "error");
@@ -17834,6 +17879,7 @@ async function removeCredentialKey(field, index, button, id) {
       field,
       `Removed key ${result.removed} (${result.count} remaining). Applied.`,
     );
+    invalidateUsageSnapshot();
   } catch (error) {
     button.disabled = false;
     showMessage(`Could not remove key: ${error.message}`, "error");
@@ -18924,6 +18970,7 @@ async function apply() {
   const pending = restart.required ? restart.fields || [] : result.pending_fields || [];
   const warnings = result.warnings || [];
   await load();
+  invalidateUsageSnapshot();
   const applied = pending.length
     ? `Applied. Restart my-claude-code to use: ${pending.join(", ")}`
     : "Applied";
@@ -19540,6 +19587,7 @@ async function refreshAnthropicOAuthCredential(
           : "Refreshed the Claude subscription credential.",
         "ok",
       );
+      invalidateUsageSnapshot();
     }
   } catch (error) {
     // The route answers 503 for a transient failure and 401 for a definitive
@@ -19580,6 +19628,7 @@ async function disconnectAnthropicOAuthCredential(
     });
     if (result.status === "complete") {
       showMessage(result.message, "ok");
+      invalidateUsageSnapshot();
     }
   } catch (error) {
     showMessage(`Could not disconnect: ${error.message}`, "error");
@@ -19603,7 +19652,10 @@ async function refreshAnthropicOAuthAccount(accountId, button, buttons) {
       `/admin/api/anthropic-oauth/accounts/${encodeURIComponent(accountId)}/refresh`,
       { method: "POST", body: "{}" },
     );
-    if (result.status === "complete") showMessage(result.message, "ok");
+    if (result.status === "complete") {
+      showMessage(result.message, "ok");
+      invalidateUsageSnapshot();
+    }
   } catch (error) {
     showMessage(`Could not refresh that account: ${error.message}`, "error");
   } finally {
@@ -19627,7 +19679,10 @@ async function disconnectAnthropicOAuthAccount(accountId, button, buttons) {
       `/admin/api/anthropic-oauth/accounts/${encodeURIComponent(accountId)}/disconnect`,
       { method: "POST", body: "{}" },
     );
-    if (result.status === "complete") showMessage(result.message, "ok");
+    if (result.status === "complete") {
+      showMessage(result.message, "ok");
+      invalidateUsageSnapshot();
+    }
   } catch (error) {
     showMessage(`Could not disconnect that account: ${error.message}`, "error");
   } finally {
@@ -19660,6 +19715,7 @@ async function importAnthropicOAuthClaudeCode(button, buttons, status, details) 
           "Apply settings to activate the provider.",
         "ok",
       );
+      invalidateUsageSnapshot();
     }
   } catch (error) {
     showMessage(`Could not import Claude Code credentials: ${error.message}`, "error");
@@ -19748,6 +19804,7 @@ async function runAnthropicOAuthLoopbackLogin(status) {
         "Signed in with Anthropic. Apply settings to activate the provider.",
         "ok",
       );
+      invalidateUsageSnapshot();
       return true;
     }
     if (result.status === "error") {
@@ -19787,6 +19844,7 @@ async function runAnthropicOAuthPasteLogin(status, paste) {
       "Signed in with Anthropic. Apply settings to activate the provider.",
       "ok",
     );
+    invalidateUsageSnapshot();
     return true;
   }
   return false;
@@ -19834,7 +19892,10 @@ async function chatgptOAuthAccountAction(
       `/admin/api/chatgpt-oauth/accounts/${encodeURIComponent(accountId)}/${action}`,
       { method: "POST", body: "{}" },
     );
-    if (result.status === "complete") showMessage(result.message, "ok");
+    if (result.status === "complete") {
+      showMessage(result.message, "ok");
+      invalidateUsageSnapshot();
+    }
     if (typeof onAuthChange === "function") await onAuthChange(result);
   } catch (error) {
     showMessage(`Could not ${action} that account: ${error.message}`, "error");
@@ -20099,20 +20160,190 @@ const usageCaptured = {
   //: Set while the one GET is in flight, so two opens inside it are one
   //: request. Cleared in a `finally`, so a failure still allows the next open.
   inFlight: false,
+  //: Wall-clock ms when the cached snapshot last arrived (or was adopted), plus
+  //: an explicit dirty flag set after config/OAuth/custom-provider mutations.
+  loadedAt: 0,
+  invalidated: false,
 };
 
+const USAGE_READ_CONCURRENCY = 4;
+
+function usageStalenessThresholdMs() {
+  return Math.max(10_000, usageAutoRefreshMs() || 30_000);
+}
+
+function usageSnapshotNeedsRefresh() {
+  if (usageCaptured.state === "pending" || usageCaptured.state === "failed") {
+    return true;
+  }
+  if (usageCaptured.invalidated) return true;
+  if (!usageCaptured.loadedAt) return true;
+  return Date.now() - usageCaptured.loadedAt >= usageStalenessThresholdMs();
+}
+
+function usageObserverAccountPayload(providerId, snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const values = snapshot.values && typeof snapshot.values === "object" ? snapshot.values : {};
+  const observedAt = Number(snapshot.observed_at) || null;
+  if (providerId === "anthropic_oauth") {
+    const hasValues =
+      observedAt !== null ||
+      Object.keys(values).length > 0;
+    if (!hasValues) return null;
+    return {
+      observed: true,
+      observed_at: observedAt,
+      status: values["anthropic-ratelimit-unified-status"] || USAGE_NOT_OBSERVED,
+      reset: values["anthropic-ratelimit-unified-reset"] || USAGE_NOT_OBSERVED,
+      five_hour_utilization:
+        values["anthropic-ratelimit-unified-5h-utilization"] || USAGE_NOT_OBSERVED,
+      five_hour_reset:
+        values["anthropic-ratelimit-unified-5h-reset"] || USAGE_NOT_OBSERVED,
+      weekly_utilization:
+        values["anthropic-ratelimit-unified-7d-utilization"] || USAGE_NOT_OBSERVED,
+      weekly_reset:
+        values["anthropic-ratelimit-unified-7d-reset"] || USAGE_NOT_OBSERVED,
+      overage_status:
+        values["anthropic-ratelimit-unified-overage-status"] || USAGE_NOT_OBSERVED,
+      overage_reset:
+        values["anthropic-ratelimit-unified-overage-reset"] || USAGE_NOT_OBSERVED,
+      usage_limit: values["anthropic-usage-limit"] || USAGE_NOT_OBSERVED,
+    };
+  }
+  if (providerId === "chatgpt_oauth") {
+    const hasValues =
+      observedAt !== null ||
+      Object.keys(values).length > 0;
+    if (!hasValues) return null;
+    return {
+      observed: true,
+      observed_at: observedAt,
+      primary_used_percent:
+        values["x-codex-primary-used-percent"] || USAGE_NOT_OBSERVED,
+      primary_window_minutes:
+        values["x-codex-primary-window-minutes"] || USAGE_NOT_OBSERVED,
+      primary_reset_at:
+        values["x-codex-primary-reset-at"] || USAGE_NOT_OBSERVED,
+      secondary_used_percent:
+        values["x-codex-secondary-used-percent"] || USAGE_NOT_OBSERVED,
+      secondary_window_minutes:
+        values["x-codex-secondary-window-minutes"] || USAGE_NOT_OBSERVED,
+      secondary_reset_at:
+        values["x-codex-secondary-reset-at"] || USAGE_NOT_OBSERVED,
+      credits_balance:
+        values["x-codex-credits-balance"] || USAGE_NOT_OBSERVED,
+      credits_unlimited:
+        values["x-codex-credits-unlimited"] || USAGE_NOT_OBSERVED,
+      credits_has_credits:
+        values["x-codex-credits-has-credits"] || USAGE_NOT_OBSERVED,
+      limit_name: values["x-codex-limit-name"] || USAGE_NOT_OBSERVED,
+      rate_limit_reached_type:
+        values["x-codex-rate-limit-reached-type"] || USAGE_NOT_OBSERVED,
+    };
+  }
+  return null;
+}
+
+function usageHydrateSourcesFromSnapshot(payload) {
+  const sources = (payload && (payload.sources || payload.observer)) || null;
+  if (!sources || typeof sources !== "object") return;
+  USAGE_SUBSCRIPTIONS.forEach((spec) => {
+    const existing = usageSources[spec.id];
+    if (!existing || existing.state !== "pending") return;
+    const obs = sources[spec.id];
+    if (!obs || typeof obs !== "object") return;
+    const rawAccounts =
+      obs.accounts && typeof obs.accounts === "object" && !Array.isArray(obs.accounts)
+        ? Object.entries(obs.accounts).map(([accountId, acctObs]) => ({
+            account_id: accountId,
+            windows: usageObserverAccountPayload(spec.id, acctObs) || {},
+          }))
+        : Array.isArray(obs.accounts)
+          ? obs.accounts
+          : [];
+    const topWindows = usageObserverAccountPayload(spec.id, obs);
+    if (!topWindows && !rawAccounts.some((entry) => entry.windows && entry.windows.observed)) {
+      return;
+    }
+    usageSources[spec.id] = {
+      state: "ready",
+      payload: {
+        windows: topWindows || { observed: false },
+        accounts: rawAccounts,
+      },
+      error: "",
+    };
+  });
+}
+
+function usageBroadcastSnapshot() {
+  if (!usageCaptured.payload) return;
+  try {
+    pollLeadership.broadcast("usage_snapshot", {
+      payload: JSON.parse(JSON.stringify(usageCaptured.payload)),
+      loadedAt: usageCaptured.loadedAt || Date.now(),
+      invalidated: Boolean(usageCaptured.invalidated),
+    });
+  } catch (_) {
+    // Closed channel or non-serialisable object: ignore safely.
+  }
+}
+
+function adoptSharedUsageSnapshot(message) {
+  if (!message || !message.payload || typeof message.payload !== "object") return;
+  rememberUsageCaptured(message.payload, {
+    fromBroadcast: true,
+    loadedAt: message.loadedAt || Date.now(),
+    invalidated: Boolean(message.invalidated),
+  });
+}
+
+function invalidateUsageSnapshot(options) {
+  const opts = options || {};
+  usageCaptured.invalidated = true;
+  pollLeadership.broadcast("usage_invalidate", { at: Date.now() });
+  if (
+    opts.refreshIfVisible !== false &&
+    state.activeView === "usage" &&
+    (typeof document === "undefined" || document.visibilityState !== "hidden")
+  ) {
+    loadUsageCaptured();
+  }
+}
+
+function adoptSharedUsageInvalidation() {
+  usageCaptured.invalidated = true;
+  if (
+    state.activeView === "usage" &&
+    (typeof document === "undefined" || document.visibilityState !== "hidden")
+  ) {
+    loadUsageCaptured();
+  }
+}
+
 /** Remember the answer to the one usage read this page makes. */
-function rememberUsageCaptured(payload) {
+function rememberUsageCaptured(payload, options) {
+  const opts = options || {};
   const hadInterval = Number(usageCaptured.payload?.auto_refresh_seconds) || 0;
   usageCaptured.state = "ready";
   usageCaptured.payload = payload;
   usageCaptured.error = "";
+  usageCaptured.loadedAt = Number(opts.loadedAt) || Date.now();
+  usageCaptured.invalidated = Boolean(opts.invalidated);
+  usageHydrateSourcesFromSnapshot(payload);
   const interval = Number(payload?.auto_refresh_seconds) || 0;
   // 8.6.0: the first answer is what tells the page whether to poll and how
   // often, so a change in that number re-arms the poller. Without this the
   // poller would never start on a fresh load: it reads 0 until an answer
   // carrying the interval lands.
-  if (interval !== hadInterval && state.activeView === "usage") usagePoller.restart();
+  if (
+    interval !== hadInterval &&
+    state.activeView === "usage" &&
+    (typeof document === "undefined" || document.visibilityState !== "hidden")
+  ) {
+    usagePoller.restart();
+  }
+  if (!opts.fromBroadcast) usageBroadcastSnapshot();
   if (state.activeView === "usage") paintUsageView();
 }
 
@@ -20141,6 +20372,9 @@ function rememberUsageCapturedFailure(error) {
  *  repeating it.
  */
 async function loadUsageCaptured() {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    return;
+  }
   if (usageCaptured.inFlight) return;
   usageCaptured.inFlight = true;
   try {
@@ -20225,38 +20459,62 @@ function usageDueProviders() {
  *  browser and its server rather than about any provider.
  */
 async function pollUsageReads({ timeoutMs = 0 } = {}) {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    return { clean: true };
+  }
   if (!usageAutoRefreshEnabled()) return { clean: true };
   if (state.activeView !== "usage") return { clean: true };
   await loadUsageCaptured();
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    return { clean: usageCaptured.state !== "failed" };
+  }
   const synced = usageCaptured.state !== "failed";
   const due = usageDueProviders();
-  for (const providerId of due) {
-    try {
-      const answer = await api("/admin/api/usage/read", {
-        method: "POST",
-        body: JSON.stringify({ provider_id: providerId }),
-      });
-      rememberUsageReadAnswer(providerId, answer);
-    } catch (_) {
-      // A provider that could not be asked at all is the server's to count on
-      // the next GET; the pass itself still succeeded.
+  let nextIndex = 0;
+  const workerCount = Math.min(USAGE_READ_CONCURRENCY, due.length);
+  const runWorker = async () => {
+    while (nextIndex < due.length) {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      const providerId = due[nextIndex++];
+      try {
+        const answer = await api("/admin/api/usage/read", {
+          method: "POST",
+          body: JSON.stringify({ provider_id: providerId }),
+        });
+        rememberUsageReadAnswer(providerId, answer);
+      } catch (_) {
+        // A provider that could not be asked at all is the server's to count on
+        // the next GET; the pass itself still succeeded.
+      }
     }
-    if (document.visibilityState === "hidden") break;
+  };
+  if (workerCount > 0) {
+    await Promise.all(Array.from({ length: workerCount }, runWorker));
   }
   if (state.activeView === "usage") paintUsageView();
   return { clean: synced };
 }
 
-const usagePoller = createPoller(usageAutoRefreshMs, (timeoutMs) =>
-  pollUsageReads({ timeoutMs }),
+const usagePoller = createPoller(
+  usageAutoRefreshMs,
+  (timeoutMs) => pollUsageReads({ timeoutMs }),
+  { isLeader: pollLeadership.leadingUsage },
 );
 
 document.addEventListener("visibilitychange", () => {
-  // Coming back to a visible tab refreshes once instead of waiting out the
-  // interval; leaving it stops the poller inside `createPoller`'s own tick.
-  if (document.visibilityState === "visible" && usageAutoRefreshEnabled()) {
+  // Coming back to a visible tab catches up stale/invalidated snapshots and
+  // due reads immediately; leaving it stops the poller inside `createPoller`.
+  if (document.visibilityState !== "visible") return;
+  if (state.activeView !== "usage") return;
+  if (usageAutoRefreshEnabled()) {
     usagePoller.restart();
-    if (state.activeView === "usage") usagePoller.now();
+    if (usageSnapshotNeedsRefresh() || usageDueProviders().length > 0) {
+      usagePoller.now();
+    }
+  } else if (usageSnapshotNeedsRefresh()) {
+    loadUsageCaptured();
   }
 });
 
@@ -20682,30 +20940,61 @@ async function readUsageForProvider(providerId, button) {
  *  did not mention (the header-derived values, the mechanism list) is left
  *  exactly as the last GET reported it. That is what keeps one press from
  *  blanking the other half of a two-mechanism card. */
-function rememberUsageReadAnswer(providerId, answer) {
+function rememberUsageReadAnswer(providerId, answer, options) {
   if (!answer || !providerId) return;
+  const opts = options || {};
   const payload = usageCaptured.payload;
-  if (!payload || !Array.isArray(payload.providers)) return;
-  const row = payload.providers.find((entry) => entry.provider_id === providerId);
-  if (!row) return;
+  if (!payload) return;
   const fields = [
     "state",
     "reading",
     "fetched_at",
+    "observed_at",
     "attempted_at",
     "read_error",
+    "error",
     "not_sent",
     "retry_at",
     "retry_in_seconds",
     "next_read_in_seconds",
+    "next_eligible_at",
+    "last_good",
+    "last_good_at",
+    "stale",
+    "accounts",
+    "consecutive_failures",
   ];
-  fields.forEach((field) => {
-    if (Object.prototype.hasOwnProperty.call(answer, field)) {
-      row[field] = answer[field];
-    }
-  });
-  // The next-read countdown the gate reports is the one the button needs.
-  row.next_read_in_seconds = answer.next_read_in_seconds ?? row.next_read_in_seconds;
+  const applyFields = (target) => {
+    if (!target) return;
+    fields.forEach((field) => {
+      if (Object.prototype.hasOwnProperty.call(answer, field)) {
+        target[field] = answer[field];
+      }
+    });
+    // The next-read countdown the gate reports is the one the button needs.
+    target.next_read_in_seconds =
+      answer.next_read_in_seconds ?? target.next_read_in_seconds;
+  };
+  const provRow = Array.isArray(payload.providers)
+    ? payload.providers.find((entry) => entry && entry.provider_id === providerId)
+    : null;
+  const covRow = Array.isArray(payload.coverage)
+    ? payload.coverage.find((entry) => entry && entry.provider_id === providerId)
+    : null;
+  if (!provRow && !covRow) return;
+  applyFields(provRow);
+  applyFields(covRow);
+  if (Object.prototype.hasOwnProperty.call(answer, "server_now") && answer.server_now != null) {
+    payload.server_now = answer.server_now;
+  }
+  if (Object.prototype.hasOwnProperty.call(answer, "observed_at") && answer.observed_at != null) {
+    payload.observed_at = answer.observed_at;
+  }
+  if (Object.prototype.hasOwnProperty.call(answer, "last_read_at") && answer.last_read_at != null) {
+    payload.last_read_at = answer.last_read_at;
+  }
+  usageCaptured.loadedAt = Date.now();
+  if (!opts.fromBroadcast) usageBroadcastSnapshot();
   if (answer.message) {
     showMessage(answer.message, answer.refusal ? "warn" : "ok");
   }
@@ -21745,7 +22034,11 @@ function usageStateSentence(row) {
   switch (row.state) {
     case "failed": {
       const why = row.readError || "no reason was given";
-      return `Could not read usage: ${why} This is a fact about the read, not about the provider — its plan may well be fine.`;
+      const lastGoodAge = row.lastGoodAt ? usageAgo(row.lastGoodAt) : null;
+      const preserved = lastGoodAge
+        ? ` Showing last known reading from ${lastGoodAge} (stale).`
+        : "";
+      return `Could not read usage: ${why}${preserved} This is a fact about the read, not about the provider — its plan may well be fine.`;
     }
     case "unavailable":
       return row.unavailableReason
@@ -21968,15 +22261,48 @@ function usageAnthropicReading(payload) {
  *  The two never share a heading and nothing adds them.
  */
 function usageChatGPTPayloadReading(payload) {
+  const accounts = Array.isArray(payload && payload.accounts)
+    ? payload.accounts
+    : [];
+  const hasAccountWindows = accounts.some(
+    (account) => account && account.windows && account.windows.observed,
+  );
+  const blocks = accounts.length
+    ? hasAccountWindows
+      ? accounts.map((account) => ({ account, windows: (account && account.windows) || {} }))
+      : [{ account: accounts[0], windows: (payload && payload.windows) || {} }]
+    : [{ account: null, windows: (payload && payload.windows) || {} }];
   const windows = [];
   const balances = [];
   const notes = [];
-  const w = (payload && payload.windows) || {};
-  if (w.observed) {
+  let observedAt = null;
+  let plan = "";
+  let anyObserved = false;
+  const multiAccount = accounts.length > 1;
+
+  blocks.forEach((block, index) => {
+    const w = block.windows || {};
+    const acct = block.account || null;
+    const label =
+      (acct && (acct.name || acct.email || acct.account_id)) || "";
+    const accountKey =
+      (acct && (acct.account_id || acct.name || acct.email)) ||
+      (multiAccount ? `acct-${index}` : "");
+    if (acct && acct.plan_type && !plan) {
+      plan = String(acct.plan_type);
+    }
+    if (!w.observed) return;
+    anyObserved = true;
+    if (w.observed_at && (observedAt === null || Number(w.observed_at) > observedAt)) {
+      observedAt = Number(w.observed_at);
+    }
+    const prefix = multiAccount && label ? `${label} · ` : "";
+    const winId = (baseId) =>
+      multiAccount && accountKey ? `${accountKey}:${baseId}` : baseId;
     if (usageNumber(w.primary_used_percent) !== null) {
       windows.push({
-        id: "primary_window",
-        label: "Primary window",
+        id: winId("primary_window"),
+        label: `${prefix}Primary window`,
         used: w.primary_used_percent,
         limit: "",
         remaining: "",
@@ -21986,8 +22312,8 @@ function usageChatGPTPayloadReading(payload) {
     }
     if (usageNumber(w.secondary_used_percent) !== null) {
       windows.push({
-        id: "secondary_window",
-        label: "Secondary window",
+        id: winId("secondary_window"),
+        label: `${prefix}Secondary window`,
         used: w.secondary_used_percent,
         limit: "",
         remaining: "",
@@ -21996,44 +22322,44 @@ function usageChatGPTPayloadReading(payload) {
       });
     }
     if (usageNumber(w.primary_window_minutes) !== null) {
-      notes.push(`Primary window length: ${w.primary_window_minutes} minutes`);
+      notes.push(`${prefix}Primary window length: ${w.primary_window_minutes} minutes`);
     }
     if (usageNumber(w.secondary_window_minutes) !== null) {
-      notes.push(`Secondary window length: ${w.secondary_window_minutes} minutes`);
+      notes.push(`${prefix}Secondary window length: ${w.secondary_window_minutes} minutes`);
     }
     // A cash balance can be exactly `0`, which is a MEASURED zero and must
     // render. `usageNumber` returns 0 for "0", and only `""` is absent.
     if (usageNumber(w.credits_balance) !== null) {
       balances.push({
-        id: "credits",
-        label: "Credits balance",
+        id: winId("credits"),
+        label: `${prefix}Credits balance`,
         amount: String(w.credits_balance),
         currency: "USD",
         kind: "available",
       });
     }
     if (w.credits_has_credits && w.credits_has_credits !== USAGE_NOT_OBSERVED) {
-      notes.push(`Has credits: ${w.credits_has_credits}`);
+      notes.push(`${prefix}Has credits: ${w.credits_has_credits}`);
     }
     if (w.credits_unlimited && w.credits_unlimited !== USAGE_NOT_OBSERVED) {
-      notes.push(`Credits unlimited: ${w.credits_unlimited}`);
+      notes.push(`${prefix}Credits unlimited: ${w.credits_unlimited}`);
     }
     if (w.limit_name && w.limit_name !== USAGE_NOT_OBSERVED) {
-      notes.push(`Limit name: ${w.limit_name}`);
+      notes.push(`${prefix}Limit name: ${w.limit_name}`);
     }
     if (
       w.rate_limit_reached_type &&
       w.rate_limit_reached_type !== USAGE_NOT_OBSERVED
     ) {
-      notes.push(`Limit reached: ${w.rate_limit_reached_type}`);
+      notes.push(`${prefix}Limit reached: ${w.rate_limit_reached_type}`);
     }
-  }
+  });
   return {
     windows,
     balances,
     notes,
-    plan: (payload && payload.plan_type) || "",
-    observedAt: w.observed ? Number(w.observed_at) || null : null,
+    plan: plan || (payload && payload.plan_type) || "",
+    observedAt: anyObserved ? observedAt : null,
     available: true,
     unavailableReason: "",
   };
@@ -22086,12 +22412,11 @@ function usageSubscriptionRow(spec, entry, known, routeRow) {
         ? usageAnthropicReading(entry.payload)
         : usageChatGPTPayloadReading(entry.payload);
     if (
-      spec.id === "anthropic_oauth" &&
       Array.isArray(entry.payload && entry.payload.accounts) &&
       entry.payload.accounts.length
     ) {
       base.account = entry.payload.accounts
-        .map((account) => account.name || account.account_id || "")
+        .map((account) => account.name || account.email || account.account_id || "")
         .filter(Boolean)
         .join(", ");
     }
@@ -22100,9 +22425,10 @@ function usageSubscriptionRow(spec, entry, known, routeRow) {
   }
   // The declared read's own reading wins where it exists: it is the newer,
   // richer source (8.5.0), and it is what the "Read now" button updates. The
-  // header payload still supplies the plan and, for Anthropic, the accounts.
-  const endpointReading =
-    routeRow && routeRow.reading ? usageReadingFromPayload(routeRow.reading) : null;
+  // header payload still supplies the plan and, for OAuth, the accounts.
+  const routePayload =
+    routeRow && (routeRow.reading || routeRow.last_good) ? routeRow.reading || routeRow.last_good : null;
+  const endpointReading = routePayload ? usageReadingFromPayload(routePayload) : null;
   const merged = usageMergeReadings(reading, endpointReading);
   const row = usageFinishRow(base, merged, routeRow, entry);
   // A payload that never arrived is state 4 — a fact about the READ — even
@@ -22193,6 +22519,54 @@ function usageRowState(routeState, reading, entry, routeRow) {
   return age > USAGE_STALE_AFTER_SECONDS ? "stale" : "measured";
 }
 
+function usageNormalizeAccount(acct, percentOnlyWindows) {
+  if (!acct || typeof acct !== "object") return null;
+  const effectivePayload = acct.reading || acct.last_good || null;
+  const reading = effectivePayload ? usageReadingFromPayload(effectivePayload) : null;
+  const rawState = acct.state || acct.status || "";
+  const state = USAGE_STATES[rawState] ? rawState : "not_measured";
+  const lastGoodAt =
+    Number(acct.last_good_at) ||
+    (acct.last_good && Number(acct.last_good.fetched_at)) ||
+    (reading && (state === "failed" || state === "stale") ? reading.observedAt : null);
+  const observedAt =
+    Number(acct.observed_at) ||
+    (reading && reading.observedAt) ||
+    Number(acct.fetched_at) ||
+    lastGoodAt ||
+    null;
+  const stale =
+    acct.stale === true ||
+    state === "stale" ||
+    (state === "failed" && Boolean(reading && lastGoodAt));
+  return {
+    accountId: String(acct.account_id || ""),
+    label: String(acct.label || acct.name || acct.email || acct.account_id || "account"),
+    state,
+    stale,
+    fetchedAt: Number(acct.fetched_at) || null,
+    lastGoodAt: state === "failed" || stale ? lastGoodAt : (Number(acct.last_good_at) || null),
+    observedAt,
+    attemptedAt: Number(acct.attempted_at) || null,
+    readError: String(acct.read_error || acct.error || ""),
+    retryInSeconds: acct.retry_in_seconds != null ? Number(acct.retry_in_seconds) : null,
+    nextReadInSeconds:
+      acct.next_read_in_seconds != null ? Number(acct.next_read_in_seconds) : null,
+    nextEligibleAt: acct.next_eligible_at != null ? Number(acct.next_eligible_at) : null,
+    consecutiveFailures: Number(acct.consecutive_failures) || 0,
+    plan: (reading && reading.plan) || String(acct.plan || ""),
+    available: reading ? reading.available : true,
+    unavailableReason: reading ? reading.unavailableReason : "",
+    windows: usageMarkPercentOnly(
+      reading ? reading.windows : [],
+      percentOnlyWindows === true,
+    ),
+    balances: reading ? reading.balances : [],
+    notes: reading ? reading.notes : [],
+    values: acct.values && typeof acct.values === "object" ? acct.values : {},
+  };
+}
+
 /** Assemble the row's final shape: state, figures, and the words beside them. */
 function usageFinishRow(base, reading, routeRow, entry) {
   const routeState = routeRow ? routeRow.state : "";
@@ -22202,9 +22576,32 @@ function usageFinishRow(base, reading, routeRow, entry) {
     (reading && reading.observedAt) ||
     (routeRow && Number(routeRow.fetched_at)) ||
     null;
+  const lastGoodAt =
+    (routeRow && Number(routeRow.last_good_at)) ||
+    (routeRow && routeRow.last_good && Number(routeRow.last_good.fetched_at)) ||
+    (reading && (state === "failed" || state === "stale") ? reading.observedAt : null);
+  const stale =
+    Boolean(routeRow && routeRow.stale === true) ||
+    state === "stale" ||
+    (state === "failed" && Boolean(reading && lastGoodAt));
+  const rawAccounts =
+    routeRow && Array.isArray(routeRow.accounts) ? routeRow.accounts : [];
+  const accounts = rawAccounts
+    .map((acct) => usageNormalizeAccount(acct, base.percentOnlyWindows))
+    .filter(Boolean);
+  const accountSummary =
+    base.account ||
+    accounts
+      .map((acct) => acct.label)
+      .filter(Boolean)
+      .join(", ");
   return {
     ...base,
+    account: accountSummary,
+    accounts,
     state,
+    stale,
+    lastGoodAt,
     windows: usageMarkPercentOnly(
       reading ? reading.windows : [],
       base.percentOnlyWindows,
@@ -22215,11 +22612,15 @@ function usageFinishRow(base, reading, routeRow, entry) {
     observedAt,
     available: reading ? reading.available : true,
     unavailableReason: reading ? reading.unavailableReason : "",
-    readError: (routeRow && routeRow.read_error) || base.readError,
+    readError: (routeRow && (routeRow.read_error || routeRow.error)) || base.readError,
     retryInSeconds: routeRow ? routeRow.retry_in_seconds : base.retryInSeconds,
     nextReadInSeconds: routeRow
       ? routeRow.next_read_in_seconds
       : base.nextReadInSeconds,
+    nextEligibleAt:
+      routeRow && routeRow.next_eligible_at != null
+        ? Number(routeRow.next_eligible_at)
+        : null,
     // A `failed` entry whose route row still carries an older reading keeps
     // those figures, dimmed, with the failure's own sentence above them —
     // "this host said nothing this time" must not erase what it said an hour
@@ -22237,7 +22638,28 @@ function usageFinishRow(base, reading, routeRow, entry) {
  *  the provider's or absent.
  */
 function usageCoverageRow(entry, known) {
-  const reading = entry.reading ? usageReadingFromPayload(entry.reading) : null;
+  const effectivePayload = entry.reading || entry.last_good || null;
+  const reading = effectivePayload ? usageReadingFromPayload(effectivePayload) : null;
+  const percentOnlyWindows = entry.percent_only_windows === true;
+  const rawAccounts = Array.isArray(entry.accounts) ? entry.accounts : [];
+  const accounts = rawAccounts
+    .map((acct) => usageNormalizeAccount(acct, percentOnlyWindows))
+    .filter(Boolean);
+  const state = USAGE_STATES[entry.state] ? entry.state : "not_measured";
+  const observedAt =
+    Number(entry.observed_at) ||
+    (reading && reading.observedAt) ||
+    Number(entry.last_good_at) ||
+    Number(entry.fetched_at) ||
+    null;
+  const lastGoodAt =
+    Number(entry.last_good_at) ||
+    (entry.last_good && Number(entry.last_good.fetched_at)) ||
+    (reading && (state === "failed" || state === "stale") ? reading.observedAt : null);
+  const stale =
+    entry.stale === true ||
+    state === "stale" ||
+    (state === "failed" && Boolean(reading && lastGoodAt));
   const base = {
     id: entry.provider_id,
     name: (known && known.display_name) || entry.display_name || entry.provider_id,
@@ -22255,22 +22677,28 @@ function usageCoverageRow(entry, known) {
         // own traffic, and `source_for` is where the table says which family.
         entry.detail ||
         usageDeclaredSource(entry.provider_id),
-    account: "",
-    readError: entry.read_error || "",
-    retryInSeconds: entry.retry_in_seconds || null,
-    nextReadInSeconds: entry.next_read_in_seconds || null,
+    account: accounts
+      .map((acct) => acct.label)
+      .filter(Boolean)
+      .join(", "),
+    accounts,
+    readError: entry.read_error || entry.error || "",
+    retryInSeconds: entry.retry_in_seconds ?? null,
+    nextReadInSeconds: entry.next_read_in_seconds ?? null,
+    nextEligibleAt: entry.next_eligible_at != null ? Number(entry.next_eligible_at) : null,
     intervalSeconds: entry.interval_seconds || null,
     values: entry.values && typeof entry.values === "object" ? entry.values : {},
     consecutiveFailures: entry.consecutive_failures || 0,
     // SPEC §9.1: the provider's own declared presentation rule, read off the
     // route's row. Absent (an older server) means "no rule", never "true".
-    percentOnlyWindows: entry.percent_only_windows === true,
+    percentOnlyWindows,
     percentOnlyNote: entry.percent_only_note || "",
   };
-  const state = USAGE_STATES[entry.state] ? entry.state : "not_measured";
   return {
     ...base,
     state,
+    stale,
+    lastGoodAt,
     windows: usageMarkPercentOnly(
       reading ? reading.windows : [],
       base.percentOnlyWindows,
@@ -22278,11 +22706,7 @@ function usageCoverageRow(entry, known) {
     balances: reading ? reading.balances : [],
     notes: reading ? reading.notes : [],
     plan: (reading && reading.plan) || "",
-    observedAt:
-      Number(entry.observed_at) ||
-      (reading && reading.observedAt) ||
-      Number(entry.fetched_at) ||
-      null,
+    observedAt,
     available: reading ? reading.available : true,
     unavailableReason: reading ? reading.unavailableReason : "",
   };
@@ -22381,6 +22805,19 @@ function usageLayoutModel() {
           : usageChatGPTPayloadReading(source.payload || {});
       if (!row.plan && extra.plan) row.plan = extra.plan;
       if (!row.account) row.account = usageSubscriptionAccount(spec, extra);
+      if (
+        !row.windows.length &&
+        !row.balances.length &&
+        (extra.windows.length || extra.balances.length)
+      ) {
+        row.windows = usageMarkPercentOnly(extra.windows, row.percentOnlyWindows);
+        row.balances = extra.balances;
+        if (!row.notes.length && extra.notes.length) row.notes = extra.notes;
+        if (!row.observedAt && extra.observedAt) row.observedAt = extra.observedAt;
+        if (row.state === "not_measured") {
+          row.state = usageRowState("", extra, source, entry);
+        }
+      }
       // The Providers page asked its own route and the answer did not arrive.
       // That is state 4 — a fact about the READ — and it takes precedence over
       // the usage route's `not_measured`, which only ever sees the last
@@ -22447,9 +22884,15 @@ function usageLayoutModel() {
           reading: routeRow ? routeRow.reading : null,
           observed_at: routeRow ? routeRow.observed_at : null,
           fetched_at: routeRow ? routeRow.fetched_at : null,
-          read_error: routeRow ? routeRow.read_error : "",
+          read_error: routeRow ? (routeRow.read_error || routeRow.error || "") : "",
+          error: routeRow ? (routeRow.error || routeRow.read_error || "") : "",
+          last_good: routeRow ? routeRow.last_good : null,
+          last_good_at: routeRow ? routeRow.last_good_at : null,
+          stale: routeRow ? Boolean(routeRow.stale) : false,
+          accounts: routeRow && Array.isArray(routeRow.accounts) ? routeRow.accounts : [],
           retry_in_seconds: routeRow ? routeRow.retry_in_seconds : null,
           next_read_in_seconds: routeRow ? routeRow.next_read_in_seconds : null,
+          next_eligible_at: routeRow ? routeRow.next_eligible_at : null,
           interval_seconds: routeRow ? routeRow.interval_seconds : null,
           consecutive_failures: routeRow ? routeRow.consecutive_failures : 0,
           values: routeRow ? routeRow.values : {},
@@ -22487,14 +22930,11 @@ function usageLayoutModel() {
 /** A subscription's account line, from the declared read's own payload. */
 function usageSubscriptionAccount(spec, reading) {
   const payload = (usageSources[spec.id] || {}).payload || {};
-  if (spec.id === "anthropic_oauth") {
-    const accounts = Array.isArray(payload.accounts) ? payload.accounts : [];
-    return accounts
-      .map((account) => account.name || account.account_id || "")
-      .filter(Boolean)
-      .join(", ");
-  }
-  return "";
+  const accounts = Array.isArray(payload.accounts) ? payload.accounts : [];
+  return accounts
+    .map((account) => account.name || account.email || account.account_id || "")
+    .filter(Boolean)
+    .join(", ");
 }
 
 /** Whether one subscription is configured, by the same test every card uses. */
@@ -23006,6 +23446,146 @@ function usageProvenanceLine(row, options) {
   return line;
 }
 
+/** Live remaining wait seconds from `retry_in_seconds`, `next_read_in_seconds`, and `next_eligible_at`. */
+function usageWaitRemainingSeconds(row) {
+  if (!row || typeof row !== "object") {
+    return { retryWait: 0, nextWait: 0, effectiveWait: 0, nextEligibleAt: null };
+  }
+  const nowSec = Date.now() / 1000;
+  const retryWait = Math.max(0, Number(row.retryInSeconds ?? row.retry_in_seconds) || 0);
+  const rawNext = Math.max(0, Number(row.nextReadInSeconds ?? row.next_read_in_seconds) || 0);
+  const rawEligible = row.nextEligibleAt ?? row.next_eligible_at;
+  const eligibleEpoch = rawEligible != null ? Number(rawEligible) : null;
+  const fromEligible =
+    eligibleEpoch != null && Number.isFinite(eligibleEpoch) && eligibleEpoch > 0
+      ? Math.max(0, Math.ceil(eligibleEpoch - nowSec))
+      : 0;
+  const nextWait = Math.max(rawNext, fromEligible);
+  return {
+    retryWait,
+    nextWait,
+    effectiveWait: Math.max(retryWait, nextWait),
+    nextEligibleAt: eligibleEpoch,
+  };
+}
+
+/** Compact countdown text with seconds precision ("45s", "5m 12s", "2h 10m"). */
+function usageCountdownWords(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const remSec = total % 60;
+  if (minutes < 60) {
+    return remSec ? `${minutes}m ${remSec}s` : `${minutes}m`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const remMin = minutes % 60;
+  return remMin ? `${hours}h ${remMin}m` : `${hours}h`;
+}
+
+/** Subtle stale/last-good badge when a reading is stale or preserved behind a failed read. */
+function usageStaleBadge(row) {
+  if (!row) return null;
+  const isFailedWithLastGood = row.state === "failed" && Boolean(row.lastGoodAt);
+  if (!row.stale && !isFailedWithLastGood) return null;
+  const age = usageAgo(row.lastGoodAt || row.observedAt);
+  const label = isFailedWithLastGood
+    ? `Last good ${age || "earlier"} (stale)`
+    : `Stale${age ? ` · ${age}` : ""}`;
+  const badge = usageEl("span", "usage-stale-badge", label);
+  if (row.lastGoodAt) {
+    const instant = usageInstantParts(row.lastGoodAt);
+    if (instant) badge.title = `Last successful read: ${instant.title}`;
+  }
+  return badge;
+}
+
+/** Retry-After / next-eligible countdown badge/note when a wait is active. */
+function usageRetryWaitEl(row) {
+  const waits = usageWaitRemainingSeconds(row);
+  if (waits.effectiveWait <= 0) return null;
+  const countdown = usageCountdownWords(waits.effectiveWait);
+  const text =
+    waits.retryWait > 0
+      ? `Retry-After: ${countdown} (${usageWaitWords(waits.retryWait)})`
+      : `Next read in ${countdown} (${usageWaitWords(waits.nextWait)})`;
+  const el = usageEl("span", "usage-retry-wait", text);
+  if (waits.nextEligibleAt) {
+    const instant = usageInstantParts(waits.nextEligibleAt);
+    if (instant) el.title = `Next eligible read: ${instant.title}`;
+  }
+  return el;
+}
+
+/** Per-account breakdown across all layouts when backend provides `accounts[]`. */
+function usageAccountsBlock(row, options) {
+  const opts = options || {};
+  const accounts = Array.isArray(row && row.accounts) ? row.accounts : [];
+  if (!accounts.length) return null;
+  const section = usageEl(
+    "section",
+    opts.compact ? "usage-account-list usage-account-list-compact" : "usage-account-list",
+  );
+  accounts.forEach((acct) => {
+    const item = usageEl("div", "usage-account-item");
+    item.dataset.accountId = acct.accountId;
+    item.dataset.state = acct.state;
+    const head = usageEl("div", "usage-account-head");
+    const labelText = acct.plan ? `${acct.label} (${acct.plan})` : acct.label;
+    head.appendChild(usageEl("span", "usage-account-label", labelText));
+    head.appendChild(usageStateChip(acct.state));
+    const staleBadge = usageStaleBadge(acct);
+    if (staleBadge) head.appendChild(staleBadge);
+    item.appendChild(head);
+
+    if (acct.readError) {
+      const errNote = usageEl("p", "usage-account-note", acct.readError);
+      errNote.dataset.tone = "error";
+      item.appendChild(errNote);
+    } else if (acct.state === "unavailable" && acct.unavailableReason) {
+      item.appendChild(usageEl("p", "usage-account-note", acct.unavailableReason));
+    }
+
+    if (acct.windows && acct.windows.length) {
+      const winList = usageEl("div", "usage-account-windows");
+      acct.windows.forEach((win) => {
+        winList.appendChild(usageWindowRow(win, { thin: true }));
+      });
+      item.appendChild(winList);
+    }
+
+    if (acct.balances && acct.balances.length) {
+      const balList = usageEl("div", "usage-account-balances");
+      acct.balances.forEach((bal) => {
+        balList.appendChild(usageBalanceRow(bal));
+      });
+      item.appendChild(balList);
+    }
+
+    if (acct.notes && acct.notes.length && !opts.compact) {
+      const notes = usageNotesBlock({ notes: acct.notes });
+      if (notes) item.appendChild(notes);
+    }
+
+    const metaParts = [];
+    const age = usageAgo(acct.lastGoodAt || acct.observedAt);
+    if (age) {
+      metaParts.push(
+        acct.state === "failed" ? `last good ${age}` : `read ${age}`,
+      );
+    }
+    const meta = usageEl("div", "usage-account-meta");
+    if (metaParts.length) {
+      meta.appendChild(usageEl("span", null, metaParts.join(" · ")));
+    }
+    const waitEl = usageRetryWaitEl(acct);
+    if (waitEl) meta.appendChild(waitEl);
+    if (meta.firstChild) item.appendChild(meta);
+    section.appendChild(item);
+  });
+  return section;
+}
+
 /** The Read now control, or nothing.
  *
  *  Drawn only where this release can actually read: a button on a provider
@@ -23027,10 +23607,10 @@ function usageReadButton(row, options) {
   // `GET /admin/api/usage` row has). Reading both here means the control is the
   // same control whichever shape reached it, rather than a second `if`.
   button.dataset.provider = row.id || row.provider_id || "";
-  const waiting =
-    Number(row.nextReadInSeconds ?? row.next_read_in_seconds) || 0;
-  const cooling = Number(row.retryInSeconds ?? row.retry_in_seconds) || 0;
-  const blocked = Math.max(waiting, cooling);
+  const waits = usageWaitRemainingSeconds(row);
+  const waiting = waits.nextWait;
+  const cooling = waits.retryWait;
+  const blocked = waits.effectiveWait;
   if (row.readable !== true) {
     button.disabled = true;
     button.textContent = "Read now";
@@ -23062,6 +23642,9 @@ function usageReadButton(row, options) {
 function usageDetailBody(row, options) {
   const opts = options || {};
   const body = usageEl("div", "usage-detail-body");
+  if (row.stale || (row.state === "failed" && row.lastGoodAt)) {
+    body.dataset.stale = "true";
+  }
   const stateNote = usageEl("p", "usage-state-note", usageStateSentence(row));
   stateNote.dataset.tone =
     row.state === "failed"
@@ -23084,6 +23667,8 @@ function usageDetailBody(row, options) {
   if (row.account) {
     heading.appendChild(usageEl("p", "usage-account", row.account));
   }
+  const staleBadge = usageStaleBadge(row);
+  if (staleBadge) heading.appendChild(staleBadge);
   if (heading.firstChild) body.appendChild(heading);
   const columns = usageEl("div", "usage-detail-columns");
   const allowance = usageAllowanceBlock(row, opts);
@@ -23104,6 +23689,9 @@ function usageDetailBody(row, options) {
   const notes = usageNotesBlock(row);
   if (notes) columns.appendChild(notes);
   if (columns.firstChild) body.appendChild(columns);
+
+  const accountsBlock = usageAccountsBlock(row);
+  if (accountsBlock) body.appendChild(accountsBlock);
 
   // The header-derived figures, when the route has any. Only names the host
   // actually sent are present in `values`, so a host that reports a few gets
@@ -23138,6 +23726,8 @@ function usageDetailBody(row, options) {
 
   const foot = usageEl("div", "usage-detail-foot");
   foot.appendChild(usageProvenanceLine(row, { showUnread: true }));
+  const waitEl = usageRetryWaitEl(row);
+  if (waitEl) foot.appendChild(waitEl);
   if (row.credentials) {
     foot.appendChild(
       usageEl(
@@ -23506,6 +24096,10 @@ window.MCCUsageLayouts = (function () {
       );
       if (row.account) meta.title = row.account;
       provider.appendChild(meta);
+      const staleBadge = usageStaleBadge(row);
+      if (staleBadge) provider.appendChild(staleBadge);
+      const waitEl = usageRetryWaitEl(row);
+      if (waitEl) provider.appendChild(waitEl);
       line.appendChild(provider);
 
       const windows = usageEl("div", "usage-ledger-windows");
@@ -23627,6 +24221,12 @@ window.MCCUsageLayouts = (function () {
       const state = usageEl("div", "usage-ledger-state");
       state.appendChild(usageStateChip(row.state));
       line.appendChild(state);
+
+      const accountsBlock = usageAccountsBlock(row, { compact: true });
+      if (accountsBlock) {
+        accountsBlock.classList.add("usage-ledger-note-full");
+        line.appendChild(accountsBlock);
+      }
 
       table.appendChild(line);
 
@@ -23753,7 +24353,10 @@ window.MCCUsageLayouts = (function () {
     // clause in the meta line and again in the cash column — which is what the
     // first real render of this layout showed.
     const empty =
-      !row.windows.length && !row.balances.length && stateNeedsSentence(row.state);
+      !row.windows.length &&
+      !row.balances.length &&
+      (!row.accounts || !row.accounts.length) &&
+      stateNeedsSentence(row.state);
     if (empty) wrap.dataset.empty = "true";
     const id = usageEl("div", "usage-board-id");
     const nameCell = usageEl("p", "usage-board-name usage-card-title", row.name);
@@ -23769,6 +24372,10 @@ window.MCCUsageLayouts = (function () {
       meta.title = row.account || meta.textContent;
       id.appendChild(meta);
     }
+    const staleBadge = usageStaleBadge(row);
+    if (staleBadge) id.appendChild(staleBadge);
+    const waitEl = usageRetryWaitEl(row);
+    if (waitEl) id.appendChild(waitEl);
     wrap.appendChild(id);
     if (empty) {
       const sentence = usageEl(
@@ -23827,6 +24434,8 @@ window.MCCUsageLayouts = (function () {
     // is where the windows live.
     const percentOnlyNote = usagePercentOnlyNote(row);
     if (percentOnlyNote) windows.appendChild(percentOnlyNote);
+    const accountsBlock = usageAccountsBlock(row, { compact: true });
+    if (accountsBlock) windows.appendChild(accountsBlock);
     const chip = usageStateChip(row.state);
     cash.appendChild(chip);
     if (stateNeedsSentence(row.state) && (row.windows.length || row.balances.length)) {
@@ -23975,6 +24584,8 @@ window.MCCUsageLayouts = (function () {
     const plan = usageEl("p", "usage-dial-plan", row.plan || usageShortReason(row));
     plan.title = row.account || plan.textContent;
     title.appendChild(plan);
+    const staleBadge = usageStaleBadge(row);
+    if (staleBadge) title.appendChild(staleBadge);
     top.appendChild(title);
     top.appendChild(usageStateChip(row.state));
     card.appendChild(top);
@@ -24134,8 +24745,13 @@ window.MCCUsageLayouts = (function () {
     const percentOnlyNote = usagePercentOnlyNote(row);
     if (percentOnlyNote) card.appendChild(percentOnlyNote);
 
+    const accountsBlock = usageAccountsBlock(row, { compact: true });
+    if (accountsBlock) card.appendChild(accountsBlock);
+
     const foot = usageEl("div", "usage-dial-foot");
     foot.appendChild(usageProvenanceLine(row, { showUnread: row.state !== "measured" }));
+    const waitEl = usageRetryWaitEl(row);
+    if (waitEl) foot.appendChild(waitEl);
     card.appendChild(foot);
     return card;
   }
@@ -24342,7 +24958,10 @@ window.MCCUsageLayouts = (function () {
 
 function openUsageView() {
   paintUsageView();
-  if (usageCaptured.state === "pending") {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    return;
+  }
+  if (usageSnapshotNeedsRefresh()) {
     loadUsageCaptured();
   }
   // 8.6.0: arm the automatic refresh. `usageAutoRefreshMs()` returns 0 while
@@ -24668,6 +25287,9 @@ function usageVisibilityHeader() {
 
 /** Refresh every due provider, then repaint from the server's own answer. */
 async function refreshAllUsage(button) {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    return;
+  }
   if (usageViewState.refreshingAll) return;
   usageViewState.refreshingAll = true;
   renderUsageRefreshButton();
@@ -24717,11 +25339,32 @@ function adoptUsageReadAllAnswer(answer) {
   payload.providers = answer.providers;
   payload.coverage = Array.isArray(answer.coverage) ? answer.coverage : payload.coverage;
   payload.layout = answer.layout || payload.layout;
-  payload.observed_at = Date.now() / 1000;
+  if (answer.generated_at != null) payload.generated_at = answer.generated_at;
+  if (answer.server_now != null) payload.server_now = answer.server_now;
+  if (answer.stale_after_seconds != null) {
+    payload.stale_after_seconds = answer.stale_after_seconds;
+  }
+  if (answer.observer && typeof answer.observer === "object") {
+    payload.observer = answer.observer;
+  }
+  if (answer.sources && typeof answer.sources === "object") {
+    payload.sources = answer.sources;
+  }
+  payload.observed_at = Number(answer.server_now || answer.generated_at) || Date.now() / 1000;
   usageCaptured.state = "ready";
   usageCaptured.error = "";
+  usageCaptured.loadedAt = Date.now();
+  usageCaptured.invalidated = false;
+  usageHydrateSourcesFromSnapshot(payload);
+  usageBroadcastSnapshot();
   const next = Number(payload.auto_refresh_seconds) || 0;
-  if (next !== previous && state.activeView === "usage") usagePoller.restart();
+  if (
+    next !== previous &&
+    state.activeView === "usage" &&
+    (typeof document === "undefined" || document.visibilityState !== "hidden")
+  ) {
+    usagePoller.restart();
+  }
 }
 
 async function importChatGPTOAuthCodexTokens(button, onComplete = null) {
@@ -24742,6 +25385,7 @@ async function importChatGPTOAuthCodexTokens(button, onComplete = null) {
         "Copied renewable Codex credentials. Apply settings to activate the provider.",
         "ok",
       );
+      invalidateUsageSnapshot();
       if (typeof onComplete === "function") await onComplete(result);
     }
   } catch (error) {
@@ -24825,6 +25469,7 @@ async function pollBrowserOAuthLogin() {
         "ChatGPT OAuth login complete. Apply settings to activate the provider.",
         "ok",
       );
+      invalidateUsageSnapshot();
       return result;
     }
     if (result.status === "error") {
@@ -24885,6 +25530,7 @@ async function startDeviceOAuthLogin() {
         "ChatGPT OAuth login complete. Apply settings to activate the provider.",
         "ok",
       );
+      invalidateUsageSnapshot();
       return result;
     }
   }
@@ -29774,6 +30420,7 @@ async function setCustomProviderEnabled(provider, enabled, button) {
     );
     showMessage(describeCustomProviderRoutes(result, enabled), "ok");
     await loadCustomProviders();
+    invalidateUsageSnapshot();
   } catch (error) {
     showMessage(`Could not update provider: ${error.message}`, "error");
     button.disabled = false;
@@ -29943,6 +30590,7 @@ async function addCustomProviderKey(provider, input, button, nameInput) {
       "ok",
     );
     await loadCustomProviders();
+    invalidateUsageSnapshot();
   } catch (error) {
     showMessage(`Could not add key: ${error.message}`, "error");
   } finally {
@@ -29960,6 +30608,7 @@ async function removeCustomProviderKey(provider, index, button, id) {
     );
     showMessage(`Removed key ${result.removed} (${result.key_count} remaining).`, "ok");
     await loadCustomProviders();
+    invalidateUsageSnapshot();
   } catch (error) {
     showMessage(`Could not remove key: ${error.message}`, "error");
   } finally {
@@ -29988,6 +30637,7 @@ async function deleteCustomProvider(provider, button) {
       "ok",
     );
     await loadCustomProviders();
+    invalidateUsageSnapshot();
   } catch (error) {
     showMessage(`Could not delete provider: ${error.message}`, "error");
     button.disabled = false;
@@ -30083,6 +30733,7 @@ async function submitCustomProviderForm(event) {
     }
     closeCustomProviderForm();
     await loadCustomProviders();
+    invalidateUsageSnapshot();
     // The list response knows the catalogue is empty but not *why*. Without
     // this the card comes back looking healthy after a discovery failure --
     // the exact silent success this change exists to remove.

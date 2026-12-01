@@ -921,3 +921,41 @@ def test_the_named_money_figures_are_still_there(non_commandcode) -> None:
     commandcode = non_commandcode["layouts"]["one_screen"]["commandcode"]
     assert "$0.0698" in commandcode
     assert "$0.00" in commandcode
+
+
+# ------------------------------------------- PR 48: U7 multi-account rendering
+
+
+def test_chatgpt_payload_reading_iterates_all_accounts(layouts) -> None:
+    """U7: usageChatGPTPayloadReading iterates all accounts when present."""
+
+    multi = layouts["multiAccountChatGPT"]
+    assert multi["plan"] == "pro"
+    assert multi["windowLabels"] == [
+        "work@example.com · Primary window",
+        "work@example.com · Secondary window",
+        "personal@example.com · Primary window",
+        "personal@example.com · Secondary window",
+    ]
+    assert multi["windowValues"] == ["22", "8", "61", "19"]
+    assert multi["balanceLabels"] == [
+        "work@example.com · Credits balance",
+        "personal@example.com · Credits balance",
+    ]
+    assert multi["balanceAmounts"] == ["14.50", "0"]
+
+
+def test_every_layout_renders_per_account_breakdown(layouts) -> None:
+    """U7: every layout renders per-account status, figures, errors, and stale/retry."""
+
+    per_layout = layouts["multiAccountLayouts"]
+    for layout_id in LAYOUT_IDS:
+        measured = per_layout[layout_id]
+        assert measured["accountItems"] == 2, (layout_id, measured)
+        assert measured["hasWork"] is True, (layout_id, measured)
+        assert measured["hasPersonal"] is True, (layout_id, measured)
+        assert measured["has22"] is True, (layout_id, measured)
+        assert measured["has61"] is True, (layout_id, measured)
+        assert measured["hasError"] is True, (layout_id, measured)
+        assert measured["hasRetry"] is True, (layout_id, measured)
+        assert measured["hasStale"] is True, (layout_id, measured)
