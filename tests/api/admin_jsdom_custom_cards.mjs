@@ -407,6 +407,8 @@ payload.panel = {
   dialectLabel: field(".cp-dialect-label")?.textContent ?? null,
   dialectValue: field(".cp-dialect-edit")?.value ?? null,
   dialectPlaceholder: field(".cp-dialect-edit")?.placeholder ?? null,
+  mediaDialectLabel: field(".cp-media-dialect-label")?.textContent ?? null,
+  mediaProbeButton: field(".cp-media-dialect-probe")?.textContent ?? null,
   // The masked key list, in order, and one Remove per key.
   keyLabels: Array.from(bodyHost().querySelectorAll(".cp-key-label")).map(
     (node) => node.textContent,
@@ -680,6 +682,30 @@ payload.formIsOnlyInThePanel = {
       // walked to; one body, one of each.
       deleteCount: bodyHost().querySelectorAll(".cp-delete").length,
     },
+  };
+  doc.dispatchEvent(
+    new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+  await tick();
+}
+
+/* 8b. MEDIA DIALECT PROBE BUTTON IN THE PANEL BODY. */
+{
+  card("custom_probe").click();
+  await settle();
+  const posted = fetchBodies.length;
+  ROUTES["/admin/api/custom-providers/custom_probe/media-probe"] = {
+    ...providers[0],
+    media_probe_status: "learned",
+    media_dialect_label: "learned (speech: json-only) on 2026-12-01",
+    probe: { status: "learned", detail: "speech: json-only" },
+  };
+  providers[0].media_dialect_label = "learned (speech: json-only) on 2026-12-01";
+  bodyHost().querySelector(".cp-media-dialect-probe").click();
+  await settle();
+  payload.mediaProbe = {
+    posts: fetchBodies.slice(posted),
+    updatedLabel: bodyHost().querySelector(".cp-media-dialect-label")?.textContent ?? null,
   };
   doc.dispatchEvent(
     new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),

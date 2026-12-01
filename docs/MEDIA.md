@@ -702,6 +702,16 @@ no confirm step of its own, and never writes an app's "trust" or "always allow" 
   MCC also learns encoding refusals per model/operation (and shares video create/edit fallback
   preferences) into `learned_facts.json`, or you can pin `encoding` per provider/model in
   `media_overrides.json`.
+- **Media dialect probing (8.80.0):** Press **Probe media dialects** inside a custom provider's
+  detail dialog (`POST /admin/api/custom-providers/{provider_id}/media-probe`) or on any model row's
+  inspector panel on **Models** (`POST /admin/api/media/probe`) to send bounded, validation-only
+  requests (missing core inputs so no generation is billed; any unexpected `200` is closed
+  immediately without streaming). The probe measures wire encoding (`json` vs `multipart` ->
+  `media_encoding_refused`), candidate ladder surfaces (`404`/`405` -> `media_endpoint_refused`;
+  `400`/`422` validation -> `media_endpoint_surface`), and parameter/enum feedback
+  (`media_param_required`, `media_param_refused`, `media_param_enum`), writing facts into
+  `learned_facts.json` so **Forget** and **Forget everything learned** clear them automatically.
+  Custom providers also run this probe quietly on create/update when media endpoints are configured.
 - **NVIDIA NIM Riva ASR** (`grpc.nvcf.nvidia.com:443`, requires the `voice` extra): supports mapped
   catalog slugs (`nvidia/parakeet-tdt-0.6b-v2`, `nvidia/parakeet-tdt-0.6b` aliased to `-v2`,
   `nvidia/canary-1b-asr`, `nvidia/parakeet-ctc-1.1b-asr`, `nvidia/parakeet-ctc-0.6b-asr`,

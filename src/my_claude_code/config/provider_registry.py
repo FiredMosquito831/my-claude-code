@@ -132,6 +132,11 @@ class CustomProviderEntry:
     # ``"body"``, ``"header"``, or ``"both"``). ``"off"`` omits the field on
     # disk and preserves v8.28.0 headers and bodies byte for byte.
     cache_affinity: str = DEFAULT_CUSTOM_CACHE_AFFINITY
+    # 8.80.0: lightweight media dialect probe summary metadata alongside the
+    # reasoning dialect probe status above. Empty until a media probe runs.
+    media_probe_status: str = ""
+    media_probed_at: str = ""
+    media_dialect_summary: str = ""
 
 
 def _slug(display_name: str) -> str:
@@ -471,6 +476,9 @@ class ProviderRegistry:
             ),
             media_encodings=_media_encodings_from_payload(item.get("media_encodings")),
             cache_affinity=_cache_affinity_from_payload(item.get("cache_affinity")),
+            media_probe_status=_text_or_empty(item.get("media_probe_status")),
+            media_probed_at=_text_or_empty(item.get("media_probed_at")),
+            media_dialect_summary=_text_or_empty(item.get("media_dialect_summary")),
         )
 
     # ------------------------------------------------------------- persistence
@@ -520,6 +528,21 @@ class ProviderRegistry:
                     **(
                         {"cache_affinity": entry.cache_affinity}
                         if entry.cache_affinity != DEFAULT_CUSTOM_CACHE_AFFINITY
+                        else {}
+                    ),
+                    **(
+                        {"media_probe_status": entry.media_probe_status}
+                        if entry.media_probe_status
+                        else {}
+                    ),
+                    **(
+                        {"media_probed_at": entry.media_probed_at}
+                        if entry.media_probed_at
+                        else {}
+                    ),
+                    **(
+                        {"media_dialect_summary": entry.media_dialect_summary}
+                        if entry.media_dialect_summary
                         else {}
                     ),
                 }
@@ -694,6 +717,9 @@ class ProviderRegistry:
         media_operations: tuple[str, ...] | list[str] | None = None,
         media_encodings: Mapping[str, str] | None = None,
         cache_affinity: str | None = None,
+        media_probe_status: str | None = None,
+        media_probed_at: str | None = None,
+        media_dialect_summary: str | None = None,
     ) -> CustomProviderEntry:
         """Update fields of one custom provider and return the new entry."""
         with self._lock:
@@ -794,6 +820,21 @@ class ProviderRegistry:
                     current.cache_affinity
                     if cache_affinity is None
                     else normalize_custom_cache_affinity(cache_affinity)
+                ),
+                media_probe_status=(
+                    current.media_probe_status
+                    if media_probe_status is None
+                    else media_probe_status
+                ),
+                media_probed_at=(
+                    current.media_probed_at
+                    if media_probed_at is None
+                    else media_probed_at
+                ),
+                media_dialect_summary=(
+                    current.media_dialect_summary
+                    if media_dialect_summary is None
+                    else media_dialect_summary
                 ),
             )
             self._custom[provider_id] = updated

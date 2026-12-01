@@ -78,6 +78,8 @@ DOCUMENTED_CONTROLS: tuple[str, ...] = (
     "Pin endpoint",
     "Set preference",
     "Surfaces it uses",
+    # Media dialect probing (8.80.0): docs/MEDIA.md instructs the operator to press this.
+    "Probe media dialects",
     # The InferHub page (7.110.0): the Guide's "InferHub: set a price ceiling"
     # and USAGE's "The InferHub page" send the reader to these by name.
     "New profile",

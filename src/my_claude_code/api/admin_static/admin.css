@@ -4543,6 +4543,20 @@ audio.req-media-preview {
   min-width: 96px;
 }
 
+.cp-media-section {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-basis: 100%;
+  margin-top: 4px;
+}
+
+.cp-media-dialect-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .models-surface-override {
   display: flex;
   align-items: center;
@@ -10251,6 +10265,7 @@ audio.req-media-preview {
 
 .cp-dialect-save,
 .cp-dialect-probe,
+.cp-media-dialect-probe,
 .cp-capability-probe,
 .cp-forget-learned {
   flex: 0 0 auto;
@@ -12738,10 +12753,24 @@ audio.req-media-preview {
 
 .media-override-save,
 .media-override-reset,
-.media-learned-fact-forget {
+.media-learned-fact-forget,
+.media-dialect-probe {
   min-height: 0;
   padding: 2px 8px;
   font-size: 12px;
+}
+
+.media-learned-facts-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.media-learned-facts-head .media-inspector-subhead {
+  margin: 0;
 }
 
 .media-learned-fact-row {

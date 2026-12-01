@@ -273,6 +273,19 @@ def test_the_panel_carries_the_three_regions_the_card_had(cards) -> None:
         "reasoning dialect: learned {low, high, max} on 2026-09-01"
     )
     assert panel["dialectValue"] == "low, high, max"
+    assert panel["mediaDialectLabel"] == "media dialect: unknown (not probed)"
+    assert panel["mediaProbeButton"] == "Probe media dialects"
+    assert cards["mediaProbe"]["posts"] == [
+        {
+            "path": "/admin/api/custom-providers/custom_probe/media-probe",
+            "method": "POST",
+            "body": {},
+        }
+    ]
+    assert (
+        cards["mediaProbe"]["updatedLabel"]
+        == "media dialect: learned (speech: json-only) on 2026-12-01"
+    )
 
 
 def test_the_count_on_the_speed_dialect_line_comes_from_the_listing(cards) -> None:
