@@ -4,11 +4,13 @@ Zero-spend discovery prevents wasted requests and parameter-refusal errors.
 
 ## `GET /v1/media/models` (`models` subcommand)
 
+> Run with `python` (or `py -3`) on Windows, or `python3` on macOS/Linux.
+
 ```bash
-python3 scripts/mcc_media.py models
-python3 scripts/mcc_media.py models --op image_edit
-python3 scripts/mcc_media.py models --model openai/gpt-image-1 --op image_edit
-python3 scripts/mcc_media.py models --json
+python scripts/mcc_media.py models
+python scripts/mcc_media.py models --op image_edit
+python scripts/mcc_media.py models --model openai/gpt-image-1 --op image_edit
+python scripts/mcc_media.py models --json
 ```
 
 ### Response Structure
@@ -40,9 +42,9 @@ python3 scripts/mcc_media.py models --json
 ## `GET /v1/audio/voices` (`voices` subcommand)
 
 ```bash
-python3 scripts/mcc_media.py voices
-python3 scripts/mcc_media.py voices --provider openai
-python3 scripts/mcc_media.py voices --model gemini/gemini-2.5-flash-preview-tts
+python scripts/mcc_media.py voices
+python scripts/mcc_media.py voices --provider openai
+python scripts/mcc_media.py voices --model gemini/gemini-2.5-flash-preview-tts
 ```
 
 Returns `{ "object": "list", "voices": [...], "by_model": {...} }`, listing

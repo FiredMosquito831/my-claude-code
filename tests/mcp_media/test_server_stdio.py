@@ -228,3 +228,38 @@ def test_loopback_ignores_proxy_env(fake_mcc: FakeMcc, tmp_path: Path) -> None:
     assert result.is_error is False, _text(result)
     assert len(fake_mcc.calls("/v1/images/generations")) == 1
     assert os.environ.get("HTTP_PROXY") != dead
+
+
+def test_stdio_media_status_falls_back_when_cwd_unwritable(
+    fake_mcc: FakeMcc, tmp_path: Path
+) -> None:
+    """M3 over stdio: if host cwd is System32 or non-writable, out_dir leaves cwd fast."""
+
+    cfg = _config_dir(tmp_path, fake_mcc.port)
+    extra_env: dict[str, str] = {"MCC_CONFIG_DIR": str(cfg)}
+    if sys.platform == "win32":
+        sys32 = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        if not sys32.is_dir():
+            pytest.skip("System32 directory missing")
+        unwritable = sys32
+        if "SYSTEMROOT" in os.environ:
+            extra_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    else:
+        unwritable = tmp_path / "readonly-cwd"
+        unwritable.mkdir()
+        unwritable.chmod(0o555)
+
+    try:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "my_claude_code.mcp_media.server", "--app", "pytest_ro"],
+            env=extra_env,
+            cwd=str(unwritable),
+        )
+        status = _text(anyio.run(_call, params, "media_status", {}))
+        assert "Results are saved in:" in status
+        assert str(unwritable) not in status
+        assert "(the folder the app started this server in)" not in status
+    finally:
+        if sys.platform != "win32" and unwritable.exists():
+            unwritable.chmod(0o755)

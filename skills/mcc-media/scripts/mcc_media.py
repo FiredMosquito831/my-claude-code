@@ -35,9 +35,12 @@ def _load_env_module() -> Any:
 _MCC_ENV = _load_env_module()
 MccEnvError = _MCC_ENV.MccEnvError
 MccSkillConfig = _MCC_ENV.MccSkillConfig
+configure_utf8_stdio = _MCC_ENV.configure_utf8_stdio
 resolve_mcc_config = _MCC_ENV.resolve_mcc_config
 
-SKILL_VERSION = "8.73.0"
+configure_utf8_stdio()
+
+SKILL_VERSION = "8.81.0"
 DEFAULT_APP_ID = "mcc_media_skill"
 INLINE_IMAGES_HEADER = "X-MCC-Inline-Images"
 HARNESS_HEADER = "X-MCC-Harness"
@@ -157,13 +160,42 @@ def save_new_file(data: bytes, folder: Path, name: str) -> Path:
         return candidate.resolve()
 
 
+def _multipart_scalar(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _iter_field_parts(
+    fields: Mapping[str, Any] | Sequence[tuple[str, Any]],
+) -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = []
+    pairs = fields.items() if isinstance(fields, Mapping) else fields
+    for name, value in pairs:
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            items.extend(
+                (str(name), _multipart_scalar(entry))
+                for entry in value
+                if entry is not None
+            )
+        else:
+            items.append((str(name), _multipart_scalar(value)))
+    return items
+
+
 def _encode_multipart(
-    fields: Mapping[str, str],
+    fields: Mapping[str, Any] | Sequence[tuple[str, Any]],
     files: Sequence[tuple[str, Path]],
 ) -> tuple[bytes, str]:
     boundary = f"----mccmedia{uuid.uuid4().hex}"
     chunks: list[bytes] = []
-    for name, value in fields.items():
+    for name, value in _iter_field_parts(fields):
         chunks.append(
             (
                 f"--{boundary}\r\n"
@@ -191,7 +223,7 @@ def _encode_multipart(
 def _extract_error(body: bytes, status: int) -> str:
     try:
         payload = json.loads(body.decode("utf-8"))
-    except ValueError, UnicodeDecodeError:
+    except (ValueError, UnicodeDecodeError):
         payload = None
     if isinstance(payload, Mapping):
         err = payload.get("error")
@@ -219,7 +251,7 @@ class MccHttpClient:
         path: str,
         *,
         json_body: Mapping[str, Any] | None = None,
-        fields: Mapping[str, str] | None = None,
+        fields: Mapping[str, Any] | Sequence[tuple[str, Any]] | None = None,
         files: Sequence[tuple[str, Path]] | None = None,
         multipart: bool = False,
         extra_headers: Mapping[str, str] | None = None,
@@ -375,6 +407,24 @@ def _cmd_models(
                 f"  {op} ({info.get('endpoint', '')}): "
                 + (", ".join(str(m) for m in info.get("models") or ()) or "none")
             )
+            rail_fields = info.get("fields")
+            if isinstance(rail_fields, Mapping):
+                for fname, fentry in rail_fields.items():
+                    if isinstance(fentry, Mapping):
+                        summary_parts = [
+                            f"{bucket}={fentry[bucket]}"
+                            for bucket in (
+                                "required_by",
+                                "accepted_by",
+                                "refused_by",
+                                "not_forwarded_by",
+                            )
+                            if fentry.get(bucket)
+                        ]
+                        if summary_parts:
+                            lines.append(
+                                f"    field {fname}: {'; '.join(summary_parts)}"
+                            )
     for entry in matched_models:
         lines.append(f"Model {entry['id']}:")
         for op, op_info in entry["operations"].items():
@@ -389,7 +439,52 @@ def _cmd_models(
                     lines.append(f"    required: {', '.join(str(r) for r in req)}")
                 props = schema.get("properties")
                 if isinstance(props, Mapping):
-                    lines.append(f"    fields: {', '.join(str(k) for k in props)}")
+                    supported: list[str] = []
+                    defaulted: list[str] = []
+                    not_known: list[str] = []
+                    refused: list[str] = []
+                    not_forwarded: list[str] = []
+                    enums: list[str] = []
+                    for fname, fprop in props.items():
+                        if fname == "model" or not isinstance(fprop, Mapping):
+                            continue
+                        xmcc = fprop.get("x-mcc")
+                        state_raw = (
+                            str(xmcc.get("state") or "")
+                            if isinstance(xmcc, Mapping)
+                            else ""
+                        )
+                        state_lower = state_raw.lower()
+                        if "refused" in state_lower:
+                            refused.append(str(fname))
+                        elif (
+                            "not_forwarded" in state_lower
+                            or "not forwarded" in state_lower
+                        ):
+                            not_forwarded.append(str(fname))
+                        elif "default" in state_lower or "default" in fprop:
+                            if "default" in fprop:
+                                defaulted.append(f"{fname}={fprop['default']}")
+                            else:
+                                defaulted.append(str(fname))
+                        elif "not_known" in state_lower or "not known" in state_lower:
+                            not_known.append(str(fname))
+                        else:
+                            supported.append(str(fname))
+                        if isinstance(fprop.get("enum"), list):
+                            enums.append(f"{fname}={fprop['enum']}")
+                    if supported:
+                        lines.append(f"    supported: {', '.join(supported)}")
+                    if defaulted:
+                        lines.append(f"    defaulted: {', '.join(defaulted)}")
+                    if not_known:
+                        lines.append(f"    not_known: {', '.join(not_known)}")
+                    if refused:
+                        lines.append(f"    refused: {', '.join(refused)}")
+                    if not_forwarded:
+                        lines.append(f"    not_forwarded: {', '.join(not_forwarded)}")
+                    if enums:
+                        lines.append(f"    enums: {'; '.join(enums)}")
     if not lines:
         lines.append("No matching media models or operations configured.")
     _emit(out_payload, lines, as_json=as_json)
@@ -461,6 +556,28 @@ def _save_image_response(
     _emit(out_payload, lines, as_json=as_json)
 
 
+def _parse_extra_json(raw: str | None) -> dict[str, Any]:
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise MccCliError(f"Invalid --extra-json payload: {exc}", exit_code=2) from exc
+    if not isinstance(parsed, Mapping):
+        raise MccCliError(
+            "Invalid --extra-json payload: expected a JSON object.", exit_code=2
+        )
+    return {str(k): v for k, v in parsed.items() if v is not None}
+
+
+def _merge_extra(target: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    extra = _parse_extra_json(getattr(args, "extra_json", None))
+    for key, value in extra.items():
+        if key not in target:
+            target[key] = value
+    return target
+
+
 def _cmd_image_gen(
     client: MccHttpClient, args: argparse.Namespace, *, as_json: bool
 ) -> None:
@@ -477,8 +594,11 @@ def _cmd_image_gen(
         val = getattr(args, attr, None)
         if val is not None:
             body[key] = val
+    if args.output_compression is not None:
+        body["output_compression"] = args.output_compression
     if args.n is not None:
         body["n"] = args.n
+    _merge_extra(body, args)
     res = client.request(
         "POST",
         "/v1/images/generations",
@@ -493,7 +613,7 @@ def _cmd_image_gen(
 def _cmd_image_edit(
     client: MccHttpClient, args: argparse.Namespace, *, as_json: bool
 ) -> None:
-    fields: dict[str, str] = {"prompt": args.prompt}
+    fields: dict[str, Any] = {"prompt": args.prompt}
     for attr, key in (
         ("model", "model"),
         ("size", "size"),
@@ -505,8 +625,11 @@ def _cmd_image_edit(
         val = getattr(args, attr, None)
         if val is not None:
             fields[key] = str(val)
+    if args.output_compression is not None:
+        fields["output_compression"] = str(args.output_compression)
     if args.n is not None:
         fields["n"] = str(args.n)
+    _merge_extra(fields, args)
     images = [_require_file(p, "--image") for p in args.image]
     field_name = "image[]" if len(images) > 1 else "image"
     files: list[tuple[str, Path]] = [(field_name, p) for p in images]
@@ -528,13 +651,14 @@ def _cmd_image_edit(
 def _cmd_image_variation(
     client: MccHttpClient, args: argparse.Namespace, *, as_json: bool
 ) -> None:
-    fields: dict[str, str] = {}
+    fields: dict[str, Any] = {}
     if args.model is not None:
         fields["model"] = args.model
     if args.n is not None:
         fields["n"] = str(args.n)
     if args.size is not None:
         fields["size"] = args.size
+    _merge_extra(fields, args)
     img = _require_file(args.image, "--image")
     res = client.request(
         "POST",
@@ -564,6 +688,7 @@ def _cmd_speak(
             body[key] = val
     if args.speed is not None:
         body["speed"] = args.speed
+    _merge_extra(body, args)
     res = client.request("POST", "/v1/audio/speech", json_body=body)
     folder, asked = resolve_target(
         args.out, default_dir=client.config.output_dir, cwd=Path.cwd()
@@ -585,7 +710,7 @@ def _cmd_transcript(
     as_json: bool,
 ) -> None:
     audio_path = _require_file(args.file, "file")
-    fields: dict[str, str] = {}
+    fields: dict[str, Any] = {}
     for attr, key in (
         ("model", "model"),
         ("language", "language"),
@@ -599,12 +724,17 @@ def _cmd_transcript(
         fields["temperature"] = str(args.temperature)
     granularities = getattr(args, "timestamp_granularity", None)
     if granularities:
-        fields["timestamp_granularities"] = json.dumps(list(granularities))
+        fields["timestamp_granularities"] = [
+            str(item).strip()
+            for item in granularities
+            if item is not None and str(item).strip()
+        ]
+    _merge_extra(fields, args)
 
     res = client.request(
         "POST",
         endpoint,
-        fields=fields,
+        fields=_iter_field_parts(fields),
         files=[("file", audio_path)],
         multipart=True,
     )
@@ -693,8 +823,8 @@ def _poll_video(
 
 def _video_fields_and_files(
     args: argparse.Namespace, *, edit: bool
-) -> tuple[dict[str, str], list[tuple[str, Path]]]:
-    fields: dict[str, str] = {"prompt": args.prompt}
+) -> tuple[dict[str, Any], list[tuple[str, Path]]]:
+    fields: dict[str, Any] = {"prompt": args.prompt}
     for attr, key in (
         ("model", "model"),
         ("seconds", "seconds"),
@@ -721,6 +851,7 @@ def _video_fields_and_files(
             fields["video_url"] = args.video_url
         if args.video:
             files.append(("video", _require_file(args.video, "--video")))
+    _merge_extra(fields, args)
     return fields, files
 
 
@@ -853,29 +984,127 @@ def _ocr_image_filename(entry: Mapping[str, Any], mime: str, index: int) -> str:
     return default_name("ocr-image", ext, index)
 
 
+def _parse_pages(raw: str | None) -> list[int] | None:
+    if raw is None or not raw.strip():
+        return None
+    stripped = raw.strip()
+    if stripped.startswith("["):
+        try:
+            loaded = json.loads(stripped)
+        except ValueError as exc:
+            raise MccCliError(
+                f"Invalid --pages value {raw!r}: {exc}", exit_code=2
+            ) from exc
+        if not isinstance(loaded, list) or not all(
+            isinstance(item, int) and not isinstance(item, bool) and item >= 0
+            for item in loaded
+        ):
+            raise MccCliError(
+                f"Invalid --pages value {raw!r}: expected non-negative integers.",
+                exit_code=2,
+            )
+        return [int(item) for item in loaded]
+
+    pages: list[int] = []
+    for token in stripped.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start_str, sep, end_str = part.partition("-")
+            if (
+                not sep
+                or not start_str.strip().isdigit()
+                or not end_str.strip().isdigit()
+            ):
+                raise MccCliError(
+                    f"Invalid --pages range {part!r}: expected integers like 0,1 or 0-2.",
+                    exit_code=2,
+                )
+            start = int(start_str.strip())
+            end = int(end_str.strip())
+            if end < start or (end - start) > 1000:
+                raise MccCliError(
+                    f"Invalid --pages range {part!r}: start must be <= end.",
+                    exit_code=2,
+                )
+            pages.extend(range(start, end + 1))
+        elif part.isdigit():
+            pages.append(int(part))
+        else:
+            raise MccCliError(
+                f"Invalid --pages value {raw!r}: expected comma-separated integers or ranges like 0,1 or 0-2.",
+                exit_code=2,
+            )
+    if not pages:
+        raise MccCliError(
+            f"Invalid --pages value {raw!r}: expected at least one page index.",
+            exit_code=2,
+        )
+    return pages
+
+
 def _cmd_ocr(client: MccHttpClient, args: argparse.Namespace, *, as_json: bool) -> None:
-    if not args.file and not args.document_url and not args.image_url:
+    extra = _parse_extra_json(getattr(args, "extra_json", None))
+    has_extra_doc = isinstance(extra.get("document"), Mapping) and bool(
+        extra["document"]
+    )
+    if (
+        not args.file
+        and not args.document_url
+        and not args.image_url
+        and not has_extra_doc
+    ):
         raise MccCliError(
             "ocr requires a local FILE or --document-url / --image-url.",
             exit_code=2,
         )
-    include_imgs = bool(args.include_image_base64 or args.save_images)
+    save_target = args.save_to or args.out
+    should_save_images = (
+        args.save_images
+        if args.save_images is not None
+        else bool(save_target or args.include_image_base64)
+    )
+    if args.include_image_base64 is False:
+        include_imgs: bool | None = False
+        if args.save_images is True:
+            print(
+                "mcc-media: warning: --save-images was requested with --no-include-image-base64; "
+                "upstream may omit image_base64 bytes.",
+                file=sys.stderr,
+            )
+    elif args.include_image_base64 is True or should_save_images:
+        include_imgs = True
+    else:
+        include_imgs = None
+
+    parsed_pages = _parse_pages(args.pages)
     if args.file:
         doc_path = _require_file(args.file, "file")
-        fields: dict[str, str] = {}
+        fields: dict[str, Any] = {}
         for attr, key in (
             ("model", "model"),
             ("prompt", "prompt"),
-            ("pages", "pages"),
             ("output_format", "output_format"),
         ):
             val = getattr(args, attr, None)
             if val is not None:
                 fields[key] = str(val)
-        if include_imgs:
+        if parsed_pages is not None:
+            fields["pages"] = [str(p) for p in parsed_pages]
+        if include_imgs is True:
             fields["include_image_base64"] = "true"
+        elif include_imgs is False:
+            fields["include_image_base64"] = "false"
+        for key, value in extra.items():
+            if key not in fields:
+                fields[key] = value
         res = client.request(
-            "POST", "/v1/ocr", fields=fields, files=[("file", doc_path)], multipart=True
+            "POST",
+            "/v1/ocr",
+            fields=_iter_field_parts(fields),
+            files=[("file", doc_path)],
+            multipart=True,
         )
     else:
         body: dict[str, Any] = {}
@@ -886,14 +1115,20 @@ def _cmd_ocr(client: MccHttpClient, args: argparse.Namespace, *, as_json: bool) 
         for attr, key in (
             ("model", "model"),
             ("prompt", "prompt"),
-            ("pages", "pages"),
             ("output_format", "output_format"),
         ):
             val = getattr(args, attr, None)
             if val is not None:
                 body[key] = val
-        if include_imgs:
+        if parsed_pages is not None:
+            body["pages"] = parsed_pages
+        if include_imgs is True:
             body["include_image_base64"] = True
+        elif include_imgs is False:
+            body["include_image_base64"] = False
+        for key, value in extra.items():
+            if key not in body:
+                body[key] = value
         res = client.request("POST", "/v1/ocr", json_body=body)
 
     payload = res.json()
@@ -911,21 +1146,14 @@ def _cmd_ocr(client: MccHttpClient, args: argparse.Namespace, *, as_json: bool) 
         text = res.body.decode("utf-8", errors="replace")
 
     saved_paths: list[str] = []
-    save_target = args.save_to or args.out
     folder, asked = resolve_target(
         save_target, default_dir=client.config.output_dir, cwd=Path.cwd()
     )
-    if args.save_to:
+    if save_target:
         md_path = save_new_file(
             text.encode("utf-8"), folder, named(asked, ".md", "ocr", 0)
         )
         saved_paths.append(str(md_path))
-
-    should_save_images = (
-        args.save_images
-        if args.save_images is not None
-        else bool(args.save_to or args.include_image_base64)
-    )
     if (
         should_save_images
         and isinstance(payload, Mapping)
@@ -1006,9 +1234,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_igen.add_argument("--quality", default=None)
     p_igen.add_argument("--background", default=None)
     p_igen.add_argument("--output-format", default=None)
+    p_igen.add_argument("--output-compression", type=int, default=None)
     p_igen.add_argument("--style", default=None)
     p_igen.add_argument("--moderation", default=None)
     p_igen.add_argument("--n", type=int, default=None)
+    p_igen.add_argument("--extra-json", default=None)
     p_igen.add_argument("--out", default=None)
 
     p_iedit = sub.add_parser("image-edit", parents=[common], help="edit image(s)")
@@ -1021,7 +1251,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_iedit.add_argument("--background", default=None)
     p_iedit.add_argument("--input-fidelity", default=None)
     p_iedit.add_argument("--output-format", default=None)
+    p_iedit.add_argument("--output-compression", type=int, default=None)
     p_iedit.add_argument("--n", type=int, default=None)
+    p_iedit.add_argument("--extra-json", default=None)
     p_iedit.add_argument("--out", default=None)
 
     p_ivar = sub.add_parser("image-variation", parents=[common], help="image variation")
@@ -1029,6 +1261,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ivar.add_argument("--model", default=None)
     p_ivar.add_argument("--n", type=int, default=None)
     p_ivar.add_argument("--size", default=None)
+    p_ivar.add_argument("--extra-json", default=None)
     p_ivar.add_argument("--out", default=None)
 
     p_speak = sub.add_parser("speak", parents=[common], help="text to speech")
@@ -1038,6 +1271,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_speak.add_argument("--instructions", default=None)
     p_speak.add_argument("--response-format", default=None)
     p_speak.add_argument("--speed", type=float, default=None)
+    p_speak.add_argument("--extra-json", default=None)
     p_speak.add_argument("--out", default=None)
 
     for cmd_name, help_text, with_lang in (
@@ -1053,6 +1287,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_asr.add_argument("--prompt", default=None)
         p_asr.add_argument("--response-format", default=None)
         p_asr.add_argument("--temperature", type=float, default=None)
+        p_asr.add_argument("--extra-json", default=None)
 
     for cmd_name, help_text, is_edit in (
         ("video-create", "start a video generation job", False),
@@ -1074,6 +1309,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_vid.add_argument("--wait", action="store_true")
         p_vid.add_argument("--wait-seconds", type=int, default=None)
         p_vid.add_argument("--poll-interval", type=int, default=5)
+        p_vid.add_argument("--extra-json", default=None)
         p_vid.add_argument("--out", default=None)
 
     p_vst = sub.add_parser("video-status", parents=[common], help="poll/download video")
@@ -1100,7 +1336,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ocr.add_argument("--model", default=None)
     p_ocr.add_argument("--prompt", default=None)
     p_ocr.add_argument("--pages", default=None)
-    p_ocr.add_argument("--include-image-base64", action="store_true")
+    p_ocr.add_argument(
+        "--include-image-base64",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
     p_ocr.add_argument("--output-format", default=None)
     p_ocr.add_argument("--save-to", default=None)
     p_ocr.add_argument(
@@ -1108,12 +1348,14 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
     )
+    p_ocr.add_argument("--extra-json", default=None)
     p_ocr.add_argument("--out", default=None)
 
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     as_json = bool(getattr(args, "json", False))
