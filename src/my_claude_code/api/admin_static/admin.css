@@ -10265,6 +10265,7 @@ audio.req-media-preview {
 
 .cp-dialect-save,
 .cp-dialect-probe,
+.cp-media-dialect-probe,
 .cp-capability-probe,
 .cp-forget-learned {
   flex: 0 0 auto;
