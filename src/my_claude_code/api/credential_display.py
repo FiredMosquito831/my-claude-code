@@ -81,7 +81,7 @@ def _iter_oauth_pools() -> Iterator[tuple[str, Sequence[tuple[str, str]]]]:
 
     from my_claude_code.providers.runtime.factory import oauth_account_ids
 
-    for provider_id in ("anthropic_oauth", "chatgpt_oauth"):
+    for provider_id in ("anthropic_oauth", "chatgpt_oauth", "antigravity_oauth"):
         try:
             account_ids = oauth_account_ids(provider_id)
         except Exception:  # pragma: no cover - defensive

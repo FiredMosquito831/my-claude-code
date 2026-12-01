@@ -63,7 +63,7 @@ from .reading import Balance, Reading, UsageUnreadable, Window
 __all__ = ["parse"]
 
 
-def parse(body: bytes) -> Reading:
+def parse(body: bytes, *, now: float | None = None) -> Reading:
     """``/alpha/billing/credits`` -> the credit pool, its window slices, the plan."""
 
     document = decode_json(body)
@@ -81,7 +81,7 @@ def parse(body: bytes) -> Reading:
             "credits, windowLimits or subscription"
         )
 
-    fetched_at = time.time()
+    fetched_at = time.time() if now is None else float(now)
     balances: list[Balance] = []
     for field, label, kind in (
         ("monthlyCredits", "Monthly credits left", "available"),

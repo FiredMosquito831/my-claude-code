@@ -94,19 +94,23 @@ first as *not measured by this provider*.
     and stops the walk the moment the tab goes hidden.
 """
 
+import asyncio
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from my_claude_code.config.constants import (
+    OPENCODE_FREE_TIER_CREDENTIAL_OPT_OUT,
     USAGE_AUTO_REFRESH_MAX_SECONDS,
     USAGE_AUTO_REFRESH_MIN_SECONDS,
     USAGE_LAYOUT_DEFAULT,
     USAGE_LAYOUT_VALUES,
 )
 from my_claude_code.config.usage_sources import (
+    CREDENTIAL_OAUTH_STORE,
     PROVIDER_SOURCES,
     SOURCE_UNSUPPORTED,
     STAGE_DISCOVERY,
@@ -123,8 +127,14 @@ from my_claude_code.core.usage.reading import (
     freshest_observation,
     state_of,
 )
-from my_claude_code.core.usage_capture import OBSERVER
-from my_claude_code.providers.runtime.usage_reads import perform_read
+from my_claude_code.core.usage_capture import OBSERVER, PassiveQuotaSnapshot
+from my_claude_code.providers.runtime.usage_reads import (
+    eligible_oauth_accounts,
+    is_default_credential_resolver,
+    live_observer_snapshots,
+    perform_account_reads,
+    perform_read,
+)
 
 from .admin_routes import require_loopback_admin
 from .credential_display import configured_oauth_pools, configured_pools
@@ -240,7 +250,117 @@ def _read_state(
     )
 
 
-def _provider_rows(now: float, interval: float) -> list[dict[str, Any]]:
+def _next_eligible_epoch(record: ReadRecord | None, interval: float) -> float | None:
+    """Epoch seconds when this provider/account may be read again, or ``None``."""
+
+    if record is None or (not record.attempted_at and record.retry_at is None):
+        return None
+    wait = backoff_seconds(
+        interval, record.consecutive_failures, cap=BACKOFF_CAP_SECONDS
+    )
+    earliest = (record.attempted_at + wait) if record.attempted_at else 0.0
+    if record.retry_at is not None:
+        earliest = max(earliest, record.retry_at)
+    return earliest if earliest > 0 else None
+
+
+def _is_stale_reading(state: str, reading: Reading | None, now: float) -> bool:
+    """Whether ``reading`` is stale or preserved behind a newer failed attempt."""
+
+    if state == "stale":
+        return True
+    if reading is None:
+        return False
+    if state == "failed":
+        return True
+    return (now - reading.fetched_at) > STALE_AFTER_SECONDS
+
+
+def _account_rows_for(
+    declared: UsageSource,
+    now: float,
+    interval: float,
+    live_observer: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build per-account status, last-good reading, and observer summaries."""
+
+    provider_id = declared.provider_id
+    stored = READINGS.accounts_for(provider_id)
+    configured_ids: list[str] = []
+    if (
+        declared.endpoint is not None
+        and declared.endpoint.credential == CREDENTIAL_OAUTH_STORE
+    ):
+        configured_ids = eligible_oauth_accounts(provider_id)
+    obs_accounts = (
+        dict(live_observer.get("accounts") or {})
+        if isinstance(live_observer, dict)
+        else {}
+    )
+    account_ids: list[str] = []
+    for account_id in (*configured_ids, *stored.keys(), *obs_accounts.keys()):
+        if account_id and account_id not in account_ids:
+            account_ids.append(account_id)
+
+    rows: list[dict[str, Any]] = []
+    for account_id in account_ids:
+        reading, record = stored.get(account_id, (None, None))
+        obs = obs_accounts.get(account_id)
+        obs_at = (
+            obs.get("observed_at")
+            if isinstance(obs, dict)
+            and isinstance(obs.get("observed_at"), (int, float))
+            else None
+        )
+        state = _read_state(
+            declared_supported=declared.supported,
+            readable=declared.readable,
+            snapshot_at=obs_at,
+            reading=reading,
+            record=record,
+            now=now,
+        )
+        next_eligible = _next_eligible_epoch(record, interval)
+        rows.append(
+            {
+                "account_id": account_id,
+                "label": account_id,
+                "state": state,
+                "status": state,
+                "fetched_at": None if reading is None else reading.fetched_at,
+                "last_good_at": None if reading is None else reading.fetched_at,
+                "last_good": None if reading is None else reading.as_payload(),
+                "reading": None if reading is None else reading.as_payload(),
+                "attempted_at": None
+                if record is None
+                else (record.attempted_at or None),
+                "error": "" if record is None else record.error,
+                "read_error": "" if record is None else record.error,
+                "not_sent": bool(record is not None and record.not_sent),
+                "retry_at": None if record is None else record.retry_at,
+                "retry_in_seconds": _retry_in(record, now),
+                "next_eligible_at": next_eligible,
+                "next_read_in_seconds": _next_read_at(record, now, interval),
+                "consecutive_failures": 0
+                if record is None
+                else record.consecutive_failures,
+                "stale": _is_stale_reading(state, reading, now),
+                "observed_at": obs_at,
+                "values": dict(obs.get("values") or {})
+                if isinstance(obs, dict)
+                else {},
+                "observer": obs,
+            }
+        )
+    return rows
+
+
+def _provider_rows(
+    now: float,
+    interval: float,
+    *,
+    live_observers: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """One row per provider MCC has an opinion about, observed or not.
 
     The list is the **declared table**, not the observation store: a provider
@@ -253,12 +373,17 @@ def _provider_rows(now: float, interval: float) -> list[dict[str, Any]]:
     "nothing" would be a payload nobody reads.
     """
 
+    observers = (
+        live_observers if live_observers is not None else live_observer_snapshots()
+    )
     rows: list[dict[str, Any]] = []
     for declared in PROVIDER_SOURCES:
         snapshot = OBSERVER.latest_for(declared.provider_id)
         observed_at = None if snapshot is None else snapshot.observed_at
+        live_obs = observers.get(declared.provider_id)
         reading = READINGS.reading_for(declared.provider_id)
         record = READINGS.record_for(declared.provider_id)
+        account_rows = _account_rows_for(declared, now, interval, live_obs)
         state = _read_state(
             declared_supported=declared.supported,
             readable=declared.readable,
@@ -267,6 +392,21 @@ def _provider_rows(now: float, interval: float) -> list[dict[str, Any]]:
             record=record,
             now=now,
         )
+        # If any OAuth account is healthy while the primary failed, keep the
+        # freshest good reading visible alongside account-level details.
+        if account_rows and (reading is None or state == "failed"):
+            healthy = [
+                acct
+                for acct in account_rows
+                if acct["state"] in ("measured", "stale", "unavailable")
+                and acct["last_good"] is not None
+            ]
+            if healthy and reading is None:
+                best = max(healthy, key=lambda item: float(item["last_good_at"] or 0.0))
+                reading = Reading.from_payload(best["last_good"])
+        next_eligible = _next_eligible_epoch(record, interval)
+        error_text = "" if record is None else record.error
+        is_stale = _is_stale_reading(state, reading, now)
         row: dict[str, Any] = {
             "provider_id": declared.provider_id,
             "display_name": declared.display_name,
@@ -290,12 +430,16 @@ def _provider_rows(now: float, interval: float) -> list[dict[str, Any]]:
             "readable": declared.readable,
             "endpoint": _endpoint_payload(declared),
             "fetched_at": None if reading is None else reading.fetched_at,
+            "last_good_at": None if reading is None else reading.fetched_at,
+            "last_good": None if reading is None else reading.as_payload(),
             "reading": None if reading is None else reading.as_payload(),
             "attempted_at": None if record is None else (record.attempted_at or None),
-            "read_error": "" if record is None else record.error,
+            "error": error_text,
+            "read_error": error_text,
             "not_sent": bool(record is not None and record.not_sent),
             "retry_at": None if record is None else record.retry_at,
             "retry_in_seconds": _retry_in(record, now),
+            "next_eligible_at": next_eligible,
             # The interval this process is on, and the wait this provider's own
             # failures have stretched it to. Both are numbers the page can act
             # on without recomputing anything: `next_read_in_seconds` is the
@@ -306,6 +450,9 @@ def _provider_rows(now: float, interval: float) -> list[dict[str, Any]]:
             if record is None
             else record.consecutive_failures,
             "next_read_in_seconds": _next_read_at(record, now, interval),
+            "stale": is_stale,
+            "accounts": account_rows,
+            "observer": live_obs,
         }
         rows.append(row)
     return rows
@@ -399,17 +546,19 @@ def _configured_provider_ids() -> list[tuple[str, str, int]]:
     """Every configured provider, as ``(id, display name, credential count)``.
 
     **Derived from configuration, never a list.** Between them
-    :func:`~my_claude_code.api.credential_display.configured_pools` and
-    :func:`~my_claude_code.api.credential_display.configured_oauth_pools` cover
-    every API-key pool, every custom provider's key list and both OAuth account
-    stores -- so a provider the user added a minute ago appears with no code
-    change, which is §2's whole rule.
+    :func:`~my_claude_code.api.credential_display.configured_pools`,
+    :func:`~my_claude_code.api.credential_display.configured_oauth_pools`,
+    keyless free-tier providers (e.g. ``opencode``), local runtimes, and
+    enabled custom providers cover every provider active on this machine,
+    matching the frontend's ``usageConfiguredProviders()`` parity rule.
 
-    The display name is the id for a provider the catalogue does not describe
-    (a custom one whose name the page already knows), and the count is what the
-    card's "N credentials in this pool" line prints. Both are names and counts:
-    no secret, at any point, ever.
+    Both are names and counts: no secret, at any point, ever.
     """
+
+    from my_claude_code.config.admin.manifest import FIELDS
+    from my_claude_code.config.admin.values import load_value_state
+    from my_claude_code.config.provider_catalog import PROVIDER_CATALOG
+    from my_claude_code.config.provider_registry import get_provider_registry
 
     rows: list[tuple[str, str, int]] = []
     seen: set[str] = set()
@@ -425,6 +574,63 @@ def _configured_provider_ids() -> list[tuple[str, str, int]]:
             continue
         seen.add(provider_id)
         rows.append((provider_id, _display_name_for(provider_id), len(list(accounts))))
+
+    try:
+        state = load_value_state()
+    except Exception:
+        state = {}
+
+    attr_to_field = {
+        field.settings_attr: field for field in FIELDS if field.settings_attr
+    }
+
+    def _setting_str(settings_attr: str | None) -> str:
+        if not settings_attr:
+            return ""
+        spec = attr_to_field.get(settings_attr)
+        if spec is None:
+            return ""
+        raw = state.get(spec.key, {}).get("value", spec.default)
+        return str(raw or "").strip()
+
+    for descriptor in PROVIDER_CATALOG.values():
+        pid = descriptor.provider_id
+        if pid in seen:
+            continue
+        if descriptor.local:
+            effective_url = (
+                _setting_str(descriptor.base_url_attr)
+                or descriptor.default_base_url
+                or ""
+            ).strip()
+            if effective_url:
+                seen.add(pid)
+                rows.append((pid, descriptor.display_name, 0))
+            continue
+        if descriptor.free_tier_credential_attr is not None:
+            mode = _setting_str(descriptor.free_tier_credential_attr).lower()
+            if mode != OPENCODE_FREE_TIER_CREDENTIAL_OPT_OUT:
+                seen.add(pid)
+                rows.append((pid, descriptor.display_name, 0))
+
+    try:
+        custom_entries = get_provider_registry().list_custom()
+    except Exception:
+        custom_entries = []
+    for entry in custom_entries:
+        if (
+            entry.enabled
+            and entry.provider_id not in seen
+            and (entry.api_keys or entry.base_url)
+        ):
+            seen.add(entry.provider_id)
+            rows.append(
+                (
+                    entry.provider_id,
+                    entry.display_name or entry.provider_id,
+                    len(entry.api_keys),
+                )
+            )
     return rows
 
 
@@ -631,7 +837,7 @@ def _interval_for(settings: object) -> float:
     """
 
     configured = getattr(settings, "usage_auto_refresh_seconds", None)
-    if not isinstance(configured, (int, float)):
+    if isinstance(configured, bool) or not isinstance(configured, (int, float)):
         return MINIMUM_INTERVAL_SECONDS
     seconds = float(configured)
     if seconds <= 0:
@@ -639,6 +845,22 @@ def _interval_for(settings: object) -> float:
     return max(
         USAGE_AUTO_REFRESH_MIN_SECONDS, min(seconds, USAGE_AUTO_REFRESH_MAX_SECONDS)
     )
+
+
+def _auto_refresh_seconds(settings: object) -> int:
+    """Configured auto-refresh cadence in seconds, or ``0`` strictly when off.
+
+    ``0`` is reserved for ``USAGE_AUTO_REFRESH_SECONDS <= 0`` (or missing).
+    Positive values -- including ``1800`` (30 minutes) -- return the clamped
+    active interval rather than collapsing to ``0``.
+    """
+
+    configured = getattr(settings, "usage_auto_refresh_seconds", None)
+    if isinstance(configured, bool) or not isinstance(configured, (int, float)):
+        return 0
+    if float(configured) <= 0:
+        return 0
+    return int(_interval_for(settings))
 
 
 @router.get("/admin/api/usage")
@@ -662,24 +884,70 @@ async def usage_readings(
     now = time.time()
     settings = services.requests.current_settings()
     interval = _interval_for(settings)
+    live_observers = live_observer_snapshots()
     return {
         "observed_at": now,
+        "generated_at": now,
+        "server_now": now,
         "stale_after_seconds": STALE_AFTER_SECONDS,
         "minimum_interval_seconds": MINIMUM_INTERVAL_SECONDS,
-        "auto_refresh_seconds": int(interval)
-        if interval != MINIMUM_INTERVAL_SECONDS
-        else 0,
+        "auto_refresh_seconds": _auto_refresh_seconds(settings),
         "read_interval_seconds": int(interval),
         # 8.7.0: the machine setting's word, and the ONE row per configured
         # provider the page's coverage rule needs. Both are additive: a page
         # from an older release ignores them, and nothing below changed shape.
         "layout": _layout_for(settings),
-        "providers": _provider_rows(now, interval),
-        "coverage": _coverage_rows(now, interval),
+        "providers": _provider_rows(now, interval, live_observers=live_observers),
+        "coverage": _coverage_rows(now, interval, live_observers=live_observers),
+        "observer": live_observers,
+        "sources": live_observers,
     }
 
 
-def _coverage_rows(now: float, interval: float) -> list[dict[str, Any]]:
+def _passive_quota_projection(
+    quota: PassiveQuotaSnapshot, now: float
+) -> tuple[str, dict[str, Any], bool]:
+    """Project a passive quota snapshot into ``(state, reading_payload, stale)``."""
+
+    is_stale = (now - quota.observed_at) > STALE_AFTER_SECONDS
+    state = "stale" if is_stale else "measured"
+    windows = []
+    for entry in quota.models:
+        model_id = str(entry.get("model_id") or "")
+        label = str(entry.get("display_name") or model_id)
+        remaining = entry.get("remaining_fraction")
+        remaining_pct = ""
+        if isinstance(remaining, (int, float)) and not isinstance(remaining, bool):
+            remaining_pct = f"{round(float(remaining) * 100.0, 2):g}"
+        windows.append(
+            {
+                "id": f"quota:{model_id}",
+                "label": label,
+                "used": "",
+                "limit": "100" if remaining_pct else "",
+                "remaining": remaining_pct,
+                "unit": "percent",
+                "resets_at": str(entry.get("reset_time") or ""),
+            }
+        )
+    reading_payload = {
+        "fetched_at": quota.observed_at,
+        "plan": "",
+        "available": True,
+        "unavailable_reason": "",
+        "windows": windows,
+        "balances": [],
+        "notes": [],
+    }
+    return state, reading_payload, is_stale
+
+
+def _coverage_rows(
+    now: float,
+    interval: float,
+    *,
+    live_observers: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """One row per CONFIGURED provider, including every custom one.
 
     §2's rule in one function, and the reason it is on the ROUTE rather than in
@@ -705,7 +973,13 @@ def _coverage_rows(now: float, interval: float) -> list[dict[str, Any]]:
     pool under one name, which the ``shares_credential_with`` key states.
     """
 
-    declared_rows = {row["provider_id"]: row for row in _provider_rows(now, interval)}
+    observers = (
+        live_observers if live_observers is not None else live_observer_snapshots()
+    )
+    declared_rows = {
+        row["provider_id"]: row
+        for row in _provider_rows(now, interval, live_observers=observers)
+    }
     out: list[dict[str, Any]] = []
     for provider_id, display_name, credential_count in _configured_provider_ids():
         declared = source_for(provider_id)
@@ -717,6 +991,20 @@ def _coverage_rows(now: float, interval: float) -> list[dict[str, Any]]:
             state,
             readable=declared.readable,
         )
+        passive_quota = (
+            OBSERVER.passive_quota_for(provider_id)
+            if row is None or not declared.readable
+            else None
+        )
+        passive_reading: dict[str, Any] | None = None
+        passive_stale = False
+        passive_observed_at: float | None = None
+        if passive_quota is not None and coverage_state == SOURCE_UNSUPPORTED:
+            coverage_state, passive_reading, passive_stale = _passive_quota_projection(
+                passive_quota, now
+            )
+            passive_observed_at = passive_quota.observed_at
+        live_obs = observers.get(provider_id)
         entry: dict[str, Any] = {
             "provider_id": provider_id,
             "display_name": display_name,
@@ -727,6 +1015,7 @@ def _coverage_rows(now: float, interval: float) -> list[dict[str, Any]]:
             #: means it is a HYPOTHESIS and the page must print words only.
             "stage": STAGE_DISCOVERY
             if coverage_state == STATE_POSSIBLE_ENDPOINT
+            or (passive_quota is not None and row is None)
             else STAGE_READ,
             "recognised": recognised,
             "sentence": sentence,
@@ -740,17 +1029,24 @@ def _coverage_rows(now: float, interval: float) -> list[dict[str, Any]]:
         if row is not None:
             for key in (
                 "reading",
+                "last_good",
+                "last_good_at",
                 "fetched_at",
                 "observed_at",
                 "attempted_at",
+                "error",
                 "read_error",
                 "not_sent",
                 "retry_in_seconds",
                 "next_read_in_seconds",
+                "next_eligible_at",
                 "consecutive_failures",
                 "interval_seconds",
+                "stale",
                 "values",
                 "endpoint",
+                "accounts",
+                "observer",
             ):
                 entry[key] = row.get(key)
         else:
@@ -759,18 +1055,25 @@ def _coverage_rows(now: float, interval: float) -> list[dict[str, Any]]:
             # renderer cannot tell a missing key from a missing figure.
             entry.update(
                 {
-                    "reading": None,
-                    "fetched_at": None,
-                    "observed_at": None,
+                    "reading": passive_reading,
+                    "last_good": passive_reading,
+                    "last_good_at": passive_observed_at,
+                    "fetched_at": passive_observed_at,
+                    "observed_at": passive_observed_at,
                     "attempted_at": None,
+                    "error": "",
                     "read_error": "",
                     "not_sent": False,
                     "retry_in_seconds": None,
                     "next_read_in_seconds": None,
+                    "next_eligible_at": None,
                     "consecutive_failures": 0,
                     "interval_seconds": int(interval),
+                    "stale": passive_stale,
                     "values": {},
                     "endpoint": None,
+                    "accounts": [],
+                    "observer": live_obs,
                 }
             )
         out.append(entry)
@@ -808,13 +1111,102 @@ async def read_one_provider(
     now = time.time()
     settings = get_services(request).requests.current_settings()
     interval = _interval_for(settings)
-    refusal = READINGS.claim(provider_id, now=now, interval=interval)
-    if refusal:
-        return _refused_payload(provider_id, refusal, now, interval)
+    return await _execute_provider_read(
+        declared,
+        settings=settings,
+        now=now,
+        interval=interval,
+    )
 
-    outcome = await perform_read(declared, settings=settings, now=now)
-    READINGS.finish(provider_id, outcome.reading, outcome.record)
-    return _result_payload(declared, outcome.reading, outcome.record, interval)
+
+async def _execute_provider_read(
+    declared: UsageSource,
+    *,
+    settings: Any,
+    now: float,
+    interval: float,
+) -> dict[str, Any]:
+    """Claim and read one provider (single-pool or multi-account OAuth)."""
+
+    provider_id = declared.provider_id
+    endpoint = declared.endpoint
+    multi_accounts: list[str] = []
+    if (
+        endpoint is not None
+        and endpoint.credential == CREDENTIAL_OAUTH_STORE
+        and is_default_credential_resolver()
+    ):
+        multi_accounts = eligible_oauth_accounts(provider_id)
+
+    if not multi_accounts:
+        refusal = READINGS.claim(provider_id, now=now, interval=interval)
+        if refusal:
+            return _refused_payload(provider_id, refusal, now, interval)
+        outcome = await perform_read(
+            declared, settings=settings, now=now, purpose="operator"
+        )
+        READINGS.finish(provider_id, outcome.reading, outcome.record)
+        return _result_payload(declared, outcome.reading, outcome.record, interval)
+
+    claimed: list[str] = []
+    first_refusal = ""
+    for account_id in multi_accounts:
+        refusal = READINGS.claim(
+            provider_id, now=now, interval=interval, account_id=account_id
+        )
+        if refusal:
+            if not first_refusal:
+                first_refusal = refusal
+        else:
+            claimed.append(account_id)
+
+    if not claimed:
+        return _refused_payload(provider_id, first_refusal, now, interval)
+
+    try:
+        outcomes = await perform_account_reads(
+            declared,
+            settings=settings,
+            now=now,
+            purpose="operator",
+            account_ids=claimed,
+        )
+    except Exception as error:
+        err_record = ReadRecord(
+            attempted_at=now,
+            error=f"the request did not complete ({type(error).__name__})",
+        )
+        for account_id in claimed:
+            READINGS.finish(provider_id, None, err_record, account_id=account_id)
+        raise
+
+    last_reading: Reading | None = None
+    last_record: ReadRecord | None = None
+    for account_id in claimed:
+        outcome = outcomes.get(account_id)
+        if outcome is None:
+            outcome_reading = None
+            outcome_record = ReadRecord(
+                attempted_at=now,
+                error="no account credential outcome recorded",
+                not_sent=True,
+            )
+        else:
+            outcome_reading = outcome.reading
+            outcome_record = outcome.record
+        READINGS.finish(
+            provider_id, outcome_reading, outcome_record, account_id=account_id
+        )
+        if last_record is None or outcome_reading is not None:
+            last_reading = outcome_reading
+            last_record = outcome_record
+
+    return _result_payload(
+        declared,
+        last_reading,
+        last_record or ReadRecord(attempted_at=now),
+        interval,
+    )
 
 
 def _refused_payload(
@@ -849,12 +1241,18 @@ def _refused_payload(
         "attempted_at": None if record is None else (record.attempted_at or None),
         "next_read_in_seconds": wait,
         "retry_in_seconds": _retry_in(record, now),
+        "next_eligible_at": row.get("next_eligible_at"),
         "consecutive_failures": 0 if record is None else record.consecutive_failures,
         "state": row["state"],
         "fetched_at": None if reading is None else reading.fetched_at,
+        "last_good_at": None if reading is None else reading.fetched_at,
+        "last_good": None if reading is None else reading.as_payload(),
         "reading": None if reading is None else reading.as_payload(),
+        "error": "" if record is None else record.error,
         "read_error": "" if record is None else record.error,
         "not_sent": False,
+        "stale": bool(row.get("stale", False)),
+        "accounts": row.get("accounts", []),
     }
 
 
@@ -884,27 +1282,34 @@ def _result_payload(
     one function enough for both cases.
     """
 
+    now = time.time()
     kept = READINGS.reading_for(declared.provider_id)
     # The row is built from the store's own record, which `finish` has already
     # given this attempt's failure streak. Reading `record` here instead would
     # report the count on the way in rather than the one that was stored.
     stored = READINGS.record_for(declared.provider_id) or record
-    row = _row_for(declared.provider_id, time.time(), interval)
+    row = _row_for(declared.provider_id, now, interval)
     return {
         "provider_id": declared.provider_id,
         "requested": True,
         "refusal": "",
         "message": "",
         "attempted_at": record.attempted_at,
-        "next_read_in_seconds": _next_read_at(stored, time.time(), interval),
-        "retry_in_seconds": _retry_in(stored, time.time()),
+        "next_read_in_seconds": _next_read_at(stored, now, interval),
+        "retry_in_seconds": _retry_in(stored, now),
+        "next_eligible_at": row.get("next_eligible_at"),
         "consecutive_failures": stored.consecutive_failures,
         "status_code": record.status_code,
         "state": row["state"],
         "fetched_at": None if kept is None else kept.fetched_at,
+        "last_good_at": None if kept is None else kept.fetched_at,
+        "last_good": None if kept is None else kept.as_payload(),
         "reading": None if kept is None else kept.as_payload(),
+        "error": record.error,
         "read_error": record.error,
         "not_sent": record.not_sent,
+        "stale": bool(row.get("stale", False)),
+        "accounts": row.get("accounts", []),
     }
 
 
@@ -971,7 +1376,7 @@ async def read_all_providers(
 
     settings = services.requests.current_settings()
     interval = _interval_for(settings)
-    attempts: list[dict[str, Any]] = []
+    candidates: list[UsageSource] = []
     for provider_id, _name, _count in _configured_provider_ids():
         declared = source_for(provider_id)
         if declared.endpoint is None or not declared.readable:
@@ -979,29 +1384,58 @@ async def read_all_providers(
             # question anybody refused. It is simply not a candidate, and the
             # coverage list says why in its own words.
             continue
-        if request.headers.get("x-mcc-visible", "").strip().lower() == "hidden":
+        candidates.append(declared)
+
+    attempts: list[dict[str, Any]] = []
+    if request.headers.get("x-mcc-visible", "").strip().lower() == "hidden":
+        if candidates:
             attempts.append(
                 {
-                    "provider_id": provider_id,
+                    "provider_id": candidates[0].provider_id,
                     "requested": False,
                     "refusal": "hidden",
                     "message": "The tab went hidden; nothing further was asked.",
                 }
             )
-            break
-        claim_now = time.time()
-        refusal = READINGS.claim(provider_id, now=claim_now, interval=interval)
-        if refusal:
-            attempts.append(_refused_payload(provider_id, refusal, claim_now, interval))
-            continue
-        outcome = await perform_read(declared, settings=settings, now=claim_now)
-        READINGS.finish(provider_id, outcome.reading, outcome.record)
-        attempts.append(
-            _result_payload(declared, outcome.reading, outcome.record, interval)
-        )
+    elif candidates:
+        sem = asyncio.Semaphore(4)
+
+        async def _run_candidate(declared: UsageSource) -> dict[str, Any]:
+            async with sem:
+                if request.headers.get("x-mcc-visible", "").strip().lower() == "hidden":
+                    return {
+                        "provider_id": declared.provider_id,
+                        "requested": False,
+                        "refusal": "hidden",
+                        "message": "The tab went hidden; nothing further was asked.",
+                    }
+                claim_now = time.time()
+                return await _execute_provider_read(
+                    declared,
+                    settings=settings,
+                    now=claim_now,
+                    interval=interval,
+                )
+
+        tasks = [asyncio.create_task(_run_candidate(c)) for c in candidates]
+        try:
+            attempts = list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    now = time.time()
+    live_observers = live_observer_snapshots()
     return {
         "attempted": attempts,
+        "generated_at": now,
+        "server_now": now,
         "layout": _layout_for(settings),
-        "providers": _provider_rows(time.time(), interval),
-        "coverage": _coverage_rows(time.time(), interval),
+        "providers": _provider_rows(now, interval, live_observers=live_observers),
+        "coverage": _coverage_rows(now, interval, live_observers=live_observers),
+        "observer": live_observers,
+        "sources": live_observers,
     }

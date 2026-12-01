@@ -45,9 +45,10 @@ _WINDOWS: tuple[tuple[str, str], ...] = (
 )
 
 
-def parse(body: bytes) -> Reading:
+def parse(body: bytes, *, now: float | None = None) -> Reading:
     """``/api/oauth/usage`` -> the utilisation windows, overage and limits."""
 
+    stamped_at = time.time() if now is None else float(now)
     root = as_mapping(decode_json(body))
     windows: list[Window] = []
     for key, label in _WINDOWS:
@@ -74,7 +75,7 @@ def parse(body: bytes) -> Reading:
             # Anthropic's answer that this credential has no subscription
             # behind it. The call worked; there is simply nothing to show.
             return Reading.at(
-                time.time(),
+                stamped_at,
                 available=False,
                 unavailable_reason=first_text(
                     root, "message", "error.message", "status"
@@ -131,9 +132,7 @@ def parse(body: bytes) -> Reading:
             notes.append(" · ".join(part for part in (described, percent) if part))
 
     plan = first_text(root, "plan", "subscription_type", "tier")
-    return Reading.at(
-        time.time(), windows=tuple(windows), plan=plan, notes=tuple(notes)
-    )
+    return Reading.at(stamped_at, windows=tuple(windows), plan=plan, notes=tuple(notes))
 
 
 def _says_nothing_available(root: dict[str, object]) -> bool:

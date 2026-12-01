@@ -37,6 +37,7 @@ from fastapi.testclient import TestClient
 
 from my_claude_code.api.admin_usage_routes import (
     MINIMUM_INTERVAL_SECONDS,
+    _auto_refresh_seconds,
     _interval_for,
 )
 from my_claude_code.config.constants import USAGE_AUTO_REFRESH_SECONDS_DEFAULT
@@ -311,7 +312,25 @@ def test_zero_reports_off_and_restores_the_on_demand_floor() -> None:
     assert _interval_for(_settings(USAGE_AUTO_REFRESH_SECONDS="0")) == (
         MINIMUM_INTERVAL_SECONDS
     )
+    assert _auto_refresh_seconds(_settings(USAGE_AUTO_REFRESH_SECONDS="0")) == 0
     assert _interval_for(_settings(USAGE_AUTO_REFRESH_SECONDS="30")) == 30
+    assert _auto_refresh_seconds(_settings(USAGE_AUTO_REFRESH_SECONDS="30")) == 30
+
+
+def test_usage_1800s_active() -> None:
+    """U1: selecting 1800s (30 minutes) must stay active instead of collapsing to 0."""
+
+    app_1800 = create_test_app(_settings(USAGE_AUTO_REFRESH_SECONDS="1800"))
+    client_1800 = TestClient(app_1800, client=("127.0.0.1", 50000))
+    payload_1800 = client_1800.get("/admin/api/usage", headers=LOCAL_ORIGIN).json()
+    assert payload_1800["auto_refresh_seconds"] == 1800
+    assert payload_1800["read_interval_seconds"] == 1800
+
+    app_0 = create_test_app(_settings(USAGE_AUTO_REFRESH_SECONDS="0"))
+    client_0 = TestClient(app_0, client=("127.0.0.1", 50000))
+    payload_0 = client_0.get("/admin/api/usage", headers=LOCAL_ORIGIN).json()
+    assert payload_0["auto_refresh_seconds"] == 0
+    assert payload_0["read_interval_seconds"] == MINIMUM_INTERVAL_SECONDS
 
 
 # -------------------------------- the polling path cannot charge a key or bench

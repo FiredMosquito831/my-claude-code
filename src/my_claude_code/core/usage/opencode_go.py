@@ -32,9 +32,10 @@ _WINDOWS: tuple[tuple[str, str], ...] = (
 )
 
 
-def parse(body: bytes) -> Reading:
+def parse(body: bytes, *, now: float | None = None) -> Reading:
     """``/zen/go/v1/usage`` -> one window per period the host reported."""
 
+    stamped_at = time.time() if now is None else float(now)
     document = decode_json(body)
     root = as_mapping(document)
     usage = root.get("usage")
@@ -67,9 +68,7 @@ def parse(body: bytes) -> Reading:
             "the host's answer carried none of the rolling, weekly or monthly windows"
         )
     plan = first_text(root, "plan", "planName", "usage.plan")
-    return Reading.at(
-        time.time(), windows=tuple(windows), plan=plan, notes=tuple(notes)
-    )
+    return Reading.at(stamped_at, windows=tuple(windows), plan=plan, notes=tuple(notes))
 
 
 def _flat(root: dict[str, object]) -> dict[str, object]:
