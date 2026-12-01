@@ -244,3 +244,49 @@ def test_the_media_stack_is_rebuilt_when_the_declaration_changes(monkeypatch, tm
     assert after is not before
     assert isinstance(after, MediaLeaf)
     assert [surface.operation for surface in after.surfaces] == ["speech"]
+
+
+def test_custom_media_encodings_round_trip_and_validation(
+    monkeypatch, tmp_path: Path
+) -> None:
+    client = _admin_client(monkeypatch, tmp_path)
+    created = _create(
+        client,
+        media_operations=["video", "image_edit"],
+        media_encodings={"video": "json", "image_edit": "multipart"},
+    )
+    assert created.status_code == 200, created.text
+    body = created.json()
+    assert body["media_encodings"] == {"image_edit": "multipart", "video": "json"}
+    assert [opt["value"] for opt in body["available_media_encodings"]] == [
+        "",
+        "json",
+        "multipart",
+    ]
+    registry = get_provider_registry()
+    assert _stored(registry)["media_encodings"] == {
+        "image_edit": "multipart",
+        "video": "json",
+    }
+    surfaces = {
+        s.operation: s.encoding
+        for s in registry.all_descriptors()["custom_speaker"].media_surfaces
+    }
+    assert surfaces["video_create"] == "json"
+    assert surfaces["image_edit"] == "multipart"
+
+    bad = _create(
+        client,
+        display_name="BadEnc",
+        media_operations=["video"],
+        media_encodings={"video": "xml"},
+    )
+    assert bad.status_code == 422
+
+    cleared = client.patch(
+        "/admin/api/custom-providers/custom_speaker",
+        json={"media_encodings": {"video": "auto", "image_edit": ""}},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["media_encodings"] == {}
+    assert "media_encodings" not in _stored(registry)

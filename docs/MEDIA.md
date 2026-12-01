@@ -694,10 +694,20 @@ no confirm step of its own, and never writes an app's "trust" or "always allow" 
   so the existing chat totals and charts on Analytics count them too, as they have since 7.60.0; the
   Media card is the media-only view.
 - **Custom providers** can declare media endpoints: the **Media endpoints** checkboxes on the custom
-  provider form (image generation, image edits, speech, transcription, translation, video). Each
-  ticked operation is served at the OpenAI path relative to the provider's base URL
-  (`images/generations`, `images/edits`, `audio/speech`, `audio/transcriptions`,
-  `audio/translations`, `videos`). Nothing ticked means none, as before.
+  provider form (image generation, image edits, speech, transcription, translation, video), with an
+  optional per-operation encoding selector (`Auto`, `JSON`, or `Multipart`) when a gateway rejects
+  multipart or JSON. Each ticked operation is served at the OpenAI path relative to the provider's
+  base URL (`images/generations`, `images/edits`, `audio/speech`, `audio/transcriptions`,
+  `audio/translations`, `videos`). Nothing ticked means none, as before. When encoding is `Auto`,
+  MCC also learns encoding refusals per model/operation (and shares video create/edit fallback
+  preferences) into `learned_facts.json`, or you can pin `encoding` per provider/model in
+  `media_overrides.json`.
+- **NVIDIA NIM Riva ASR** (`grpc.nvcf.nvidia.com:443`, requires the `voice` extra): supports mapped
+  catalog slugs (`nvidia/parakeet-tdt-0.6b-v2`, `nvidia/parakeet-tdt-0.6b` aliased to `-v2`,
+  `nvidia/canary-1b-asr`, `nvidia/parakeet-ctc-1.1b-asr`, `nvidia/parakeet-ctc-0.6b-asr`,
+  `nvidia/parakeet-1.1b-rnnt-multilingual-asr`, `openai/whisper-large-v3`), raw 36-character NVCF
+  UUID function IDs (or `<model>@<uuid>`), and custom slug-to-UUID mappings via
+  `NIM_ASR_FUNCTION_IDS`.
 
 ## What it costs (7.69.0)
 

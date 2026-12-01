@@ -28940,8 +28940,21 @@ function customProviderSurfacesValue() {
 function customProviderMediaText(provider) {
   const media = Array.isArray(provider.media_operations) ? provider.media_operations : [];
   if (!media.length) return "";
-  return ` · media ${media.join(", ")}`;
+  const encodings =
+    provider &&
+    provider.media_encodings &&
+    typeof provider.media_encodings === "object"
+      ? provider.media_encodings
+      : {};
+  const parts = media.map((op) => (encodings[op] ? `${op} (${encodings[op]})` : op));
+  return ` · media ${parts.join(", ")}`;
 }
+
+const CUSTOM_PROVIDER_MEDIA_ENCODING_FALLBACK = [
+  { value: "", label: "Auto" },
+  { value: "json", label: "JSON" },
+  { value: "multipart", label: "Multipart" },
+];
 
 /* The media checkbox group, beside the chat doors and built the same way:
    from the vocabulary the server sends. Unlike the doors, nothing ticked is a
@@ -28954,9 +28967,23 @@ function renderCustomProviderMediaOperations(provider) {
     (provider && Array.isArray(provider.available_media_operations)
       ? provider.available_media_operations
       : null) || CUSTOM_PROVIDER_MEDIA_FALLBACK;
+  const availableEncodings =
+    (provider &&
+    Array.isArray(provider.available_media_encodings) &&
+    provider.available_media_encodings.length
+      ? provider.available_media_encodings
+      : null) || CUSTOM_PROVIDER_MEDIA_ENCODING_FALLBACK;
   const declared =
     provider && Array.isArray(provider.media_operations) ? provider.media_operations : [];
+  const declaredEncodings =
+    provider &&
+    provider.media_encodings &&
+    typeof provider.media_encodings === "object"
+      ? provider.media_encodings
+      : {};
   available.forEach((operation) => {
+    const wrap = document.createElement("div");
+    wrap.className = "cp-media-row";
     const row = document.createElement("label");
     row.className = "cp-surface";
     const box = document.createElement("input");
@@ -28967,7 +28994,26 @@ function renderCustomProviderMediaOperations(provider) {
     const text = document.createElement("span");
     text.textContent = operation.label;
     row.append(box, text);
-    host.appendChild(row);
+
+    const encSelect = document.createElement("select");
+    encSelect.className = "cp-media-encoding";
+    encSelect.dataset.cpMediaEncoding = operation.value;
+    encSelect.setAttribute("aria-label", `${operation.label} encoding`);
+    availableEncodings.forEach((enc) => {
+      const opt = document.createElement("option");
+      opt.value = enc.value;
+      opt.textContent = enc.label;
+      encSelect.appendChild(opt);
+    });
+    const currentEnc =
+      typeof declaredEncodings[operation.value] === "string"
+        ? declaredEncodings[operation.value]
+        : "";
+    encSelect.value = availableEncodings.some((enc) => enc.value === currentEnc)
+      ? currentEnc
+      : "";
+    wrap.append(row, encSelect);
+    host.appendChild(wrap);
   });
 }
 
@@ -28988,6 +29034,23 @@ function customProviderMediaOperationsValue() {
   return Array.from(host.querySelectorAll("input[type=checkbox]"))
     .filter((box) => box.checked)
     .map((box) => box.value);
+}
+
+function customProviderMediaEncodingsValue() {
+  const host = byId("cpMediaOperations");
+  if (!host) return {};
+  const checked = new Set(customProviderMediaOperationsValue());
+  const encodings = {};
+  Array.from(host.querySelectorAll("select[data-cp-media-encoding]")).forEach(
+    (select) => {
+      const op = select.dataset.cpMediaEncoding;
+      const val = String(select.value || "").trim().toLowerCase();
+      if (op && checked.has(op) && (val === "json" || val === "multipart")) {
+        encodings[op] = val;
+      }
+    },
+  );
+  return encodings;
 }
 
 const MISTRAL_KNOWN_AFFINITY_HOSTS = new Set([
@@ -29907,6 +29970,7 @@ async function submitCustomProviderForm(event) {
           proxy: byId("cpProxy").value,
           surfaces: customProviderSurfacesValue(),
           media_operations: customProviderMediaOperationsValue(),
+          media_encodings: customProviderMediaEncodingsValue(),
           cache_affinity: customProviderCacheAffinityValue(),
         }),
       });
@@ -29922,6 +29986,7 @@ async function submitCustomProviderForm(event) {
           proxy: byId("cpProxy").value,
           surfaces: customProviderSurfacesValue(),
           media_operations: customProviderMediaOperationsValue(),
+          media_encodings: customProviderMediaEncodingsValue(),
           cache_affinity: customProviderCacheAffinityValue(),
         }),
       });
@@ -48705,6 +48770,19 @@ function mediaInspectorPanel(row, schemaOperations) {
     const prefSelect = document.createElement("select");
     prefSelect.setAttribute("aria-label", "Preferred surface");
 
+    const encodingSelect = document.createElement("select");
+    encodingSelect.setAttribute("aria-label", "Wire encoding");
+    [
+      { value: "", label: "Encoding: Auto" },
+      { value: "json", label: "Encoding: JSON" },
+      { value: "multipart", label: "Encoding: Multipart" },
+    ].forEach((choice) => {
+      const opt = document.createElement("option");
+      opt.value = choice.value;
+      opt.textContent = choice.label;
+      encodingSelect.appendChild(opt);
+    });
+
     const pinWrap = document.createElement("label");
     pinWrap.className = "media-override-pin-label";
     const pinCheck = document.createElement("input");
@@ -48754,6 +48832,8 @@ function mediaInspectorPanel(row, schemaOperations) {
         prefSelect.appendChild(opt);
       }
       prefSelect.value = desiredSurface;
+      encodingSelect.value =
+        typeof currentOv.encoding === "string" ? currentOv.encoding : "";
       pinCheck.checked = Boolean(currentOv.pin_surface || currentOv.surface);
       defaultsInput.value =
         currentOv.param_defaults && Object.keys(currentOv.param_defaults).length
@@ -48790,16 +48870,20 @@ function mediaInspectorPanel(row, schemaOperations) {
         .split(",")
         .map((item) => item.trim())
         .filter(Boolean);
+      const overrideBody = {
+        modelRef: row.model_ref,
+        operation: opSelect.value,
+        preferredSurface: prefSelect.value || null,
+        pinSurface: Boolean(pinCheck.checked),
+        paramDefaults,
+        unsetParams,
+      };
+      if (encodingSelect.value) {
+        overrideBody.encoding = encodingSelect.value;
+      }
       mediaFieldsWrite(
         "/admin/api/media/overrides",
-        {
-          modelRef: row.model_ref,
-          operation: opSelect.value,
-          preferredSurface: prefSelect.value || null,
-          pinSurface: Boolean(pinCheck.checked),
-          paramDefaults,
-          unsetParams,
-        },
+        overrideBody,
         saveBtn,
         () => `Saved media override for ${row.model_ref} (${opSelect.value}).`,
       );
@@ -48829,6 +48913,7 @@ function mediaInspectorPanel(row, schemaOperations) {
     controls.append(
       opSelect,
       prefSelect,
+      encodingSelect,
       pinWrap,
       defaultsInput,
       unsetInput,

@@ -138,11 +138,12 @@ def test_transcribe_riva_bytes_unit_and_errors() -> None:
     asr_service.offline_recognize.assert_called_once()
     auth.channel.close.assert_called_once_with()
 
-    # Custom/unknown model passes through as function_id and text format works.
+    # Raw NVCF UUID passes through as function_id and text format works.
+    raw_uuid = "11111111-2222-3333-4444-555555555555"
     _riva2, client2, _asr2, auth2 = _fake_riva_client("custom text")
     text_body, text_ct = transcribe_riva_bytes(
         WAV,
-        model="custom-fn-id-123",
+        model=raw_uuid,
         api_key=NIM_KEY,
         language="fr-FR",
         riva_client_module=client2,
@@ -154,7 +155,7 @@ def test_transcribe_riva_bytes_unit_and_errors() -> None:
         use_ssl=True,
         uri="grpc.nvcf.nvidia.com:443",
         metadata_args=[
-            ["function-id", "custom-fn-id-123"],
+            ["function-id", raw_uuid],
             ["authorization", f"Bearer {NIM_KEY}"],
         ],
     )
@@ -164,6 +165,20 @@ def test_transcribe_riva_bytes_unit_and_errors() -> None:
         verbatim_transcripts=True,
     )
     auth2.channel.close.assert_called_once_with()
+
+    # Unmapped non-UUID slugs are rejected locally with 400 + remediation hints.
+    for bad_model in ("custom-fn-id-123", "nvidia/unknown-asr"):
+        with pytest.raises(ExecutionFailure) as unmapped:
+            transcribe_riva_bytes(
+                WAV,
+                model=bad_model,
+                api_key=NIM_KEY,
+                riva_client_module=client2,
+            )
+        assert unmapped.value.kind == FailureKind.INVALID_REQUEST
+        assert unmapped.value.status_code == 400
+        assert "nvidia/parakeet-tdt-0.6b-v2" in unmapped.value.message
+        assert "NIM_ASR_FUNCTION_IDS" in unmapped.value.message
 
     # Missing key -> ExecutionFailure(INVALID_REQUEST)
     with pytest.raises(ExecutionFailure) as missing_key:
@@ -422,3 +437,118 @@ def test_cloudflare_and_huggingface_surfaces_and_account_base_url(
         "/v1/audio/speech",
         "/v1/audio/transcriptions",
     ]
+
+
+def test_nim_asr_new_models_env_override_grpc_mapping_and_media_models_annotation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1) Verified parakeet-tdt-0.6b-v2, alias parakeet-tdt-0.6b, canary-1b-asr, and @<uuid>.
+    for slug, expected_fid, expected_lang in (
+        (
+            "nvidia/parakeet-tdt-0.6b-v2",
+            "d3fe9151-442b-4204-a70d-5fcc597fd610",
+            "en-US",
+        ),
+        ("nvidia/parakeet-tdt-0.6b", "d3fe9151-442b-4204-a70d-5fcc597fd610", "en-US"),
+        ("nvidia/canary-1b-asr", "b0e8b4a5-217c-40b7-9b96-17d84e666317", ""),
+        (
+            "nvidia/parakeet-tdt-0.6b-v3@aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "",
+        ),
+    ):
+        _riva, client, _asr, _auth = _fake_riva_client("ok")
+        transcribe_riva_bytes(
+            WAV,
+            model=slug,
+            api_key=NIM_KEY,
+            riva_client_module=client,
+        )
+        assert client.Auth.call_args.kwargs["metadata_args"][0] == [
+            "function-id",
+            expected_fid,
+        ]
+        assert (
+            client.RecognitionConfig.call_args.kwargs["language_code"] == expected_lang
+        )
+
+    # 2) NIM_ASR_FUNCTION_IDS env JSON override.
+    custom_uuid = "99999999-8888-7777-6666-555555555555"
+    monkeypatch.setenv(
+        "NIM_ASR_FUNCTION_IDS",
+        json.dumps({"nvidia/parakeet-tdt-0.6b-v3": [custom_uuid, "en-US"]}),
+    )
+    _riva_env, client_env, _asr_env, _auth_env = _fake_riva_client("env ok")
+    transcribe_riva_bytes(
+        WAV,
+        model="nvidia/parakeet-tdt-0.6b-v3",
+        api_key=NIM_KEY,
+        riva_client_module=client_env,
+    )
+    assert client_env.Auth.call_args.kwargs["metadata_args"][0] == [
+        "function-id",
+        custom_uuid,
+    ]
+    monkeypatch.delenv("NIM_ASR_FUNCTION_IDS", raising=False)
+
+    # 3) grpc.RpcError status code mapping into structured ExecutionFailure.
+    class FakeRpcError(Exception):
+        def __init__(self, code_name: str, details: str) -> None:
+            super().__init__(details)
+            self._code = SimpleNamespace(name=code_name)
+            self._details = details
+
+        def code(self) -> Any:
+            return self._code
+
+        def details(self) -> str:
+            return self._details
+
+    for grpc_code, expected_status, expected_kind, expected_retry in (
+        ("UNAUTHENTICATED", 401, FailureKind.AUTHENTICATION, False),
+        ("PERMISSION_DENIED", 403, FailureKind.PERMISSION, False),
+        ("NOT_FOUND", 404, FailureKind.UPSTREAM, False),
+        ("INVALID_ARGUMENT", 400, FailureKind.INVALID_REQUEST, False),
+        ("RESOURCE_EXHAUSTED", 429, FailureKind.RATE_LIMIT, True),
+        ("DEADLINE_EXCEEDED", 504, FailureKind.TIMEOUT, True),
+        ("UNAVAILABLE", 503, FailureKind.UNAVAILABLE, True),
+        ("INTERNAL", 502, FailureKind.UPSTREAM, True),
+    ):
+        _r, client_err, asr_err, auth_err = _fake_riva_client("")
+        asr_err.offline_recognize.side_effect = FakeRpcError(
+            grpc_code, f"upstream {grpc_code}"
+        )
+        with pytest.raises(ExecutionFailure) as exc_info:
+            transcribe_riva_bytes(
+                WAV,
+                model="nvidia/parakeet-tdt-0.6b-v2",
+                api_key=NIM_KEY,
+                riva_client_module=client_err,
+            )
+        assert exc_info.value.status_code == expected_status
+        assert exc_info.value.kind == expected_kind
+        assert exc_info.value.retryable is expected_retry
+        auth_err.channel.close.assert_called_once_with()
+
+    # 4) /v1/media/models capability annotation when nvidia-riva-client is missing.
+    settings = _settings(
+        monkeypatch,
+        tmp_path,
+        ANTHROPIC_AUTH_TOKEN="proxy-" + "t" * 24,
+        MODEL_ASR="nvidia_nim/nvidia/parakeet-tdt-0.6b-v2",
+    )
+    with (
+        patch.dict(sys.modules, {"riva": None, "riva.client": None}),
+        TestClient(create_test_app(settings)) as http_client,
+    ):
+        models_resp = http_client.get(
+            "/v1/media/models",
+            headers={"Authorization": "Bearer " + "proxy-" + "t" * 24},
+        )
+        assert models_resp.status_code == 200, models_resp.text
+        entry = models_resp.json()["data"][0]
+        caps = entry["operations"]["transcribe"]["capabilities"]
+        assert caps["voice_extra_installed"] is False
+        assert caps["missing_extra"] == "voice"
+        assert caps["missing_dependency"] == "nvidia-riva-client"
+        assert caps["remediation"]

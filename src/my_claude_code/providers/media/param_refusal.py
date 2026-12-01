@@ -158,15 +158,28 @@ _SURFACE_SHAPED_TEXT = re.compile(
 
 #: Encoding-mismatch refusal markers in 400/415/422 bodies.
 _MULTIPART_REFUSED_RE = re.compile(
-    r"multipart/form-data\s+(?:is\s+)?not\s+supported"
+    r"multipart(?:/form-data)?\s+(?:is\s+)?not\s+(?:supported|accepted|allowed)"
+    r"|does\s+not\s+support\s+multipart(?:/form-data)?"
     r"|unsupported\s+(?:content[- ]type|media\s+type).*multipart"
-    r"|(?:expected|must\s+be|requires?)\s+application/json",
+    r"|(?:only\s+supports?|expects?|expected|must\s+(?:be|use)|requires?|need(?:s)?|please\s+send)\s+(?:a\s+)?(?:content[- ]type[:=\s]+)?application/json"
+    r"|(?:content[- ]type|media\s+type)\s+(?:must\s+be|should\s+be|is)\s+application/json"
+    r"|(?:please\s+)?send\s+(?:a\s+)?json\s+(?:request\s+)?body"
+    r"|json\s+(?:body|payload)\s+(?:is\s+)?required",
     re.I,
 )
 _JSON_REFUSED_RE = re.compile(
-    r"application/json\s+(?:is\s+)?not\s+supported"
-    r"|unsupported\s+(?:content[- ]type|media\s+type).*application/json"
-    r"|(?:expected|must\s+be|requires?)\s+multipart/form-data",
+    r"(?:application/json|json(?:\s+body)?)\s+(?:is\s+)?not\s+(?:supported|accepted|allowed)"
+    r"|does\s+not\s+support\s+(?:application/json|json\s+(?:body|payload|requests?))"
+    r"|unsupported\s+(?:content[- ]type|media\s+type).*(?:application/json|\bjson\b)"
+    r"|(?:only\s+supports?|expects?|expected|must\s+(?:be|use)|requires?|need(?:s)?|please\s+send)\s+(?:a\s+)?(?:content[- ]type[:=\s]+)?multipart/form-data"
+    r"|(?:content[- ]type|media\s+type)\s+(?:must\s+be|should\s+be|is)\s+multipart/form-data"
+    r"|multipart/form-data\s+(?:(?:body|payload)\s+)?(?:is\s+)?required"
+    r"|(?:please\s+)?send\s+(?:a\s+)?multipart(?:/form-data)?\s+(?:request\s+)?body",
+    re.I,
+)
+#: Malformed JSON syntax errors must never be mistaken for content-type refusals.
+_JSON_SYNTAX_ERROR_RE = re.compile(
+    r"\b(?:invalid\s+json|json\s+decode\s+error|malformed\s+json|unexpected\s+token|json\s+parse\s+error|expecting\s+value)\b",
     re.I,
 )
 
@@ -411,9 +424,11 @@ def is_media_encoding_refusal(
     if status_code not in {400, 415, 422}:
         return None
     text = content[:_MAX_BODY_BYTES].decode("utf-8", errors="ignore") if content else ""
-    if _MULTIPART_REFUSED_RE.search(text):
+    if status_code != 415 and _JSON_SYNTAX_ERROR_RE.search(text):
+        return None
+    if sent_encoding in (None, "multipart") and _MULTIPART_REFUSED_RE.search(text):
         return "multipart"
-    if _JSON_REFUSED_RE.search(text):
+    if sent_encoding in (None, "json") and _JSON_REFUSED_RE.search(text):
         return "json"
     if status_code == 415 and sent_encoding in {"multipart", "json"}:
         return sent_encoding

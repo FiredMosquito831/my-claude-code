@@ -24,6 +24,7 @@ from loguru import logger
 from my_claude_code.config.constants import TIER_NAMESPACE
 from my_claude_code.config.media_surfaces import (
     CUSTOM_MEDIA_OPERATIONS,
+    MEDIA_ENCODINGS,
     custom_media_surfaces,
 )
 from my_claude_code.config.paths import config_dir_path
@@ -124,6 +125,9 @@ class CustomProviderEntry:
     # card left unticked -- declares no media surface at all, so the entry is
     # skipped uncharged by every media rail exactly as before.
     media_operations: tuple[str, ...] = ()
+    # 8.79.0: optional per-operation encoding overrides (``"json"`` | ``"multipart"``)
+    # stored as sorted ``(operation, encoding)`` pairs; empty keeps auto encoding.
+    media_encodings: tuple[tuple[str, str], ...] = ()
     # 8.29.0: per-custom-card prompt cache worker affinity mode (``"off"``,
     # ``"body"``, ``"header"``, or ``"both"``). ``"off"`` omits the field on
     # disk and preserves v8.28.0 headers and bodies byte for byte.
@@ -256,6 +260,66 @@ def normalize_custom_media_operations(value: object) -> tuple[str, ...]:
     return tuple(
         operation for operation in CUSTOM_MEDIA_OPERATIONS if operation in value
     )
+
+
+def _media_encodings_from_payload(value: object) -> tuple[tuple[str, str], ...]:
+    """Read back stored per-operation media encodings, dropping invalid entries."""
+
+    if not isinstance(value, Mapping):
+        return ()
+    pairs: dict[str, str] = {}
+    for op in CUSTOM_MEDIA_OPERATIONS:
+        raw = value.get(op)
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip().lower()
+        if cleaned in MEDIA_ENCODINGS:
+            pairs[op] = cleaned
+    return tuple(pairs.items())
+
+
+def normalize_custom_media_encodings(
+    value: object,
+    *,
+    operations: tuple[str, ...] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Validate operator-submitted ``media_encodings`` in canonical operation order."""
+
+    if value is None:
+        return ()
+    if not isinstance(value, Mapping):
+        raise ValueError("Custom provider media_encodings must be an object")
+    unknown = sorted(str(key) for key in value if key not in CUSTOM_MEDIA_OPERATIONS)
+    if unknown:
+        raise ValueError(
+            f"Unknown media operation(s) in media_encodings: {unknown}. "
+            f"Valid: {list(CUSTOM_MEDIA_OPERATIONS)}"
+        )
+    allowed_ops = (
+        frozenset(operations)
+        if operations is not None
+        else frozenset(CUSTOM_MEDIA_OPERATIONS)
+    )
+    pairs: dict[str, str] = {}
+    for op, raw_enc in value.items():
+        if not isinstance(op, str) or op not in allowed_ops:
+            continue
+        if raw_enc is None:
+            continue
+        if not isinstance(raw_enc, str):
+            raise ValueError(
+                f"media_encodings[{op!r}] must be a string ('', 'auto', 'json', or 'multipart')"
+            )
+        cleaned = raw_enc.strip().lower()
+        if not cleaned or cleaned == "auto":
+            continue
+        if cleaned not in MEDIA_ENCODINGS:
+            raise ValueError(
+                f"Unknown media encoding {raw_enc!r} for {op!r}. "
+                f"Valid: ['auto', 'json', 'multipart']"
+            )
+        pairs[op] = cleaned
+    return tuple((op, pairs[op]) for op in CUSTOM_MEDIA_OPERATIONS if op in pairs)
 
 
 def _cache_affinity_from_payload(value: object) -> str:
@@ -405,6 +469,7 @@ class ProviderRegistry:
             media_operations=_media_operations_from_payload(
                 item.get("media_operations")
             ),
+            media_encodings=_media_encodings_from_payload(item.get("media_encodings")),
             cache_affinity=_cache_affinity_from_payload(item.get("cache_affinity")),
         )
 
@@ -445,6 +510,11 @@ class ProviderRegistry:
                     **(
                         {"media_operations": list(entry.media_operations)}
                         if entry.media_operations
+                        else {}
+                    ),
+                    **(
+                        {"media_encodings": dict(entry.media_encodings)}
+                        if entry.media_encodings
                         else {}
                     ),
                     **(
@@ -523,7 +593,9 @@ class ProviderRegistry:
             dynamic=True,
             reasoning_effort_enum=entry.reasoning_effort_enum,
             response_surfaces=entry.surfaces,
-            media_surfaces=custom_media_surfaces(entry.media_operations),
+            media_surfaces=custom_media_surfaces(
+                entry.media_operations, dict(entry.media_encodings)
+            ),
             cache_affinity=entry.cache_affinity,
         )
 
@@ -539,6 +611,7 @@ class ProviderRegistry:
         enabled: bool = True,
         surfaces: tuple[str, ...] | list[str] | None = None,
         media_operations: tuple[str, ...] | list[str] | None = None,
+        media_encodings: Mapping[str, str] | None = None,
         cache_affinity: str | None = None,
     ) -> CustomProviderEntry:
         """Register a new custom provider; the id is slugged from the name."""
@@ -564,6 +637,9 @@ class ProviderRegistry:
             )
         declared = normalize_custom_surfaces(surfaces)
         declared_media = normalize_custom_media_operations(media_operations)
+        declared_media_encodings = normalize_custom_media_encodings(
+            media_encodings, operations=declared_media
+        )
         declared_affinity = normalize_custom_cache_affinity(cache_affinity)
         with self._lock:
             self._ensure_loaded()
@@ -581,6 +657,7 @@ class ProviderRegistry:
                 added_at=_utc_now_iso(),
                 surfaces=declared,
                 media_operations=declared_media,
+                media_encodings=declared_media_encodings,
                 cache_affinity=declared_affinity,
             )
             self._custom[provider_id] = entry
@@ -615,6 +692,7 @@ class ProviderRegistry:
         surfaces: tuple[str, ...] | list[str] | None = None,
         auto_paused_refs: tuple[tuple[str, str], ...] | None = None,
         media_operations: tuple[str, ...] | list[str] | None = None,
+        media_encodings: Mapping[str, str] | None = None,
         cache_affinity: str | None = None,
     ) -> CustomProviderEntry:
         """Update fields of one custom provider and return the new entry."""
@@ -630,6 +708,23 @@ class ProviderRegistry:
                     f"Unknown credential_rotation: {credential_rotation!r}. "
                     f"Valid: {sorted(CUSTOM_CREDENTIAL_ROTATION_POLICIES)}"
                 )
+            updated_media_operations = (
+                current.media_operations
+                if media_operations is None
+                else normalize_custom_media_operations(media_operations)
+            )
+            if media_encodings is not None:
+                updated_media_encodings = normalize_custom_media_encodings(
+                    media_encodings, operations=updated_media_operations
+                )
+            elif media_operations is not None:
+                updated_media_encodings = tuple(
+                    (op, enc)
+                    for op, enc in current.media_encodings
+                    if op in updated_media_operations
+                )
+            else:
+                updated_media_encodings = current.media_encodings
             updated = CustomProviderEntry(
                 provider_id=current.provider_id,
                 display_name=(
@@ -693,11 +788,8 @@ class ProviderRegistry:
                     if auto_paused_refs is None
                     else tuple(auto_paused_refs)
                 ),
-                media_operations=(
-                    current.media_operations
-                    if media_operations is None
-                    else normalize_custom_media_operations(media_operations)
-                ),
+                media_operations=updated_media_operations,
+                media_encodings=updated_media_encodings,
                 cache_affinity=(
                     current.cache_affinity
                     if cache_affinity is None

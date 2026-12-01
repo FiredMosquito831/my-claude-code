@@ -1117,3 +1117,91 @@ def test_bad_token_on_job_path_answers_openai_envelope(monkeypatch, tmp_path) ->
             "code": None,
         }
     }
+
+
+def test_agnes_multipart_refusal_recovers_and_learns_json_for_subsequent_calls(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Issue #456: text-only multipart /v1/videos recovers Agnes 400 -> 200 JSON and skips 400 next call."""
+    from my_claude_code.providers.recovery import (
+        FACT_MEDIA_ENCODING_REFUSED,
+        learned_fact_store,
+        reset_learned_fact_store,
+    )
+
+    reset_learned_fact_store()
+    monkeypatch.setenv("MCC_CONFIG_DIR", str(tmp_path))
+    entry = get_provider_registry().add(
+        display_name="AgnesVid",
+        base_url=f"https://{CUSTOM}/v1",
+        api_keys=(CUSTOM_KEY,),
+        media_operations=["video"],
+    )
+    settings = _settings(
+        monkeypatch, tmp_path, MODEL_VIDEO=f"{entry.provider_id}/sora-2"
+    )
+
+    def script(request: httpx.Request) -> httpx.Response | None:
+        if request.method == "POST" and request.url.path == CUSTOM_VIDEOS:
+            ctype = request.headers.get("content-type", "")
+            if ctype.startswith("multipart/form-data"):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "code": "invalid_request",
+                            "message": (
+                                "This endpoint only supports Content-Type: application/json. "
+                                "Please send a JSON request body."
+                            ),
+                        }
+                    },
+                )
+            return _job("agnes-1", "queued")
+        return None
+
+    upstream = Upstream(script=script)
+    client, _registry = _client(settings, upstream)
+    body, headers = _form({"prompt": "flying lantern", "seconds": "8"})
+    with client:
+        first = client.post("/v1/videos", content=body, headers=headers)
+        assert first.status_code == 200, first.text
+        assert len(upstream.seen) == 2
+        assert (
+            upstream.seen[0].headers["content-type"].startswith("multipart/form-data")
+        )
+        assert upstream.seen[1].headers["content-type"] == "application/json"
+        assert json.loads(upstream.seen[1].content) == {
+            "prompt": "flying lantern",
+            "seconds": 8,
+            "model": "sora-2",
+        }
+        assert any(
+            f.fact_kind == FACT_MEDIA_ENCODING_REFUSED
+            and f.detail == "video_create:multipart"
+            for f in learned_fact_store().all_facts()
+        )
+
+        # Second call sends application/json directly on attempt 0 (single upstream request).
+        upstream.seen.clear()
+        body2, headers2 = _form({"prompt": "second lantern", "seconds": "4"})
+        second = client.post("/v1/videos", content=body2, headers=headers2)
+        assert second.status_code == 200, second.text
+        assert len(upstream.seen) == 1
+        assert upstream.seen[0].headers["content-type"] == "application/json"
+
+        # URL-only /v1/videos/edits inherits learned video_create preference and sends JSON directly.
+        upstream.seen.clear()
+        edit_body, edit_headers = _form(
+            {"prompt": "add snow", "video": "https://cdn.example/base.mp4"}
+        )
+        edited = client.post(
+            "/v1/videos/edits", content=edit_body, headers=edit_headers
+        )
+        assert edited.status_code == 200, edited.text
+        assert len(upstream.seen) == 1
+        assert upstream.seen[0].headers["content-type"] == "application/json"
+        assert (
+            json.loads(upstream.seen[0].content)["video"]
+            == "https://cdn.example/base.mp4"
+        )

@@ -11,6 +11,7 @@ skipped without being charged a failure.
 Leaf module: ``config`` imports nothing first-party.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -70,6 +71,8 @@ MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE = "chatgpt_oauth_responses_image"
 
 #: A surface whose host documents a JSON body only (``MediaSurface.encoding``).
 MEDIA_ENCODING_JSON = "json"
+MEDIA_ENCODING_MULTIPART = "multipart"
+MEDIA_ENCODINGS: tuple[str, ...] = (MEDIA_ENCODING_JSON, MEDIA_ENCODING_MULTIPART)
 
 MEDIA_OPERATIONS: tuple[str, ...] = (
     MEDIA_OPERATION_IMAGE_GENERATE,
@@ -263,7 +266,10 @@ class MediaSurface:
 
 
 def image_generation_surface(
-    path: str = "images/generations", *, stream: bool = False
+    path: str = "images/generations",
+    *,
+    stream: bool = False,
+    encoding: str | None = None,
 ) -> MediaSurface:
     """The OpenAI ``POST /images/generations`` shape at ``path``."""
 
@@ -272,11 +278,15 @@ def image_generation_surface(
         shape=MEDIA_SHAPE_OPENAI_IMAGES,
         path=path,
         stream=stream,
+        encoding=encoding,
     )
 
 
 def image_edit_surface(
-    path: str = "images/edits", *, stream: bool = False
+    path: str = "images/edits",
+    *,
+    stream: bool = False,
+    encoding: str | None = None,
 ) -> MediaSurface:
     """The OpenAI ``POST /images/edits`` shape at ``path``.
 
@@ -290,6 +300,7 @@ def image_edit_surface(
         shape=MEDIA_SHAPE_OPENAI_IMAGES,
         path=path,
         stream=stream,
+        encoding=encoding,
     )
 
 
@@ -397,6 +408,7 @@ def speech_surface(
     formats: tuple[str, ...] | None = None,
     stream: bool = False,
     voices: tuple[str, ...] | None = None,
+    encoding: str | None = None,
 ) -> MediaSurface:
     """The OpenAI ``POST /audio/speech`` shape: the answer is the audio itself.
 
@@ -412,11 +424,15 @@ def speech_surface(
         stream=stream,
         formats=formats,
         voices=voices,
+        encoding=encoding,
     )
 
 
 def transcription_surface(
-    path: str = "audio/transcriptions", *, stream: bool = False
+    path: str = "audio/transcriptions",
+    *,
+    stream: bool = False,
+    encoding: str | None = None,
 ) -> MediaSurface:
     """The OpenAI ``POST /audio/transcriptions`` shape (multipart upload)."""
 
@@ -425,16 +441,22 @@ def transcription_surface(
         shape=MEDIA_SHAPE_OPENAI_TRANSCRIPTIONS,
         path=path,
         stream=stream,
+        encoding=encoding,
     )
 
 
-def translation_surface(path: str = "audio/translations") -> MediaSurface:
+def translation_surface(
+    path: str = "audio/translations",
+    *,
+    encoding: str | None = None,
+) -> MediaSurface:
     """The OpenAI ``POST /audio/translations`` shape: speech in, English text out."""
 
     return MediaSurface(
         operation=MEDIA_OPERATION_TRANSLATE,
         shape=MEDIA_SHAPE_OPENAI_TRANSCRIPTIONS,
         path=path,
+        encoding=encoding,
     )
 
 
@@ -660,7 +682,10 @@ CUSTOM_MEDIA_OPERATIONS: tuple[str, ...] = (
 )
 
 
-def custom_media_surfaces(operations: tuple[str, ...]) -> tuple[MediaSurface, ...]:
+def custom_media_surfaces(
+    operations: tuple[str, ...],
+    encodings: Mapping[str, str] | None = None,
+) -> tuple[MediaSurface, ...]:
     """The surfaces a custom provider's declared operations stand for.
 
     Canonical order whatever order they were declared in; a name outside
@@ -669,23 +694,28 @@ def custom_media_surfaces(operations: tuple[str, ...]) -> tuple[MediaSurface, ..
     every earlier release built, skipped uncharged by every media rail.
     """
 
+    encoding_map = dict(encodings) if encodings else {}
     surfaces: list[MediaSurface] = []
     for operation in CUSTOM_MEDIA_OPERATIONS:
         if operation not in operations:
             continue
+        encoding = encoding_map.get(operation)
         if operation == MEDIA_OPERATION_IMAGE_GENERATE:
-            surfaces.append(image_generation_surface())
+            surfaces.append(image_generation_surface(encoding=encoding))
         elif operation == MEDIA_OPERATION_IMAGE_EDIT:
-            surfaces.append(image_edit_surface())
+            surfaces.append(image_edit_surface(encoding=encoding))
         elif operation == MEDIA_OPERATION_SPEECH:
-            surfaces.append(speech_surface())
+            surfaces.append(speech_surface(encoding=encoding))
         elif operation == MEDIA_OPERATION_TRANSCRIBE:
-            surfaces.append(transcription_surface())
+            surfaces.append(transcription_surface(encoding=encoding))
         elif operation == MEDIA_OPERATION_TRANSLATE:
-            surfaces.append(translation_surface())
+            surfaces.append(translation_surface(encoding=encoding))
         else:
             surfaces.extend(
-                video_surfaces(content_fallback=CUSTOM_VIDEO_CONTENT_FALLBACK)
+                video_surfaces(
+                    encoding=encoding,
+                    content_fallback=CUSTOM_VIDEO_CONTENT_FALLBACK,
+                )
             )
     return tuple(surfaces)
 
@@ -737,6 +767,12 @@ _OPERATION_FALLBACKS: dict[str, str] = {
     MEDIA_OPERATION_IMAGE_VARIATION: MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_VIDEO_EDIT: MEDIA_OPERATION_VIDEO_CREATE,
 }
+
+
+def fallback_operation_for(operation: str) -> str | None:
+    """Return the parent fallback operation for ``operation``, if any."""
+
+    return _OPERATION_FALLBACKS.get(operation)
 
 
 def effective_surfaces_for(

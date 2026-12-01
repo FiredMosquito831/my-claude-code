@@ -4530,6 +4530,19 @@ audio.req-media-preview {
   flex: 0 0 auto;
 }
 
+.cp-media-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cp-media-encoding {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 96px;
+}
+
 .models-surface-override {
   display: flex;
   align-items: center;

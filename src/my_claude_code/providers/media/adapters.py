@@ -28,6 +28,7 @@ from my_claude_code.application.catalogues.codex import CODEX_BASE_INSTRUCTIONS
 from my_claude_code.application.media.request import MediaAttempt, MediaUpload
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
+    MEDIA_ENCODING_MULTIPART,
     MEDIA_OPERATION_IMAGE_VARIATION,
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
     MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
@@ -264,29 +265,51 @@ def _openai_videos_body(
 
     request = attempt.request
     renames = dict(surface.renames)
-    effective_encoding = encoding_override or surface.encoding
+    effective_encoding = (
+        encoding_override or attempt.encoding_override or surface.encoding
+    )
     form = bool(request.uploads) or request.multipart
-    if effective_encoding != MEDIA_ENCODING_JSON and form:
-        return WireBody(multipart=_openai_multipart(attempt, renames))
-    body: dict[str, Any] = {}
-    for name, value in request.body.items():
-        if name in {"model", "stream"}:
-            continue
-        converted = _from_form(value) if form and name not in _TEXT_FIELDS else value
-        body[renames.get(name, name)] = converted
-    adaptations: list[str] = []
-    if request.uploads and effective_encoding == MEDIA_ENCODING_JSON:
-        for upload in request.uploads:
-            field_name = renames.get(upload.field, upload.field)
-            if field_name not in body:
-                body[field_name] = upload_to_data_uri(upload)
-        adaptations.append("encoding:multipart->json")
+    if effective_encoding == MEDIA_ENCODING_JSON:
+        body: dict[str, Any] = {}
+        for name, value in request.body.items():
+            if name in {"model", "stream"}:
+                continue
+            converted = (
+                _from_form(value) if form and name not in _TEXT_FIELDS else value
+            )
+            body[renames.get(name, name)] = converted
+        adaptations: list[str] = []
+        if request.uploads:
+            for upload in request.uploads:
+                field_name = renames.get(upload.field, upload.field)
+                if field_name not in body:
+                    body[field_name] = upload_to_data_uri(upload)
+            adaptations.append("encoding:multipart->json")
+            body["model"] = attempt.resolved.provider_model
+            return WireBody(
+                json=body,
+                encoded=json.dumps(body).encode("utf-8"),
+                adaptations=tuple(adaptations),
+            )
+        if form:
+            adaptations.append("encoding:multipart->json")
         body["model"] = attempt.resolved.provider_model
-        return WireBody(
-            json=body,
-            encoded=json.dumps(body).encode("utf-8"),
-            adaptations=tuple(adaptations),
+        return WireBody(json=body, adaptations=tuple(adaptations))
+    if effective_encoding == MEDIA_ENCODING_MULTIPART or form:
+        adaptations_mp = (
+            ("encoding:json->multipart",)
+            if effective_encoding == MEDIA_ENCODING_MULTIPART and not form
+            else ()
         )
+        return WireBody(
+            multipart=_openai_multipart(attempt, renames),
+            adaptations=adaptations_mp,
+        )
+    body = {
+        renames.get(name, name): value
+        for name, value in request.body.items()
+        if name not in {"model", "stream"}
+    }
     body["model"] = attempt.resolved.provider_model
     return WireBody(json=body)
 
@@ -820,11 +843,13 @@ def _needs_off_loop_encoding(
 ) -> bool:
     if surface.shape in _OFF_LOOP_SHAPES:
         return True
-    effective_encoding = encoding_override or surface.encoding
+    effective_encoding = (
+        encoding_override or attempt.encoding_override or surface.encoding
+    )
     if effective_encoding == MEDIA_ENCODING_JSON and bool(attempt.request.uploads):
         return True
     return (
-        effective_encoding == "multipart"
+        effective_encoding == MEDIA_ENCODING_MULTIPART
         and not attempt.request.uploads
         and has_decodable_data_uris(attempt.request.body)
     )
@@ -868,8 +893,11 @@ def build_request_body(
     called through :func:`build_wire_body`.
     """
 
-    effective_encoding = encoding_override or surface.encoding
+    effective_encoding = (
+        encoding_override or attempt.encoding_override or surface.encoding
+    )
     if surface.shape == MEDIA_SHAPE_OPENAI_IMAGES:
+        renames = dict(surface.renames) or None
         if attempt.request.uploads:
             if effective_encoding == MEDIA_ENCODING_JSON:
                 body, adaptations, not_forwarded = _openai_images_body(
@@ -885,59 +913,77 @@ def build_request_body(
                     not_forwarded=not_forwarded,
                     adaptations=(*adaptations, "encoding:multipart->json"),
                 )
-            renames = dict(surface.renames) or None
             return WireBody(multipart=_openai_multipart(attempt, renames))
-        if effective_encoding == "multipart" and has_decodable_data_uris(
-            attempt.request.body
+        if effective_encoding == MEDIA_ENCODING_MULTIPART or (
+            effective_encoding != MEDIA_ENCODING_JSON and attempt.request.multipart
         ):
-            decoded = data_uris_to_uploads(attempt.request.body.get("images", ()))
-            if decoded:
-                renames = dict(surface.renames) or None
-                return WireBody(
-                    multipart=_openai_multipart(
-                        attempt,
-                        renames,
-                        uploads=decoded,
-                        skip_fields=frozenset({"images"}),
-                    ),
-                    adaptations=("encoding:json->multipart",),
-                )
+            if has_decodable_data_uris(attempt.request.body):
+                decoded = data_uris_to_uploads(attempt.request.body.get("images", ()))
+                if decoded:
+                    return WireBody(
+                        multipart=_openai_multipart(
+                            attempt,
+                            renames,
+                            uploads=decoded,
+                            skip_fields=frozenset({"images"}),
+                        ),
+                        adaptations=("encoding:json->multipart",),
+                    )
+            adaptations_mp = (
+                ("encoding:json->multipart",) if not attempt.request.multipart else ()
+            )
+            return WireBody(
+                multipart=_openai_multipart(attempt, renames),
+                adaptations=adaptations_mp,
+            )
         body, adaptations, not_forwarded = _openai_images_body(
             attempt,
             surface=surface,
             approximate_mapping=approximate_mapping,
         )
+        if attempt.request.multipart and effective_encoding == MEDIA_ENCODING_JSON:
+            adaptations = (*adaptations, "encoding:multipart->json")
         return WireBody(
             json=body,
             not_forwarded=not_forwarded,
             adaptations=adaptations,
         )
     if surface.shape == MEDIA_SHAPE_OPENAI_SPEECH:
+        if effective_encoding == MEDIA_ENCODING_MULTIPART:
+            return WireBody(
+                multipart=_openai_multipart(attempt),
+                adaptations=("encoding:json->multipart",),
+            )
         # The client spoke this shape too: its fields (``stream_format``
         # included), the rail's model.
         body = dict(attempt.request.body)
         body["model"] = attempt.resolved.provider_model
         return WireBody(json=body)
     if surface.shape == MEDIA_SHAPE_OPENAI_TRANSCRIPTIONS:
-        if attempt.request.uploads and effective_encoding == MEDIA_ENCODING_JSON:
-            renames = dict(surface.renames)
+        renames = dict(surface.renames)
+        if effective_encoding == MEDIA_ENCODING_JSON:
             body = {
                 renames.get(name, name): value
                 for name, value in attempt.request.body.items()
                 if name not in {"model", "stream"}
             }
-            for upload in attempt.request.uploads:
-                field_name = renames.get(upload.field, upload.field)
-                if field_name not in body:
-                    body[field_name] = upload_to_data_uri(upload)
+            adaptations_list: list[str] = []
+            if attempt.request.uploads:
+                for upload in attempt.request.uploads:
+                    field_name = renames.get(upload.field, upload.field)
+                    if field_name not in body:
+                        body[field_name] = upload_to_data_uri(upload)
+                adaptations_list.append("encoding:multipart->json")
+            elif attempt.request.multipart:
+                adaptations_list.append("encoding:multipart->json")
             body["model"] = attempt.resolved.provider_model
             return WireBody(
                 json=body,
                 encoded=json.dumps(body).encode("utf-8"),
-                adaptations=("encoding:multipart->json",),
+                adaptations=tuple(adaptations_list),
             )
-        # Always an upload: the audio goes out as multipart, streamed.
-        return WireBody(multipart=_openai_multipart(attempt))
+        # Always an upload (or explicitly forced multipart): streamed multipart.
+        return WireBody(multipart=_openai_multipart(attempt, renames or None))
     if surface.shape == MEDIA_SHAPE_OPENAI_VIDEOS:
         return _openai_videos_body(
             surface, attempt, encoding_override=encoding_override

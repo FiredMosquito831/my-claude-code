@@ -325,3 +325,40 @@ def test_media_capture_records_surface_and_adaptations(
     assert params["media"]["surface"] == "openai_images"
     assert params["media"]["surface_source"] == "provider_default"
     assert "stripped:response_format(b64_json)" in params["media"]["adapted"]
+
+
+def test_custom_provider_media_encodings_and_agnes_preflight_persistence(
+    monkeypatch, tmp_path: Path
+) -> None:
+    reset_learned_fact_store()
+    reset_media_route_health_registries()
+    request_log.reset_request_log_stores()
+    monkeypatch.setenv("MCC_CONFIG_DIR", str(tmp_path))
+    registry = get_provider_registry()
+    entry = registry.add(
+        display_name="AgnesPinned",
+        base_url="https://agnes-pinned.example/v1",
+        api_keys=("sk-agnes-" + "a" * 30,),
+        media_operations=("video",),
+        media_encodings={"video": "json"},
+    )
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("content-type", ""))
+        return httpx.Response(200, json={"id": "vid-pinned-1", "status": "queued"})
+
+    settings = Settings.model_validate(
+        {
+            "MODEL_VIDEO": f"{entry.provider_id}/sora-2",
+            "PROVIDER_RETRY_ATTEMPTS": "1",
+        }
+    )
+    media = MediaRegistry(transport=httpx.MockTransport(handler))
+    with TestClient(create_test_app(settings, media=media)) as client:
+        resp = client.post(
+            "/v1/videos",
+            files={"prompt": (None, "pinned json video"), "seconds": (None, "4")},
+        )
+    assert resp.status_code == 200, resp.text
+    assert seen == ["application/json"]

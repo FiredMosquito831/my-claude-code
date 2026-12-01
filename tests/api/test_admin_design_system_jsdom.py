@@ -289,6 +289,9 @@ def test_with_both_features_off_every_view_is_the_base_tree(
         # 8.74.0 (PR 39): Coding Agents cards gain 3-state MCP mode controls,
         # the shared ~/.agents/skills/mcc-media panel, and per-card Skill buttons.
         "coding_agents",
+        # 8.79.0 (PR 44): Media Overrides editor on Models adds the Wire encoding
+        # selector (auto / json / multipart).
+        "models",
     }
     base = baseline["views"]
     mine = design_system_off["views"]

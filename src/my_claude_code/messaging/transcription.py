@@ -6,6 +6,8 @@ from typing import Any
 
 from loguru import logger
 
+from my_claude_code.core.voice_remediation import voice_extra_remediation
+
 _MODEL_MAP: dict[str, str] = {
     "tiny": "openai/whisper-tiny",
     "base": "openai/whisper-base",
@@ -80,7 +82,7 @@ class TranscriptionService:
         except ImportError as exc:
             raise ImportError(
                 "Local Whisper requires the voice_local extra. "
-                "Install with: uv sync --extra voice_local"
+                f"{voice_extra_remediation('voice_local')}"
             ) from exc
 
         token = self._huggingface_api_key or None

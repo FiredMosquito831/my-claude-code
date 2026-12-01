@@ -76,6 +76,7 @@ from my_claude_code.application.openrouter_live import LiveCatalogue
 from my_claude_code.application.route_health import RouteHealthRegistry
 from my_claude_code.config.admin.status import provider_config_status
 from my_claude_code.config.media_overrides import (
+    MediaEncodingOverride,
     MediaOperationOverride,
     MediaOverridesDocument,
     current_media_overrides,
@@ -95,6 +96,8 @@ from my_claude_code.config.media_request_fields import (
     without_statement,
 )
 from my_claude_code.config.media_surfaces import (
+    MEDIA_ENCODING_JSON,
+    MEDIA_ENCODING_MULTIPART,
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
@@ -108,6 +111,7 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_VIDEO_EDIT,
     MEDIA_OPERATION_VIDEO_RETRIEVE,
     MEDIA_OPERATIONS,
+    MEDIA_SHAPE_NIM_RIVA_GRPC,
     MediaSurface,
     effective_surfaces_for,
     surface_key,
@@ -121,6 +125,10 @@ from my_claude_code.config.provider_catalog import PROVIDER_CATALOG, ProviderDes
 from my_claude_code.config.provider_registry import get_provider_registry
 from my_claude_code.config.settings import Settings
 from my_claude_code.core.request_log import store_from_settings
+from my_claude_code.core.voice_remediation import (
+    is_riva_client_installed,
+    voice_extra_remediation,
+)
 
 from .admin_proxy_routes import _value_state
 from .admin_routes import require_loopback_admin
@@ -492,6 +500,25 @@ def _operation_capabilities(
     return filtered
 
 
+def _riva_capability_annotation(
+    descriptor: ProviderDescriptor | None, operation: str
+) -> dict[str, Any]:
+    """Annotate Riva gRPC ASR capabilities when ``nvidia-riva-client`` is absent."""
+
+    surfaces = () if descriptor is None else descriptor.media_surfaces
+    effective = effective_surfaces_for(surfaces, operation)
+    if not any(surface.shape == MEDIA_SHAPE_NIM_RIVA_GRPC for surface in effective):
+        return {}
+    if is_riva_client_installed():
+        return {"voice_extra_installed": True}
+    return {
+        "voice_extra_installed": False,
+        "missing_extra": "voice",
+        "missing_dependency": "nvidia-riva-client",
+        "remediation": voice_extra_remediation("voice"),
+    }
+
+
 #: Learned fact kinds surfaced on the Media Models inspector.
 MEDIA_FACT_KINDS: frozenset[str] = frozenset(
     {
@@ -795,7 +822,13 @@ def media_models_payload(
             )
             if ladder.candidates:
                 ladders[op] = serialize_media_endpoint_ladder(ladder)
-        row["capability"] = media_capability_summary(cap_profile)
+        cap_summary = media_capability_summary(cap_profile)
+        for op in placed_ops:
+            riva_note = _riva_capability_annotation(descriptor, op)
+            if riva_note:
+                cap_summary.update(riva_note)
+                break
+        row["capability"] = cap_summary
         row["endpoint_ladders"] = ladders
         row["learned_facts"] = serialized_facts
         row["overrides"] = _media_overrides_for_row(
@@ -910,7 +943,10 @@ def media_request_catalogue(
             operation: {
                 "endpoint": endpoints.get(operation),
                 "request_schema": request,
-                "capabilities": _operation_capabilities(cap_profile, operation),
+                "capabilities": {
+                    **_operation_capabilities(cap_profile, operation),
+                    **_riva_capability_annotation(descriptor, operation),
+                },
             }
             for operation, request in schemas[ref].items()
         }
@@ -1099,6 +1135,7 @@ class MediaOverridePayload(BaseModel):
     preferred_surface: str | None = Field(default=None, alias="preferredSurface")
     pin_surface: bool = Field(default=False, alias="pinSurface")
     surface: str | None = None
+    encoding: str | None = None
     param_defaults: dict[str, Any] = Field(default_factory=dict, alias="paramDefaults")
     unset_params: list[str] = Field(default_factory=list, alias="unsetParams")
 
@@ -1223,10 +1260,27 @@ async def set_media_override(
         if name not in clean_unset:
             clean_unset.append(name)
 
+    clean_encoding: MediaEncodingOverride | None = None
+    if payload.encoding is not None:
+        raw_enc = payload.encoding.strip().lower()
+        if raw_enc == MEDIA_ENCODING_JSON:
+            clean_encoding = "json"
+        elif raw_enc == MEDIA_ENCODING_MULTIPART:
+            clean_encoding = "multipart"
+        elif raw_enc and raw_enc != "auto":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid encoding {payload.encoding!r}; "
+                    "must be 'auto', 'json', or 'multipart'"
+                ),
+            )
+
     override = MediaOperationOverride(
         preferred_surface=clean_pref,
         pin_surface=pin_surface,
         surface=clean_surface,
+        encoding=clean_encoding,
         param_defaults=clean_defaults,
         unset_params=tuple(clean_unset),
     )

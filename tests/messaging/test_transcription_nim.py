@@ -242,3 +242,97 @@ def test_nim_asr_model_map_entries_are_real_function_ids() -> None:
         assert len(parts) == 5
         assert all(parts)
         assert language_code is not None
+
+
+def test_voice_extra_remediation_is_os_and_install_mode_aware() -> None:
+    from my_claude_code.core.voice_remediation import voice_extra_remediation
+
+    assert (
+        voice_extra_remediation("voice", editable=True)
+        == "Install with: uv sync --extra voice"
+    )
+    assert (
+        voice_extra_remediation("voice_local", editable=True)
+        == "Install with: uv sync --extra voice_local"
+    )
+
+    win_voice = voice_extra_remediation("voice", platform="win32", editable=False)
+    assert "install.ps1 -VoiceNim" in win_voice
+    assert "-VoiceAll" in win_voice
+    assert "os error 32" in win_voice
+    assert "nvidia-riva-client" in win_voice
+    assert "uv sync" not in win_voice
+
+    win_local = voice_extra_remediation("voice_local", platform="win32", editable=False)
+    assert "install.ps1 -VoiceLocal" in win_local
+    assert "os error 32" in win_local
+    assert "uv sync" not in win_local
+
+    posix_voice = voice_extra_remediation("voice", platform="linux", editable=False)
+    assert "install.sh --voice-nim" in posix_voice
+    assert "uv sync" not in posix_voice
+
+    posix_local = voice_extra_remediation(
+        "voice_local", platform="darwin", editable=False
+    )
+    assert "install.sh --voice-local" in posix_local
+    assert "uv sync" not in posix_local
+
+
+@pytest.mark.asyncio
+async def test_nvidia_nim_transcriber_supports_new_models_and_raw_uuid(
+    tmp_path: Path,
+) -> None:
+    wav = tmp_path / "stub.wav"
+    wav.write_bytes(b"audio bytes")
+    raw_uuid = "12345678-1234-5678-1234-567812345678"
+    for model, expected_fid in (
+        ("nvidia/parakeet-tdt-0.6b-v2", "d3fe9151-442b-4204-a70d-5fcc597fd610"),
+        ("nvidia/parakeet-tdt-0.6b", "d3fe9151-442b-4204-a70d-5fcc597fd610"),
+        ("nvidia/canary-1b-asr", "b0e8b4a5-217c-40b7-9b96-17d84e666317"),
+        (raw_uuid, raw_uuid),
+    ):
+        transcriber = NvidiaNimTranscriber(model=model, api_key="test-nim-key")
+        riva, client, _asr, _auth = _fake_riva_client("ok")
+        with patch.dict("sys.modules", {"riva": riva, "riva.client": client}):
+            result = await transcriber.transcribe(wav)
+        assert result == "ok"
+        assert client.Auth.call_args.kwargs["metadata_args"][0] == [
+            "function-id",
+            expected_fid,
+        ]
+
+
+def test_missing_extra_errors_use_remediation_helper(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+
+    from my_claude_code.messaging.transcription import TranscriptionService
+
+    wav = tmp_path / "stub.wav"
+    wav.write_bytes(b"audio bytes")
+    monkeypatch.setattr(
+        "my_claude_code.providers.nvidia_nim.voice.voice_extra_remediation",
+        lambda extra: f"TEST_REMEDIATION:{extra}",
+    )
+    monkeypatch.setattr(
+        "my_claude_code.messaging.transcription.voice_extra_remediation",
+        lambda extra: f"TEST_REMEDIATION:{extra}",
+    )
+
+    transcriber = NvidiaNimTranscriber(
+        model="nvidia/parakeet-tdt-0.6b-v2", api_key="test-nim-key"
+    )
+    with (
+        patch.dict(sys.modules, {"riva": None, "riva.client": None}),
+        pytest.raises(ImportError, match="TEST_REMEDIATION:voice"),
+    ):
+        asyncio.run(transcriber.transcribe(wav))
+
+    local_service = TranscriptionService(model="tiny", device="cpu")
+    with (
+        patch.dict(sys.modules, {"torch": None, "transformers": None}),
+        pytest.raises(ImportError, match="TEST_REMEDIATION:voice_local"),
+    ):
+        asyncio.run(local_service.transcribe(wav))
