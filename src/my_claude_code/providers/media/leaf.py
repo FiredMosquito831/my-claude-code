@@ -486,7 +486,7 @@ class MediaLeaf:
             overrides=overrides,
         )
         adaptations: list[str] = list(preflight_adaptations)
-        encoding_override: str | None = None
+        encoding_override: str | None = current_attempt.encoding_override
         tried_shapes: set[tuple[str, str, str]] = {
             (surface_key(active_surface), active_surface.shape, active_surface.path)
         }

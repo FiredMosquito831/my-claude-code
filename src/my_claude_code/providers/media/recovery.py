@@ -29,8 +29,9 @@ from my_claude_code.config.media_overrides import (
 )
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
-    MEDIA_OPERATION_IMAGE_EDIT,
+    MEDIA_ENCODING_MULTIPART,
     MediaSurface,
+    fallback_operation_for,
     surface_key,
 )
 from my_claude_code.providers.recovery import (
@@ -56,7 +57,6 @@ from .translation import (
     ASPECT_TO_DEFAULT_SIZE,
     EXACT_SIZE_TO_ASPECT,
     UPLOAD_TRANSLATABLE_OPERATIONS,
-    has_decodable_data_uris,
     translate_size_and_aspect,
 )
 
@@ -246,12 +246,20 @@ def apply_media_preflight(
     adaptations: list[str] = []
 
     resolved_override: MediaOperationOverride | None = None
+    fallback_override: MediaOperationOverride | None = None
+    fallback_op = fallback_operation_for(attempt.request.operation)
     if isinstance(overrides, MediaOverridesDocument):
         resolved_override = effective_media_override(
             overrides,
             attempt.resolved.provider_model_ref,
             attempt.request.operation,
         )
+        if fallback_op is not None and surface.operation == fallback_op:
+            fallback_override = effective_media_override(
+                overrides,
+                attempt.resolved.provider_model_ref,
+                fallback_op,
+            )
     elif isinstance(overrides, MediaOperationOverride):
         resolved_override = overrides
 
@@ -265,14 +273,56 @@ def apply_media_preflight(
                 body[def_key] = def_val
                 adaptations.append(f"override:default:{def_key}")
 
+    explicit_encoding = (
+        resolved_override.encoding
+        if resolved_override is not None and resolved_override.encoding is not None
+        else (
+            fallback_override.encoding
+            if fallback_override is not None and fallback_override.encoding is not None
+            else None
+        )
+    )
+    encoding_override: str | None = attempt.encoding_override
+    if explicit_encoding is not None:
+        encoding_override = explicit_encoding
+        adaptations.append(f"override:encoding:{explicit_encoding}")
+
     if mode != "off" and surface.shape in PASSTHROUGH_SHAPES:
-        refused_fields, enums, _ = _collect_media_param_facts(
+        refused_fields, enums, refused_encodings = _collect_media_param_facts(
             learned_facts,
             provider_id=attempt.resolved.provider_id,
             model_id=attempt.resolved.provider_model,
             model_ref=attempt.resolved.provider_model_ref,
             operation=attempt.request.operation,
         )
+        if (
+            not refused_encodings
+            and fallback_op is not None
+            and surface.operation == fallback_op
+        ):
+            _, _, refused_encodings = _collect_media_param_facts(
+                learned_facts,
+                provider_id=attempt.resolved.provider_id,
+                model_id=attempt.resolved.provider_model,
+                model_ref=attempt.resolved.provider_model_ref,
+                operation=fallback_op,
+            )
+        if explicit_encoding is None and refused_encodings:
+            client_is_form = bool(attempt.request.uploads) or attempt.request.multipart
+            if (
+                MEDIA_ENCODING_MULTIPART in refused_encodings
+                and MEDIA_ENCODING_JSON not in refused_encodings
+            ):
+                encoding_override = MEDIA_ENCODING_JSON
+                if client_is_form:
+                    adaptations.append("encoding:multipart->json")
+            elif (
+                MEDIA_ENCODING_JSON in refused_encodings
+                and MEDIA_ENCODING_MULTIPART not in refused_encodings
+            ):
+                encoding_override = MEDIA_ENCODING_MULTIPART
+                if not client_is_form:
+                    adaptations.append("encoding:json->multipart")
         if (
             "response_format" in refused_fields
             and body.get("response_format") == "b64_json"
@@ -331,10 +381,21 @@ def apply_media_preflight(
                             f"clamped:{field_name}({current}->{clamped})"
                         )
 
-    if body == attempt.request.body and not adaptations:
+    if (
+        body == attempt.request.body
+        and not adaptations
+        and encoding_override == attempt.encoding_override
+    ):
         return attempt, ()
     updated_request = dataclasses.replace(attempt.request, body=body)
-    return dataclasses.replace(attempt, request=updated_request), tuple(adaptations)
+    return (
+        dataclasses.replace(
+            attempt,
+            request=updated_request,
+            encoding_override=encoding_override,
+        ),
+        tuple(adaptations),
+    )
 
 
 def retry_plan_on_media_failure(
@@ -397,53 +458,56 @@ def retry_plan_on_media_failure(
             )
 
     # 2) Multipart <-> JSON encoding refusal retry.
-    refused_encoding = is_media_encoding_refusal(
-        status_code, content, sent_encoding=sent_encoding
-    )
-    if refused_encoding is not None:
-        evidence = content[:400].decode("utf-8", errors="ignore")
-        if (
-            refused_encoding == "multipart"
-            and MEDIA_ENCODING_JSON not in tried_enc_set
-            and attempt.request.uploads
-            and attempt.request.operation in UPLOAD_TRANSLATABLE_OPERATIONS
-        ):
-            return MediaRecoveryStep(
-                kind="encoding",
-                surface=surface,
-                body=dict(current_body),
-                encoding_override=MEDIA_ENCODING_JSON,
-                adaptations=("encoding:multipart->json",),
-                learned_facts=(
-                    (
-                        FACT_MEDIA_ENCODING_REFUSED,
-                        True,
-                        f"{attempt.request.operation}:multipart",
-                        evidence,
-                    ),
-                ),
+    if surface.shape in PASSTHROUGH_SHAPES:
+        refused_encoding = is_media_encoding_refusal(
+            status_code, content, sent_encoding=sent_encoding
+        )
+        if refused_encoding is not None:
+            evidence = content[:400].decode("utf-8", errors="ignore")
+            can_encode_json = (
+                not attempt.request.uploads
+                or attempt.request.operation in UPLOAD_TRANSLATABLE_OPERATIONS
             )
-        if (
-            refused_encoding == MEDIA_ENCODING_JSON
-            and "multipart" not in tried_enc_set
-            and attempt.request.operation == MEDIA_OPERATION_IMAGE_EDIT
-            and has_decodable_data_uris(current_body)
-        ):
-            return MediaRecoveryStep(
-                kind="encoding",
-                surface=surface,
-                body=dict(current_body),
-                encoding_override="multipart",
-                adaptations=("encoding:json->multipart",),
-                learned_facts=(
-                    (
-                        FACT_MEDIA_ENCODING_REFUSED,
-                        True,
-                        f"{attempt.request.operation}:json",
-                        evidence,
+            if (
+                refused_encoding == MEDIA_ENCODING_MULTIPART
+                and MEDIA_ENCODING_JSON not in tried_enc_set
+                and can_encode_json
+            ):
+                return MediaRecoveryStep(
+                    kind="encoding",
+                    surface=surface,
+                    body=dict(current_body),
+                    encoding_override=MEDIA_ENCODING_JSON,
+                    adaptations=("encoding:multipart->json",),
+                    learned_facts=(
+                        (
+                            FACT_MEDIA_ENCODING_REFUSED,
+                            True,
+                            f"{attempt.request.operation}:multipart",
+                            evidence,
+                        ),
                     ),
-                ),
-            )
+                )
+            if (
+                refused_encoding == MEDIA_ENCODING_JSON
+                and MEDIA_ENCODING_MULTIPART not in tried_enc_set
+                and attempt.request.operation in UPLOAD_TRANSLATABLE_OPERATIONS
+            ):
+                return MediaRecoveryStep(
+                    kind="encoding",
+                    surface=surface,
+                    body=dict(current_body),
+                    encoding_override=MEDIA_ENCODING_MULTIPART,
+                    adaptations=("encoding:json->multipart",),
+                    learned_facts=(
+                        (
+                            FACT_MEDIA_ENCODING_REFUSED,
+                            True,
+                            f"{attempt.request.operation}:json",
+                            evidence,
+                        ),
+                    ),
+                )
 
     # 3) Parameter refusal recovery.
     if tried_param_retry or mode == "off" or surface.shape not in PASSTHROUGH_SHAPES:

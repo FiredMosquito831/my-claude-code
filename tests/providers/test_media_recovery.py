@@ -20,8 +20,13 @@ from my_claude_code.config.media_overrides import (
     MediaOverridesDocument,
 )
 from my_claude_code.config.media_surfaces import (
+    MEDIA_ENCODING_JSON,
+    MEDIA_ENCODING_MULTIPART,
+    MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_VIDEO_CREATE,
+    MEDIA_OPERATION_VIDEO_EDIT,
+    image_edit_surface,
     image_generation_surface,
     video_surfaces,
 )
@@ -31,8 +36,10 @@ from my_claude_code.config.settings import Settings
 from my_claude_code.core import request_log
 from my_claude_code.core.failures import ExecutionFailure
 from my_claude_code.providers.base import ProviderConfig
+from my_claude_code.providers.media.adapters import build_request_body
 from my_claude_code.providers.media.leaf import MediaLeaf
 from my_claude_code.providers.media.param_refusal import (
+    is_media_encoding_refusal,
     note_param_refusal,
     parse_param_enum_refusal,
 )
@@ -45,6 +52,7 @@ from my_claude_code.providers.media.recovery import (
 from my_claude_code.providers.media.registry import MediaRegistry
 from my_claude_code.providers.rate_limit import ProviderRateLimiter
 from my_claude_code.providers.recovery import (
+    FACT_MEDIA_ENCODING_REFUSED,
     FACT_MEDIA_PARAM_ENUM,
     FACT_MEDIA_PARAM_REFUSED,
     learned_fact_store,
@@ -421,3 +429,241 @@ def test_apply_media_preflight_injects_overrides_and_never_touches_core() -> Non
     assert updated.request.body == {"prompt": "my cat", "quality": "high"}
     assert "override:unset:style" in adaptations
     assert "override:default:quality" in adaptations
+
+
+def test_is_media_encoding_refusal_symmetric_phrasings_and_syntax_exclusion() -> None:
+    agnes = json.dumps(
+        {
+            "error": {
+                "code": "invalid_request",
+                "message": "This endpoint only supports Content-Type: application/json. Please send a JSON request body.",
+            }
+        }
+    ).encode()
+    assert (
+        is_media_encoding_refusal(400, agnes, sent_encoding="multipart") == "multipart"
+    )
+    assert (
+        is_media_encoding_refusal(
+            400,
+            b'{"error": {"message": "This endpoint only supports Content-Type: application/json."}}',
+            sent_encoding="multipart",
+        )
+        == "multipart"
+    )
+    assert (
+        is_media_encoding_refusal(
+            400,
+            b'{"error": {"message": "Please send a JSON request body."}}',
+            sent_encoding="multipart",
+        )
+        == "multipart"
+    )
+    assert (
+        is_media_encoding_refusal(
+            400,
+            b'{"error": {"message": "Content-Type must be application/json"}}',
+            sent_encoding="multipart",
+        )
+        == "multipart"
+    )
+    assert (
+        is_media_encoding_refusal(
+            400,
+            b'{"error": {"message": "does not support multipart"}}',
+            sent_encoding="multipart",
+        )
+        == "multipart"
+    )
+    assert (
+        is_media_encoding_refusal(
+            400,
+            b'{"error": {"message": "This endpoint only supports Content-Type: multipart/form-data. Please send a multipart request body."}}',
+            sent_encoding="json",
+        )
+        == "json"
+    )
+    assert (
+        is_media_encoding_refusal(
+            400,
+            b'{"error": {"message": "does not support application/json"}}',
+            sent_encoding="json",
+        )
+        == "json"
+    )
+    # JSON syntax errors must NOT flip to multipart.
+    for msg in (
+        b'{"error": "invalid json"}',
+        b'{"detail": "JSON decode error: Expecting value"}',
+        b'{"message": "Unexpected token } in JSON"}',
+    ):
+        assert is_media_encoding_refusal(400, msg, sent_encoding="json") is None
+
+
+def test_text_only_video_create_and_url_video_edit_recover_agnes_400_and_preflight() -> (
+    None
+):
+    reset_learned_fact_store()
+    seen: list[tuple[str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ctype = request.headers.get("content-type", "")
+        seen.append((ctype, request.content))
+        if ctype.startswith("multipart/form-data"):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "invalid_request",
+                        "message": "This endpoint only supports Content-Type: application/json. Please send a JSON request body.",
+                    }
+                },
+            )
+        return httpx.Response(200, json={"id": "vid-agnes-1", "status": "queued"})
+
+    leaf = MediaLeaf(
+        provider_id="prov",
+        config=ProviderConfig(api_key="k", base_url="https://api.example.invalid/v1"),
+        surfaces=video_surfaces(),
+        rate_limiter=_limiter(),
+        transport=httpx.MockTransport(handler),
+    )
+
+    # 1) Text-only multipart video_create (uploads=()) retries as JSON on 400.
+    create_attempt = MediaAttempt(
+        request=MediaRequest(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            rail=MediaRail.VIDEO,
+            model="prov/sora-2",
+            body={"prompt": "ocean wave", "seconds": "8"},
+            multipart=True,
+        ),
+        resolved=_attempt(MEDIA_OPERATION_VIDEO_CREATE, {}).resolved,
+    )
+    first = asyncio.run(leaf.execute(create_attempt).__anext__())
+    assert isinstance(first, MediaResponse)
+    assert first.status_code == 200
+    assert "encoding:multipart->json" in first.adaptations
+    assert len(seen) == 2
+    assert seen[0][0].startswith("multipart/form-data")
+    assert seen[1][0] == "application/json"
+    assert json.loads(seen[1][1]) == {
+        "prompt": "ocean wave",
+        "seconds": 8,
+        "model": "gpt-image-1",
+    }
+    assert any(
+        f.fact_kind == FACT_MEDIA_ENCODING_REFUSED
+        and f.detail == "video_create:multipart"
+        for f in learned_fact_store().all_facts()
+    )
+
+    # 2) Second video_create uses preflight FACT_MEDIA_ENCODING_REFUSED -> attempt 0 is JSON (1 call).
+    seen.clear()
+    second = asyncio.run(leaf.execute(create_attempt).__anext__())
+    assert isinstance(second, MediaResponse)
+    assert len(seen) == 1
+    assert seen[0][0] == "application/json"
+    assert "encoding:multipart->json" in second.adaptations
+
+    # 3) Q4=Opt A: video_edit falling back to video_create inherits video_create's learned fact!
+    seen.clear()
+    edit_attempt = MediaAttempt(
+        request=MediaRequest(
+            operation=MEDIA_OPERATION_VIDEO_EDIT,
+            rail=MediaRail.VIDEO,
+            model="prov/sora-2",
+            body={"prompt": "pan left", "video": "https://cdn.example/clip.mp4"},
+            multipart=True,
+        ),
+        resolved=_attempt(MEDIA_OPERATION_VIDEO_CREATE, {}).resolved,
+    )
+    edited = asyncio.run(leaf.execute(edit_attempt).__anext__())
+    assert isinstance(edited, MediaResponse)
+    assert len(seen) == 1
+    assert seen[0][0] == "application/json"
+    assert json.loads(seen[0][1])["video"] == "https://cdn.example/clip.mp4"
+
+
+def test_json_to_multipart_recovery_and_adapter_for_text_and_url_only_requests() -> (
+    None
+):
+    reset_learned_fact_store()
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ctype = request.headers.get("content-type", "")
+        seen.append(ctype)
+        if ctype == "application/json":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "This endpoint only supports Content-Type: multipart/form-data. Please send a multipart request body."
+                    }
+                },
+            )
+        return httpx.Response(200, json={"id": "vid-mp-1", "status": "queued"})
+
+    leaf = MediaLeaf(
+        provider_id="prov",
+        config=ProviderConfig(api_key="k", base_url="https://api.example.invalid/v1"),
+        surfaces=video_surfaces(),
+        rate_limiter=_limiter(),
+        transport=httpx.MockTransport(handler),
+    )
+    attempt = MediaAttempt(
+        request=MediaRequest(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            rail=MediaRail.VIDEO,
+            model="prov/sora-2",
+            body={"prompt": "city skyline"},
+            multipart=False,
+        ),
+        resolved=_attempt(MEDIA_OPERATION_VIDEO_CREATE, {}).resolved,
+    )
+    first = asyncio.run(leaf.execute(attempt).__anext__())
+    assert isinstance(first, MediaResponse)
+    assert first.status_code == 200
+    assert "encoding:json->multipart" in first.adaptations
+    assert len(seen) == 2
+    assert seen[0] == "application/json"
+    assert seen[1].startswith("multipart/form-data")
+
+    # Verify build_request_body emits multipart for image_edit URL-only when forced.
+    img_wire = build_request_body(
+        image_edit_surface(),
+        _attempt(
+            MEDIA_OPERATION_IMAGE_EDIT,
+            {"prompt": "recolor", "image": "https://cdn.example/a.png"},
+        ),
+        encoding_override=MEDIA_ENCODING_MULTIPART,
+    )
+    assert img_wire.multipart is not None
+    assert "encoding:json->multipart" in img_wire.adaptations
+
+    # Explicit MediaOperationOverride(encoding="multipart") overrides learned multipart refusal.
+    overrides = MediaOverridesDocument(
+        models={
+            "prov/gpt-image-1": {
+                MEDIA_OPERATION_VIDEO_CREATE: MediaOperationOverride(
+                    encoding=MEDIA_ENCODING_MULTIPART
+                )
+            }
+        }
+    )
+    updated, preflight_adapt = apply_media_preflight(
+        attempt,
+        video_surfaces()[0],
+        overrides=overrides,
+        learned_facts=learned_fact_store().all_facts(),
+    )
+    assert updated.encoding_override == MEDIA_ENCODING_MULTIPART
+    assert "override:encoding:multipart" in preflight_adapt
+    # Also verify JSON explicit override on build_request_body:
+    json_wire = build_request_body(
+        video_surfaces(encoding=MEDIA_ENCODING_JSON)[0],
+        attempt,
+        encoding_override=MEDIA_ENCODING_JSON,
+    )
+    assert json_wire.json is not None and json_wire.multipart is None

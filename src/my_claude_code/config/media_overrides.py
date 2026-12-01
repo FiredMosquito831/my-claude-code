@@ -38,12 +38,16 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 
 from my_claude_code.config.atomic_json import write_json_document_atomically
-from my_claude_code.config.media_surfaces import MEDIA_OPERATIONS
+from my_claude_code.config.media_surfaces import (
+    MEDIA_ENCODING_JSON,
+    MEDIA_ENCODING_MULTIPART,
+    MEDIA_OPERATIONS,
+)
 from my_claude_code.config.model_overrides import normalize_override_key
 from my_claude_code.config.paths import media_overrides_path
 
@@ -55,6 +59,9 @@ _FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _SURFACE_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
+MediaEncodingOverride = Literal["json", "multipart"]
+
+
 @dataclass(frozen=True, slots=True)
 class MediaOperationOverride:
     """Operator routing and parameter overrides for one media operation."""
@@ -62,6 +69,7 @@ class MediaOperationOverride:
     preferred_surface: str | None = None
     pin_surface: bool = False
     surface: str | None = None
+    encoding: MediaEncodingOverride | None = None
     param_defaults: Mapping[str, Any] = field(default_factory=dict)
     unset_params: tuple[str, ...] = ()
 
@@ -83,6 +91,7 @@ class MediaOperationOverride:
             self.preferred_surface is None
             and not self.pin_surface
             and self.surface is None
+            and self.encoding is None
             and not self.param_defaults
             and not self.unset_params
         )
@@ -97,6 +106,8 @@ class MediaOperationOverride:
             row["preferred_surface"] = self.preferred_surface
         if self.pin_surface or self.preferred_surface is not None:
             row["pin_surface"] = self.pin_surface
+        if self.encoding is not None:
+            row["encoding"] = self.encoding
         if self.param_defaults:
             row["param_defaults"] = dict(self.param_defaults)
         if self.unset_params:
@@ -229,6 +240,30 @@ def _parse_unset_params(raw: object, where: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _clean_encoding(raw: object, where: str) -> MediaEncodingOverride | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        logger.warning(
+            "MEDIA OVERRIDES: '{}.encoding' must be a string; ignoring it",
+            where,
+        )
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    if cleaned == MEDIA_ENCODING_JSON:
+        return "json"
+    if cleaned == MEDIA_ENCODING_MULTIPART:
+        return "multipart"
+    logger.warning(
+        "MEDIA OVERRIDES: '{}.encoding' has invalid value {!r}; ignoring it",
+        where,
+        cleaned,
+    )
+    return None
+
+
 def _parse_operation_override(raw: object, where: str) -> MediaOperationOverride | None:
     if not isinstance(raw, Mapping):
         logger.warning("MEDIA OVERRIDES: '{}' is not an object; ignoring it", where)
@@ -237,6 +272,7 @@ def _parse_operation_override(raw: object, where: str) -> MediaOperationOverride
         raw.get("preferred_surface"), where, "preferred_surface"
     )
     surface = _clean_surface_name(raw.get("surface"), where, "surface")
+    encoding = _clean_encoding(raw.get("encoding"), where)
     raw_pin = raw.get("pin_surface")
     if raw_pin is not None and not isinstance(raw_pin, bool):
         logger.warning(
@@ -252,6 +288,7 @@ def _parse_operation_override(raw: object, where: str) -> MediaOperationOverride
         preferred_surface=preferred,
         pin_surface=pin_surface,
         surface=surface,
+        encoding=encoding,
         param_defaults=param_defaults,
         unset_params=unset_params,
     )
@@ -454,6 +491,9 @@ def effective_media_override(
         preferred_surface=preferred,
         pin_surface=pin_surface,
         surface=surface,
+        encoding=(
+            model_ov.encoding if model_ov.encoding is not None else provider_ov.encoding
+        ),
         param_defaults=merged_defaults,
         unset_params=merged_unset,
     )
@@ -522,6 +562,7 @@ __all__ = [
     "EMPTY_MEDIA_OVERRIDES",
     "MODELS_KEY",
     "PROVIDERS_KEY",
+    "MediaEncodingOverride",
     "MediaOperationOverride",
     "MediaOperationOverrides",
     "MediaOverridesDocument",

@@ -275,3 +275,41 @@ def test_current_media_overrides_uses_path_and_stat_cache(
     finally:
         reset_media_overrides_cache()
         reset_config_dir_cache()
+
+
+def test_media_override_encoding_roundtrip_and_merge(tmp_path: Path) -> None:
+    path = tmp_path / MEDIA_OVERRIDES_FILENAME
+    doc = MediaOverridesDocument(
+        providers={
+            "custom_agnes": {
+                MEDIA_OPERATION_VIDEO_CREATE: MediaOperationOverride(encoding="json")
+            }
+        },
+        models={
+            "custom_agnes/sora-2": {
+                MEDIA_OPERATION_VIDEO_CREATE: MediaOperationOverride(
+                    encoding="multipart",
+                    param_defaults={"seconds": 8},
+                )
+            },
+            "custom_agnes/other": {
+                MEDIA_OPERATION_VIDEO_CREATE: MediaOperationOverride(
+                    param_defaults={"seconds": 4}
+                )
+            },
+        },
+    )
+    save_media_overrides(doc, path)
+    loaded = load_media_overrides(path)
+    assert (
+        effective_media_override(
+            loaded, "custom_agnes/sora-2", MEDIA_OPERATION_VIDEO_CREATE
+        ).encoding
+        == "multipart"
+    )
+    assert (
+        effective_media_override(
+            loaded, "custom_agnes/other", MEDIA_OPERATION_VIDEO_CREATE
+        ).encoding
+        == "json"
+    )

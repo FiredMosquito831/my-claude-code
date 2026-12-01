@@ -9615,6 +9615,10 @@ def test_media_inspector_panel_renders_ladders_overrides_and_learned_facts(
         "unset": "quality",
         "options": ["", "gemini_veo_lro", "openai_videos"],
     }
+    assert insp["overrideEncoding"] == {
+        "initial": "",
+        "options": ["", "json", "multipart"],
+    }
     (save_post,) = insp["overrideSavePosts"]
     assert save_post["path"] == "/admin/api/media/overrides"
     assert save_post["body"] == {
@@ -9810,6 +9814,8 @@ def test_ticking_a_media_endpoint_submits_it_and_a_create_sends_none(
     card = rendered["customProviders"]
 
     assert card["patchedMedia"] == ["speech", "transcribe"]
+    assert card["mediaEncodingOptions"] == ["", "json", "multipart"]
+    assert card["patchedMediaEncodings"] == {"transcribe": "json"}
     assert card["createdMedia"] == []
 
 

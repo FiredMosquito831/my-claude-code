@@ -1695,3 +1695,7 @@ RC_REASONING_EFFORT_VALUES: tuple[str, ...] = (
 MEDIA_PARAM_RECOVERY_MODE_DEFAULT = "lossless"
 MEDIA_PARAM_RECOVERY_MODES: tuple[str, ...] = ("lossless", "strip_optional", "off")
 MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT = False
+
+# Optional mapping of NVIDIA NIM Riva ASR model slugs to NVCF UUID function IDs
+# (JSON object or comma-separated ``model=uuid`` entries).
+NIM_ASR_FUNCTION_IDS_ENV = "NIM_ASR_FUNCTION_IDS"

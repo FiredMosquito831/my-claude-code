@@ -30,7 +30,11 @@ from my_claude_code.config.credential_names import (
     forget_pool,
     set_name,
 )
-from my_claude_code.config.media_surfaces import CUSTOM_MEDIA_OPERATIONS
+from my_claude_code.config.media_surfaces import (
+    CUSTOM_MEDIA_OPERATIONS,
+    MEDIA_ENCODING_JSON,
+    MEDIA_ENCODING_MULTIPART,
+)
 from my_claude_code.config.model_overrides import (
     ModelParameterOverrides,
     current_model_overrides,
@@ -43,6 +47,7 @@ from my_claude_code.config.provider_registry import (
     custom_provider_id,
     get_provider_registry,
     normalize_custom_cache_affinity,
+    normalize_custom_media_encodings,
     normalize_custom_media_operations,
     normalize_custom_surfaces,
 )
@@ -119,6 +124,9 @@ class CustomProviderCreatePayload(BaseModel):
     # The media endpoints this host serves (7.67.0). Absent or empty: none,
     # which is every custom provider before this field existed.
     media_operations: list[str] | None = None
+    # Optional per-operation wire encoding (``"json"`` | ``"multipart"``)
+    # for declared ``media_operations`` (8.79.0).
+    media_encodings: dict[str, str] | None = None
     # Opt-in per-card worker cache affinity (``"off"`` | ``"body"`` |
     # ``"header"`` | ``"both"``). Absent or ``"off"`` keeps v8.28.0 bytes.
     cache_affinity: str | None = None
@@ -143,6 +151,8 @@ class CustomProviderUpdatePayload(BaseModel):
     # The media endpoints, the same way: absent leaves them, a list (empty
     # included) replaces them.
     media_operations: list[str] | None = None
+    # Optional per-operation wire encoding map; ``None`` leaves untouched.
+    media_encodings: dict[str, str] | None = None
     # Absent leaves cache affinity unchanged; a valid mode replaces it.
     cache_affinity: str | None = None
 
@@ -226,6 +236,15 @@ def _validated_media_operations(value: list[str] | None) -> tuple[str, ...]:
     """The registry's own check, answered as the chat surfaces' one is."""
     try:
         return normalize_custom_media_operations(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _validated_media_encodings(
+    value: dict[str, str] | None, *, operations: tuple[str, ...]
+) -> dict[str, str]:
+    try:
+        return dict(normalize_custom_media_encodings(value, operations=operations))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -321,6 +340,12 @@ def _serialize_entry(
         "available_media_operations": [
             {"value": value, "label": CUSTOM_MEDIA_OPERATION_LABELS[value]}
             for value in CUSTOM_MEDIA_OPERATIONS
+        ],
+        "media_encodings": dict(entry.media_encodings),
+        "available_media_encodings": [
+            {"value": "", "label": "Auto"},
+            {"value": MEDIA_ENCODING_JSON, "label": "JSON"},
+            {"value": MEDIA_ENCODING_MULTIPART, "label": "Multipart"},
         ],
         "cache_affinity": entry.cache_affinity,
         "available_cache_affinity_modes": [
@@ -431,6 +456,9 @@ async def create_custom_provider(
     rotation = _validate_rotation(payload.credential_rotation)
     proxy = _normalize_proxy(payload.proxy)
     media_operations = _validated_media_operations(payload.media_operations)
+    media_encodings = _validated_media_encodings(
+        payload.media_encodings, operations=media_operations
+    )
     cache_affinity = _validated_cache_affinity(payload.cache_affinity)
     # The registry would happily allocate ``custom_acme_2`` for a second
     # provider named "Acme"; two identically-named cards are indistinguishable
@@ -450,6 +478,7 @@ async def create_custom_provider(
             proxy=proxy,
             surfaces=payload.surfaces,
             media_operations=media_operations,
+            media_encodings=media_encodings,
             cache_affinity=cache_affinity,
         )
     except ValueError as exc:
@@ -524,6 +553,11 @@ async def update_custom_provider(
     if payload.media_operations is not None:
         changes["media_operations"] = _validated_media_operations(
             payload.media_operations
+        )
+    if payload.media_encodings is not None:
+        target_ops = changes.get("media_operations", existing.media_operations)
+        changes["media_encodings"] = _validated_media_encodings(
+            payload.media_encodings, operations=target_ops
         )
     if payload.cache_affinity is not None:
         changes["cache_affinity"] = _validated_cache_affinity(payload.cache_affinity)

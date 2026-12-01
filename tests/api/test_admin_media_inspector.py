@@ -410,3 +410,31 @@ def test_request_endpoint_routing_media_provenance_and_legacy_untouched(
         "surface_source": "learned",
         "adapted": ["multipart->json"],
     }
+
+
+def test_media_override_encoding_save_and_validation(
+    monkeypatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+    client = _local_client(settings)
+
+    saved = client.post(
+        "/admin/api/media/overrides",
+        json={
+            "modelRef": GEMINI_VIDEO,
+            "operation": "video_create",
+            "encoding": "json",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["override"] == {"encoding": "json"}
+
+    bad = client.post(
+        "/admin/api/media/overrides",
+        json={
+            "modelRef": GEMINI_VIDEO,
+            "operation": "video_create",
+            "encoding": "yaml",
+        },
+    )
+    assert bad.status_code == 400

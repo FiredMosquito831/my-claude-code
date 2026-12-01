@@ -195,6 +195,7 @@ class MediaAttempt:
 
     request: MediaRequest
     resolved: ResolvedModel
+    encoding_override: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

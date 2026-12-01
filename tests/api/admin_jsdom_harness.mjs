@@ -11699,6 +11699,13 @@ const customProviders = {};
     '#cpMediaOperations input[data-cp-media-operation="transcribe"]',
   );
   if (transcribeBox) transcribeBox.checked = true;
+  const transcribeEncodingSelect = doc.querySelector(
+    '#cpMediaOperations select[data-cp-media-encoding="transcribe"]',
+  );
+  customProviders.mediaEncodingOptions = transcribeEncodingSelect
+    ? Array.from(transcribeEncodingSelect.options).map((o) => o.value)
+    : [];
+  if (transcribeEncodingSelect) transcribeEncodingSelect.value = "json";
   const messagesBox = doc.querySelector(
     '#cpSurfaces input[data-cp-surface="messages"]',
   );
@@ -11726,6 +11733,14 @@ const customProviders = {};
         entry.method === "PATCH",
     );
     return sent.length ? sent[sent.length - 1].body.media_operations : null;
+  })();
+  customProviders.patchedMediaEncodings = (() => {
+    const sent = fetchBodies.filter(
+      (entry) =>
+        entry.path.startsWith("/admin/api/custom-providers/") &&
+        entry.method === "PATCH",
+    );
+    return sent.length ? sent[sent.length - 1].body.media_encodings : null;
   })();
   customProviders.patchedCacheAffinity = (() => {
     const sent = fetchBodies.filter(
@@ -16336,9 +16351,16 @@ const mediaDashboard = {};
 
   const ovForm = inspPanel.querySelector(".media-overrides-form");
   const ovPrefSelect = ovForm.querySelector('select[aria-label="Preferred surface"]');
+  const ovEncodingSelect = ovForm.querySelector('select[aria-label="Wire encoding"]');
   const ovPinCheck = ovForm.querySelector('input[aria-label="Pin surface"]');
   const ovDefaults = ovForm.querySelector('input[aria-label="Param defaults JSON"]');
   const ovUnset = ovForm.querySelector('input[aria-label="Unset params"]');
+  insp.overrideEncoding = ovEncodingSelect
+    ? {
+        initial: ovEncodingSelect.value,
+        options: Array.from(ovEncodingSelect.options).map((o) => o.value),
+      }
+    : null;
   insp.overrideInitial = {
     preferred: ovPrefSelect.value,
     pin: ovPinCheck.checked,
