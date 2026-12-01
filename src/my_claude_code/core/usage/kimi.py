@@ -25,7 +25,7 @@ from .reading import Balance, Reading, UsageUnreadable
 __all__ = ["parse"]
 
 
-def parse(body: bytes) -> Reading:
+def parse(body: bytes, *, now: float | None = None) -> Reading:
     """``/v1/users/me/balance`` -> the three balances under ``data``."""
 
     document = decode_json(body)
@@ -40,7 +40,7 @@ def parse(body: bytes) -> Reading:
             "available_balance, cash_balance or voucher_balance are present"
         )
 
-    fetched_at = time.time()
+    fetched_at = time.time() if now is None else float(now)
     balances: list[Balance] = []
     for field, label, kind in (
         ("available_balance", "Available", "available"),

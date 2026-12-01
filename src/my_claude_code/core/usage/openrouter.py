@@ -30,7 +30,7 @@ from .reading import Balance, Reading, UsageUnreadable, Window
 __all__ = ["parse"]
 
 
-def parse(body: bytes) -> Reading:
+def parse(body: bytes, *, now: float | None = None) -> Reading:
     """``/api/v1/key`` -> this key's spend and remaining allowance.
 
     The documented envelope is ``{"data": {...}}``. A body that carries the
@@ -52,7 +52,7 @@ def parse(body: bytes) -> Reading:
             "fields are present"
         )
 
-    fetched_at = time.time()
+    fetched_at = time.time() if now is None else float(now)
     balances: list[Balance] = []
     for field, label, kind in (
         ("usage", "Total spend on this key", "spend"),

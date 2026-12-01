@@ -72,6 +72,9 @@ PROXY_SPEED_FILENAME = "proxy_speed.json"
 # a restart still replays the signatures it captured. A cache, not state:
 # losing it costs one turn of continuity and nothing else.
 GOOGLE_THOUGHT_SIGNATURES_FILENAME = "google_thought_signatures.json"
+# 8.82.0: warm UsageReadStore + UsageHeaderObserver snapshot cache, atomic and
+# non-secret so restarts immediately serve warm usage metrics.
+USAGE_CACHE_FILENAME = "usage_cache.json"
 # 7.99.0: MCC's media MCP server (``mcc-mcp``). The Claude Code registration
 # ``mcc-claude`` hands to ``--mcp-config=``, the folder Claude Desktop's
 # results are saved in (it has no working folder of its own), and the last
@@ -690,6 +693,16 @@ def google_thought_signatures_path() -> Path:
     """
 
     return config_dir_path() / GOOGLE_THOUGHT_SIGNATURES_FILENAME
+
+
+def usage_cache_path() -> Path:
+    """Return the persisted usage snapshot cache (8.82.0).
+
+    Non-secret cache of ``UsageReadStore`` and ``UsageHeaderObserver`` snapshots
+    under ``MCC_CONFIG_DIR``. A missing or corrupt file is safely discarded.
+    """
+
+    return config_dir_path() / USAGE_CACHE_FILENAME
 
 
 def legacy_env_paths() -> tuple[Path, ...]:

@@ -47,6 +47,7 @@ a stray reading can never promote it.
 
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -219,6 +220,70 @@ class Reading:
             "notes": list(self.notes),
         }
 
+    @classmethod
+    def from_payload(cls, data: Mapping[str, Any]) -> Reading | None:
+        """Reconstruct a ``Reading`` from cached JSON, or ``None`` if invalid."""
+
+        raw_fetched = data.get("fetched_at")
+        if isinstance(raw_fetched, bool) or not isinstance(raw_fetched, (int, float)):
+            return None
+        windows: list[Window] = []
+        raw_windows = data.get("windows")
+        if isinstance(raw_windows, list):
+            for entry in raw_windows:
+                if not isinstance(entry, Mapping):
+                    continue
+                wid = str(entry.get("id") or "")
+                label = str(entry.get("label") or wid)
+                if not wid:
+                    continue
+                windows.append(
+                    Window(
+                        id=wid,
+                        label=label,
+                        used=str(entry.get("used") or ""),
+                        limit=str(entry.get("limit") or ""),
+                        unit=str(entry.get("unit") or ""),
+                        resets_at=str(entry.get("resets_at") or ""),
+                        remaining=str(entry.get("remaining") or ""),
+                    )
+                )
+        balances: list[Balance] = []
+        raw_balances = data.get("balances")
+        if isinstance(raw_balances, list):
+            for entry in raw_balances:
+                if not isinstance(entry, Mapping):
+                    continue
+                bid = str(entry.get("id") or "")
+                amount = str(entry.get("amount") or "")
+                if not bid or not amount:
+                    continue
+                balances.append(
+                    Balance(
+                        id=bid,
+                        label=str(entry.get("label") or bid),
+                        amount=amount,
+                        currency=str(entry.get("currency") or ""),
+                        kind=str(entry.get("kind") or "available"),
+                    )
+                )
+        raw_notes = data.get("notes")
+        notes = (
+            tuple(str(item) for item in raw_notes if isinstance(item, str) and item)
+            if isinstance(raw_notes, list)
+            else ()
+        )
+        available = data.get("available")
+        return cls.at(
+            float(raw_fetched),
+            windows=tuple(windows),
+            balances=tuple(balances),
+            plan=str(data.get("plan") or ""),
+            available=True if available is None else bool(available),
+            unavailable_reason=str(data.get("unavailable_reason") or ""),
+            notes=notes,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ReadRecord:
@@ -247,6 +312,52 @@ class ReadRecord:
     #: the count so two tabs cannot disagree about how far back off it is.
     consecutive_failures: int = 0
 
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "attempted_at": self.attempted_at,
+            "status_code": self.status_code,
+            "error": self.error,
+            "retry_at": self.retry_at,
+            "not_sent": self.not_sent,
+            "consecutive_failures": self.consecutive_failures,
+        }
+
+    @classmethod
+    def from_payload(cls, data: Mapping[str, Any]) -> ReadRecord | None:
+        """Reconstruct a ``ReadRecord`` from cached JSON, or ``None`` if invalid."""
+
+        raw_attempted = data.get("attempted_at", 0.0)
+        if isinstance(raw_attempted, bool) or not isinstance(
+            raw_attempted, (int, float)
+        ):
+            return None
+        raw_status = data.get("status_code")
+        status_code = (
+            int(raw_status)
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+            else None
+        )
+        raw_retry = data.get("retry_at")
+        retry_at = (
+            float(raw_retry)
+            if isinstance(raw_retry, (int, float)) and not isinstance(raw_retry, bool)
+            else None
+        )
+        raw_failures = data.get("consecutive_failures", 0)
+        consecutive_failures = (
+            max(0, int(raw_failures))
+            if isinstance(raw_failures, int) and not isinstance(raw_failures, bool)
+            else 0
+        )
+        return cls(
+            attempted_at=float(raw_attempted),
+            status_code=status_code,
+            error=_bounded(str(data.get("error") or "")) if data.get("error") else "",
+            retry_at=retry_at,
+            not_sent=bool(data.get("not_sent", False)),
+            consecutive_failures=consecutive_failures,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class UsageRequest:
@@ -272,6 +383,12 @@ class UsageCredential:
     #: The masked label of the credential, for the provenance line. Never the
     #: value: ``mask_key_label``'s ``first4…last4`` or an account's own name.
     label: str = ""
+    #: Store account key (for OAuth multi-account pools); defaults to ``""``.
+    oauth_account_id: str = ""
+    #: Whether an external CLI tool (Claude Code / Codex) owns this credential.
+    is_shared: bool = False
+    #: Origin/source descriptor (never a secret).
+    source: str = ""
 
 
 class UsageUnreadable(Exception):
@@ -375,33 +492,117 @@ class UsageReadStore:
     #: the same bound the page already calls "stale".
     DEFAULT_INTERVAL_SECONDS = 30 * 60
 
-    __slots__ = ("_in_flight", "_lock", "_readings", "_records")
+    __slots__ = ("_in_flight", "_lock", "_on_change", "_readings", "_records")
 
     def __init__(self) -> None:
-        self._readings: dict[str, Reading] = {}
-        self._records: dict[str, ReadRecord] = {}
-        self._in_flight: set[str] = set()
+        self._readings: dict[tuple[str, str], Reading] = {}
+        self._records: dict[tuple[str, str], ReadRecord] = {}
+        self._in_flight: set[tuple[str, str]] = set()
         self._lock = threading.Lock()
+        self._on_change: Callable[[], None] | None = None
+
+    def set_on_change(self, callback: Callable[[], None] | None) -> None:
+        """Register a persistence notification hook called after store updates."""
+
+        with self._lock:
+            self._on_change = callback
 
     # -- reads the route serves -------------------------------------------
 
-    def reading_for(self, provider_id: str) -> Reading | None:
-        with self._lock:
-            return self._readings.get(provider_id)
+    def _primary_key_locked(
+        self,
+        provider_id: str,
+        mapping: Mapping[tuple[str, str], Any],
+    ) -> tuple[str, str] | None:
+        direct = (provider_id or "", "")
+        if direct in mapping:
+            return direct
+        for key in mapping:
+            if key[0] == (provider_id or ""):
+                return key
+        return None
 
-    def record_for(self, provider_id: str) -> ReadRecord | None:
+    def reading_for(self, provider_id: str, account_id: str = "") -> Reading | None:
+        pid = provider_id or ""
+        aid = account_id or ""
         with self._lock:
-            return self._records.get(provider_id)
+            if aid:
+                return self._readings.get((pid, aid))
+            key = self._primary_key_locked(pid, self._readings)
+            return None if key is None else self._readings.get(key)
 
-    def last_attempt_at(self, provider_id: str) -> float | None:
-        record = self.record_for(provider_id)
+    def last_good_reading_for(
+        self, provider_id: str, account_id: str = ""
+    ) -> Reading | None:
+        """Return the last known good reading for ``(provider_id, account_id)``."""
+
+        return self.reading_for(provider_id, account_id)
+
+    def record_for(self, provider_id: str, account_id: str = "") -> ReadRecord | None:
+        pid = provider_id or ""
+        aid = account_id or ""
+        with self._lock:
+            if aid:
+                return self._records.get((pid, aid))
+            key = self._primary_key_locked(pid, self._records)
+            return None if key is None else self._records.get(key)
+
+    def last_attempt_for(
+        self, provider_id: str, account_id: str = ""
+    ) -> ReadRecord | None:
+        """Return the last attempt record for ``(provider_id, account_id)``."""
+
+        return self.record_for(provider_id, account_id)
+
+    def last_error_for(self, provider_id: str, account_id: str = "") -> str:
+        """Return the last recorded error message, or ``""``."""
+
+        record = self.record_for(provider_id, account_id)
+        return "" if record is None else record.error
+
+    def account_ids_for(self, provider_id: str) -> tuple[str, ...]:
+        """Return all non-empty stored account ids for ``provider_id``."""
+
+        pid = provider_id or ""
+        seen: list[str] = []
+        with self._lock:
+            for key in (*self._readings, *self._records):
+                if key[0] == pid and key[1] and key[1] not in seen:
+                    seen.append(key[1])
+        return tuple(seen)
+
+    def accounts_for(
+        self, provider_id: str
+    ) -> dict[str, tuple[Reading | None, ReadRecord | None]]:
+        """Return ``{account_id: (last_good, last_attempt)}`` for non-empty accounts."""
+
+        pid = provider_id or ""
+        out: dict[str, tuple[Reading | None, ReadRecord | None]] = {}
+        with self._lock:
+            for key in (*self._readings, *self._records):
+                if key[0] == pid and key[1] and key[1] not in out:
+                    out[key[1]] = (
+                        self._readings.get(key),
+                        self._records.get(key),
+                    )
+        return out
+
+    def last_attempt_at(self, provider_id: str, account_id: str = "") -> float | None:
+        record = self.record_for(provider_id, account_id)
         return (
             None if record is None or not record.attempted_at else record.attempted_at
         )
 
     # -- the gate ----------------------------------------------------------
 
-    def claim(self, provider_id: str, *, now: float, interval: float) -> str:
+    def claim(
+        self,
+        provider_id: str,
+        *,
+        now: float,
+        interval: float,
+        account_id: str = "",
+    ) -> str:
         """Take the right to read, or say why not.
 
         Returns ``""`` when the caller owns the read and must call
@@ -416,10 +617,11 @@ class UsageReadStore:
         rather than a stale "never read" time.
         """
 
+        key = (provider_id or "", account_id or "")
         with self._lock:
-            if provider_id in self._in_flight:
+            if key in self._in_flight:
                 return "in_flight"
-            record = self._records.get(provider_id)
+            record = self._records.get(key)
             # The provider's own deadline wins over our interval: a 429's
             # `Retry-After` is a fact about the host, not a preference.
             if (
@@ -434,8 +636,8 @@ class UsageReadStore:
                 and (now - record.attempted_at) < interval
             ):
                 return "interval"
-            self._in_flight.add(provider_id)
-            self._records[provider_id] = ReadRecord(
+            self._in_flight.add(key)
+            self._records[key] = ReadRecord(
                 attempted_at=now,
                 status_code=record.status_code if record else None,
                 retry_at=None,
@@ -444,7 +646,12 @@ class UsageReadStore:
             return ""
 
     def finish(
-        self, provider_id: str, reading: Reading | None, record: ReadRecord
+        self,
+        provider_id: str,
+        reading: Reading | None,
+        record: ReadRecord,
+        *,
+        account_id: str = "",
     ) -> None:
         """Close a claimed read: keep the reading, or keep the reason.
 
@@ -460,13 +667,74 @@ class UsageReadStore:
         tabs from disagreeing about how far back off a broken host is.
         """
 
+        key = (provider_id or "", account_id or "")
         with self._lock:
-            previous = self._records.get(provider_id)
+            previous = self._records.get(key)
             streak = 0 if reading is not None else _streak_after(previous, record)
-            self._in_flight.discard(provider_id)
+            self._in_flight.discard(key)
             if reading is not None:
-                self._readings[provider_id] = reading
-            self._records[provider_id] = replace(record, consecutive_failures=streak)
+                self._readings[key] = reading
+            self._records[key] = replace(record, consecutive_failures=streak)
+            callback = self._on_change
+        if callback is not None:
+            callback()
+
+    def export_state(self) -> list[dict[str, Any]]:
+        """Serialize all readings and records for non-secret persistence."""
+
+        with self._lock:
+            keys: list[tuple[str, str]] = []
+            for key in (*self._readings, *self._records):
+                if key not in keys:
+                    keys.append(key)
+            entries: list[dict[str, Any]] = []
+            for provider_id, account_id in keys:
+                reading = self._readings.get((provider_id, account_id))
+                record = self._records.get((provider_id, account_id))
+                entries.append(
+                    {
+                        "provider_id": provider_id,
+                        "account_id": account_id,
+                        "last_good": None if reading is None else reading.as_payload(),
+                        "last_attempt": None if record is None else record.as_payload(),
+                    }
+                )
+            return entries
+
+    def load_state(self, entries: Any) -> None:
+        """Load persisted readings and records safely without overwriting newer ones."""
+
+        if not isinstance(entries, list):
+            return
+        with self._lock:
+            for item in entries:
+                if not isinstance(item, Mapping):
+                    continue
+                provider_id = str(item.get("provider_id") or "").strip()
+                if not provider_id:
+                    continue
+                account_id = str(item.get("account_id") or "").strip()
+                key = (provider_id, account_id)
+                raw_good = item.get("last_good")
+                if isinstance(raw_good, Mapping):
+                    reading = Reading.from_payload(raw_good)
+                    if reading is not None:
+                        existing = self._readings.get(key)
+                        if (
+                            existing is None
+                            or reading.fetched_at >= existing.fetched_at
+                        ):
+                            self._readings[key] = reading
+                raw_attempt = item.get("last_attempt")
+                if isinstance(raw_attempt, Mapping):
+                    record = ReadRecord.from_payload(raw_attempt)
+                    if record is not None:
+                        existing_rec = self._records.get(key)
+                        if (
+                            existing_rec is None
+                            or record.attempted_at >= existing_rec.attempted_at
+                        ):
+                            self._records[key] = record
 
     def reset(self) -> None:
         """Forget everything. Tests and a process restart only."""

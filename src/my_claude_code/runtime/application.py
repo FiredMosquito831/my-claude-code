@@ -78,7 +78,7 @@ from my_claude_code.config.model_refs import (
     parse_model_ref_list,
     parse_provider_type,
 )
-from my_claude_code.config.paths import messaging_state_dir_path
+from my_claude_code.config.paths import messaging_state_dir_path, usage_cache_path
 from my_claude_code.config.provider_registry import get_provider_registry
 from my_claude_code.config.proxy_chains import (
     current_proxy_chains,
@@ -98,6 +98,7 @@ from my_claude_code.core.request_log import (
     store_from_settings,
 )
 from my_claude_code.core.startup_state import startup_state
+from my_claude_code.core.usage.cache import arm_usage_cache, flush_usage_cache
 from my_claude_code.messaging.platforms import factory as messaging_platform_factory
 from my_claude_code.messaging.platforms.factory import MessagingPlatformOptions
 from my_claude_code.messaging.platforms.ports import (
@@ -162,6 +163,7 @@ from .proxy_runners import ProxyRunnerSupervisor
 from .proxy_source_timer import ProxySourceTimer
 from .remote.hub import RemoteRuntimeHub
 from .stall_watchdog import StallWatchdog
+from .usage_timer import UsageRefreshTimer
 
 RestartCallback = Callable[[], Awaitable[None] | None]
 
@@ -387,6 +389,7 @@ class ApplicationRuntime:
             self.provider_manager.refresh_model_list_cache_periodic,
             lambda: self.settings.model_discovery_refresh_seconds,
         )
+        self._usage_timer = UsageRefreshTimer(lambda: self.settings)
         # The optional proxy checker. Off unless the operator asked for it, and
         # entirely out of band: it writes the store and the two ledgers, and it
         # constructs no provider and republishes no generation.
@@ -518,6 +521,7 @@ class ApplicationRuntime:
             # restart. A cache, so every failure inside it is a decline.
             state.mark("google-signatures")
             GOOGLE_THOUGHT_SIGNATURES.enable_persistence()
+            await asyncio.to_thread(arm_usage_cache, usage_cache_path())
             # Before the first provider is built (the catalogue refresh below
             # builds them), and on a worker thread: one read of the proxy
             # chain file, given a few hundred milliseconds if it will not
@@ -544,6 +548,7 @@ class ApplicationRuntime:
             self.provider_manager.start_model_list_refresh()
             state.mark("rediscovery")
             self._discovery_timer.start()
+            self._usage_timer.start()
             # Before the first request, and cheap: one file read that re-arms
             # the refusals a previous run measured. The interception ledger is
             # process-lifetime state and the store is durable, so without this
@@ -833,6 +838,8 @@ class ApplicationRuntime:
             await self._rearm_stall_watchdog(current)
         if changed("model_discovery_refresh_seconds"):
             self._discovery_timer.rearm()
+        if changed("usage_auto_refresh_seconds"):
+            self._usage_timer.rearm()
         if changed("model_metadata_openrouter_live"):
             # Switched on: fetch OpenRouter's live list now if none is stored,
             # rather than waiting out the next sweep (7.84.0). Off needs
@@ -1955,6 +1962,7 @@ class ApplicationRuntime:
         # Cancelled before the provider manager closes, so a sweep in flight
         # is abandoned rather than racing the shutdown that asked for it.
         await self._discovery_timer.close()
+        await self._usage_timer.close()
         await self._proxy_check_timer.close()
         await self._proxy_feed_timer.close()
         await self._proxy_health_timer.close()
@@ -1978,6 +1986,11 @@ class ApplicationRuntime:
         await best_effort(
             "learned_facts.flush",
             self._learned_facts.close(),
+            log_verbose_errors=self.settings.log_api_error_tracebacks,
+        )
+        await best_effort(
+            "usage_cache.flush",
+            asyncio.to_thread(flush_usage_cache),
             log_verbose_errors=self.settings.log_api_error_tracebacks,
         )
         # 8.19.0: the Google thought-signature cache's own final write, beside

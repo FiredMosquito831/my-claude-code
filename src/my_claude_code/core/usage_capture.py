@@ -58,9 +58,11 @@ as if it were a usage reading would be the "unknown is not unsupported"
 mistake in the other direction.
 """
 
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 __all__ = [
     "GENERIC_RATE_LIMIT_HEADERS",
@@ -68,6 +70,7 @@ __all__ = [
     "NOUS_CREDITS_HEADERS",
     "OBSERVER",
     "USAGE_HEADER_ALLOW_LIST",
+    "PassiveQuotaSnapshot",
     "UsageHeaderObserver",
     "UsageSnapshot",
     "capture_usage_headers",
@@ -155,6 +158,22 @@ class UsageSnapshot:
     values: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class PassiveQuotaSnapshot:
+    """Passive model-level quota observations (e.g. Antigravity ``quotaInfo``)."""
+
+    observed_at: float
+    status_code: int
+    models: tuple[dict[str, Any], ...] = ()
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "observed_at": self.observed_at,
+            "status_code": self.status_code,
+            "models": [dict(model) for model in self.models],
+        }
+
+
 def capture_usage_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
     """Return the allow-listed usage headers from one upstream response.
 
@@ -195,16 +214,46 @@ class UsageHeaderObserver:
     construction in a test uses.
     """
 
-    __slots__ = ("_by_key",)
+    __slots__ = ("_by_key", "_lock", "_on_change", "_passive_quota")
 
     def __init__(self) -> None:
         self._by_key: dict[tuple[str, str], UsageSnapshot] = {}
+        self._passive_quota: dict[tuple[str, str], PassiveQuotaSnapshot] = {}
+        self._lock = threading.Lock()
+        self._on_change: Callable[[], None] | None = None
+
+    def set_on_change(self, callback: Callable[[], None] | None) -> None:
+        """Register a persistence notification hook called after observations."""
+
+        with self._lock:
+            self._on_change = callback
 
     def latest_for(
         self, provider_id: str, account_id: str = ""
     ) -> UsageSnapshot | None:
         """That ``(provider, account)``'s most recent snapshot, or ``None``."""
-        return self._by_key.get((provider_id or "", account_id or ""))
+        pid = provider_id or ""
+        aid = account_id or ""
+        with self._lock:
+            if aid:
+                return self._by_key.get((pid, aid))
+            direct = self._by_key.get((pid, ""))
+            if direct is not None:
+                return direct
+            for key, snap in self._by_key.items():
+                if key[0] == pid:
+                    return snap
+            return None
+
+    def accounts_for(self, provider_id: str) -> dict[str, UsageSnapshot]:
+        """Return all ``{account_id: UsageSnapshot}`` held for ``provider_id``."""
+        pid = provider_id or ""
+        with self._lock:
+            return {
+                key[1]: snap
+                for key, snap in self._by_key.items()
+                if key[0] == pid and key[1]
+            }
 
     def latest_keys(self) -> tuple[tuple[str, str], ...]:
         """Every ``(provider, account)`` a snapshot is held for.
@@ -213,7 +262,8 @@ class UsageHeaderObserver:
         the read-only admin route so a provider with no *current* snapshot can
         still be told apart from one nobody has ever observed.
         """
-        return tuple(self._by_key)
+        with self._lock:
+            return tuple(self._by_key)
 
     def observe(
         self,
@@ -233,16 +283,201 @@ class UsageHeaderObserver:
         captured = capture_usage_headers(headers)
         if not captured:
             return
-        self._by_key[(provider_id or "", account_id or "")] = UsageSnapshot(
-            observed_at=time.time() if now is None else now,
+        snap = UsageSnapshot(
+            observed_at=time.time() if now is None else float(now),
             status_code=status_code,
             values=captured,
         )
+        with self._lock:
+            self._by_key[(provider_id or "", account_id or "")] = snap
+            callback = self._on_change
+        if callback is not None:
+            callback()
+
+    def observe_passive_quota(
+        self,
+        provider_id: str,
+        models: Sequence[Mapping[str, Any]],
+        *,
+        status_code: int = 200,
+        now: float | None = None,
+        account_id: str = "",
+    ) -> None:
+        """Record sanitized passive model-level quota observations."""
+
+        pid = (provider_id or "").strip()
+        if not pid or not models:
+            return
+        sanitized: list[dict[str, Any]] = []
+        for entry in models:
+            if not isinstance(entry, Mapping):
+                continue
+            model_id = str(entry.get("model_id") or "").strip()
+            if not model_id:
+                continue
+            row: dict[str, Any] = {"model_id": model_id[:MAX_VALUE_CHARS]}
+            display_name = str(entry.get("display_name") or "").strip()
+            if display_name:
+                row["display_name"] = display_name[:MAX_VALUE_CHARS]
+            remaining = entry.get("remaining_fraction")
+            if isinstance(remaining, (int, float)) and not isinstance(remaining, bool):
+                row["remaining_fraction"] = float(remaining)
+            reset_time = str(entry.get("reset_time") or "").strip()
+            if reset_time:
+                row["reset_time"] = reset_time[:MAX_VALUE_CHARS]
+            if len(row) > 1:
+                sanitized.append(row)
+        if not sanitized:
+            return
+        snap = PassiveQuotaSnapshot(
+            observed_at=time.time() if now is None else float(now),
+            status_code=status_code,
+            models=tuple(sanitized),
+        )
+        with self._lock:
+            self._passive_quota[(pid, account_id or "")] = snap
+            callback = self._on_change
+        if callback is not None:
+            callback()
+
+    def passive_quota_for(
+        self, provider_id: str, account_id: str = ""
+    ) -> PassiveQuotaSnapshot | None:
+        """Return passive quota snapshot for ``(provider_id, account_id)``."""
+
+        pid = provider_id or ""
+        aid = account_id or ""
+        with self._lock:
+            if aid:
+                return self._passive_quota.get((pid, aid))
+            direct = self._passive_quota.get((pid, ""))
+            if direct is not None:
+                return direct
+            for key, snap in self._passive_quota.items():
+                if key[0] == pid:
+                    return snap
+            return None
+
+    def passive_quota_accounts_for(
+        self, provider_id: str
+    ) -> dict[str, PassiveQuotaSnapshot]:
+        """Return ``{account_id: PassiveQuotaSnapshot}`` for ``provider_id``."""
+
+        pid = provider_id or ""
+        with self._lock:
+            return {
+                key[1]: snap
+                for key, snap in self._passive_quota.items()
+                if key[0] == pid and key[1]
+            }
+
+    def export_state(self) -> dict[str, list[dict[str, Any]]]:
+        """Serialize header and passive quota snapshots without any secrets."""
+
+        with self._lock:
+            headers_out = [
+                {
+                    "provider_id": pid,
+                    "account_id": aid,
+                    "observed_at": snap.observed_at,
+                    "status_code": snap.status_code,
+                    "values": dict(snap.values),
+                }
+                for (pid, aid), snap in self._by_key.items()
+            ]
+            quota_out = [
+                {
+                    "provider_id": pid,
+                    "account_id": aid,
+                    "observed_at": snap.observed_at,
+                    "status_code": snap.status_code,
+                    "models": [dict(m) for m in snap.models],
+                }
+                for (pid, aid), snap in self._passive_quota.items()
+            ]
+            return {"headers": headers_out, "passive_quota": quota_out}
+
+    def load_state(self, state: Any) -> None:
+        """Load persisted header and passive quota snapshots safely."""
+
+        if not isinstance(state, Mapping):
+            return
+        with self._lock:
+            raw_headers = state.get("headers")
+            if isinstance(raw_headers, list):
+                for item in raw_headers:
+                    if not isinstance(item, Mapping):
+                        continue
+                    pid = str(item.get("provider_id") or "").strip()
+                    if not pid:
+                        continue
+                    aid = str(item.get("account_id") or "").strip()
+                    raw_obs = item.get("observed_at")
+                    raw_status = item.get("status_code")
+                    if (
+                        isinstance(raw_obs, bool)
+                        or not isinstance(raw_obs, (int, float))
+                        or isinstance(raw_status, bool)
+                        or not isinstance(raw_status, int)
+                    ):
+                        continue
+                    captured = capture_usage_headers(
+                        item.get("values")
+                        if isinstance(item.get("values"), Mapping)
+                        else None
+                    )
+                    if not captured:
+                        continue
+                    key = (pid, aid)
+                    existing = self._by_key.get(key)
+                    if existing is None or float(raw_obs) >= existing.observed_at:
+                        self._by_key[key] = UsageSnapshot(
+                            observed_at=float(raw_obs),
+                            status_code=raw_status,
+                            values=captured,
+                        )
+            raw_quota = state.get("passive_quota")
+            if isinstance(raw_quota, list):
+                for item in raw_quota:
+                    if not isinstance(item, Mapping):
+                        continue
+                    pid = str(item.get("provider_id") or "").strip()
+                    if not pid:
+                        continue
+                    aid = str(item.get("account_id") or "").strip()
+                    raw_obs = item.get("observed_at")
+                    raw_status = item.get("status_code", 200)
+                    raw_models = item.get("models")
+                    if (
+                        isinstance(raw_obs, bool)
+                        or not isinstance(raw_obs, (int, float))
+                        or isinstance(raw_status, bool)
+                        or not isinstance(raw_status, int)
+                        or not isinstance(raw_models, list)
+                    ):
+                        continue
+                    models = tuple(
+                        dict(m)
+                        for m in raw_models
+                        if isinstance(m, Mapping) and m.get("model_id")
+                    )
+                    if not models:
+                        continue
+                    key = (pid, aid)
+                    existing_q = self._passive_quota.get(key)
+                    if existing_q is None or float(raw_obs) >= existing_q.observed_at:
+                        self._passive_quota[key] = PassiveQuotaSnapshot(
+                            observed_at=float(raw_obs),
+                            status_code=raw_status,
+                            models=models,
+                        )
 
     def reset(self) -> None:
         """Forget every snapshot. For tests and for a process restart only."""
 
-        self._by_key.clear()
+        with self._lock:
+            self._by_key.clear()
+            self._passive_quota.clear()
 
 
 #: Process-wide, for the reason both siblings give: the admin route that reads

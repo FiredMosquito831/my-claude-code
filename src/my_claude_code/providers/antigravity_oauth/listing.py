@@ -244,6 +244,32 @@ def resolve(
     )
 
 
+def quota_models_from_parse(parse: RosterParse) -> list[dict[str, Any]]:
+    """Extract sanitized ``quotaInfo`` (``remainingFraction``, ``resetTime``) rows."""
+
+    rows: list[dict[str, Any]] = []
+    for entry in parse.entries:
+        if not entry.quota_info:
+            continue
+        remaining = entry.quota_info.get("remainingFraction")
+        reset_time = entry.quota_info.get("resetTime")
+        has_remaining = isinstance(remaining, (int, float)) and not isinstance(
+            remaining, bool
+        )
+        has_reset = isinstance(reset_time, str) and bool(reset_time.strip())
+        if not (has_remaining or has_reset):
+            continue
+        item: dict[str, Any] = {"model_id": entry.model_id}
+        if entry.display_name:
+            item["display_name"] = entry.display_name
+        if has_remaining:
+            item["remaining_fraction"] = float(remaining)
+        if has_reset:
+            item["reset_time"] = str(reset_time).strip()
+        rows.append(item)
+    return rows
+
+
 __all__ = [
     "FETCH_AVAILABLE_MODELS_PATH",
     "HIDE_DISABLED",
@@ -255,6 +281,7 @@ __all__ = [
     "model_infos",
     "output_cap_for",
     "parse_available_models",
+    "quota_models_from_parse",
     "resolve",
     "seed_evidence",
 ]

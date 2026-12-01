@@ -26,9 +26,10 @@ from .reading import Balance, Reading, UsageUnreadable, Window
 __all__ = ["parse"]
 
 
-def parse(body: bytes) -> Reading:
+def parse(body: bytes, *, now: float | None = None) -> Reading:
     """``/backend-api/wham/usage`` -> the plan's windows, credits and limits."""
 
+    stamped_at = time.time() if now is None else float(now)
     root = as_mapping(decode_json(body))
     plan = first_text(root, "plan_type", "plan", "subscription.plan")
     windows: list[Window] = []
@@ -122,7 +123,7 @@ def parse(body: bytes) -> Reading:
     if not windows and not balances:
         if _says_nothing_available(root):
             return Reading.at(
-                time.time(),
+                stamped_at,
                 plan=plan,
                 available=False,
                 unavailable_reason=first_text(root, "message", "status", "detail")
@@ -132,7 +133,7 @@ def parse(body: bytes) -> Reading:
             "the host's answer carried neither a usage window nor a credits balance"
         )
     return Reading.at(
-        time.time(),
+        stamped_at,
         windows=tuple(windows),
         balances=tuple(balances),
         plan=plan,

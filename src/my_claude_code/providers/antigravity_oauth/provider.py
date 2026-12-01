@@ -48,6 +48,7 @@ from my_claude_code.config.constants import (
 from my_claude_code.core.anthropic.models import MessagesRequest
 from my_claude_code.core.anthropic.streaming.emitter import format_sse_event
 from my_claude_code.core.failures import ExecutionFailure, FailureKind
+from my_claude_code.core.usage_capture import OBSERVER
 from my_claude_code.providers.base import (
     DEFAULT_REASONING_POLICY,
     BaseProvider,
@@ -1051,6 +1052,14 @@ class AntigravityOAuthProvider(BaseProvider):
             raise self._failure_for_response(response, payload)
         parse = listing.parse_available_models(await self._payload_of(response))
         self._roster = parse
+        quota_models = listing.quota_models_from_parse(parse)
+        if quota_models:
+            OBSERVER.observe_passive_quota(
+                self._provider_id,
+                quota_models,
+                status_code=response.status_code,
+                account_id=self._account_id,
+            )
         return parse
 
     def _roster_evidence(

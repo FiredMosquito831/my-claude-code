@@ -32,6 +32,7 @@ THE ONE CONTRACT every ``parse(body: bytes) -> Reading`` honours:
 """
 
 import importlib
+import inspect
 from collections.abc import Callable
 
 from .reading import Reading, UsageUnreadable
@@ -39,7 +40,7 @@ from .reading import Reading, UsageUnreadable
 __all__ = ["MODULES", "ParseFn", "adapter_for", "parse_with"]
 
 #: What every adapter module exposes: the host's bytes in, the reading out.
-ParseFn = Callable[[bytes], Reading]
+ParseFn = Callable[..., Reading]
 
 #: Every adapter module in this package, by its declared name. The declared
 #: table names one of these strings; nothing here names a provider.
@@ -75,10 +76,14 @@ def adapter_for(name: str) -> ParseFn:
     return parse
 
 
-def parse_with(name: str, body: bytes) -> Reading:
+def parse_with(name: str, body: bytes, *, now: float | None = None) -> Reading:
     """Decode one declared read's body. The one call a transport makes."""
 
-    result = adapter_for(name)(body)
+    adapter = adapter_for(name)
+    if now is not None and "now" in inspect.signature(adapter).parameters:
+        result = adapter(body, now=now)
+    else:
+        result = adapter(body)
     if not isinstance(result, Reading):  # pragma: no cover - a broken adapter
         raise UsageUnreadable(f"adapter {name!r} did not return a reading")
     return result

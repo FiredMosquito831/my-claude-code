@@ -25,7 +25,7 @@ from .reading import Balance, Reading, UsageUnreadable
 __all__ = ["parse"]
 
 
-def parse(body: bytes) -> Reading:
+def parse(body: bytes, *, now: float | None = None) -> Reading:
     """``/user/balance`` -> one balance entry per currency, per source."""
 
     document = decode_json(body)
@@ -40,7 +40,7 @@ def parse(body: bytes) -> Reading:
             "is_available nor balance_infos"
         )
 
-    fetched_at = time.time()
+    fetched_at = time.time() if now is None else float(now)
     balances: list[Balance] = []
     for index, raw in enumerate(infos):
         if not isinstance(raw, dict):
