@@ -1,6 +1,7 @@
 """Web search usage analytics admin API (loopback-only, like the admin UI)."""
 
 import asyncio
+import math
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -104,6 +105,7 @@ async def websearch_routes(
     provider: str | None = None,
     status: Literal["success", "error"] | None = None,
     door: str | None = None,
+    tool_kind: ToolKindFilter | None = None,
     q: str | None = None,
     since: str | None = None,
     until: str | None = None,
@@ -121,6 +123,7 @@ async def websearch_routes(
         provider=provider,
         status=status,
         door=door,
+        tool_kind=tool_kind,
         q=q,
         since_epoch=_parse_iso_bound(since, "since"),
         until_epoch=_parse_iso_bound(until, "until"),
@@ -160,6 +163,17 @@ def _parse_iso_bound(value: str | None, name: str) -> float | None:
     if value is None or not value.strip():
         return None
     text = value.strip()
+    try:
+        epoch = float(text)
+    except ValueError:
+        epoch = None
+    if epoch is not None:
+        if not math.isfinite(epoch):
+            raise HTTPException(
+                status_code=400,
+                detail=f"invalid {name} timestamp: {value!r}",
+            )
+        return epoch
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:

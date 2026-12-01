@@ -13079,6 +13079,40 @@ def test_jsdom_v834_logical_routes_by_key_filters_and_sibling_modal(
     assert websearch_chain["xssRan"] is False
 
 
+def test_jsdom_pr43_websearch_analytics_parity_subtabs_charts_and_privacy(
+    websearch_chain,
+) -> None:
+    pr43 = websearch_chain["pr43"]
+    assert pr43["defaultSubTab"]["configHidden"] is False
+    assert pr43["defaultSubTab"]["analyticsHidden"] is True
+    assert pr43["defaultSubTab"]["configSelected"] == "true"
+    assert pr43["defaultSubTab"]["analyticsSelected"] == "false"
+    assert "Total searches:" in pr43["defaultSubTab"]["summaryBarText"]
+
+    assert pr43["afterFullAnalyticsClick"]["configHidden"] is True
+    assert pr43["afterFullAnalyticsClick"]["analyticsHidden"] is False
+    assert pr43["afterFullAnalyticsClick"]["analyticsSelected"] == "true"
+    assert pr43["backToConfigHidden"] is True
+
+    assert pr43["jumpBarCount"] == 9
+    assert pr43["chartsPresent"] == [True, True, True, True]
+    assert pr43["lifetimePresent"] is True
+    assert pr43["doorsTable"]["rows"][0][0] == "rest"
+    assert len(pr43["toolsTable"]["rows"]) == 2
+    assert pr43["domainsTable"]["rows"][0][0] == "docs.python.org"
+    assert pr43["queriesTable"]["rows"][0][0].startswith("top ")
+    assert pr43["queriesMarkup"] == 0
+
+    assert pr43["redactedDomainsPresent"] is True
+    assert any(
+        "WEBSEARCH_LOG_CAPTURE_CONTENT" in txt for txt in pr43["redactedQueriesText"]
+    )
+
+    assert pr43["clearButtonInDangerFooter"] is True
+    assert pr43["clearButtonNotInToolbar"] is True
+    assert pr43["customWindowHasSince"] is True
+
+
 # --------------------------------------------------------------------------
 # 7.113.3: the Coding agents page's filter box. One run of
 # admin_jsdom_coding_agents_filter.mjs (MCC_JSDOM_SCENARIO=coding_agents_filter)

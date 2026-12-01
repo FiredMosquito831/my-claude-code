@@ -647,6 +647,84 @@ export function prepareWebSearchChainScenario({ window, ROUTES }) {
       siblingMarkup,
     };
 
+    // ---------------------------------------------- PR 43 sub-tabs & parity
+    const configPanel = doc.getElementById("webSearchConfigPanel");
+    const analyticsPanel = doc.getElementById("webSearchAnalyticsPanel");
+    const tabConfig = doc.getElementById("webSearchTabConfig");
+    const tabAnalytics = doc.getElementById("webSearchTabAnalytics");
+    const summaryBarTextBefore = flat(doc.getElementById("webSearchConfigSummaryText"));
+    const defaultSubTab = {
+      configHidden: configPanel.hidden,
+      analyticsHidden: analyticsPanel.hidden,
+      configSelected: tabConfig.getAttribute("aria-selected"),
+      analyticsSelected: tabAnalytics.getAttribute("aria-selected"),
+      summaryBarText: summaryBarTextBefore,
+    };
+
+    // Clicking "View full analytics ->" switches straight to the Analytics tab.
+    press(doc.getElementById("webSearchViewFullAnalyticsBtn"));
+    await wait(300);
+    const afterFullAnalyticsClick = {
+      configHidden: configPanel.hidden,
+      analyticsHidden: analyticsPanel.hidden,
+      configSelected: tabConfig.getAttribute("aria-selected"),
+      analyticsSelected: tabAnalytics.getAttribute("aria-selected"),
+    };
+
+    // Custom relative window emits ?since= cleanly.
+    const winSelect = doc.getElementById("webSearchFilterWindow");
+    choose(winSelect, "custom-relative");
+    doc.getElementById("wsWindowAmount").value = "3";
+    choose(doc.getElementById("wsWindowUnit"), "days");
+    await wait(300);
+    const customWindowUrls = analyticsUrls.slice(-3);
+
+    const clearBtn = doc.getElementById("webSearchClearButton");
+    const dangerFooter = doc.getElementById("wsDangerFooter");
+    const domainsBlock = blockNamed("Top Cited Domains");
+    const queriesBlock = blockNamed("Top Queries");
+    const doorsBlock = blockNamed("By Door");
+    const toolsBlock = blockNamed("By Tool Kind");
+
+    // Redacted mode hides top_queries and shows privacy note while keeping top_domains.
+    statsMode = "stats_pr43_redacted";
+    press(doc.getElementById("webSearchStatsRefresh"));
+    await wait(400);
+    const redactedDomainsBlock = blockNamed("Top Cited Domains");
+    const redactedQueriesText = Array.from(
+      doc.querySelectorAll("#webSearchAnalytics .analytics-block"),
+    )
+      .filter((b) => flat(b.querySelector("h4")) === "Top Queries")
+      .map(flat);
+
+    // Switch back to Configuration tab cleanly.
+    press(tabConfig);
+    await settle();
+
+    out.pr43 = {
+      defaultSubTab,
+      afterFullAnalyticsClick,
+      backToConfigHidden: analyticsPanel.hidden,
+      jumpBarCount: doc.querySelectorAll("#wsJumpBar a").length,
+      chartsPresent: [
+        "wsSeriesChart",
+        "wsLatencyChart",
+        "wsProviderChart",
+        "wsErrorChart",
+      ].map((id) => Boolean(doc.getElementById(id))),
+      lifetimePresent: Boolean(doc.querySelector("#webSearchAnalytics .requests-lifetime")),
+      doorsTable: tableShape(doorsBlock),
+      toolsTable: tableShape(toolsBlock),
+      domainsTable: tableShape(domainsBlock),
+      queriesTable: tableShape(queriesBlock),
+      queriesMarkup: queriesBlock ? queriesBlock.querySelectorAll("img, b, script").length : -1,
+      redactedDomainsPresent: Boolean(redactedDomainsBlock),
+      redactedQueriesText,
+      clearButtonInDangerFooter: Boolean(dangerFooter && dangerFooter.contains(clearBtn)),
+      clearButtonNotInToolbar: !doc.querySelector(".websearch-analytics-toolbar #webSearchClearButton"),
+      customWindowHasSince: customWindowUrls.some((u) => u.includes("since=")),
+    };
+
     out.xssRan = Boolean(window.__wsXss);
     out.gets = gets.slice();
 

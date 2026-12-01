@@ -696,6 +696,48 @@ async def _attempt_export(
     return _stream(fmt, attempt_rows(), output_columns, headers, filename, exported_at)
 
 
+@router.get("/admin/api/websearch/export")
+async def export_websearch_analytics(
+    request: Request,
+    format: str = Query("json", description="json | csv | xlsx | txt"),
+    fields: str | None = Query(None, description="comma-separated field ids"),
+    group_by: str | None = Query(
+        None, description="comma-separated group dimensions, in output order"
+    ),
+    since: str | None = Query(None, description="ISO timestamp or epoch seconds"),
+    until: str | None = Query(None, description="ISO timestamp or epoch seconds"),
+    provider: str | None = Query(None),
+    status: str | None = Query(None),
+    door: str | None = Query(None),
+    tool_kind: str | None = Query(None),
+    route_id: str | None = Query(None),
+    empty_only: bool = Query(False),
+    q: str | None = Query(None),
+    websearch_store: WebSearchLogStore = Depends(get_websearch_log_store),
+) -> StreamingResponse:
+    """Stream a web-search analytics export honoring capture/redaction rules."""
+    require_loopback_admin(request)
+    try:
+        fmt = export_engine.validate_format(format)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return _websearch_export(
+        fmt,
+        fields,
+        _split_csv(group_by),
+        since_epoch=_parse_bound(since, "since"),
+        until_epoch=_parse_bound(until, "until"),
+        provider=provider,
+        status=status,
+        door=door,
+        tool_kind=tool_kind,
+        route_id=route_id,
+        empty_only=empty_only,
+        q=q,
+        store=websearch_store,
+    )
+
+
 def _websearch_export(
     fmt: export_engine.Format,
     fields: str | None,
@@ -773,7 +815,9 @@ def _websearch_export(
     derived_columns = export_engine.websearch_detail_derived_columns(selected)
     output_columns = columns + derived_columns
     headers = export_engine.websearch_detail_headers(output_columns)
-    include_content = bool(_WEBSEARCH_BODY_FIELDS.intersection(selected))
+    include_content = (
+        bool(_WEBSEARCH_BODY_FIELDS.intersection(selected)) and store.log_bodies_enabled
+    )
     iterator = store.iter_export_rows(
         columns=columns,
         include_content=include_content,

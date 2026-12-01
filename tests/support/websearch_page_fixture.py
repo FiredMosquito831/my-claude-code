@@ -414,6 +414,144 @@ def websearch_page_fixture() -> dict[str, Any]:
     details = {str(row["id"]): dict(row) for row in chain_rows + sibling_rows}
     details["4"] = {**details["4"], "output": detail_output, "input": {"query": "q"}}
     stats_v834 = _stats()
+    stats_v834["log_bodies_enabled"] = True
+    stats_v834["retention_max_rows"] = 500000
+    stats_v834["routes_applicable"] = True
+    stats_v834["routes"]["totals"].update(
+        {
+            "succeeded": 2,
+            "empty_results": 0,
+            "p50_latency_ms": 65.0,
+            "p95_latency_ms": 145.0,
+            "max_latency_ms": 145.0,
+            "key_rotations": 1,
+            "cost_usd": 0.003,
+        }
+    )
+    stats_v834["routes"]["series"] = [
+        {
+            "bucket": "2026-10-24",
+            "provider": "tavily",
+            "searches": 2,
+            "succeeded": 2,
+            "empty": 0,
+            "errors": 0,
+            "fallbacks": 1,
+            "results": 6,
+            "p50_latency_ms": 65.0,
+            "p95_latency_ms": 145.0,
+            "avg_latency_ms": 105.0,
+            "cost_usd": 0.003,
+        }
+    ]
+    stats_v834["attempts"]["totals"].update(
+        {
+            "succeeded": 2,
+            "empty_results": 1,
+            "errors": 1,
+            "p50_latency_ms": 65.0,
+            "p95_latency_ms": 145.0,
+            "avg_duration_ms": 80.0,
+            "max_latency_ms": 145.0,
+            "web_search_count": 3,
+            "web_fetch_count": 1,
+            "search_docs_count": 0,
+            "cost_usd": 0.003,
+        }
+    )
+    stats_v834["attempts"]["by_provider"] = [
+        {
+            "provider": "tavily",
+            "requests": 2,
+            "succeeded": 2,
+            "empty": 0,
+            "errors": 0,
+            "avg_duration_ms": 65.0,
+            "p50_latency_ms": 60.0,
+            "p95_latency_ms": 70.0,
+            "max_latency_ms": 70.0,
+            "results": 5,
+            "avg_results": 2.5,
+            "cost_usd": 0.002,
+        },
+        {
+            "provider": "exa",
+            "requests": 2,
+            "succeeded": 0,
+            "empty": 1,
+            "errors": 1,
+            "avg_duration_ms": 100.0,
+            "p50_latency_ms": 55.0,
+            "p95_latency_ms": 145.0,
+            "max_latency_ms": 145.0,
+            "results": 0,
+            "avg_results": 0.0,
+            "cost_usd": 0.001,
+        },
+    ]
+    stats_v834["by_door"] = [
+        {
+            "door": "rest",
+            "requests": 3,
+            "succeeded": 2,
+            "empty": 1,
+            "errors": 0,
+            "avg_duration_ms": 65.0,
+            "p50_latency_ms": 60.0,
+            "p95_latency_ms": 145.0,
+            "cost_usd": 0.003,
+        }
+    ]
+    stats_v834["by_tool_kind"] = [
+        {
+            "tool_kind": "web_search",
+            "requests": 3,
+            "succeeded": 2,
+            "errors": 0,
+            "avg_duration_ms": 65.0,
+            "cost_usd": 0.003,
+        },
+        {
+            "tool_kind": "web_fetch",
+            "requests": 1,
+            "succeeded": 1,
+            "errors": 0,
+            "avg_duration_ms": 80.0,
+            "cost_usd": None,
+        },
+    ]
+    stats_v834["by_error_kind"] = [
+        {"error_kind": "rate_limit", "count": 1, "latest_ts": 1792800100.0}
+    ]
+    stats_v834["by_http_status"] = [
+        {"http_status": 200, "count": 3},
+        {"http_status": 429, "count": 1},
+    ]
+    stats_v834["top_domains"] = [
+        {"domain": "docs.python.org", "count": 4, "providers": ["exa", "tavily"]}
+    ]
+    stats_v834["top_queries"] = [
+        {
+            "query": f"top {PROBE}",
+            "count": 3,
+            "results": 6,
+            "last_ts": 1792800100.0,
+        }
+    ]
+    stats_v834["lifetime"] = {
+        "requests": 10,
+        "succeeded": 8,
+        "empty_results": 1,
+        "errors": 1,
+        "results": 20,
+        "cost_usd": 0.015,
+        "first_ts": 1792700000.0,
+        "last_ts": 1792800100.0,
+    }
+    stats_pr43_redacted = json.loads(json.dumps(stats_v834))
+    stats_pr43_redacted["log_bodies_enabled"] = False
+    stats_pr43_redacted["capture_content"] = False
+    stats_pr43_redacted["top_queries"] = []
     stats_v834["attempts"]["by_key"] = [
         {
             "provider": "exa",
@@ -499,6 +637,7 @@ def websearch_page_fixture() -> dict[str, Any]:
         },
         "stats": _stats(),
         "stats_v834": stats_v834,
+        "stats_pr43_redacted": stats_pr43_redacted,
         "routes_v834": routes_v834,
         "requests": {"total": len(no_chain_rows), "items": no_chain_rows},
         "requests_chain": {"total": len(chain_rows), "items": chain_rows},

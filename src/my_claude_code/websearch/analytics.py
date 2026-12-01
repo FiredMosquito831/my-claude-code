@@ -16,16 +16,19 @@ registry reaches the recorders through dynamic import seams.
 import contextlib
 import hashlib
 import json
+import math
+import os
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from compression import zstd
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import Any
+from urllib.parse import urlsplit
 
 from loguru import logger
 
@@ -46,6 +49,9 @@ _POLL_SECONDS = 0.2
 _PRUNE_EVERY_INSERTS = 100
 _MAX_LIMIT = 500
 _TOP_ERRORS_LIMIT = 10
+_TOP_DOMAINS_LIMIT = 20
+_TOP_DOMAINS_SCAN_LIMIT = 2000
+_TOP_QUERIES_LIMIT = 15
 _BUSY_TIMEOUT_MS = 5000
 _DEFAULT_MAX_CONTENT_CHARS = 2_000_000
 _CONFIG_JSON_MAX_CHARS = 20000
@@ -421,6 +427,12 @@ class WebSearchLogStore:
 
         return self._dropped
 
+    @property
+    def log_bodies_enabled(self) -> bool:
+        """Whether query strings and captured payloads may be surfaced."""
+
+        return _log_bodies_enabled(self._capture_content)
+
     def record(self, outcome: SearchOutcome) -> bool:
         """Enqueue one provider-attempt outcome."""
 
@@ -491,6 +503,14 @@ class WebSearchLogStore:
 
         if period not in STATS_PERIODS:
             raise ValueError(f"unknown stats period: {period!r}")
+        log_bodies_enabled = self.log_bodies_enabled
+        routes_applicable = tool_kind != "web_fetch"
+        routes_note = (
+            "web_fetch executes direct URL fetches without search-chain routing; "
+            "showing attempt metrics."
+            if not routes_applicable
+            else None
+        )
         route_where, route_params = _route_filter_where(
             provider=provider,
             status=status,
@@ -518,9 +538,22 @@ class WebSearchLogStore:
                 has_webfetch=_may_hold_webfetch_rows(connection),
             )
             attempts = _attempt_stats(connection, attempt_where, attempt_params, period)
-            routes = _route_stats(connection, route_where, route_params, period)
+            attempts["top_queries"] = (
+                _top_queries(connection, attempt_where, attempt_params)
+                if log_bodies_enabled
+                else []
+            )
+            routes = _route_stats(
+                connection,
+                route_where,
+                route_params,
+                period,
+                routes_applicable=routes_applicable,
+                routes_note=routes_note,
+            )
+            lifetime = _lifetime_stats(connection)
         finally:
-            connection.close()
+            _close_reader(connection)
         route_window = routes["window"]
         attempt_window = attempts["window"]
         filters_out: dict[str, Any] = {
@@ -563,13 +596,25 @@ class WebSearchLogStore:
             },
             "dropped_records": self.dropped,
             "capture_content": self._capture_content,
+            "log_bodies_enabled": log_bodies_enabled,
             "max_content_chars": self._max_content_chars,
+            "retention_max_rows": self._max_rows,
+            "routes_applicable": routes_applicable,
+            "routes_note": routes_note,
             # Compatibility aliases: these remain provider-attempt metrics.
             "totals": attempts["totals"],
             "by_provider": attempts["by_provider"],
             "by_key": attempts["by_key"],
             "series": attempts["series"],
             "top_errors": attempts["top_errors"],
+            # Rich breakdown dimensions (8.78.0 parity).
+            "by_door": attempts["by_door"],
+            "by_tool_kind": attempts["by_tool_kind"],
+            "by_error_kind": attempts["by_error_kind"],
+            "by_http_status": attempts["by_http_status"],
+            "top_domains": attempts["top_domains"],
+            "top_queries": attempts["top_queries"],
+            "lifetime": lifetime,
             # Explicit layers for new clients.
             "attempts": attempts,
             "routes": routes,
@@ -614,8 +659,9 @@ class WebSearchLogStore:
                 f"SELECT COUNT(*) FROM search_log {where}", params
             ).fetchone()[0]
             columns = _REQUEST_DETAIL_COLUMNS if include_content else _REQUEST_COLUMNS
+            redact_bodies = not self.log_bodies_enabled
             items = [
-                _attempt_dict(row)
+                _attempt_dict(row, redact_bodies=redact_bodies)
                 for row in connection.execute(
                     f"SELECT {columns} FROM search_log {where}"
                     " ORDER BY ts_epoch DESC, id DESC LIMIT ? OFFSET ?",
@@ -623,7 +669,7 @@ class WebSearchLogStore:
                 ).fetchall()
             ]
         finally:
-            connection.close()
+            _close_reader(connection)
         return {"total": int(total), "limit": limit, "offset": offset, "items": items}
 
     def routes(
@@ -634,6 +680,7 @@ class WebSearchLogStore:
         provider: str | None = None,
         status: str | None = None,
         door: str | None = None,
+        tool_kind: str | None = None,
         q: str | None = None,
         since_epoch: float | None = None,
         until_epoch: float | None = None,
@@ -644,23 +691,31 @@ class WebSearchLogStore:
 
         limit = min(max(1, limit), _MAX_LIMIT)
         offset = max(0, offset)
+        routes_applicable = tool_kind != "web_fetch"
+        routes_note = (
+            "web_fetch executes direct URL fetches without search-chain routing."
+            if not routes_applicable
+            else None
+        )
         where, params = _route_filter_where(
             provider=provider,
             status=status,
             door=door,
+            tool_kind=tool_kind,
             q=q,
             since_epoch=since_epoch,
             until_epoch=until_epoch,
             fallback_only=fallback_only,
             empty_only=empty_only,
         )
+        redact_bodies = not self.log_bodies_enabled
         connection = self._connect_reader()
         try:
             total = connection.execute(
                 f"SELECT COUNT(*) FROM search_route_log {where}", params
             ).fetchone()[0]
             items = [
-                _route_dict(row)
+                _route_dict(row, redact_bodies=redact_bodies)
                 for row in connection.execute(
                     f"SELECT {_ROUTE_COLUMNS} FROM search_route_log {where}"
                     " ORDER BY ts_epoch DESC, id DESC LIMIT ? OFFSET ?",
@@ -668,8 +723,15 @@ class WebSearchLogStore:
                 ).fetchall()
             ]
         finally:
-            connection.close()
-        return {"total": int(total), "limit": limit, "offset": offset, "items": items}
+            _close_reader(connection)
+        return {
+            "total": int(total),
+            "limit": limit,
+            "offset": offset,
+            "items": items,
+            "routes_applicable": routes_applicable,
+            "routes_note": routes_note,
+        }
 
     def iter_export_rows(
         self,
@@ -725,6 +787,7 @@ class WebSearchLogStore:
                 until_epoch=until_epoch,
                 has_webfetch=_may_hold_webfetch_rows(connection),
             )
+            redact_bodies = not self.log_bodies_enabled
             cursor: tuple[float, int] | None = None
             while True:
                 page_where = where
@@ -742,10 +805,10 @@ class WebSearchLogStore:
                 if not rows:
                     return
                 for row in rows:
-                    yield _attempt_dict(row)
+                    yield _attempt_dict(row, redact_bodies=redact_bodies)
                 cursor = (float(rows[-1]["ts_epoch"]), int(rows[-1]["id"]))
         finally:
-            connection.close()
+            _close_reader(connection)
 
     def iter_export_aggregates(
         self,
@@ -788,7 +851,7 @@ class WebSearchLogStore:
             for row in connection.execute(sql, params).fetchall():
                 yield {name: row[name] for name in names}
         finally:
-            connection.close()
+            _close_reader(connection)
 
     def request(self, request_id: int) -> dict[str, Any] | None:
         """Return one provider-attempt record with captured I/O and configuration."""
@@ -800,8 +863,12 @@ class WebSearchLogStore:
                 (request_id,),
             ).fetchone()
         finally:
-            connection.close()
-        return _attempt_dict(row) if row is not None else None
+            _close_reader(connection)
+        return (
+            _attempt_dict(row, redact_bodies=not self.log_bodies_enabled)
+            if row is not None
+            else None
+        )
 
     def _send_control(self, control: _Control, timeout: float) -> None:
         with self._state_lock:
@@ -1245,15 +1312,24 @@ class WebSearchLogStore:
 
     def _connect_reader(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._db_path)
-        connection.row_factory = sqlite3.Row
-        connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-        # Every reader may run the content search, which matches a compressed
-        # payload through this function (``_output_matches``); one per
-        # connection, so what it remembers lives as long as one call.
-        connection.create_function(
-            _PAYLOAD_SQL_FUNCTION, 3, _payload_matcher(), deterministic=True
-        )
-        _initialize_schema(connection)
+        decoded_cache: dict[object, bytes | None] = {}
+        _CONNECTION_PAYLOAD_CACHE[id(connection)] = decoded_cache
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            # Every reader may run the content search, which matches a compressed
+            # payload through this function (``_output_matches``); one per
+            # connection, so what it remembers lives as long as one call.
+            connection.create_function(
+                _PAYLOAD_SQL_FUNCTION,
+                3,
+                _payload_matcher(decoded_cache),
+                deterministic=True,
+            )
+            _initialize_schema(connection)
+        except Exception:
+            _close_reader(connection)
+            raise
         return connection
 
 
@@ -1451,7 +1527,7 @@ def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
     return dict(zip(row.keys(), row, strict=True))
 
 
-def _attempt_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _attempt_dict(row: sqlite3.Row, *, redact_bodies: bool = False) -> dict[str, Any]:
     shaped = _row_dict(row)
     shaped["content_captured"] = bool(shaped["content_captured"])
     if "empty_results" in shaped and shaped["empty_results"] is not None:
@@ -1465,9 +1541,20 @@ def _attempt_dict(row: sqlite3.Row) -> dict[str, Any]:
         ("provider_config", "provider_config_json"),
     ):
         if raw in shaped:
-            shaped[decoded] = _decode_json(shaped.pop(raw))
+            raw_value = shaped.pop(raw)
+            shaped[decoded] = (
+                None
+                if redact_bodies and decoded in {"input", "output"}
+                else _decode_json(raw_value)
+            )
         elif decoded in shaped:
-            shaped[decoded] = _decode_json(shaped[decoded])
+            shaped[decoded] = (
+                None
+                if redact_bodies and decoded in {"input", "output"}
+                else _decode_json(shaped[decoded])
+            )
+    if redact_bodies and "query" in shaped:
+        shaped["query"] = ""
     return shaped
 
 
@@ -1649,7 +1736,18 @@ def _payload_text(stored: object) -> str | None:
         return None
 
 
-def _payload_matcher() -> Callable[[object, object, object], int]:
+_CONNECTION_PAYLOAD_CACHE: dict[int, dict[object, bytes | None]] = {}
+
+
+def _close_reader(connection: sqlite3.Connection) -> None:
+    """Close a reader connection and discard any cached decoded payloads."""
+    _CONNECTION_PAYLOAD_CACHE.pop(id(connection), None)
+    connection.close()
+
+
+def _payload_matcher(
+    decoded_cache: dict[object, bytes | None] | None = None,
+) -> Callable[[object, object, object], int]:
     """A fresh SQL ``mcc_websearch_match(id, output_json, needle)`` for one reader.
 
     1 when the compressed payload holds ``needle``, the way
@@ -1674,12 +1772,24 @@ def _payload_matcher() -> Callable[[object, object, object], int]:
         key = (row_id, needle)
         found = seen.get(key)
         if found is None:
-            try:
-                data = _unwrap_payload(value)
-            except zstd.ZstdError, ValueError, MemoryError:
-                found = 0
+            if decoded_cache is not None and row_id in decoded_cache:
+                data = decoded_cache[row_id]
+                found = (
+                    0
+                    if data is None
+                    else int(needle.encode("utf-8").lower() in data.lower())
+                )
             else:
-                found = int(needle.encode("utf-8").lower() in data.lower())
+                try:
+                    data = _unwrap_payload(value)
+                except zstd.ZstdError, ValueError, MemoryError:
+                    if decoded_cache is not None:
+                        decoded_cache[row_id] = None
+                    found = 0
+                else:
+                    if decoded_cache is not None:
+                        decoded_cache[row_id] = data
+                    found = int(needle.encode("utf-8").lower() in data.lower())
             seen[key] = found
         return found
 
@@ -1874,30 +1984,12 @@ def _attempt_stats(
     params: list[Any],
     period: str,
 ) -> dict[str, Any]:
-    totals = _row_dict(
-        connection.execute(
-            "SELECT COUNT(*) AS requests,"
-            " COALESCE(SUM(status = 'error'), 0) AS errors,"
-            " AVG(duration_ms) AS avg_duration_ms,"
-            " COALESCE(SUM(results_count), 0) AS results,"
-            " SUM(cost_usd) AS cost_usd"
-            f" FROM search_log {where}",
-            params,
-        ).fetchone()
-    )
-    by_provider = [
-        _shaped_aggregate(row)
-        for row in connection.execute(
-            "SELECT provider, COUNT(*) AS requests,"
-            " COALESCE(SUM(status = 'error'), 0) AS errors,"
-            " AVG(duration_ms) AS avg_duration_ms,"
-            " COALESCE(SUM(results_count), 0) AS results,"
-            " SUM(cost_usd) AS cost_usd"
-            f" FROM search_log {where} GROUP BY provider"
-            " ORDER BY requests DESC, provider ASC",
-            params,
-        ).fetchall()
-    ]
+    rows = connection.execute(
+        "SELECT ts_epoch, provider, status, duration_ms, results_count, cost_usd,"
+        " door, tool_kind, error_kind, http_status, empty_results"
+        f" FROM search_log {where}",
+        params,
+    ).fetchall()
     by_key = [
         _shaped_aggregate(row)
         for row in connection.execute(
@@ -1923,35 +2015,153 @@ def _attempt_stats(
             (*params, _TOP_ERRORS_LIMIT),
         ).fetchall()
     ]
-    series_rows = connection.execute(
-        f"SELECT ts_epoch, provider, status, results_count FROM search_log {where}",
-        params,
-    ).fetchall()
-    bounds = _row_dict(
-        connection.execute(
-            f"SELECT MIN(ts_epoch) AS first_ts_epoch,"
-            f" MAX(ts_epoch) AS last_ts_epoch FROM search_log {where}",
-            params,
-        ).fetchone()
+
+    all_durations: list[float] = []
+    requests_total = 0
+    errors_total = 0
+    empty_total = 0
+    succeeded_total = 0
+    results_total = 0
+    cost_total: float | None = None
+    web_fetch_count = 0
+    web_search_count = 0
+    search_docs_count = 0
+    first_ts_epoch: float | None = None
+    last_ts_epoch: float | None = None
+
+    provider_acc: dict[str, _GroupAcc] = {}
+    door_acc: dict[str, _GroupAcc] = {}
+    tool_acc: dict[str, _GroupAcc] = {}
+    error_kind_acc: dict[str, dict[str, Any]] = {}
+    http_status_acc: dict[int, int] = {}
+
+    for row in rows:
+        ts_val = float(row["ts_epoch"])
+        first_ts_epoch = (
+            ts_val if first_ts_epoch is None else min(first_ts_epoch, ts_val)
+        )
+        last_ts_epoch = ts_val if last_ts_epoch is None else max(last_ts_epoch, ts_val)
+
+        prov = str(row["provider"] or "unknown")
+        status_val = str(row["status"] or "")
+        is_error = status_val == "error"
+        is_empty = _attempt_is_empty(
+            status_val, row["empty_results"], row["results_count"]
+        )
+        is_succeeded = status_val == "success" and not is_empty
+        res_count = int(row["results_count"] or 0)
+        dur = row["duration_ms"]
+        cost = row["cost_usd"]
+        door_val = str(row["door"] or "unknown")
+        raw_tool = str(row["tool_kind"] or "web_search")
+        tool_val = "web_fetch" if prov == "web_fetch" else raw_tool
+
+        requests_total += 1
+        errors_total += int(is_error)
+        empty_total += int(is_empty)
+        succeeded_total += int(is_succeeded)
+        results_total += res_count
+        if cost is not None:
+            cost_total = (cost_total or 0.0) + float(cost)
+        if dur is not None:
+            all_durations.append(float(dur))
+        if tool_val == "web_fetch":
+            web_fetch_count += 1
+        elif tool_val == "search_docs":
+            search_docs_count += 1
+        else:
+            web_search_count += 1
+
+        _accumulate_group(
+            provider_acc,
+            prov,
+            is_succeeded=is_succeeded,
+            is_empty=is_empty,
+            is_error=is_error,
+            results_count=res_count,
+            duration_ms=dur,
+            cost_usd=cost,
+        )
+        _accumulate_group(
+            door_acc,
+            door_val,
+            is_succeeded=is_succeeded,
+            is_empty=is_empty,
+            is_error=is_error,
+            results_count=res_count,
+            duration_ms=dur,
+            cost_usd=cost,
+        )
+        _accumulate_group(
+            tool_acc,
+            tool_val,
+            is_succeeded=is_succeeded,
+            is_empty=is_empty,
+            is_error=is_error,
+            results_count=res_count,
+            duration_ms=dur,
+            cost_usd=cost,
+        )
+        if is_error:
+            ek = str(row["error_kind"] or "unknown")
+            ek_entry = error_kind_acc.get(ek)
+            if ek_entry is None:
+                error_kind_acc[ek] = {"error_kind": ek, "count": 1, "latest_ts": ts_val}
+            else:
+                ek_entry["count"] += 1
+                ek_entry["latest_ts"] = max(float(ek_entry["latest_ts"]), ts_val)
+        http_code = row["http_status"]
+        if http_code is not None:
+            code_int = int(http_code)
+            http_status_acc[code_int] = http_status_acc.get(code_int, 0) + 1
+
+    avg_dur, p50_dur, p95_dur, max_dur = _latency_summary(all_durations)
+    by_provider = _finalize_provider_groups(provider_acc)
+    by_door = _finalize_door_groups(door_acc)
+    by_tool_kind = _finalize_tool_groups(tool_acc)
+    by_error_kind = sorted(
+        error_kind_acc.values(),
+        key=lambda item: (-int(item["count"]), str(item["error_kind"])),
     )
-    requests_total = int(totals["requests"])
-    errors_total = int(totals["errors"])
+    by_http_status = sorted(
+        (
+            {"http_status": code, "count": count}
+            for code, count in http_status_acc.items()
+        ),
+        key=lambda item: (-int(item["count"]), int(item["http_status"])),
+    )
+    top_domains = _top_domains(connection, where, params)
+
     return {
         "totals": {
             "requests": requests_total,
             "successes": requests_total - errors_total,
+            "succeeded": succeeded_total,
+            "empty_results": empty_total,
             "errors": errors_total,
-            "avg_duration_ms": _rounded(totals["avg_duration_ms"]),
-            "results": int(totals["results"]),
-            "cost_usd": totals["cost_usd"],
+            "avg_duration_ms": avg_dur,
+            "p50_latency_ms": p50_dur,
+            "p95_latency_ms": p95_dur,
+            "max_latency_ms": max_dur,
+            "results": results_total,
+            "cost_usd": cost_total,
+            "web_fetch_count": web_fetch_count,
+            "web_search_count": web_search_count,
+            "search_docs_count": search_docs_count,
         },
         "by_provider": by_provider,
         "by_key": by_key,
-        "series": _series(series_rows, period),
+        "by_door": by_door,
+        "by_tool_kind": by_tool_kind,
+        "by_error_kind": by_error_kind,
+        "by_http_status": by_http_status,
+        "top_domains": top_domains,
+        "top_queries": [],
+        "series": _series(rows, period),
         "top_errors": top_errors,
         "window": {
-            "since_epoch": bounds["first_ts_epoch"],
-            "until_epoch": bounds["last_ts_epoch"],
+            "since_epoch": first_ts_epoch,
+            "until_epoch": last_ts_epoch,
         },
     }
 
@@ -1961,12 +2171,19 @@ def _route_stats(
     where: str,
     params: list[Any],
     period: str,
+    *,
+    routes_applicable: bool = True,
+    routes_note: str | None = None,
 ) -> dict[str, Any]:
     totals = _row_dict(
         connection.execute(
             "SELECT COUNT(*) AS routes,"
             " COALESCE(SUM(status = 'error'), 0) AS errors,"
+            " COALESCE(SUM(status = 'success' AND results_count = 0), 0) AS empty_results,"
             " COALESCE(SUM(fallback_used), 0) AS fallbacks,"
+            " COALESCE(SUM(key_rotations), 0) AS key_rotations,"
+            " COALESCE(SUM(skipped_count), 0) AS skipped_count,"
+            " COALESCE(SUM(empty_fallback_count), 0) AS empty_fallback_count,"
             " AVG(attempt_count) AS avg_attempts,"
             " AVG(duration_ms) AS avg_duration_ms,"
             " COALESCE(SUM(results_count), 0) AS results,"
@@ -1995,7 +2212,7 @@ def _route_stats(
     ]
     series_rows = connection.execute(
         "SELECT ts_epoch, terminal_provider AS provider, status, fallback_used,"
-        f" results_count FROM search_route_log {where}",
+        f" results_count, duration_ms, cost_usd FROM search_route_log {where}",
         params,
     ).fetchall()
     bounds = _row_dict(
@@ -2012,18 +2229,35 @@ def _route_stats(
     ).fetchone()
     routes_total = int(totals["routes"])
     errors_total = int(totals["errors"])
+    empty_total = int(totals["empty_results"])
     fallbacks_total = int(totals["fallbacks"])
+    route_durations = [
+        float(row["duration_ms"])
+        for row in series_rows
+        if row["duration_ms"] is not None
+    ]
+    _, p50_dur, p95_dur, max_dur = _latency_summary(route_durations)
     return {
+        "applicable": routes_applicable,
+        "note": routes_note,
         "totals": {
             "searches": routes_total,
             "successes": routes_total - errors_total,
+            "succeeded": max(0, routes_total - errors_total - empty_total),
+            "empty_results": empty_total,
             "errors": errors_total,
             "fallbacks": fallbacks_total,
             "fallback_rate": (
                 round(fallbacks_total / routes_total, 6) if routes_total else 0.0
             ),
+            "key_rotations": int(totals["key_rotations"]),
+            "skipped_count": int(totals["skipped_count"]),
+            "empty_fallback_count": int(totals["empty_fallback_count"]),
             "avg_attempts": _rounded(totals["avg_attempts"]),
             "avg_duration_ms": _rounded(totals["avg_duration_ms"]),
+            "p50_latency_ms": p50_dur,
+            "p95_latency_ms": p95_dur,
+            "max_latency_ms": max_dur,
             "results": int(totals["results"]),
             "cost_usd": totals["cost_usd"],
         },
@@ -2071,10 +2305,12 @@ def _shaped_route_aggregate(row: sqlite3.Row) -> dict[str, Any]:
     return shaped
 
 
-def _route_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _route_dict(row: sqlite3.Row, *, redact_bodies: bool = False) -> dict[str, Any]:
     shaped = _row_dict(row)
     shaped["providers"] = _decode_provider_path(str(shaped.pop("provider_path")))
     shaped["fallback_used"] = bool(shaped["fallback_used"])
+    if redact_bodies and "query" in shaped:
+        shaped["query"] = ""
     return shaped
 
 
@@ -2087,52 +2323,458 @@ def _shaped_aggregate(row: sqlite3.Row) -> dict[str, Any]:
     return shaped
 
 
+@dataclass(slots=True)
+class _SeriesBucketAcc:
+    bucket: str
+    provider: str
+    count: int = 0
+    succeeded: int = 0
+    empty: int = 0
+    errors: int = 0
+    fallbacks: int = 0
+    results: int = 0
+    cost_usd: float | None = None
+    durations: list[float] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _GroupAcc:
+    requests: int = 0
+    succeeded: int = 0
+    empty: int = 0
+    errors: int = 0
+    results: int = 0
+    cost_usd: float | None = None
+    durations: list[float] = field(default_factory=list)
+
+
 def _series(rows: list[sqlite3.Row], period: str) -> list[dict[str, Any]]:
-    buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    buckets: dict[tuple[str, str], _SeriesBucketAcc] = {}
     for row in rows:
+        cols = set(row.keys())
         bucket = _time_bucket(float(row["ts_epoch"]), period)
-        key = (bucket, row["provider"])
-        entry = buckets.setdefault(
-            key,
-            {
-                "bucket": bucket,
-                "provider": row["provider"],
-                "requests": 0,
-                "errors": 0,
-                "results": 0,
-            },
+        provider = str(row["provider"] or "unknown")
+        key = (bucket, provider)
+        entry = buckets.get(key)
+        if entry is None:
+            entry = _SeriesBucketAcc(bucket=bucket, provider=provider)
+            buckets[key] = entry
+        status_val = str(row["status"] or "")
+        is_error = status_val == "error"
+        is_empty = _attempt_is_empty(
+            status_val,
+            row["empty_results"] if "empty_results" in cols else 0,
+            row["results_count"],
         )
-        entry["requests"] += 1
-        entry["errors"] += 1 if row["status"] == "error" else 0
-        entry["results"] += row["results_count"]
-    return sorted(
-        buckets.values(), key=lambda entry: (entry["bucket"], entry["provider"])
-    )
+        is_succeeded = status_val == "success" and not is_empty
+        entry.count += 1
+        entry.succeeded += int(is_succeeded)
+        entry.empty += int(is_empty)
+        entry.errors += int(is_error)
+        entry.results += int(row["results_count"] or 0)
+        if "cost_usd" in cols and row["cost_usd"] is not None:
+            entry.cost_usd = (entry.cost_usd or 0.0) + float(row["cost_usd"])
+        if "duration_ms" in cols and row["duration_ms"] is not None:
+            entry.durations.append(float(row["duration_ms"]))
+    out: list[dict[str, Any]] = []
+    for entry in sorted(
+        buckets.values(), key=lambda item: (item.bucket, item.provider)
+    ):
+        avg_dur, p50_dur, p95_dur, _ = _latency_summary(entry.durations)
+        out.append(
+            {
+                "bucket": entry.bucket,
+                "provider": entry.provider,
+                "requests": entry.count,
+                "succeeded": entry.succeeded,
+                "empty": entry.empty,
+                "errors": entry.errors,
+                "results": entry.results,
+                "cost_usd": entry.cost_usd,
+                "avg_latency_ms": avg_dur,
+                "p50_latency_ms": p50_dur,
+                "p95_latency_ms": p95_dur,
+            }
+        )
+    return out
 
 
 def _route_series(rows: list[sqlite3.Row], period: str) -> list[dict[str, Any]]:
-    buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    buckets: dict[tuple[str, str], _SeriesBucketAcc] = {}
     for row in rows:
+        cols = set(row.keys())
         bucket = _time_bucket(float(row["ts_epoch"]), period)
-        key = (bucket, row["provider"])
-        entry = buckets.setdefault(
-            key,
+        provider = str(row["provider"] or "unknown")
+        key = (bucket, provider)
+        entry = buckets.get(key)
+        if entry is None:
+            entry = _SeriesBucketAcc(bucket=bucket, provider=provider)
+            buckets[key] = entry
+        status_val = str(row["status"] or "")
+        is_error = status_val == "error"
+        res_count = int(row["results_count"] or 0)
+        is_empty = status_val == "success" and res_count == 0
+        is_succeeded = status_val == "success" and not is_empty
+        entry.count += 1
+        entry.succeeded += int(is_succeeded)
+        entry.empty += int(is_empty)
+        entry.errors += int(is_error)
+        entry.fallbacks += int(row["fallback_used"])
+        entry.results += res_count
+        if "cost_usd" in cols and row["cost_usd"] is not None:
+            entry.cost_usd = (entry.cost_usd or 0.0) + float(row["cost_usd"])
+        if "duration_ms" in cols and row["duration_ms"] is not None:
+            entry.durations.append(float(row["duration_ms"]))
+    out: list[dict[str, Any]] = []
+    for entry in sorted(
+        buckets.values(), key=lambda item: (item.bucket, item.provider)
+    ):
+        avg_dur, p50_dur, p95_dur, _ = _latency_summary(entry.durations)
+        out.append(
             {
-                "bucket": bucket,
-                "provider": row["provider"],
-                "searches": 0,
-                "errors": 0,
-                "fallbacks": 0,
-                "results": 0,
-            },
+                "bucket": entry.bucket,
+                "provider": entry.provider,
+                "searches": entry.count,
+                "succeeded": entry.succeeded,
+                "empty": entry.empty,
+                "errors": entry.errors,
+                "fallbacks": entry.fallbacks,
+                "results": entry.results,
+                "cost_usd": entry.cost_usd,
+                "avg_latency_ms": avg_dur,
+                "p50_latency_ms": p50_dur,
+                "p95_latency_ms": p95_dur,
+            }
         )
-        entry["searches"] += 1
-        entry["errors"] += 1 if row["status"] == "error" else 0
-        entry["fallbacks"] += int(row["fallback_used"])
-        entry["results"] += row["results_count"]
-    return sorted(
-        buckets.values(), key=lambda entry: (entry["bucket"], entry["provider"])
+    return out
+
+
+def _log_bodies_enabled(capture_content: bool) -> bool:
+    if not capture_content:
+        return False
+    for env_name in ("WEBSEARCH_LOG_CAPTURE_CONTENT", "WEBSEARCH_LOG_BODIES"):
+        raw = os.environ.get(env_name)
+        if raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}:
+            return False
+    return True
+
+
+def _percentile(ordered: list[float], fraction: float) -> float | None:
+    """Nearest-rank percentile of an already-sorted list; None when empty."""
+
+    if not ordered:
+        return None
+    rank = math.ceil(fraction * len(ordered))
+    return ordered[min(max(rank, 1), len(ordered)) - 1]
+
+
+def _latency_summary(
+    durations: list[float],
+) -> tuple[float | None, float | None, float | None, float | None]:
+    if not durations:
+        return None, None, None, None
+    ordered = sorted(durations)
+    avg = sum(ordered) / len(ordered)
+    return (
+        _rounded(avg),
+        _rounded(_percentile(ordered, 0.50)),
+        _rounded(_percentile(ordered, 0.95)),
+        _rounded(ordered[-1]),
     )
+
+
+def _attempt_is_empty(status: Any, empty_results: Any, results_count: Any) -> bool:
+    if status != "success":
+        return False
+    if bool(empty_results):
+        return True
+    return int(results_count or 0) == 0
+
+
+def _accumulate_group(
+    groups: dict[str, _GroupAcc],
+    key: str,
+    *,
+    is_succeeded: bool,
+    is_empty: bool,
+    is_error: bool,
+    results_count: int,
+    duration_ms: Any,
+    cost_usd: Any,
+) -> None:
+    entry = groups.get(key)
+    if entry is None:
+        entry = _GroupAcc()
+        groups[key] = entry
+    entry.requests += 1
+    entry.succeeded += int(is_succeeded)
+    entry.empty += int(is_empty)
+    entry.errors += int(is_error)
+    entry.results += results_count
+    if cost_usd is not None:
+        entry.cost_usd = (entry.cost_usd or 0.0) + float(cost_usd)
+    if duration_ms is not None:
+        entry.durations.append(float(duration_ms))
+
+
+def _finalize_provider_groups(
+    groups: dict[str, _GroupAcc],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for provider, entry in sorted(
+        groups.items(), key=lambda item: (-item[1].requests, item[0])
+    ):
+        avg_dur, p50_dur, p95_dur, max_dur = _latency_summary(entry.durations)
+        reqs = entry.requests
+        res = entry.results
+        rows.append(
+            {
+                "provider": provider,
+                "requests": reqs,
+                "succeeded": entry.succeeded,
+                "empty": entry.empty,
+                "errors": entry.errors,
+                "avg_duration_ms": avg_dur,
+                "p50_latency_ms": p50_dur,
+                "p95_latency_ms": p95_dur,
+                "max_latency_ms": max_dur,
+                "results": res,
+                "avg_results": _rounded(res / reqs) if reqs else None,
+                "cost_usd": entry.cost_usd,
+            }
+        )
+    return rows
+
+
+def _finalize_door_groups(
+    groups: dict[str, _GroupAcc],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for door, entry in sorted(
+        groups.items(), key=lambda item: (-item[1].requests, item[0])
+    ):
+        avg_dur, p50_dur, p95_dur, _ = _latency_summary(entry.durations)
+        rows.append(
+            {
+                "door": door,
+                "requests": entry.requests,
+                "succeeded": entry.succeeded,
+                "empty": entry.empty,
+                "errors": entry.errors,
+                "avg_duration_ms": avg_dur,
+                "p50_latency_ms": p50_dur,
+                "p95_latency_ms": p95_dur,
+                "cost_usd": entry.cost_usd,
+            }
+        )
+    return rows
+
+
+def _finalize_tool_groups(
+    groups: dict[str, _GroupAcc],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for tool_kind, entry in sorted(
+        groups.items(), key=lambda item: (-item[1].requests, item[0])
+    ):
+        avg_dur, _, _, _ = _latency_summary(entry.durations)
+        rows.append(
+            {
+                "tool_kind": tool_kind,
+                "requests": entry.requests,
+                "succeeded": entry.succeeded,
+                "errors": entry.errors,
+                "avg_duration_ms": avg_dur,
+                "cost_usd": entry.cost_usd,
+            }
+        )
+    return rows
+
+
+def _normalized_hostname(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if "://" in text:
+        host = urlsplit(text).hostname
+    elif "/" not in text and " " not in text and "." in text:
+        host = text.split(":", 1)[0]
+    else:
+        return None
+    if not host:
+        return None
+    cleaned = host.strip().lower().rstrip(".")
+    return cleaned or None
+
+
+def _extract_domains_from_row(
+    output_raw: object,
+    query: object,
+    tool_kind: object,
+    provider: object,
+) -> list[str]:
+    seen: set[str] = set()
+    decoded = _decode_json(output_raw) if output_raw is not None else None
+    if isinstance(decoded, dict) and not decoded.get("_truncated"):
+        source_domains = decoded.get("source_domains")
+        if isinstance(source_domains, list):
+            for entry in source_domains:
+                host = _normalized_hostname(entry)
+                if host:
+                    seen.add(host)
+        for list_key in ("results", "sources"):
+            items = decoded.get(list_key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        host = _normalized_hostname(item.get("url"))
+                        if host:
+                            seen.add(host)
+                    elif isinstance(item, str):
+                        host = _normalized_hostname(item)
+                        if host:
+                            seen.add(host)
+        fetched_url = decoded.get("url")
+        host = _normalized_hostname(fetched_url)
+        if host:
+            seen.add(host)
+    if (
+        (tool_kind == "web_fetch" or provider == "web_fetch")
+        and isinstance(query, str)
+        and query.startswith(("http://", "https://"))
+    ):
+        host = _normalized_hostname(query)
+        if host:
+            seen.add(host)
+    return sorted(seen)
+
+
+def _top_domains(
+    connection: sqlite3.Connection,
+    where: str,
+    params: list[Any],
+) -> list[dict[str, Any]]:
+    domain_where = (
+        f"{where} {'AND' if where else 'WHERE'} "
+        "(output_json IS NOT NULL OR tool_kind = 'web_fetch' OR provider = 'web_fetch')"
+    )
+    rows = connection.execute(
+        "SELECT id, provider, tool_kind, query, output_json"
+        f" FROM search_log {domain_where}"
+        " ORDER BY ts_epoch DESC, id DESC LIMIT ?",
+        (*params, _TOP_DOMAINS_SCAN_LIMIT),
+    ).fetchall()
+    decoded_cache = _CONNECTION_PAYLOAD_CACHE.get(id(connection))
+    counts: dict[str, int] = {}
+    providers_by_domain: dict[str, set[str]] = {}
+    for row in rows:
+        provider = str(row["provider"] or "unknown")
+        output_raw: object = row["output_json"]
+        if decoded_cache is not None and isinstance(
+            output_raw, bytes | bytearray | memoryview
+        ):
+            row_id = row["id"]
+            if row_id in decoded_cache:
+                raw_bytes = decoded_cache[row_id]
+            else:
+                try:
+                    raw_bytes = _unwrap_payload(bytes(output_raw))
+                except (zstd.ZstdError, ValueError, MemoryError) as exc:
+                    logger.warning("Websearch log search result decode failed: {}", exc)
+                    raw_bytes = None
+                decoded_cache[row_id] = raw_bytes
+            if raw_bytes is None:
+                output_raw = None
+            else:
+                try:
+                    output_raw = raw_bytes.decode("utf-8")
+                except ValueError as exc:
+                    logger.warning("Websearch log search result decode failed: {}", exc)
+                    output_raw = None
+        domains = _extract_domains_from_row(
+            output_raw, row["query"], row["tool_kind"], provider
+        )
+        for domain in domains:
+            counts[domain] = counts.get(domain, 0) + 1
+            providers_by_domain.setdefault(domain, set()).add(provider)
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [
+        {
+            "domain": domain,
+            "count": count,
+            "providers": sorted(providers_by_domain[domain]),
+        }
+        for domain, count in ordered[:_TOP_DOMAINS_LIMIT]
+    ]
+
+
+def _top_queries(
+    connection: sqlite3.Connection,
+    where: str,
+    params: list[Any],
+) -> list[dict[str, Any]]:
+    query_where = (
+        f"{where} {'AND' if where else 'WHERE'} query != '' AND content_captured != 0"
+    )
+    rows = connection.execute(
+        "SELECT query, COUNT(*) AS count,"
+        " COALESCE(SUM(results_count), 0) AS results,"
+        " MAX(ts_epoch) AS last_ts"
+        f" FROM search_log {query_where}"
+        " GROUP BY query"
+        " ORDER BY count DESC, last_ts DESC, query ASC"
+        " LIMIT ?",
+        (*params, _TOP_QUERIES_LIMIT),
+    ).fetchall()
+    return [
+        {
+            "query": str(row["query"])[:QUERY_LOG_CHARS],
+            "count": int(row["count"]),
+            "results": int(row["results"]),
+            "last_ts": row["last_ts"],
+        }
+        for row in rows
+    ]
+
+
+def _lifetime_stats(connection: sqlite3.Connection) -> dict[str, Any]:
+    row = _row_dict(
+        connection.execute(
+            "SELECT COUNT(*) AS requests,"
+            " COALESCE(SUM(status = 'error'), 0) AS errors,"
+            " COALESCE(SUM(status = 'success' AND (empty_results = 1 OR results_count = 0)), 0) AS empty_results,"
+            " COALESCE(SUM(results_count), 0) AS results,"
+            " SUM(cost_usd) AS cost_usd,"
+            " MIN(ts_epoch) AS first_ts,"
+            " MAX(ts_epoch) AS last_ts,"
+            " COALESCE(SUM(tool_kind = 'web_fetch' OR provider = 'web_fetch'), 0) AS web_fetch_count,"
+            " COALESCE(SUM(tool_kind = 'search_docs'), 0) AS search_docs_count"
+            " FROM search_log WHERE status != ?",
+            (SKIPPED_STATUS,),
+        ).fetchone()
+    )
+    requests_total = int(row["requests"])
+    errors_total = int(row["errors"])
+    empty_total = int(row["empty_results"])
+    web_fetch_count = int(row["web_fetch_count"])
+    search_docs_count = int(row["search_docs_count"])
+    return {
+        "requests": requests_total,
+        "succeeded": max(0, requests_total - errors_total - empty_total),
+        "errors": errors_total,
+        "empty_results": empty_total,
+        "results": int(row["results"]),
+        "cost_usd": row["cost_usd"],
+        "first_ts": row["first_ts"],
+        "last_ts": row["last_ts"],
+        "web_fetch_count": web_fetch_count,
+        "search_docs_count": search_docs_count,
+        "web_search_count": max(
+            0, requests_total - web_fetch_count - search_docs_count
+        ),
+    }
 
 
 def _time_bucket(ts_epoch: float, period: str) -> str:
