@@ -258,7 +258,9 @@ async def test_m2_s1_credential_safety_no_refresh_no_benching_and_error_guards(
             {
                 "id": "acct-expired",
                 "ordinal": 1,
-                "origin": "mcc",
+                "origin": "codex",
+                "origin_path": str(tmp_path / "codex_auth.json"),
+                "write_back": True,
                 "tokens": {
                     "access_token": expired_token,
                     "refresh_token": "r-exp",
@@ -737,3 +739,71 @@ def test_validate_codex_models_document_and_models_cache_loader(tmp_path) -> Non
     assert loaded is not None
     assert loaded.version == "0.172.0"
     assert [e.slug for e in loaded.entries] == ["gpt-6-luna"]
+
+
+@pytest.mark.asyncio
+async def test_d6_s1_discovery_refreshes_expired_native_mcc_account(
+    monkeypatch, tmp_path
+) -> None:
+    """D6: expired native MCC accounts refresh safely before S1 Codex discovery."""
+
+    now = int(time.time())
+    expired_token = _jwt({"exp": now - 600})
+    fresh_token = _jwt(
+        {
+            "exp": now + 3600,
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "plus",
+                "chatgpt_account_id": "acct-native",
+            },
+        }
+    )
+    _write_managed_accounts(
+        [
+            {
+                "id": "acct-native",
+                "ordinal": 1,
+                "origin": "mcc",
+                "tokens": {
+                    "access_token": expired_token,
+                    "refresh_token": "r-native",
+                    "account_id": "acct-native",
+                    "expires_at": now - 600,
+                },
+            }
+        ]
+    )
+
+    seen_refresh_calls: list[tuple[str, str | None]] = []
+
+    def _fake_refresh(refresh_token: str):
+        seen_refresh_calls.append((refresh_token, credentials.current_refresh_exit()))
+        return fresh_token, "r-native-2", now + 3600, fresh_token
+
+    monkeypatch.setattr(credentials, "_refresh_access_token", _fake_refresh)
+
+    seen_auth_headers: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers["authorization"])
+        return httpx.Response(
+            200,
+            json={"models": [_codex_entry_dict("gpt-refreshed-live")]},
+        )
+
+    provider = ChatGPTOAuthProvider(
+        ProviderConfig(
+            api_key=CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
+            base_url="https://chatgpt.com/backend-api",
+            proxy="http://127.0.0.1:8888",
+        ),
+        rate_limiter=passthrough_rate_limiter(),
+    )
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+    infos = await provider.list_model_infos()
+    assert {info.model_id for info in infos} == {"gpt-refreshed-live"}
+    assert seen_refresh_calls == [("r-native", "http://127.0.0.1:8888")]
+    assert seen_auth_headers == [f"Bearer {fresh_token}"]
+
+    await provider.cleanup()

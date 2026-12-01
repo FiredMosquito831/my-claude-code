@@ -138,7 +138,10 @@ from my_claude_code.providers.runtime.config import (
     masked_exit_for,
     provider_credential,
 )
-from my_claude_code.providers.runtime.discovery import cache_enriched_model_infos
+from my_claude_code.providers.runtime.discovery import (
+    cache_enriched_model_infos,
+    list_model_infos_with_fallback,
+)
 from my_claude_code.providers.runtime.identity_probe import (
     probe_client_identity,
 )
@@ -388,6 +391,10 @@ class ApplicationRuntime:
         self._discovery_timer = ProviderDiscoveryTimer(
             self.provider_manager.refresh_model_list_cache_periodic,
             lambda: self.settings.model_discovery_refresh_seconds,
+            retry_providers=self.provider_manager.refresh_providers,
+        )
+        self.provider_manager.set_discovery_result_listener(
+            self._discovery_timer.record_sweep_result
         )
         self._usage_timer = UsageRefreshTimer(lambda: self.settings)
         # The optional proxy checker. Off unless the operator asked for it, and
@@ -999,7 +1006,7 @@ class ApplicationRuntime:
         lease = await self.provider_manager.acquire()
         try:
             provider = lease.resolve_provider(provider_id)
-            infos = await provider.list_model_infos()
+            infos = await list_model_infos_with_fallback(provider)
         except Exception as exc:
             # The class name alone reads as "application error" to the person
             # who pressed the button, while the message it was raised with
@@ -1577,6 +1584,22 @@ class ApplicationRuntime:
         interval = resolve_refresh_interval(
             self.settings.model_discovery_refresh_seconds
         )
+        snapshot = self.provider_manager.discovery_status_snapshot()
+        retry_queue = self._discovery_timer.pending_retries()
+        providers = snapshot["providers"]
+        for provider_id, due_at in retry_queue.items():
+            entry = providers.setdefault(
+                provider_id,
+                {
+                    "state": "failed",
+                    "model_count": 0,
+                    "error_type": "",
+                    "message": "",
+                    "status_code": None,
+                    "updated_at": None,
+                },
+            )
+            entry["next_retry_at"] = due_at
         return {
             "enabled": interval > 0,
             "interval_seconds": interval,
@@ -1591,7 +1614,50 @@ class ApplicationRuntime:
             # happened in this process.
             "refreshing": self.provider_manager.refresh_in_flight,
             "from_stored_catalogue": self.provider_manager.catalogue_from_store,
+            "providers": providers,
+            "failed_providers": snapshot["failed_providers"],
+            "retry_queue": retry_queue,
+            "catalogues": snapshot["catalogues"],
         }
+
+    def discovery_status(self) -> dict[str, Any]:
+        """Structured model & external catalogue discovery freshness status."""
+
+        return self.catalogue_refresh_status()
+
+    async def sync_connected_provider(
+        self,
+        provider_id: str,
+        *,
+        connected: bool | None = None,
+        rebuild: bool = True,
+        refresh: bool = True,
+    ) -> ProviderModelRefreshResult:
+        """Rebuild and synchronize one OAuth provider after an account mutation."""
+
+        async with self._config_lock:
+            is_connected = (
+                self.provider_manager.is_provider_connected(provider_id)
+                if connected is None
+                else connected
+            )
+            if rebuild:
+                await self.provider_manager.replace(
+                    self.settings,
+                    commit=lambda: None,
+                    reason=f"oauth:{provider_id}",
+                    background_refresh=False,
+                    rebuild_provider_ids=frozenset({provider_id}),
+                )
+            if not is_connected:
+                return await self.provider_manager.connected_provider_changed(
+                    provider_id, connected=False
+                )
+            if refresh:
+                return await self.provider_manager.connected_provider_changed(
+                    provider_id, connected=True
+                )
+            return ProviderModelRefreshResult()
 
     async def refresh_models(self) -> ProviderModelRefreshResult:
         # Deliberately not named again here: ``refresh_model_list_cache``

@@ -314,3 +314,117 @@ async def test_the_loop_re_reads_the_interval_each_pass() -> None:
     await asyncio.wait_for(timer.run(), timeout=5)
 
     assert ticks["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_d10_transient_failures_enqueue_bounded_fast_retries() -> None:
+    """Transient errors enqueue fast retries (capped), while 401/403 do not."""
+
+    retried: list[tuple[str, ...]] = []
+    attempt_calls = 0
+
+    async def retry(provider_ids: tuple[str, ...]) -> ProviderModelRefreshResult:
+        nonlocal attempt_calls
+        attempt_calls += 1
+        retried.append(provider_ids)
+        if attempt_calls == 1:
+            return ProviderModelRefreshResult(
+                failed_provider_ids=("ollama",),
+                failures=(
+                    ProviderDiscoveryFailure(
+                        provider_id="ollama",
+                        error_type="ConnectError",
+                        message="offline",
+                        status_code=None,
+                    ),
+                ),
+            )
+        return ProviderModelRefreshResult(refreshed_provider_ids=("ollama",))
+
+    timer = ProviderDiscoveryTimer(
+        lambda _skipped: ProviderModelRefreshResult(),
+        lambda: 3600.0,
+        retry_providers=retry,
+        retry_delays=(10.0, 20.0),
+    )
+    timer.record_sweep_result(
+        ProviderModelRefreshResult(
+            failed_provider_ids=("ollama", "bad_auth"),
+            failures=(
+                ProviderDiscoveryFailure(
+                    provider_id="ollama",
+                    error_type="ConnectError",
+                    message="offline",
+                    status_code=None,
+                ),
+                ProviderDiscoveryFailure(
+                    provider_id="bad_auth",
+                    error_type="PermissionDeniedError",
+                    message="denied",
+                    status_code=401,
+                ),
+            ),
+        ),
+        now=100.0,
+    )
+    pending = timer.pending_retries()
+    assert list(pending) == ["ollama"]
+    assert pending["ollama"] == pytest.approx(110.0)
+
+    res1 = await timer.run_due_retries(now=110.0)
+    assert res1.failed_provider_ids == ("ollama",)
+    assert retried == [("ollama",)]
+    # Second retry scheduled at +20s.
+    assert timer.pending_retries()["ollama"] > 110.0
+
+    # Force due at +30s -> succeeds and clears retry queue.
+    res2 = await timer.run_due_retries(now=200.0)
+    assert res2.refreshed_provider_ids == ("ollama",)
+    assert timer.pending_retries() == {}
+
+
+@pytest.mark.asyncio
+async def test_d10_transient_retry_respects_retry_after_and_caps_attempts() -> None:
+    async def always_fail(provider_ids: tuple[str, ...]) -> ProviderModelRefreshResult:
+        return ProviderModelRefreshResult(
+            failed_provider_ids=provider_ids,
+            failures=tuple(
+                ProviderDiscoveryFailure(
+                    provider_id=pid,
+                    error_type="HTTPStatusError",
+                    message="rate limit",
+                    status_code=429,
+                    retry_after_seconds=45.0,
+                )
+                for pid in provider_ids
+            ),
+        )
+
+    timer = ProviderDiscoveryTimer(
+        lambda _skipped: ProviderModelRefreshResult(),
+        lambda: 3600.0,
+        retry_providers=always_fail,
+        retry_delays=(5.0,),
+    )
+    timer.record_sweep_result(
+        ProviderModelRefreshResult(
+            failed_provider_ids=("gw",),
+            failures=(
+                ProviderDiscoveryFailure(
+                    provider_id="gw",
+                    error_type="HTTPStatusError",
+                    message="429",
+                    status_code=429,
+                    retry_after_seconds=45.0,
+                ),
+            ),
+        ),
+        now=100.0,
+    )
+    assert timer.pending_retries()["gw"] == pytest.approx(145.0)
+    # Not due yet at 120.0.
+    await timer.run_due_retries(now=120.0)
+    assert "gw" in timer.pending_retries()
+    # Due at 145.0 -> exhausts the single retry attempt and clears queue.
+    await timer.run_due_retries(now=145.0)
+    assert timer.pending_retries() == {}

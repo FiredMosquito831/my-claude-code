@@ -382,6 +382,8 @@ class ProviderDiscoveryFailure:
     #: rate-limit the whole account -- and cannot tell those from a timeout
     #: without it.
     status_code: int | None = None
+    #: Upstream ``Retry-After`` seconds when published on a discovery failure.
+    retry_after_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

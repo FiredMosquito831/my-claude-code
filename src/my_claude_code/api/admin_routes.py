@@ -82,6 +82,7 @@ from my_claude_code.application.derived_payloads import (
     latency_by_model_cache_key,
     recent_analytics,
 )
+from my_claude_code.application.errors import ApplicationUnavailableError
 from my_claude_code.application.media.rails import rail_refs
 from my_claude_code.application.media.request import MediaRail
 from my_claude_code.application.media.schemas import (
@@ -281,6 +282,8 @@ from my_claude_code.core.stuck_requests import (
 )
 from my_claude_code.core.success_reasons import REQUEST_STATUS_FILTER_VALUES
 from my_claude_code.core.tier_refs import tier_alias_by_route_env_var
+from my_claude_code.core.usage.reading import READINGS
+from my_claude_code.core.usage_capture import OBSERVER as USAGE_OBSERVER
 from my_claude_code.providers.anthropic_oauth.auth import (
     AnthropicOAuthAuth,
 )
@@ -3054,6 +3057,16 @@ async def models(
     return _model_options(services)
 
 
+@router.get("/admin/api/models/status")
+async def models_status(
+    request: Request,
+    services: ApiServices = Depends(get_services),
+):
+    """Return structured discovery and external catalogue freshness status."""
+    require_loopback_admin(request)
+    return {"discovery_status": services.admin.discovery_status()}
+
+
 # --------------------------------------------------------------------- desktop tray
 
 
@@ -3794,11 +3807,43 @@ async def chatgpt_oauth_browser_initiate(
     return _ChatGPTOAuthBrowserInitiateResponse(**payload)
 
 
+async def _after_oauth_mutation(
+    services: ApiServices,
+    provider_id: str,
+    account_id: str = "",
+    *,
+    connected: bool | None = None,
+    sync_provider: bool = True,
+    refresh_models: bool = True,
+) -> None:
+    """Invalidate stale usage state and sync runtime discovery after OAuth edits."""
+    READINGS.invalidate(provider_id, account_id)
+    USAGE_OBSERVER.invalidate(provider_id, account_id)
+    if not sync_provider:
+        return
+    sync_fn = getattr(services.admin, "sync_connected_provider", None)
+    if sync_fn is None:
+        return
+    with suppress(ApplicationUnavailableError):
+        await sync_fn(provider_id, connected=connected, refresh=refresh_models)
+
+
 @router.post("/admin/api/chatgpt-oauth/browser/status")
-async def chatgpt_oauth_browser_status(request: Request):
+async def chatgpt_oauth_browser_status(
+    request: Request,
+    services: ApiServices = Depends(get_services),
+):
     """Poll the status of the in-flight browser OAuth login."""
     require_loopback_admin(request)
-    return await asyncio.to_thread(browser_login_status)
+    result = await asyncio.to_thread(browser_login_status)
+    if isinstance(result, Mapping) and result.get("status") == "complete":
+        await _after_oauth_mutation(
+            services,
+            "chatgpt_oauth",
+            str(result.get("account_id") or ""),
+            connected=True,
+        )
+    return result
 
 
 class _ChatGPTOAuthExchangeRequest(BaseModel):
@@ -3834,6 +3879,7 @@ async def chatgpt_oauth_initiate(request: Request):
 async def chatgpt_oauth_exchange(
     payload: _ChatGPTOAuthExchangeRequest,
     request: Request,
+    services: ApiServices = Depends(get_services),
 ):
     """Poll for ChatGPT/Codex OAuth completion and return tokens."""
     require_loopback_admin(request)
@@ -3852,10 +3898,12 @@ async def chatgpt_oauth_exchange(
             status="pending",
             message="Waiting for authorization. Open the verification URL and enter the code.",
         )
+    account_id = str(tokens.get("account_id", "") or "")
+    await _after_oauth_mutation(services, "chatgpt_oauth", account_id, connected=True)
     return _ChatGPTOAuthExchangeResponse(
         status="complete",
         credential_reference=CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
-        account_id=tokens.get("account_id", ""),
+        account_id=account_id,
         message="Login successful. Credentials saved to MCC's private store.",
     )
 
@@ -3868,7 +3916,10 @@ class _ChatGPTOAuthImportCodexResponse(BaseModel):
 
 
 @router.post("/admin/api/chatgpt-oauth/import-codex")
-async def chatgpt_oauth_import_codex(request: Request):
+async def chatgpt_oauth_import_codex(
+    request: Request,
+    services: ApiServices = Depends(get_services),
+):
     """Import ChatGPT/Codex OAuth tokens from an existing Codex CLI install."""
     require_loopback_admin(request)
     try:
@@ -3876,6 +3927,12 @@ async def chatgpt_oauth_import_codex(request: Request):
     except ChatGPTOAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    await _after_oauth_mutation(
+        services,
+        "chatgpt_oauth",
+        str(credentials.account_id or ""),
+        connected=True,
+    )
     return _ChatGPTOAuthImportCodexResponse(
         status="complete",
         credential_reference=CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
@@ -4348,7 +4405,10 @@ class _AnthropicOAuthImportResponse(BaseModel):
 
 
 @router.post("/admin/api/anthropic-oauth/import-claude-code")
-async def anthropic_oauth_import_claude_code(request: Request):
+async def anthropic_oauth_import_claude_code(
+    request: Request,
+    services: ApiServices = Depends(get_services),
+):
     """Copy Claude Code's own OAuth credential into MCC's private store.
 
     Read-only against ``~/.claude/.credentials.json``: this only reads that
@@ -4396,6 +4456,7 @@ async def anthropic_oauth_import_claude_code(request: Request):
             adopt_origin=True,
         )
     )
+    await _after_oauth_mutation(services, "anthropic_oauth", record.id, connected=True)
     return _AnthropicOAuthImportResponse(
         status="complete",
         credential_reference=ANTHROPIC_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
@@ -4441,6 +4502,7 @@ class _AnthropicOAuthCompleteResponse(BaseModel):
 async def anthropic_oauth_complete(
     payload: _AnthropicOAuthCompleteRequest,
     request: Request,
+    services: ApiServices = Depends(get_services),
 ):
     """Finish a Claude subscription OAuth login with the pasted code."""
     require_loopback_admin(request)
@@ -4449,6 +4511,12 @@ async def anthropic_oauth_complete(
         tokens = await exchange_anthropic_oauth_code(code, payload.verifier, state)
     except AnthropicOAuthLoginError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await _after_oauth_mutation(
+        services,
+        "anthropic_oauth",
+        str(getattr(tokens, "account_uuid", "") or ""),
+        connected=True,
+    )
     return _AnthropicOAuthCompleteResponse(
         status="complete",
         credential_reference=ANTHROPIC_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
@@ -4498,10 +4566,15 @@ class _AnthropicOAuthLoopbackStatusResponse(BaseModel):
 
 
 @router.post("/admin/api/anthropic-oauth/loopback/status")
-async def anthropic_oauth_loopback_status(request: Request):
+async def anthropic_oauth_loopback_status(
+    request: Request,
+    services: ApiServices = Depends(get_services),
+):
     """Poll the in-flight loopback sign-in."""
     require_loopback_admin(request)
     result = await loopback_login_status()
+    if result["status"] == "complete":
+        await _after_oauth_mutation(services, "anthropic_oauth", "", connected=True)
     return _AnthropicOAuthLoopbackStatusResponse(
         status=result["status"],
         credential_reference=(
@@ -4629,7 +4702,11 @@ async def anthropic_oauth_refresh(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     exit_proxy = _oauth_refresh_exit(services, "anthropic_oauth")
     if await asyncio.to_thread(is_shared_anthropic_credential, tokens, ""):
-        return await _reread_shared_anthropic("", proxy=exit_proxy)
+        response = await _reread_shared_anthropic("", proxy=exit_proxy)
+        await _after_oauth_mutation(
+            services, "anthropic_oauth", "", connected=True, refresh_models=False
+        )
+        return response
     if not tokens.has_refresh_token:
         raise HTTPException(
             status_code=400,
@@ -4652,6 +4729,9 @@ async def anthropic_oauth_refresh(
             status_code=401 if exc.definitive else 503,
             detail=str(exc),
         ) from exc
+    await _after_oauth_mutation(
+        services, "anthropic_oauth", "", connected=True, refresh_models=False
+    )
     return _AnthropicOAuthRefreshResponse(
         status="complete",
         credential_reference=ANTHROPIC_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
@@ -4668,7 +4748,10 @@ class _AnthropicOAuthDisconnectResponse(BaseModel):
 
 
 @router.post("/admin/api/anthropic-oauth/disconnect")
-async def anthropic_oauth_disconnect(request: Request):
+async def anthropic_oauth_disconnect(
+    request: Request,
+    services: ApiServices = Depends(get_services),
+):
     """Set MCC's own Claude subscription credential aside.
 
     The store is renamed to ``anthropic_oauth.json.dead-<epoch>``, never
@@ -4687,6 +4770,8 @@ async def anthropic_oauth_disconnect(request: Request):
     """
     require_loopback_admin(request)
     quarantined = await asyncio.to_thread(quarantine_anthropic_oauth_store)
+    has_fallback = await asyncio.to_thread(load_claude_code_tokens) is not None
+    await _after_oauth_mutation(services, "anthropic_oauth", "", connected=has_fallback)
     if quarantined is None:
         return _AnthropicOAuthDisconnectResponse(
             status="complete",
@@ -4741,7 +4826,15 @@ async def anthropic_oauth_account_refresh(
         )
     exit_proxy = _oauth_refresh_exit(services, "anthropic_oauth")
     if await asyncio.to_thread(is_shared_anthropic_credential, tokens, account_id):
-        return await _reread_shared_anthropic(account_id, proxy=exit_proxy)
+        response = await _reread_shared_anthropic(account_id, proxy=exit_proxy)
+        await _after_oauth_mutation(
+            services,
+            "anthropic_oauth",
+            account_id,
+            connected=True,
+            refresh_models=False,
+        )
+        return response
     if not tokens.has_refresh_token:
         raise HTTPException(
             status_code=400,
@@ -4763,6 +4856,13 @@ async def anthropic_oauth_account_refresh(
             status_code=401 if exc.definitive else 503,
             detail=str(exc),
         ) from exc
+    await _after_oauth_mutation(
+        services,
+        "anthropic_oauth",
+        account_id,
+        connected=True,
+        refresh_models=False,
+    )
     return _AnthropicOAuthRefreshResponse(
         status="complete",
         credential_reference=ANTHROPIC_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
@@ -4773,7 +4873,11 @@ async def anthropic_oauth_account_refresh(
 
 
 @router.post("/admin/api/anthropic-oauth/accounts/{account_id}/disconnect")
-async def anthropic_oauth_account_disconnect(account_id: str, request: Request):
+async def anthropic_oauth_account_disconnect(
+    account_id: str,
+    request: Request,
+    services: ApiServices = Depends(get_services),
+):
     """Disconnect **one** Claude account. The others keep serving.
 
     The removed record is written to ``anthropic_oauth.json.dead-<epoch>``,
@@ -4785,6 +4889,12 @@ async def anthropic_oauth_account_disconnect(account_id: str, request: Request):
         raise HTTPException(
             status_code=404, detail=f"No stored Claude account {account_id}."
         )
+    still_connected = bool(await asyncio.to_thread(load_anthropic_oauth_accounts)) or (
+        await asyncio.to_thread(load_claude_code_tokens) is not None
+    )
+    await _after_oauth_mutation(
+        services, "anthropic_oauth", account_id, connected=still_connected
+    )
     return _AnthropicOAuthDisconnectResponse(
         status="complete",
         quarantined_as=f"{anthropic_oauth_store_path().name}.dead-*",
@@ -4797,7 +4907,10 @@ async def anthropic_oauth_account_disconnect(account_id: str, request: Request):
 
 @router.put("/admin/api/anthropic-oauth/accounts/{account_id}/name")
 async def anthropic_oauth_account_name(
-    account_id: str, payload: _OAuthAccountNameRequest, request: Request
+    account_id: str,
+    payload: _OAuthAccountNameRequest,
+    request: Request,
+    services: ApiServices = Depends(get_services),
 ):
     """Name one Claude account.
 
@@ -4811,6 +4924,9 @@ async def anthropic_oauth_account_name(
         oauth_pool_id("anthropic_oauth"),
         oauth_credential_id(account_id),
         payload.name,
+    )
+    await _after_oauth_mutation(
+        services, "anthropic_oauth", account_id, sync_provider=False
     )
     return _OAuthAccountNameResponse(
         status="complete", account_id=account_id, name=stored
@@ -4850,16 +4966,28 @@ async def chatgpt_oauth_account_refresh(
         ) from exc
     except ChatGPTOAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+    resolved_account_id = credentials.account_id or account_id
+    await _after_oauth_mutation(
+        services,
+        "chatgpt_oauth",
+        resolved_account_id,
+        connected=True,
+        refresh_models=False,
+    )
     return _ChatGPTOAuthAccountActionResponse(
         status="complete",
-        account_id=credentials.account_id or account_id,
+        account_id=resolved_account_id,
         expires_at=credentials.expires_at,
         message="Refreshed that ChatGPT account.",
     )
 
 
 @router.post("/admin/api/chatgpt-oauth/accounts/{account_id}/disconnect")
-async def chatgpt_oauth_account_disconnect(account_id: str, request: Request):
+async def chatgpt_oauth_account_disconnect(
+    account_id: str,
+    request: Request,
+    services: ApiServices = Depends(get_services),
+):
     """Disconnect **one** ChatGPT account. The file survives the others."""
     require_loopback_admin(request)
     removed = await asyncio.to_thread(remove_chatgpt_oauth_account, account_id)
@@ -4867,6 +4995,12 @@ async def chatgpt_oauth_account_disconnect(account_id: str, request: Request):
         raise HTTPException(
             status_code=404, detail=f"No stored ChatGPT account {account_id}."
         )
+    still_connected = bool(
+        await asyncio.to_thread(load_chatgpt_oauth_accounts, migrate=False)
+    )
+    await _after_oauth_mutation(
+        services, "chatgpt_oauth", account_id, connected=still_connected
+    )
     return _ChatGPTOAuthAccountActionResponse(
         status="complete",
         account_id=account_id,
@@ -4876,7 +5010,10 @@ async def chatgpt_oauth_account_disconnect(account_id: str, request: Request):
 
 @router.put("/admin/api/chatgpt-oauth/accounts/{account_id}/name")
 async def chatgpt_oauth_account_name(
-    account_id: str, payload: _OAuthAccountNameRequest, request: Request
+    account_id: str,
+    payload: _OAuthAccountNameRequest,
+    request: Request,
+    services: ApiServices = Depends(get_services),
 ):
     """Name one ChatGPT account. See the Anthropic twin."""
     require_loopback_admin(request)
@@ -4885,6 +5022,9 @@ async def chatgpt_oauth_account_name(
         oauth_pool_id("chatgpt_oauth"),
         oauth_credential_id(account_id),
         payload.name,
+    )
+    await _after_oauth_mutation(
+        services, "chatgpt_oauth", account_id, sync_provider=False
     )
     return _OAuthAccountNameResponse(
         status="complete", account_id=account_id, name=stored

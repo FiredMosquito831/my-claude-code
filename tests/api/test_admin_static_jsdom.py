@@ -4041,6 +4041,19 @@ def test_the_readout_still_names_the_setting_when_the_sweep_is_off(
     assert "MODEL_DISCOVERY_REFRESH_SECONDS=0" in rendered["catalogueReadout"]["off"]
 
 
+def test_discovery_detail_readout_renders_safe_provider_and_catalogue_chips(
+    rendered: dict,
+) -> None:
+    assert rendered["catalogueReadout"]["detailHidden"] is False
+    chips = rendered["catalogueReadout"]["detailChips"]
+    texts = [chip["text"] for chip in chips]
+    assert any("retrying" in text and "groq" in text.lower() for text in texts)
+    assert "models.dev: fresh" in texts
+    assert "OpenRouter: backed off" in texts
+    assert not any("LiteLLM" in text for text in texts)
+    assert all(chip["htmlTags"] == 0 for chip in chips)
+
+
 # ---------------------------------------------------------------- theme picker
 
 

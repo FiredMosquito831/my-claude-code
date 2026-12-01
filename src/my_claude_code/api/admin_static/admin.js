@@ -51710,6 +51710,84 @@ async function forgetLearnedFacts(payload, button) {
   }
 }
 
+function renderModelsDiscoveryDetail(status, anchor) {
+  const parent = anchor && anchor.parentNode;
+  if (!parent) return;
+  let detail = parent.querySelector(".models-discovery-readout");
+  const chips = [];
+  const failed = Array.isArray(status.failed_providers)
+    ? status.failed_providers
+    : [];
+  const providers =
+    status.providers && typeof status.providers === "object"
+      ? status.providers
+      : {};
+  const retryQueue =
+    status.retry_queue && typeof status.retry_queue === "object"
+      ? status.retry_queue
+      : {};
+  failed.forEach((providerId) => {
+    const info = providers[providerId] || {};
+    const retryDue = retryQueue[providerId] || info.next_retry_at;
+    const chip = document.createElement("span");
+    chip.className = "models-discovery-chip models-discovery-chip-warn";
+    chip.textContent = retryDue
+      ? `${providerDisplayName(providerId)}: retrying`
+      : `${providerDisplayName(providerId)}: failed`;
+    if (info.message) chip.title = info.message;
+    chips.push(chip);
+  });
+
+  const catalogues =
+    status.catalogues && typeof status.catalogues === "object"
+      ? status.catalogues
+      : {};
+  const labels = [
+    ["models_dev", "models.dev"],
+    ["litellm", "LiteLLM"],
+    ["openrouter", "OpenRouter"],
+  ];
+  labels.forEach(([key, label]) => {
+    const entry = catalogues[key];
+    if (!entry || entry.enabled === false) return;
+    const chip = document.createElement("span");
+    let variant = "muted";
+    let stateText = "not fetched";
+    if (entry.in_flight) {
+      variant = "ok";
+      stateText = "refreshing";
+    } else if (entry.backed_off) {
+      variant = "warn";
+      stateText = "backed off";
+    } else if (entry.fresh) {
+      variant = "ok";
+      stateText = "fresh";
+    } else if (entry.present) {
+      variant = "muted";
+      stateText = "stale";
+    }
+    chip.className = `models-discovery-chip models-discovery-chip-${variant}`;
+    chip.textContent = `${label}: ${stateText}`;
+    if (entry.last_error) chip.title = `Last error: ${entry.last_error}`;
+    chips.push(chip);
+  });
+
+  if (!chips.length) {
+    if (detail) detail.remove();
+    return;
+  }
+  if (!detail) {
+    detail = document.createElement("div");
+    detail.id = "modelsDiscoveryReadout";
+    detail.className = "models-discovery-readout";
+    detail.setAttribute("role", "status");
+    detail.setAttribute("aria-live", "polite");
+    anchor.insertAdjacentElement("afterend", detail);
+  }
+  detail.textContent = "";
+  chips.forEach((chip) => detail.appendChild(chip));
+}
+
 /* "last refreshed 12 min ago, next in 48 min", or a plain sentence naming the
    setting when the sweep is off. A catalogue whose age is unanswerable is how
    "this gateway added a model today" became a support question. */
@@ -51720,6 +51798,7 @@ function renderCatalogueRefreshReadout() {
   if (!status.enabled) {
     target.textContent =
       "Automatic model catalogue refresh is off (MODEL_DISCOVERY_REFRESH_SECONDS=0).";
+    renderModelsDiscoveryDetail(status, target);
     return;
   }
   const now = Date.now() / 1000;
@@ -51741,6 +51820,7 @@ function renderCatalogueRefreshReadout() {
     );
   }
   target.textContent = `Catalogues: ${parts.join(", ")}.`;
+  renderModelsDiscoveryDetail(status, target);
 }
 
 /* Short chip text per provenance. The long sentence is the server's

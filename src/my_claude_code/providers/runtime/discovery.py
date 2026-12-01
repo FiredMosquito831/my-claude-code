@@ -1,8 +1,9 @@
 """Provider model-list discovery and background refresh."""
 
 import asyncio
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 
+import httpx
 from loguru import logger
 
 from my_claude_code.application.model_metadata import (
@@ -14,6 +15,8 @@ from my_claude_code.config.model_refs import configured_chat_model_refs
 from my_claude_code.config.provider_registry import get_provider_registry
 from my_claude_code.config.settings import Settings
 from my_claude_code.core.diagnostics import redact_sensitive_error_text
+from my_claude_code.core.failures import find_execution_failure
+from my_claude_code.core.rate_limit import retry_after_seconds as parse_retry_after
 from my_claude_code.providers.base import BaseProvider
 from my_claude_code.providers.recovery import (
     learned_fact_store,
@@ -22,8 +25,14 @@ from my_claude_code.providers.recovery import (
 
 from . import models_dev
 from .config import provider_credential
+from .direct_leg import AttributedLeg, DirectFallbackLeg
 from .model_cache import ProviderModelCache
-from .opencode_credentials import credential_or_public
+from .opencode_credentials import (
+    OpenCodeCredentialSplitProvider,
+    credential_or_public,
+)
+from .proxy_rotating import ProxyRotatingProvider
+from .rotating import RotatingProvider
 from .validation import provider_query_failure_reason
 
 ProviderResolver = Callable[[str], BaseProvider]
@@ -39,6 +48,85 @@ ModelInfoCache = Callable[[str, Iterable[ProviderModelInfo]], None]
 #: so the guard does not apply at all.
 SHRINK_GUARD_MINIMUM_MODELS = 8
 SHRINK_GUARD_RATIO = 0.5
+_MAX_DISCOVERY_CREDENTIAL_SLOTS = 8
+_MAX_DISCOVERY_PROXY_LEGS = 5
+_NON_FALLBACK_STATUSES = frozenset({400, 404, 405, 410, 422})
+
+
+def live_connected_provider_ids() -> tuple[str, ...]:
+    """Return OAuth provider ids that currently have usable stored credentials."""
+
+    from my_claude_code.providers.anthropic_oauth.credentials import (
+        load_claude_code_tokens,
+    )
+
+    from .factory import oauth_account_ids
+
+    return tuple(
+        provider_id
+        for provider_id in ("anthropic_oauth", "chatgpt_oauth", "antigravity_oauth")
+        if oauth_account_ids(provider_id)
+        or (provider_id == "anthropic_oauth" and load_claude_code_tokens() is not None)
+    )
+
+
+def _should_try_fallback_candidate(exc: BaseException) -> bool:
+    status = upstream_status_code(exc) if isinstance(exc, Exception) else None
+    return status is None or status not in _NON_FALLBACK_STATUSES
+
+
+async def _list_across_candidates(
+    candidates: Sequence[BaseProvider],
+) -> frozenset[ProviderModelInfo]:
+    first_exc: Exception | None = None
+    for index, candidate in enumerate(candidates):
+        try:
+            return await list_model_infos_with_fallback(candidate)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if first_exc is None:
+                first_exc = exc
+            if index + 1 >= len(candidates) or not _should_try_fallback_candidate(exc):
+                raise first_exc from None
+    assert first_exc is not None
+    raise first_exc
+
+
+async def list_model_infos_with_fallback(
+    provider: BaseProvider,
+) -> frozenset[ProviderModelInfo]:
+    """Query ``list_model_infos`` across fallback keys and proxy legs.
+
+    Lives outside frozen ``RotatingProvider`` and ``ProxyRotatingProvider`` so
+    discovery survives a bad slot #0 or dead proxy leg #0 without touching
+    request-path rotation or ``RotationEngine`` / ``ProxyRotationState``
+    health ledgers.
+    """
+
+    if isinstance(provider, RotatingProvider):
+        candidates = provider._providers[:_MAX_DISCOVERY_CREDENTIAL_SLOTS]
+        if not candidates:
+            return await provider.list_model_infos()
+        return await _list_across_candidates(candidates)
+    if isinstance(provider, ProxyRotatingProvider):
+        # Respect the pool's selectable order without mutating state, and never
+        # bypass proxy masking onto ``_direct_index`` during discovery listings.
+        selectable = tuple(provider._state.selectable_indexes(""))
+        indexes: list[int] = [
+            idx for idx in selectable if 0 <= idx < len(provider._labels)
+        ][:_MAX_DISCOVERY_PROXY_LEGS]
+        if not indexes:
+            indexes = list(range(min(len(provider._labels), _MAX_DISCOVERY_PROXY_LEGS)))
+        if not indexes:
+            return await provider.list_model_infos()
+        candidates = [provider._pool.get(idx) for idx in indexes]
+        return await _list_across_candidates(candidates)
+    if isinstance(provider, OpenCodeCredentialSplitProvider):
+        return await provider._listing(list_model_infos_with_fallback)
+    if isinstance(provider, (AttributedLeg, DirectFallbackLeg)):
+        return await provider.list_model_infos()
+    return await provider.list_model_infos()
 
 
 class CatalogueShrankError(RuntimeError):
@@ -190,6 +278,20 @@ def _report_catalogue_change(
         store.retire_model(provider_id, model_id)
 
 
+def _discovery_retry_after(exc: BaseException) -> float | None:
+    if not isinstance(exc, Exception):
+        return None
+    failure = find_execution_failure(exc)
+    if failure is not None and failure.retry_after_seconds is not None:
+        return failure.retry_after_seconds
+    if isinstance(exc, httpx.HTTPStatusError):
+        return parse_retry_after(exc.response.headers)
+    cause = exc.__cause__ or exc.__context__
+    if isinstance(cause, httpx.HTTPStatusError):
+        return parse_retry_after(cause.response.headers)
+    return None
+
+
 def discovery_failure(
     provider_id: str, exc: BaseException, settings: Settings
 ) -> ProviderDiscoveryFailure:
@@ -202,6 +304,7 @@ def discovery_failure(
             provider_query_failure_reason(exc, settings)
         ),
         status_code=status,
+        retry_after_seconds=_discovery_retry_after(exc),
     )
 
 
@@ -343,7 +446,9 @@ class ProviderModelDiscovery:
                 failures.append(self._record_discovery_failure(provider_id, exc))
                 failed_provider_ids.append(provider_id)
                 continue
-            tasks[provider_id] = asyncio.create_task(provider.list_model_infos())
+            tasks[provider_id] = asyncio.create_task(
+                list_model_infos_with_fallback(provider)
+            )
 
         refreshed_provider_ids: list[str] = []
         if tasks:

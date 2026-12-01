@@ -53,6 +53,8 @@ from my_claude_code.config.provider_registry import (
 )
 from my_claude_code.config.reasoning_enum import normalize_effort_words
 from my_claude_code.config.settings import Settings
+from my_claude_code.core.usage.reading import READINGS
+from my_claude_code.core.usage_capture import OBSERVER as USAGE_OBSERVER
 from my_claude_code.providers.runtime.rotating import RotatingProvider
 
 from .admin_routes import (
@@ -413,6 +415,12 @@ def _discovery_target(entry: CustomProviderEntry) -> str | None:
     return None
 
 
+def _invalidate_custom_usage(provider_id: str) -> None:
+    """Clear stale usage readings/observations when a custom provider changes."""
+    READINGS.invalidate(provider_id)
+    USAGE_OBSERVER.invalidate(provider_id)
+
+
 async def _reload_provider_runtime(
     services: ApiServices, *, refresh_provider_id: str | None = None
 ) -> dict[str, Any]:
@@ -512,6 +520,7 @@ async def create_custom_provider(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     provider_id = entry.provider_id
+    _invalidate_custom_usage(provider_id)
     discovery = await _reload_provider_runtime(
         services, refresh_provider_id=_discovery_target(entry)
     )
@@ -632,6 +641,7 @@ async def update_custom_provider(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Unknown custom provider") from exc
     stored = _registry_get_or_404(registry, provider_id)
+    _invalidate_custom_usage(provider_id)
     discovery = await _reload_provider_runtime(
         services, refresh_provider_id=_discovery_target(stored)
     )
@@ -676,6 +686,7 @@ async def add_custom_provider_key(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Unknown custom provider") from exc
     stored = _registry_get_or_404(registry, provider_id)
+    _invalidate_custom_usage(provider_id)
     discovery = await _reload_provider_runtime(
         services, refresh_provider_id=_discovery_target(stored)
     )
@@ -724,6 +735,7 @@ async def delete_custom_provider_key(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Unknown custom provider") from exc
     stored = _registry_get_or_404(registry, provider_id)
+    _invalidate_custom_usage(provider_id)
     discovery = await _reload_provider_runtime(
         services, refresh_provider_id=_discovery_target(stored)
     )
@@ -766,6 +778,7 @@ async def delete_custom_provider(
         registry.remove(provider_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Unknown custom provider") from exc
+    _invalidate_custom_usage(provider_id)
     await _reload_provider_runtime(services)
     # The provider is gone, so its key names are dead weight that would come
     # back to life under a new provider that happened to reuse the id.
@@ -935,6 +948,7 @@ async def reorder_custom_provider_keys(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Unknown custom provider") from exc
     stored = _registry_get_or_404(registry, provider_id)
+    _invalidate_custom_usage(provider_id)
     discovery = await _reload_provider_runtime(
         services, refresh_provider_id=_discovery_target(stored)
     )

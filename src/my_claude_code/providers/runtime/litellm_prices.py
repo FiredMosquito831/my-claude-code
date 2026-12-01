@@ -65,6 +65,8 @@ from my_claude_code.config.paths import config_dir_path
 from my_claude_code.config.settings import Settings, get_settings
 from my_claude_code.core.model_ids import bare_model_id, candidate_ladder
 
+from .catalogue_refresh import CatalogueRefreshCoordinator
+
 #: The commit this integration was written and measured against. Immutable, so
 #: it is the one URL that can never serve a half-written file, and it is the
 #: floor a first fetch falls back to when ``main`` is unusable.
@@ -274,8 +276,59 @@ async def fetch_litellm_prices(
     )
 
 
-async def refresh_litellm_cache(path: Path | None = None) -> bool:
-    """Fetch, integrity-check and persist the price map; never raises.
+_refresh_coordinator: CatalogueRefreshCoordinator[bool] = CatalogueRefreshCoordinator()
+
+
+def reset_litellm_refresh_state() -> None:
+    """Clear LiteLLM single-flight & failure backoff state. Tests only."""
+
+    _refresh_coordinator.reset()
+
+
+async def _refresh_litellm_cache_once(cache_path: Path) -> bool:
+    cached = await asyncio.to_thread(read_litellm_cache, cache_path)
+    previous = cached.index if cached else None
+    fetched = await fetch_litellm_prices(cached.etag if cached else None)
+    if fetched is not None and fetched.not_modified:
+        touched = _touch_litellm_cache(cache_path)
+        if touched:
+            _refresh_coordinator.record_success(cache_path)
+        else:
+            _refresh_coordinator.record_failure(cache_path, "touch_failed")
+        return touched
+    if fetched is not None and payload_passes_integrity(fetched.index, previous):
+        stored = await asyncio.to_thread(_store, cache_path, fetched)
+        if stored:
+            _refresh_coordinator.record_success(cache_path)
+        else:
+            _refresh_coordinator.record_failure(cache_path, "write_failed")
+        return stored
+    if fetched is not None:
+        logger.debug(
+            "LiteLLM price payload rejected by the integrity check; keeping the cache"
+        )
+    if previous is not None:
+        _refresh_coordinator.record_failure(
+            cache_path,
+            "integrity_rejected" if fetched is not None else "fetch_failed",
+        )
+        return False
+    pinned = await fetch_litellm_prices(None, LITELLM_PINNED_URL)
+    if pinned is None or not payload_passes_integrity(pinned.index, None):
+        _refresh_coordinator.record_failure(cache_path, "pinned_fetch_failed")
+        return False
+    stored = await asyncio.to_thread(_store, cache_path, pinned)
+    if stored:
+        _refresh_coordinator.record_success(cache_path)
+    else:
+        _refresh_coordinator.record_failure(cache_path, "write_failed")
+    return stored
+
+
+async def refresh_litellm_cache(
+    path: Path | None = None, *, force: bool = False
+) -> bool:
+    """Fetch, integrity-check and persist the price map with single-flight coalescing.
 
     A payload that fails the integrity check is discarded and whatever is on
     disk is kept: a stale price is a knowable error, a truncated table is a
@@ -287,23 +340,12 @@ async def refresh_litellm_cache(path: Path | None = None) -> bool:
     measured at about 55 ms apiece, which the event loop would otherwise hold.
     """
     cache_path = path if path is not None else litellm_cache_path()
-    cached = await asyncio.to_thread(read_litellm_cache, cache_path)
-    previous = cached.index if cached else None
-    fetched = await fetch_litellm_prices(cached.etag if cached else None)
-    if fetched is not None and fetched.not_modified:
-        return _touch_litellm_cache(cache_path)
-    if fetched is not None and payload_passes_integrity(fetched.index, previous):
-        return await asyncio.to_thread(_store, cache_path, fetched)
-    if fetched is not None:
-        logger.debug(
-            "LiteLLM price payload rejected by the integrity check; keeping the cache"
-        )
-    if previous is not None:
-        return False
-    pinned = await fetch_litellm_prices(None, LITELLM_PINNED_URL)
-    if pinned is None or not payload_passes_integrity(pinned.index, None):
-        return False
-    return await asyncio.to_thread(_store, cache_path, pinned)
+    return await _refresh_coordinator.run(
+        cache_path,
+        lambda: _refresh_litellm_cache_once(cache_path),
+        respect_backoff=not force,
+        backoff_result=False,
+    )
 
 
 def _store(cache_path: Path, fetched: LiteLLMFetch) -> bool:
@@ -346,19 +388,43 @@ def litellm_refresh_is_due(settings: Settings, path: Path | None = None) -> bool
     return age >= float(settings.litellm_cache_ttl_seconds)
 
 
-def schedule_litellm_refresh(path: Path | None = None) -> None:
-    """Fire-and-forget background refresh; a later lookup picks up the cache."""
-    try:
-        task = asyncio.get_running_loop().create_task(refresh_litellm_cache(path))
-    except RuntimeError:
-        return
-    task.add_done_callback(_swallow_refresh_outcome)
+def schedule_litellm_refresh(
+    path: Path | None = None,
+) -> asyncio.Task[bool] | None:
+    """Fire-and-forget single-flight background refresh; respects failure backoff."""
+    cache_path = path if path is not None else litellm_cache_path()
+    return _refresh_coordinator.schedule(
+        cache_path,
+        lambda: _refresh_litellm_cache_once(cache_path),
+        respect_backoff=True,
+    )
 
 
-def _swallow_refresh_outcome(task: asyncio.Task[bool]) -> None:
-    if task.cancelled():
-        return
-    task.exception()
+def litellm_refresh_status(
+    settings: Settings, path: Path | None = None
+) -> dict[str, Any]:
+    """Return non-blocking freshness and single-flight/backoff status."""
+
+    enabled = bool(getattr(settings, "cost_source_litellm_enabled", False))
+    cache_path = path if path is not None else litellm_cache_path()
+    mtime_dt = _cache_file_mtime(cache_path)
+    present = mtime_dt is not None
+    fresh = (
+        present
+        and mtime_dt is not None
+        and (datetime.now(UTC) - mtime_dt).total_seconds()
+        < float(settings.litellm_cache_ttl_seconds)
+    )
+    status = _refresh_coordinator.status(cache_path)
+    status.update(
+        {
+            "enabled": enabled,
+            "present": present,
+            "fresh": fresh,
+            "validated_at": None if mtime_dt is None else mtime_dt.timestamp(),
+        }
+    )
+    return status
 
 
 # --------------------------------------------------------------------------
@@ -769,10 +835,12 @@ __all__ = [
     "litellm_model_facts",
     "litellm_rate_card",
     "litellm_refresh_is_due",
+    "litellm_refresh_status",
     "payload_passes_integrity",
     "read_litellm_cache",
     "refresh_litellm_cache",
     "reset_litellm_model_map_cache",
+    "reset_litellm_refresh_state",
     "schedule_litellm_refresh",
     "write_litellm_cache",
 ]

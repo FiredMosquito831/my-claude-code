@@ -14,6 +14,7 @@ what freshness is measured from.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import threading
@@ -44,6 +45,8 @@ from my_claude_code.core.model_ids import (
     strip_model_id_tag,
 )
 from my_claude_code.core.reasoning import EFFORT_BY_VALUE, ReasoningEffort
+
+from .catalogue_refresh import CatalogueRefreshCoordinator
 
 MODELS_DEV_URL = "https://models.dev/api.json"
 #: The shipped defaults, and nothing more. Since 7.32.0 both numbers are
@@ -188,9 +191,17 @@ def reset_models_dev_payload_cache() -> None:
     global _FLATTENED_CACHE
     with _payload_lock:
         _payload_cache.clear()
+    with _api_hosts_lock:
+        _api_hosts_cache.clear()
     # The flattened index is derived from a payload; dropping the payloads
     # without dropping it would leave a derivative of a forgotten parse alive.
     _FLATTENED_CACHE = None
+
+
+def reset_models_dev_refresh_state() -> None:
+    """Clear models.dev single-flight & failure backoff state. Tests only."""
+
+    _refresh_coordinator.reset()
 
 
 def read_models_dev_cache(path: Path | None = None) -> ModelsDevCache | None:
@@ -347,7 +358,40 @@ def write_models_dev_cache(
         json.dumps(payload, ensure_ascii=True) + "\n", encoding="utf-8"
     )
     temp_path.replace(cache_path)
+    with _api_hosts_lock:
+        _api_hosts_cache.pop(cache_path, None)
     return cache_path
+
+
+_refresh_coordinator: CatalogueRefreshCoordinator[bool] = CatalogueRefreshCoordinator()
+_on_refresh_lock = threading.Lock()
+_on_refresh_callbacks: list[Callable[[Path], None]] = []
+
+
+def register_on_refresh(callback: Callable[[Path], None]) -> Callable[[], None]:
+    """Register a callback fired when models.dev is successfully refreshed."""
+
+    with _on_refresh_lock:
+        _on_refresh_callbacks.append(callback)
+
+    def _unregister() -> None:
+        with _on_refresh_lock, contextlib.suppress(ValueError):
+            _on_refresh_callbacks.remove(callback)
+
+    return _unregister
+
+
+def _notify_models_dev_refreshed(cache_path: Path) -> None:
+    with _on_refresh_lock:
+        callbacks = tuple(_on_refresh_callbacks)
+    for callback in callbacks:
+        try:
+            callback(cache_path)
+        except Exception as exc:
+            logger.debug(
+                "models.dev on-refresh callback ignored: exc_type={}",
+                type(exc).__name__,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,23 +434,45 @@ async def fetch_models_dev_index(etag: str | None = None) -> ModelsDevFetch | No
     )
 
 
-async def refresh_models_dev_cache(path: Path | None = None) -> bool:
-    """Fetch and persist the models.dev index; never raises."""
-    cache_path = path if path is not None else models_dev_cache_path()
+async def _refresh_models_dev_cache_once(cache_path: Path) -> bool:
     cached = read_models_dev_cache(cache_path)
     fetched = await fetch_models_dev_index(cached.etag if cached else None)
     if fetched is None:
+        _refresh_coordinator.record_failure(cache_path, "fetch_failed")
         return False
     if fetched.not_modified:
-        return _touch_models_dev_cache(cache_path)
+        touched = _touch_models_dev_cache(cache_path)
+        if touched:
+            _refresh_coordinator.record_success(cache_path)
+            _notify_models_dev_refreshed(cache_path)
+        else:
+            _refresh_coordinator.record_failure(cache_path, "touch_failed")
+        return touched
     if fetched.index is None:
+        _refresh_coordinator.record_failure(cache_path, "empty_index")
         return False
     try:
         write_models_dev_cache(fetched.index, cache_path, fetched.etag)
     except OSError as exc:
         logger.debug("models.dev cache write failed silently: {}", exc)
+        _refresh_coordinator.record_failure(cache_path, type(exc).__name__)
         return False
+    _refresh_coordinator.record_success(cache_path)
+    _notify_models_dev_refreshed(cache_path)
     return True
+
+
+async def refresh_models_dev_cache(
+    path: Path | None = None, *, force: bool = False
+) -> bool:
+    """Fetch and persist the models.dev index with single-flight coalescing."""
+    cache_path = path if path is not None else models_dev_cache_path()
+    return await _refresh_coordinator.run(
+        cache_path,
+        lambda: _refresh_models_dev_cache_once(cache_path),
+        respect_backoff=not force,
+        backoff_result=False,
+    )
 
 
 def _touch_models_dev_cache(cache_path: Path) -> bool:
@@ -422,28 +488,48 @@ def _touch_models_dev_cache(cache_path: Path) -> bool:
     except OSError as exc:
         logger.debug("models.dev cache touch failed silently: {}", exc)
         return False
+    with _api_hosts_lock:
+        _api_hosts_cache.pop(cache_path, None)
     return True
 
 
 def schedule_models_dev_refresh(path: Path | None = None) -> asyncio.Task[bool] | None:
-    """Fire-and-forget background refresh; a later run picks up the cache.
+    """Fire-and-forget single-flight background refresh; respects failure backoff.
 
-    Returns the task so a caller that has something to do when the fetch lands
-    can await it (8.18.0, F4). ``None`` when there is no running loop to
-    schedule on, which is what a synchronous caller gets.
+    Returns the shared task so a caller that has something to do when the fetch
+    lands can await it (8.18.0, F4). ``None`` when there is no running loop to
+    schedule on or when the target path is currently in failure backoff.
     """
-    try:
-        task = asyncio.get_running_loop().create_task(refresh_models_dev_cache(path))
-    except RuntimeError:
-        return None
-    task.add_done_callback(_swallow_refresh_outcome)
-    return task
+    cache_path = path if path is not None else models_dev_cache_path()
+    return _refresh_coordinator.schedule(
+        cache_path,
+        lambda: _refresh_models_dev_cache_once(cache_path),
+        respect_backoff=True,
+    )
 
 
-def _swallow_refresh_outcome(task: asyncio.Task[bool]) -> None:
-    if task.cancelled():
-        return
-    task.exception()
+def models_dev_refresh_status(path: Path | None = None) -> dict[str, Any]:
+    """Return non-blocking freshness and single-flight/backoff status."""
+
+    cache_path = path if path is not None else models_dev_cache_path()
+    mtime_dt = _cache_file_mtime(cache_path)
+    present = mtime_dt is not None
+    fresh = (
+        present
+        and mtime_dt is not None
+        and (datetime.now(UTC) - mtime_dt).total_seconds()
+        < models_dev_cache_ttl_seconds()
+    )
+    status = _refresh_coordinator.status(cache_path)
+    status.update(
+        {
+            "enabled": True,
+            "present": present,
+            "fresh": fresh,
+            "validated_at": None if mtime_dt is None else mtime_dt.timestamp(),
+        }
+    )
+    return status
 
 
 @dataclass(frozen=True, slots=True)
