@@ -16381,6 +16381,35 @@ const mediaDashboard = {};
   ovForm.querySelector(".media-override-reset").click();
   await new Promise((resolve) => setTimeout(resolve, 50));
   insp.overrideResetPosts = fetchBodies.slice(posted);
+
+  insp.probeButtonText = inspPanel.querySelector(".media-dialect-probe")?.textContent ?? null;
+  ROUTES["/admin/api/media/probe"] = {
+    model_ref: GEMINI_VEO,
+    probe: { status: "learned", detail: "video_create: json-only" },
+    endpoint_ladders: ROUTES["/admin/api/media/models"].models[0].endpoint_ladders,
+    overrides: ROUTES["/admin/api/media/models"].models[0].overrides,
+    capability: ROUTES["/admin/api/media/models"].models[0].capability,
+    learned_facts: [
+      ...ROUTES["/admin/api/media/models"].models[0].learned_facts,
+      {
+        provider_id: "gemini",
+        model_id: "veo-3.1-generate-preview",
+        fact_kind: "media_encoding_refused",
+        detail: "video_create:multipart",
+        value: true,
+        evidence: "multipart/form-data is not supported",
+        stale: false,
+      },
+    ],
+  };
+  posted = fetchBodies.length;
+  inspPanel.querySelector(".media-dialect-probe").click();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  insp.probePosts = fetchBodies.slice(posted);
+  const inspPanelAfter = doc.querySelector("#mediaModelsTable .media-inspector-panel");
+  insp.learnedFactsAfterProbe = Array.from(
+    inspPanelAfter.querySelectorAll(".media-learned-fact-row"),
+  ).map(flat);
   mediaDashboard.inspector = insp;
 
   // --- 8.66.0: request detail media wire provenance

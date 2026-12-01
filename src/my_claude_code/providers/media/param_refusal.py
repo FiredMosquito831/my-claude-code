@@ -356,6 +356,7 @@ def parse_param_enum_refusal(
     *,
     sent: Iterable[str],
     renames: Mapping[str, str] | None = None,
+    require_sent: bool = True,
 ) -> tuple[ParamEnumRefusal, ...]:
     """Extract stated allowed-value enums from 400/422 refusal bodies."""
 
@@ -382,7 +383,9 @@ def parse_param_enum_refusal(
         if not wire_field:
             continue
         field = back.get(wire_field, wire_field)
-        if field in _NEVER_A_FIELD_FACT or field not in carried or field in seen:
+        if field in _NEVER_A_FIELD_FACT or field in seen:
+            continue
+        if require_sent and field not in carried:
             continue
         allowed: tuple[str, ...] = ()
         for pattern in _ENUM_PATTERNS:
@@ -398,6 +401,33 @@ def parse_param_enum_refusal(
             ParamEnumRefusal(field=field, allowed=allowed, message=said.message)
         )
     return tuple(found)
+
+
+def parse_media_param_refusal(
+    status_code: int,
+    content: bytes,
+    *,
+    sent: Iterable[str] = (),
+    renames: Mapping[str, str] | None = None,
+    require_sent: bool = True,
+) -> tuple[tuple[ParamRefusal, ...], tuple[ParamEnumRefusal, ...]]:
+    """Extract both field-direction refusals and enum constraints from 4xx bodies."""
+
+    carried = tuple(sent)
+    refusals = param_refusals(
+        status_code,
+        content,
+        sent=carried,
+        renames=renames,
+    )
+    enums = parse_param_enum_refusal(
+        status_code,
+        content,
+        sent=carried,
+        renames=renames,
+        require_sent=require_sent,
+    )
+    return refusals, enums
 
 
 def is_media_surface_shaped_failure(status_code: int, content: bytes) -> bool:

@@ -24,6 +24,15 @@ from my_claude_code.api.request_pricing import (
 )
 from my_claude_code.api.search_pool import close_search_pool
 from my_claude_code.application.errors import ApplicationUnavailableError
+from my_claude_code.application.media.capabilities import (
+    MediaCapabilityInputs,
+    resolve_media_capability_profile,
+)
+from my_claude_code.application.media.endpoint_ladder import (
+    resolve_media_endpoint_ladder,
+)
+from my_claude_code.application.media.rails import rail_refs
+from my_claude_code.application.media.request import RAIL_OPERATIONS, MediaRail
 from my_claude_code.application.model_metadata import ProviderModelRefreshResult
 from my_claude_code.application.ports import StopResult
 from my_claude_code.application.proxy_check import (
@@ -55,7 +64,20 @@ from my_claude_code.config.logging_config import (
     configure_raw_diagnostics,
     set_third_party_verbosity,
 )
-from my_claude_code.config.model_refs import parse_model_ref_list, parse_provider_type
+from my_claude_code.config.media_overrides import current_media_overrides
+from my_claude_code.config.media_surfaces import (
+    CUSTOM_MEDIA_VIDEO,
+    MEDIA_OPERATION_VIDEO_CONTENT,
+    MEDIA_OPERATION_VIDEO_CREATE,
+    MEDIA_OPERATION_VIDEO_DELETE,
+    MEDIA_OPERATION_VIDEO_RETRIEVE,
+    effective_surfaces_for,
+)
+from my_claude_code.config.model_refs import (
+    parse_model_name,
+    parse_model_ref_list,
+    parse_provider_type,
+)
 from my_claude_code.config.paths import messaging_state_dir_path
 from my_claude_code.config.provider_registry import get_provider_registry
 from my_claude_code.config.proxy_chains import (
@@ -90,6 +112,11 @@ from my_claude_code.providers.chatgpt_oauth.provider import (
 )
 from my_claude_code.providers.google_openai.signature_cache import (
     GOOGLE_THOUGHT_SIGNATURES,
+)
+from my_claude_code.providers.media.media_probe import (
+    MediaProbeOutcome,
+    probe_media_operation_dialect,
+    summarize_media_outcomes,
 )
 from my_claude_code.providers.media.registry import MEDIA_REGISTRY
 from my_claude_code.providers.recovery import (
@@ -1055,6 +1082,284 @@ class ApplicationRuntime:
         if exit_.label is not None:
             payload["proxy_exit"] = exit_.label
         return payload
+
+    def _media_operations_for_ref(
+        self,
+        model_ref: str,
+        surfaces: tuple[Any, ...],
+        requested_ops: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Resolve candidate media operations for probing ``model_ref``."""
+
+        if requested_ops:
+            normalized: list[str] = []
+            for raw_op in requested_ops:
+                op = (
+                    MEDIA_OPERATION_VIDEO_CREATE
+                    if raw_op == CUSTOM_MEDIA_VIDEO
+                    else raw_op.strip()
+                )
+                if op and op not in normalized:
+                    normalized.append(op)
+            return tuple(normalized)
+
+        placed_ops: list[str] = []
+        for rail in MediaRail:
+            if model_ref in rail_refs(self.settings, rail):
+                for op in RAIL_OPERATIONS[rail]:
+                    if op not in placed_ops and effective_surfaces_for(surfaces, op):
+                        placed_ops.append(op)
+        if placed_ops:
+            return tuple(placed_ops)
+
+        non_routed_job_ops = {
+            MEDIA_OPERATION_VIDEO_RETRIEVE,
+            MEDIA_OPERATION_VIDEO_CONTENT,
+            MEDIA_OPERATION_VIDEO_DELETE,
+        }
+        fallback_ops: list[str] = []
+        for surface in surfaces:
+            if (
+                surface.operation not in non_routed_job_ops
+                and surface.operation not in fallback_ops
+            ):
+                fallback_ops.append(surface.operation)
+        return tuple(fallback_ops)
+
+    def _record_media_probe_outcomes(
+        self,
+        provider_id: str,
+        model_id: str,
+        outcomes: tuple[MediaProbeOutcome, ...],
+    ) -> int:
+        """Persist learned media facts from probe outcomes into ``learned_facts.json``."""
+
+        recorded = 0
+        for outcome in outcomes:
+            for fact in outcome.facts:
+                self._learned_facts.record(
+                    provider_id,
+                    model_id,
+                    fact.fact_kind,
+                    fact.value,
+                    source=SOURCE_PROBE,
+                    detail=fact.detail,
+                    evidence=fact.evidence,
+                )
+                recorded += 1
+        if recorded:
+            self._learned_facts.flush()
+        return recorded
+
+    async def probe_media_model_dialects(
+        self,
+        model_ref: str,
+        operations: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        """Probe surface, encoding, and parameter dialects for one media model ref."""
+
+        cleaned_ref = model_ref.strip()
+        provider_id = parse_provider_type(cleaned_ref)
+        model_id = parse_model_name(cleaned_ref)
+        now_iso = datetime.now(UTC).isoformat()
+        target = self._probe_target(provider_id)
+        if target is None:
+            return {
+                "model_ref": cleaned_ref,
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "status": "unknown",
+                "detail": "not configured",
+                "operations": [],
+                "results": [],
+                "learned_count": 0,
+                "probed_at": now_iso,
+            }
+        base_url, api_key, exit_ = target
+        if exit_.refused:
+            return {
+                "model_ref": cleaned_ref,
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "status": "not_sent",
+                "detail": exit_.refused,
+                "operations": [],
+                "results": [],
+                "learned_count": 0,
+                "probed_at": now_iso,
+            }
+        descriptor = get_provider_registry().all_descriptors().get(provider_id)
+        surfaces = () if descriptor is None else descriptor.media_surfaces
+        ops = self._media_operations_for_ref(cleaned_ref, surfaces, operations)
+        if not ops or not surfaces or not model_id:
+            return {
+                "model_ref": cleaned_ref,
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "status": "unknown",
+                "detail": "no media surfaces declared"
+                if model_id
+                else "not configured",
+                "operations": list(ops),
+                "results": [],
+                "learned_count": 0,
+                "probed_at": now_iso,
+            }
+
+        records = {
+            info.model_id: info
+            for info in self.provider_manager.cached_prefixed_model_infos()
+        }
+        learned_by_model = self.learned_facts_by_model()
+        learned_rows = tuple(learned_by_model.get(cleaned_ref, ())) + tuple(
+            learned_by_model.get(f"{provider_id}/*", ())
+        )
+        cap_profile = resolve_media_capability_profile(
+            cleaned_ref,
+            MediaCapabilityInputs(
+                provider_info=records.get(cleaned_ref),
+                surfaces=surfaces,
+                learned_facts=learned_rows,
+            ),
+        )
+        overrides = current_media_overrides()
+        outcomes: list[MediaProbeOutcome] = []
+        for op in ops:
+            ladder = resolve_media_endpoint_ladder(
+                cleaned_ref,
+                op,
+                surfaces=surfaces,
+                capability_profile=cap_profile,
+                overrides=overrides,
+                learned_facts=learned_rows,
+            )
+            candidate_surfaces = tuple(
+                candidate.surface for candidate in ladder.candidates
+            ) or effective_surfaces_for(surfaces, op)
+            outcome = await probe_media_operation_dialect(
+                base_url,
+                api_key,
+                model_id,
+                op,
+                candidate_surfaces,
+                proxy=exit_.proxy,
+            )
+            outcomes.append(outcome)
+            if outcome.status == "unprobeable":
+                break
+
+        outcome_tuple = tuple(outcomes)
+        learned_count = self._record_media_probe_outcomes(
+            provider_id, model_id, outcome_tuple
+        )
+        statuses = [o.status for o in outcome_tuple]
+        if "learned" in statuses:
+            overall_status = "learned"
+        elif "confirmed" in statuses:
+            overall_status = "confirmed"
+        elif "unprobeable" in statuses:
+            overall_status = "unprobeable"
+        elif "ignored" in statuses:
+            overall_status = "ignored"
+        else:
+            overall_status = "unknown"
+
+        summary = summarize_media_outcomes(outcome_tuple)
+        payload: dict[str, Any] = {
+            "model_ref": cleaned_ref,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "status": overall_status,
+            "detail": summary,
+            "operations": list(ops),
+            "results": [o.as_payload() for o in outcome_tuple],
+            "learned_count": learned_count,
+            "probed_at": outcome_tuple[-1].probed_at if outcome_tuple else now_iso,
+        }
+        if exit_.label is not None:
+            payload["proxy_exit"] = exit_.label
+        return payload
+
+    async def probe_custom_provider_media(
+        self, provider_id: str, model: str = ""
+    ) -> dict[str, Any]:
+        """Probe enabled media operations for one custom provider and store summary."""
+
+        registry = get_provider_registry()
+        entry = registry.get(provider_id)
+        now_iso = datetime.now(UTC).isoformat()
+        if entry is None:
+            return {
+                "provider_id": provider_id,
+                "status": "unknown",
+                "detail": "unknown provider",
+                "results": [],
+                "probed_at": now_iso,
+            }
+        if not entry.media_operations:
+            return {
+                "provider_id": provider_id,
+                "status": "unknown",
+                "detail": "no media operations configured",
+                "results": [],
+                "probed_at": now_iso,
+            }
+        ops = tuple(
+            MEDIA_OPERATION_VIDEO_CREATE if op == CUSTOM_MEDIA_VIDEO else op
+            for op in entry.media_operations
+        )
+        chosen_model = model.strip()
+        if not chosen_model:
+            rail_models: list[str] = []
+            prefix = f"{provider_id}/"
+            for rail in MediaRail:
+                for ref in rail_refs(self.settings, rail):
+                    if ref.startswith(prefix):
+                        mid = ref[len(prefix) :].strip()
+                        if mid and mid not in rail_models:
+                            rail_models.append(mid)
+            cached = sorted(self.cached_model_ids().get(provider_id, frozenset()))
+            chosen_model = (
+                rail_models[0] if rail_models else (cached[0] if cached else "")
+            )
+
+        exit_ = masked_exit_for(
+            provider_id, entry.proxy, self.settings, name=entry.display_name
+        )
+        if exit_.refused:
+            return {
+                "provider_id": provider_id,
+                "status": "not_sent",
+                "detail": exit_.refused,
+                "model": chosen_model,
+                "results": [],
+                "probed_at": now_iso,
+            }
+        if not chosen_model:
+            return {
+                "provider_id": provider_id,
+                "status": "unknown",
+                "detail": "not configured",
+                "model": "",
+                "results": [],
+                "probed_at": now_iso,
+            }
+
+        probe = await self.probe_media_model_dialects(
+            f"{provider_id}/{chosen_model}",
+            operations=ops,
+        )
+        registry.update(
+            provider_id,
+            media_probe_status=probe["status"],
+            media_probed_at=probe["probed_at"],
+            media_dialect_summary=probe["detail"],
+        )
+        return {
+            **probe,
+            "provider_id": provider_id,
+            "model": chosen_model,
+        }
 
     async def probe_provider_capabilities(
         self, provider_id: str, models: tuple[str, ...] = ()

@@ -9635,6 +9635,12 @@ def test_media_inspector_panel_renders_ladders_overrides_and_learned_facts(
         "modelRef": "gemini/veo-3.1-generate-preview",
         "operation": "video_create",
     }
+    assert insp["probeButtonText"] == "Probe media dialects"
+    (probe_post,) = insp["probePosts"]
+    assert probe_post["path"] == "/admin/api/media/probe"
+    assert probe_post["body"] == {"modelRef": "gemini/veo-3.1-generate-preview"}
+    assert len(insp["learnedFactsAfterProbe"]) == 3
+    assert "media_encoding_refused" in insp["learnedFactsAfterProbe"][2]
 
 
 def test_request_detail_renders_media_wire_provenance(rendered) -> None:

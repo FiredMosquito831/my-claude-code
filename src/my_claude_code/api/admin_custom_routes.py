@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from loguru import logger
 from pydantic import BaseModel
 
@@ -162,6 +162,12 @@ class CustomProviderKeyPayload(BaseModel):
 
     api_key: str
     name: str = ""
+
+
+class CustomProviderMediaProbePayload(BaseModel):
+    """Optional target model when probing a custom provider's media dialects."""
+
+    model: str = ""
 
 
 def _validate_display_name(value: str) -> str:
@@ -321,6 +327,10 @@ def _serialize_entry(
         "reasoning_probe_status": entry.reasoning_probe_status,
         "reasoning_probed_at": entry.reasoning_probed_at,
         "reasoning_dialect_label": _dialect_label(entry),
+        "media_probe_status": entry.media_probe_status,
+        "media_probed_at": entry.media_probed_at,
+        "media_dialect_summary": entry.media_dialect_summary,
+        "media_dialect_label": _media_dialect_label(entry),
         # What this host serves, and the whole vocabulary the card may offer.
         # The second is sent rather than hardcoded in the page for the same
         # reason ``editable_parameters`` is on the Models payload: adding a
@@ -371,6 +381,24 @@ def _dialect_label(entry: CustomProviderEntry) -> str:
         return f"ignored{suffix}"
     if entry.reasoning_probe_status:
         return f"unknown ({entry.reasoning_probe_status}){suffix}"
+    return "unknown (not probed)"
+
+
+def _media_dialect_label(entry: CustomProviderEntry) -> str:
+    """One concise line for the card saying what the media host was measured doing."""
+
+    when = entry.media_probed_at[:10]
+    suffix = f" on {when}" if when else ""
+    status = entry.media_probe_status
+    summary = entry.media_dialect_summary
+    if status and summary:
+        if summary.startswith(status):
+            return f"{summary}{suffix}"
+        return f"{status} ({summary}){suffix}"
+    if summary:
+        return f"{summary}{suffix}"
+    if status:
+        return f"{status}{suffix}"
     return "unknown (not probed)"
 
 
@@ -497,9 +525,17 @@ async def create_custom_provider(
     # asking for it costs two 16-token requests once in the provider's life.
     probe = await _probe_dialect_quietly(services, provider_id)
     stored = registry.get(provider_id) or stored
+    media_probe = (
+        await _probe_media_dialect_quietly(services, provider_id)
+        if stored.enabled and stored.api_keys and stored.media_operations
+        else {}
+    )
+    stored = registry.get(provider_id) or stored
     result = _serialize_entry(stored, services.admin.cached_model_ids())
     if probe:
         result["probe"] = probe
+    if media_probe:
+        result["media_probe"] = media_probe
     return _attach_discovery(result, discovery)
 
 
@@ -516,6 +552,18 @@ async def _probe_dialect_quietly(
         return await services.admin.probe_custom_provider_dialect(provider_id)
     except Exception as exc:
         logger.debug("Reasoning dialect probe skipped: {}", type(exc).__name__)
+        return {}
+
+
+async def _probe_media_dialect_quietly(
+    services: ApiServices, provider_id: str
+) -> dict[str, Any]:
+    """Probe enabled media dialects quietly without blocking create/update."""
+
+    try:
+        return await services.admin.probe_custom_provider_media(provider_id)
+    except Exception as exc:
+        logger.debug("Media dialect probe skipped: {}", type(exc).__name__)
         return {}
 
 
@@ -588,9 +636,22 @@ async def update_custom_provider(
         services, refresh_provider_id=_discovery_target(stored)
     )
     stored = _registry_get_or_404(registry, provider_id)
+    media_probe = (
+        await _probe_media_dialect_quietly(services, provider_id)
+        if stored.enabled
+        and stored.api_keys
+        and stored.media_operations
+        and bool(
+            {"media_operations", "media_encodings", "base_url", "proxy"} & set(changes)
+        )
+        else {}
+    )
+    stored = _registry_get_or_404(registry, provider_id)
     result = _serialize_entry(stored, services.admin.cached_model_ids())
     if routes:
         result["routes"] = routes
+    if media_probe:
+        result["media_probe"] = media_probe
     return _attach_discovery(result, discovery)
 
 
@@ -780,6 +841,25 @@ async def probe_custom_provider_reasoning(
     require_loopback_admin(request)
     _registry_get_or_404(registry, provider_id)
     probe = await services.admin.probe_custom_provider_dialect(provider_id)
+    stored = _registry_get_or_404(registry, provider_id)
+    result = _serialize_entry(stored, services.admin.cached_model_ids())
+    result["probe"] = probe
+    return result
+
+
+@router.post("/admin/api/custom-providers/{provider_id}/media-probe")
+async def probe_custom_provider_media(
+    provider_id: str,
+    request: Request,
+    payload: CustomProviderMediaProbePayload | None = Body(default=None),
+    registry: ProviderRegistry = Depends(get_custom_provider_registry),
+    services: ApiServices = Depends(get_services),
+):
+    """Probe enabled media operations for this custom host and store summary."""
+    require_loopback_admin(request)
+    _registry_get_or_404(registry, provider_id)
+    model = payload.model.strip() if payload is not None and payload.model else ""
+    probe = await services.admin.probe_custom_provider_media(provider_id, model=model)
     stored = _registry_get_or_404(registry, provider_id)
     result = _serialize_entry(stored, services.admin.cached_model_ids())
     result["probe"] = probe

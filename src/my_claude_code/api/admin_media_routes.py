@@ -96,6 +96,7 @@ from my_claude_code.config.media_request_fields import (
     without_statement,
 )
 from my_claude_code.config.media_surfaces import (
+    CUSTOM_MEDIA_VIDEO,
     MEDIA_ENCODING_JSON,
     MEDIA_ENCODING_MULTIPART,
     MEDIA_OPERATION_IMAGE_EDIT,
@@ -656,6 +657,67 @@ def ref_request_schemas(
     )
 
 
+def _row_inspector_bundle(
+    model_ref: str,
+    provider_id: str,
+    descriptor: ProviderDescriptor | None,
+    placed_rails: Sequence[MediaRail],
+    schema_inputs_val: MediaSchemaInputs,
+    overrides_doc: MediaOverridesDocument,
+    *,
+    explicit_ops: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Compute request schema, capability, ladders, learned facts, and overrides."""
+
+    request_schema = ref_request_schemas(
+        model_ref, descriptor, placed_rails, schema_inputs_val
+    )
+    surfaces = () if descriptor is None else descriptor.media_surfaces
+    cap_profile = ref_capability_profile(model_ref, descriptor, schema_inputs_val)
+    serialized_facts, raw_facts = _media_learned_facts_for_row(
+        schema_inputs_val, provider_id, model_ref
+    )
+    placed_ops: list[str] = []
+    for rail in placed_rails:
+        for op in RAIL_OPERATIONS[rail]:
+            if op not in placed_ops:
+                placed_ops.append(op)
+    for op in explicit_ops:
+        if op and op not in placed_ops:
+            placed_ops.append(op)
+    ladders: dict[str, dict[str, Any]] = {}
+    for op in placed_ops:
+        ladder = resolve_media_endpoint_ladder(
+            model_ref,
+            op,
+            surfaces=surfaces,
+            capability_profile=cap_profile,
+            overrides=overrides_doc,
+            learned_facts=raw_facts,
+        )
+        if ladder.candidates:
+            ladders[op] = serialize_media_endpoint_ladder(ladder)
+    cap_summary = media_capability_summary(cap_profile)
+    for op in placed_ops:
+        riva_note = _riva_capability_annotation(descriptor, op)
+        if riva_note:
+            cap_summary.update(riva_note)
+            break
+    overrides = _media_overrides_for_row(
+        overrides_doc,
+        model_ref,
+        provider_id,
+        list(ladders) or placed_ops,
+    )
+    return {
+        "request_schema": request_schema,
+        "capability": cap_summary,
+        "endpoint_ladders": ladders,
+        "learned_facts": serialized_facts,
+        "overrides": overrides,
+    }
+
+
 def media_models_payload(
     settings: Settings,
     bench: MediaBenchReadout | None = None,
@@ -798,44 +860,15 @@ def media_models_payload(
             if rail not in placed:
                 placed.append(rail)
         descriptor = descriptors.get(row["provider_id"])
-        row["request_schema"] = ref_request_schemas(ref, descriptor, placed, schema)
-        # 8.66.0: endpoint ladder, capability summary, learned media facts, and overrides.
-        surfaces = () if descriptor is None else descriptor.media_surfaces
-        cap_profile = ref_capability_profile(ref, descriptor, schema)
-        serialized_facts, raw_facts = _media_learned_facts_for_row(
-            schema, row["provider_id"], ref
-        )
-        placed_ops: list[str] = []
-        for rail in placed:
-            for op in RAIL_OPERATIONS[rail]:
-                if op not in placed_ops:
-                    placed_ops.append(op)
-        ladders: dict[str, dict[str, Any]] = {}
-        for op in placed_ops:
-            ladder = resolve_media_endpoint_ladder(
+        row.update(
+            _row_inspector_bundle(
                 ref,
-                op,
-                surfaces=surfaces,
-                capability_profile=cap_profile,
-                overrides=overrides_doc,
-                learned_facts=raw_facts,
+                row["provider_id"],
+                descriptor,
+                placed,
+                schema,
+                overrides_doc,
             )
-            if ladder.candidates:
-                ladders[op] = serialize_media_endpoint_ladder(ladder)
-        cap_summary = media_capability_summary(cap_profile)
-        for op in placed_ops:
-            riva_note = _riva_capability_annotation(descriptor, op)
-            if riva_note:
-                cap_summary.update(riva_note)
-                break
-        row["capability"] = cap_summary
-        row["endpoint_ladders"] = ladders
-        row["learned_facts"] = serialized_facts
-        row["overrides"] = _media_overrides_for_row(
-            overrides_doc,
-            ref,
-            row["provider_id"],
-            list(ladders) or placed_ops,
         )
 
     providers: list[dict[str, Any]] = []
@@ -1335,6 +1368,86 @@ async def remove_media_override(
         "scope": payload.scope.strip().lower(),
         "target": target,
         "operation": operation,
+    }
+
+
+class MediaProbePayload(BaseModel):
+    """Trigger validation-only dialect probing for one media ``provider/model`` ref."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    model_ref: str = Field(alias="modelRef")
+    operations: list[str] | None = None
+
+
+@router.post("/admin/api/media/probe")
+async def probe_media_model(
+    payload: MediaProbePayload,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    services: ApiServices = Depends(get_services),
+):
+    """Probe one media model ref's ladders, encoding, and param dialects."""
+
+    require_loopback_admin(request)
+    model_ref = payload.model_ref.strip()
+    if not model_ref or "/" not in model_ref:
+        raise HTTPException(
+            status_code=400, detail="model_ref must be a provider/model ref"
+        )
+    provider_id = parse_provider_type(model_ref)
+    model_id = parse_model_name(model_ref)
+    descriptors, _disabled = _all_descriptors()
+    descriptor = descriptors.get(provider_id)
+    if descriptor is None:
+        raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id}")
+
+    ops: list[str] = []
+    for raw_op in payload.operations or ():
+        op = (
+            MEDIA_OPERATION_VIDEO_CREATE
+            if raw_op.strip() == CUSTOM_MEDIA_VIDEO
+            else raw_op.strip()
+        )
+        if not op:
+            continue
+        if op not in MEDIA_OPERATIONS:
+            raise HTTPException(
+                status_code=400, detail=f"Unknown media operation: {raw_op!r}"
+            )
+        if op not in ops:
+            ops.append(op)
+
+    probe = await services.admin.probe_media_model_dialects(
+        model_ref, operations=tuple(ops)
+    )
+    learned = services.admin.learned_facts_by_model()
+    live = services.requests.openrouter_live_catalogue()
+    litellm = services.requests.litellm_model_catalogue()
+
+    def build_bundle() -> dict[str, Any]:
+        schema_inputs_val = request_schema_inputs(
+            services, learned, live=live, litellm=litellm
+        )
+        overrides_doc = current_media_overrides()
+        placed = [rail for rail in MediaRail if model_ref in rail_refs(settings, rail)]
+        return _row_inspector_bundle(
+            model_ref,
+            provider_id,
+            descriptor,
+            placed,
+            schema_inputs_val,
+            overrides_doc,
+            explicit_ops=probe.get("operations") or ops,
+        )
+
+    bundle = await asyncio.to_thread(build_bundle)
+    return {
+        "model_ref": model_ref,
+        "provider_id": provider_id,
+        "model_id": model_id,
+        "probe": probe,
+        **bundle,
     }
 
 

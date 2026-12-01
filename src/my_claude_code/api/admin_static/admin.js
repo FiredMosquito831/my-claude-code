@@ -29507,6 +29507,29 @@ function customProviderDialect(provider) {
   });
 
   wrap.append(input, save, probe, capabilities, forget);
+
+  if (Array.isArray(provider.media_operations) && provider.media_operations.length) {
+    const mediaSection = document.createElement("div");
+    mediaSection.className = "cp-media-section";
+
+    const mediaLabel = document.createElement("span");
+    mediaLabel.className = "cp-media-dialect-label";
+    mediaLabel.textContent = `media dialect: ${provider.media_dialect_label || "unknown (not probed)"}`;
+    mediaLabel.title =
+      "Measured media endpoint, wire encoding (json vs multipart), and parameter validation dialect.";
+
+    const mediaProbeBtn = document.createElement("button");
+    mediaProbeBtn.type = "button";
+    mediaProbeBtn.className = "ghost-button cp-media-dialect-probe";
+    mediaProbeBtn.textContent = "Probe media dialects";
+    mediaProbeBtn.addEventListener("click", () =>
+      probeCustomProviderMediaDialect(provider, mediaProbeBtn),
+    );
+
+    mediaSection.append(mediaLabel, mediaProbeBtn);
+    wrap.appendChild(mediaSection);
+  }
+
   return wrap;
 }
 
@@ -29679,6 +29702,46 @@ async function probeCustomProviderDialect(provider, button) {
     await loadCustomProviders();
   } catch (error) {
     showMessage(`Could not probe dialect: ${error.message}`, "error");
+    button.disabled = false;
+    button.textContent = original;
+  }
+}
+
+async function probeCustomProviderMediaDialect(provider, button) {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "Probing";
+  try {
+    const result = await api(
+      `/admin/api/custom-providers/${provider.provider_id}/media-probe`,
+      { method: "POST", body: "{}" },
+    );
+    const probe = result.probe || {};
+    if (probe.status === "not_sent") {
+      showMessage(probe.detail, "warn");
+      return;
+    }
+    if (probe.status === "unprobeable") {
+      showMessage(
+        `${provider.display_name || provider.provider_id} could not be probed ` +
+          `(${probe.detail}).` +
+          probeExitSentence(probe.proxy_exit),
+        "warn",
+      );
+    } else {
+      showMessage(
+        `Media dialect: ${result.media_dialect_label || probe.detail || probe.status || "probed"}` +
+          probeExitSentence(probe.proxy_exit),
+        probe.status === "learned" || probe.status === "confirmed" ? "ok" : "warn",
+      );
+    }
+    await loadCustomProviders();
+    if (mediaModelsState.data) {
+      loadMediaModels(true);
+    }
+  } catch (error) {
+    showMessage(`Could not probe media dialects: ${error.message}`, "error");
+  } finally {
     button.disabled = false;
     button.textContent = original;
   }
@@ -48926,10 +48989,22 @@ function mediaInspectorPanel(row, schemaOperations) {
 
   const factsSection = document.createElement("div");
   factsSection.className = "media-learned-facts";
+  const factsHead = document.createElement("div");
+  factsHead.className = "media-learned-facts-head";
   const factsHeading = document.createElement("p");
   factsHeading.className = "media-inspector-subhead";
   factsHeading.textContent = "Learned media facts";
-  factsSection.appendChild(factsHeading);
+  const mediaProbeBtn = document.createElement("button");
+  mediaProbeBtn.type = "button";
+  mediaProbeBtn.className = "ghost-button media-dialect-probe";
+  mediaProbeBtn.textContent = "Probe media dialects";
+  mediaProbeBtn.title =
+    "Send validation-only requests to learn endpoint surface, encoding (JSON vs multipart), and parameter enums without billing";
+  mediaProbeBtn.addEventListener("click", () =>
+    probeMediaModelDialects(row, mediaProbeBtn),
+  );
+  factsHead.append(factsHeading, mediaProbeBtn);
+  factsSection.appendChild(factsHead);
   const facts = Array.isArray(row.learned_facts) ? row.learned_facts : [];
   if (!facts.length) {
     factsSection.appendChild(mediaEmpty("No learned media facts for this model."));
@@ -49226,6 +49301,52 @@ function forgetMediaFieldFact(payload, button) {
   return mediaFieldsWrite("/admin/api/model-admin/learned/forget", payload, button, (result) =>
     `Forgot ${result.forgotten} learned fact(s).`,
   );
+}
+
+async function probeMediaModelDialects(row, button) {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "Probing";
+  try {
+    const result = await api("/admin/api/media/probe", {
+      method: "POST",
+      body: JSON.stringify({ modelRef: row.model_ref }),
+    });
+    const probe = result.probe || {};
+    if (probe.status === "not_sent") {
+      showMessage(probe.detail, "warn");
+      return;
+    }
+    row.endpoint_ladders = result.endpoint_ladders || {};
+    row.learned_facts = Array.isArray(result.learned_facts) ? result.learned_facts : [];
+    row.overrides = result.overrides || {};
+    row.capability = result.capability || {};
+    if (result.request_schema) {
+      row.request_schema = result.request_schema;
+    }
+    mediaModelsState.openFields.add(row.model_ref);
+    if (mediaModelsState.data) {
+      renderMediaModels(mediaModelsState.data);
+    }
+    if (probe.status === "unprobeable") {
+      showMessage(
+        `${row.model_ref} could not be probed (${probe.detail}).` +
+          probeExitSentence(probe.proxy_exit),
+        "warn",
+      );
+    } else {
+      showMessage(
+        `Media dialects probed for ${row.model_ref}: ${probe.detail || probe.status || "done"}.` +
+          probeExitSentence(probe.proxy_exit),
+        probe.status === "learned" || probe.status === "confirmed" ? "ok" : "warn",
+      );
+    }
+  } catch (error) {
+    showMessage(`Could not probe media dialects: ${error.message}`, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
 }
 
 function renderMediaModels(data) {
