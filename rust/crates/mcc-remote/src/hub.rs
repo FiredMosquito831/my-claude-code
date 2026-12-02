@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -77,6 +77,27 @@ pub fn driver_tier_for_harness(harness: &str, driver_mode: &str) -> &'static str
     }
 }
 
+fn expand_tilde_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if let Some(home_dir) = home {
+            let rest = trimmed
+                .strip_prefix("~/")
+                .or_else(|| trimmed.strip_prefix("~\\"))
+                .unwrap_or("");
+            return if rest.is_empty() {
+                home_dir
+            } else {
+                home_dir.join(rest)
+            };
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 /// Parses `RC_ALLOWED_DIRS` (comma- and OS-pathsep-separated) into canonicalized directory roots.
 pub fn parse_allowed_dirs(raw: &str) -> Vec<PathBuf> {
     let text = raw.trim();
@@ -95,7 +116,8 @@ pub fn parse_allowed_dirs(raw: &str) -> Vec<PathBuf> {
     }
     let mut roots = Vec::new();
     for part in parts {
-        if let Ok(resolved) = fs::canonicalize(part) {
+        let expanded = expand_tilde_dir(part);
+        if let Ok(resolved) = fs::canonicalize(expanded) {
             roots.push(resolved);
         }
     }
@@ -951,11 +973,13 @@ pub fn decode_ws_pty_text(raw_text: &str) -> Option<WsPtyInput> {
                     let cols = obj
                         .get("cols")
                         .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
                         .unwrap_or(120)
                         .min(u16::MAX as u64) as u16;
                     let rows = obj
                         .get("rows")
                         .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
                         .unwrap_or(36)
                         .min(u16::MAX as u64) as u16;
                     return Some(WsPtyInput::Resize { cols, rows });
@@ -1052,7 +1076,11 @@ impl RemoteHub {
         guard.get(session_id).cloned()
     }
 
-    pub fn authenticate_ws_headers(&self, headers: &HeaderMap) -> Option<String> {
+    pub fn authenticate_ws_headers(
+        &self,
+        headers: &HeaderMap,
+        client_host: Option<&str>,
+    ) -> Option<String> {
         if !self.enabled {
             return None;
         }
@@ -1066,7 +1094,7 @@ impl RemoteHub {
             .iter()
             .map(String::as_str)
             .collect();
-        if !verify_ws_origin(origin, host, Some("127.0.0.1"), xfh, &extra_refs) {
+        if !verify_ws_origin(origin, host, client_host, xfh, &extra_refs) {
             return None;
         }
         let cookie_hdr = headers.get("cookie").and_then(|v| v.to_str().ok())?;
@@ -1077,6 +1105,10 @@ impl RemoteHub {
         }
         Some(device_id)
     }
+}
+
+fn peer_ip_string(connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>) -> Option<String> {
+    connect_info.map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
 }
 
 fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
@@ -1116,9 +1148,14 @@ async fn ws_session_events_handler(
     AxumPath(session_id): AxumPath<String>,
     Query(query): Query<WsEventsQuery>,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     State(hub): State<Arc<RemoteHub>>,
 ) -> impl IntoResponse {
-    if hub.authenticate_ws_headers(&headers).is_none() {
+    let client_ip = peer_ip_string(connect_info.as_ref());
+    if hub
+        .authenticate_ws_headers(&headers, client_ip.as_deref())
+        .is_none()
+    {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok((backlog, mut last_seq, mut rx)) = hub.subscribe_events(&session_id, query.since_seq)
@@ -1175,13 +1212,47 @@ async fn ws_session_events_handler(
                                             let _ = pty.send_signal("SIGINT").await;
                                         }
                                     }
-                                    WsEventClientCmd::Approve { approval_id, decision, .. } => {
-                                        let status = if matches!(decision.as_str(), "allow" | "allow_once" | "allow_always") {
-                                            "approved"
-                                        } else {
-                                            "denied"
-                                        };
-                                        let _ = hub.store.resolve_approval(&approval_id, status, &decision);
+                                    WsEventClientCmd::Approve {
+                                        approval_id,
+                                        decision,
+                                        updated_input,
+                                        answers,
+                                        message,
+                                    } => {
+                                        let is_pending = hub
+                                            .store
+                                            .list_pending_approvals(&session_id)
+                                            .is_ok_and(|pending| {
+                                                pending.iter().any(|row| row.id == approval_id)
+                                            });
+                                        if is_pending {
+                                            let status = if matches!(
+                                                decision.as_str(),
+                                                "allow" | "allow_once" | "allow_always"
+                                            ) {
+                                                "approved"
+                                            } else {
+                                                "denied"
+                                            };
+                                            if hub
+                                                .store
+                                                .resolve_approval(&approval_id, status, &decision)
+                                                .is_ok()
+                                            {
+                                                let _ = hub.emit_event(
+                                                    &session_id,
+                                                    "approval.resolved",
+                                                    &json!({
+                                                        "id": approval_id,
+                                                        "status": status,
+                                                        "decision": decision,
+                                                        "updated_input": updated_input,
+                                                        "answers": answers,
+                                                        "message": message,
+                                                    }),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1199,9 +1270,14 @@ async fn ws_session_pty_handler(
     ws: WebSocketUpgrade,
     AxumPath(session_id): AxumPath<String>,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     State(hub): State<Arc<RemoteHub>>,
 ) -> impl IntoResponse {
-    if hub.authenticate_ws_headers(&headers).is_none() {
+    let client_ip = peer_ip_string(connect_info.as_ref());
+    if hub
+        .authenticate_ws_headers(&headers, client_ip.as_deref())
+        .is_none()
+    {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(pty) = hub.get_pty(&session_id) else {
@@ -1411,5 +1487,31 @@ mod tests {
         assert!(!pruned.contains_key("rc_stale"));
         assert!(remove_rc_runtime_entry(&rt_path, "rc_live").unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_pty_zero_resize_defaults_and_non_loopback_xfh_rejected() {
+        assert_eq!(
+            decode_ws_pty_text(r#"{"type":"resize","cols":0,"rows":0}"#),
+            Some(WsPtyInput::Resize {
+                cols: 120,
+                rows: 36
+            })
+        );
+        // Remote client cannot spoof Origin via X-Forwarded-Host when peer IP is non-loopback.
+        assert!(!verify_ws_origin(
+            Some("https://evil.example"),
+            Some("127.0.0.1:8082"),
+            Some("203.0.113.50"),
+            Some("evil.example"),
+            &[],
+        ));
+        assert!(verify_ws_origin(
+            Some("https://tunnel.example"),
+            Some("127.0.0.1:8082"),
+            Some("127.0.0.1"),
+            Some("tunnel.example"),
+            &[],
+        ));
     }
 }

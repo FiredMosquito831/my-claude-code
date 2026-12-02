@@ -213,13 +213,17 @@ pub fn parse_sse_line_chunk(parser: &mut IncrementalSseParser, chunk: &str) -> V
 
 #[derive(Debug, Clone)]
 enum BlockAccumulator {
-    Text(String),
+    Text {
+        text: String,
+        citations: Vec<Value>,
+    },
     Thinking {
         thinking: String,
         signature: String,
     },
     RedactedThinking(String),
     ToolUse {
+        block_type: String,
         id: String,
         name: String,
         partial_json: String,
@@ -237,6 +241,7 @@ pub struct AnthropicStreamLedger {
     pub stop_reason: Option<String>,
     pub stop_sequence: Option<String>,
     pub usage: Map<String, Value>,
+    pub error: Option<Value>,
     pub saw_message_start: bool,
     pub saw_message_delta: bool,
     pub saw_message_stop: bool,
@@ -289,13 +294,21 @@ impl AnthropicStreamLedger {
                 if let Some(block) = payload.get("content_block") {
                     let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
                     let acc = match btype {
-                        "text" => BlockAccumulator::Text(
-                            block
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                        ),
+                        "text" => {
+                            let citations = block
+                                .get("citations")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            BlockAccumulator::Text {
+                                text: block
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                citations,
+                            }
+                        }
                         "thinking" => BlockAccumulator::Thinking {
                             thinking: block
                                 .get("thinking")
@@ -315,7 +328,7 @@ impl AnthropicStreamLedger {
                                 .unwrap_or("")
                                 .to_string(),
                         ),
-                        "tool_use" => {
+                        "tool_use" | "server_tool_use" => {
                             let id = block
                                 .get("id")
                                 .and_then(Value::as_str)
@@ -328,6 +341,7 @@ impl AnthropicStreamLedger {
                                 .to_string();
                             let initial_input = block.get("input").cloned();
                             BlockAccumulator::ToolUse {
+                                block_type: btype.to_string(),
                                 id,
                                 name,
                                 partial_json: String::new(),
@@ -352,8 +366,30 @@ impl AnthropicStreamLedger {
                     "text_delta" => {
                         let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
                         match &mut self.blocks[idx] {
-                            Some(BlockAccumulator::Text(existing)) => existing.push_str(text),
-                            _ => self.blocks[idx] = Some(BlockAccumulator::Text(text.to_string())),
+                            Some(BlockAccumulator::Text { text: existing, .. }) => {
+                                existing.push_str(text);
+                            }
+                            _ => {
+                                self.blocks[idx] = Some(BlockAccumulator::Text {
+                                    text: text.to_string(),
+                                    citations: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation").filter(|v| v.is_object()) {
+                            match &mut self.blocks[idx] {
+                                Some(BlockAccumulator::Text { citations, .. }) => {
+                                    citations.push(citation.clone());
+                                }
+                                _ => {
+                                    self.blocks[idx] = Some(BlockAccumulator::Text {
+                                        text: String::new(),
+                                        citations: vec![citation.clone()],
+                                    });
+                                }
+                            }
                         }
                     }
                     "thinking_delta" => {
@@ -419,6 +455,14 @@ impl AnthropicStreamLedger {
             "message_stop" => {
                 self.saw_message_stop = true;
             }
+            "error" => {
+                let err_val = payload
+                    .get("error")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "api_error", "message": "provider error"}));
+                self.error = Some(err_val);
+            }
             _ => {}
         }
     }
@@ -429,7 +473,15 @@ impl AnthropicStreamLedger {
         for slot in &self.blocks {
             let Some(acc) = slot else { continue };
             match acc {
-                BlockAccumulator::Text(t) => content.push(json!({"type": "text", "text": t})),
+                BlockAccumulator::Text { text, citations } => {
+                    let mut obj = Map::new();
+                    obj.insert("type".to_string(), json!("text"));
+                    obj.insert("text".to_string(), json!(text));
+                    if !citations.is_empty() {
+                        obj.insert("citations".to_string(), Value::Array(citations.clone()));
+                    }
+                    content.push(Value::Object(obj));
+                }
                 BlockAccumulator::Thinking {
                     thinking,
                     signature,
@@ -446,6 +498,7 @@ impl AnthropicStreamLedger {
                     content.push(json!({"type": "redacted_thinking", "data": data}));
                 }
                 BlockAccumulator::ToolUse {
+                    block_type,
                     id,
                     name,
                     partial_json,
@@ -457,7 +510,7 @@ impl AnthropicStreamLedger {
                         serde_json::from_str(partial_json).unwrap_or_else(|_| json!({}))
                     };
                     content.push(json!({
-                        "type": "tool_use",
+                        "type": block_type,
                         "id": id,
                         "name": name,
                         "input": input,
@@ -476,11 +529,16 @@ impl AnthropicStreamLedger {
         for (k, v) in &self.usage {
             usage_obj.insert(k.clone(), v.clone());
         }
+        let model = if self.model.is_empty() {
+            "unknown".to_string()
+        } else {
+            self.model.clone()
+        };
         json!({
             "id": if self.message_id.is_empty() { "msg_stream".to_string() } else { self.message_id.clone() },
             "type": "message",
             "role": if self.role.is_empty() { "assistant".to_string() } else { self.role.clone() },
-            "model": self.model,
+            "model": model,
             "content": content,
             "stop_reason": self.stop_reason,
             "stop_sequence": self.stop_sequence,
@@ -565,5 +623,56 @@ mod tests {
         assert_eq!(msg["content"][0]["text"], "Hello world!");
         assert_eq!(msg["stop_reason"], "end_turn");
         assert_eq!(msg["usage"]["output_tokens"], 3);
+    }
+
+    #[test]
+    fn ledger_preserves_citations_server_tool_use_error_and_unknown_model() {
+        let frames = [
+            format_anthropic_sse(
+                "content_block_start",
+                &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            ),
+            format_anthropic_sse(
+                "content_block_delta",
+                &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Cited."}}),
+            ),
+            format_anthropic_sse(
+                "content_block_delta",
+                &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "citations_delta", "citation": {"url": "https://example.com"}}}),
+            ),
+            format_anthropic_sse(
+                "content_block_start",
+                &json!({"type": "content_block_start", "index": 1, "content_block": {"type": "server_tool_use", "id": "srv_1", "name": "web_search"}}),
+            ),
+            format_anthropic_sse(
+                "content_block_delta",
+                &json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"q\":\"rust\"}"}}),
+            ),
+            format_anthropic_sse(
+                "error",
+                &json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+            ),
+        ];
+        let joined = frames.concat();
+        let mut ledger = AnthropicStreamLedger::new();
+        for ev in parse_sse_events(&joined) {
+            ledger.feed_event(&ev);
+        }
+        let msg = ledger.to_message();
+        assert_eq!(msg["model"], "unknown");
+        assert_eq!(
+            msg["content"][0]["citations"][0]["url"],
+            "https://example.com"
+        );
+        assert_eq!(msg["content"][1]["type"], "server_tool_use");
+        assert_eq!(msg["content"][1]["input"]["q"], "rust");
+        assert_eq!(
+            ledger
+                .error
+                .as_ref()
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str),
+            Some("overloaded_error")
+        );
     }
 }

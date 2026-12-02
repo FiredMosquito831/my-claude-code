@@ -723,9 +723,32 @@ pub fn parse_proxy_line(raw: &str, default_scheme: &str) -> Option<FeedEndpoint>
 }
 
 pub fn parse_lines(text: &str, assume_protocol: &str) -> Vec<FeedEndpoint> {
+    parse_lines_with_options(text, assume_protocol, false, "")
+}
+
+pub fn parse_lines_with_options(
+    text: &str,
+    assume_protocol: &str,
+    assume_https_ok: bool,
+    assume_anonymity: &str,
+) -> Vec<FeedEndpoint> {
+    let clean_anonymity = {
+        let low = assume_anonymity.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "elite" | "anonymous" | "transparent") {
+            low
+        } else {
+            String::new()
+        }
+    };
     let mut found = Vec::new();
     for raw in text.lines() {
-        if let Some(ep) = parse_proxy_line(raw, assume_protocol) {
+        if let Some(mut ep) = parse_proxy_line(raw, assume_protocol) {
+            if assume_https_ok {
+                ep.https_ok = true;
+            }
+            if ep.anonymity.is_empty() && !clean_anonymity.is_empty() {
+                ep.anonymity = clean_anonymity.clone();
+            }
             found.push(ep);
             if found.len() >= FEED_MAX_ENDPOINTS {
                 break;
@@ -748,6 +771,9 @@ pub fn parse_proxy_candidates(text: &str, default_scheme: &str) -> Vec<ParsedPro
         for raw in text.lines() {
             if let Some(ep) = parse_proxy_line(raw, default_scheme) {
                 endpoints.push(ep);
+                if endpoints.len() >= FEED_MAX_ENDPOINTS {
+                    break;
+                }
             }
         }
     }
@@ -799,9 +825,22 @@ fn parse_json_candidates(val: &Value, raw_text: &str, default_scheme: &str) -> V
                 return monosans;
             }
         }
-        let proxifly = parse_proxifly(raw_text);
-        if !proxifly.is_empty() {
-            return proxifly;
+        let has_generic_fields = arr.iter().any(|r| {
+            r.as_object().is_some_and(|obj| {
+                obj.get("url").is_some()
+                    || obj.get("scheme").is_some()
+                    || obj.get("username").is_some()
+                    || obj.get("password").is_some()
+                    || obj.get("latency_ms").is_some()
+                    || obj.get("uptime_pct").is_some()
+                    || obj.get("ssl").is_some()
+            })
+        });
+        if !has_generic_fields {
+            let proxifly = parse_proxifly(raw_text);
+            if !proxifly.is_empty() {
+                return proxifly;
+            }
         }
 
         // Generic JSON array of strings or `{url}` / `{ip|host, port, protocol|scheme, username, password}` objects
@@ -816,6 +855,9 @@ fn parse_json_candidates(val: &Value, raw_text: &str, default_scheme: &str) -> V
                     && let Some(ep) = parse_proxy_line(url_str, default_scheme)
                 {
                     generic.push(ep);
+                    if generic.len() >= FEED_MAX_ENDPOINTS {
+                        break;
+                    }
                     continue;
                 }
                 let host = obj
@@ -868,6 +910,9 @@ fn parse_json_candidates(val: &Value, raw_text: &str, default_scheme: &str) -> V
                     written_scheme,
                     userinfo,
                 });
+            }
+            if generic.len() >= FEED_MAX_ENDPOINTS {
+                break;
             }
         }
         return generic;
@@ -1017,5 +1062,31 @@ socks4://10.0.0.5:1080
         assert_eq!(ms[0].url, "http://5.129.254.51:8888");
         assert_eq!(ms[0].latency_ms, Some(170));
         assert_eq!(ms[0].country, "Russia");
+    }
+
+    #[test]
+    fn generic_json_preserves_credentials_and_respects_feed_cap() {
+        let generic = r#"[{"ip":"198.51.100.10","port":8080,"protocol":"http","username":"alice","password":"secret","latency_ms":42,"uptime_pct":98.5}]"#;
+        let cands = parse_proxy_candidates(generic, "http");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].url, "http://alice:secret@198.51.100.10:8080");
+        assert_eq!(cands[0].latency_ms, Some(42));
+        assert_eq!(cands[0].uptime_pct, Some(98.5));
+
+        let mut many_lines = String::new();
+        for i in 1..=(FEED_MAX_ENDPOINTS + 25) {
+            let b3 = (i >> 8) & 0xff;
+            let b4 = i & 0xff;
+            many_lines.push_str(&format!("10.{b3}.{b4}.1:8080\n"));
+        }
+        assert_eq!(
+            parse_proxy_candidates(&many_lines, "http").len(),
+            FEED_MAX_ENDPOINTS
+        );
+
+        let lines_eps = parse_lines_with_options("10.0.0.1:8080\n", "http", true, "elite");
+        assert_eq!(lines_eps.len(), 1);
+        assert!(lines_eps[0].https_ok);
+        assert_eq!(lines_eps[0].anonymity, "elite");
     }
 }

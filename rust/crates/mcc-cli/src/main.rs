@@ -19,7 +19,7 @@ use mcc_core::process::{
     stop_process,
 };
 use mcc_core::snapshot::{RedactedSnapshotSummary, RuntimeSnapshot};
-use mcc_net::proxy_check::{PROXY_CHECK_TIMEOUT_SECONDS, check_proxies};
+use mcc_net::proxy_check::PROXY_CHECK_TIMEOUT_SECONDS;
 use mcc_net::proxy_fetch::{
     ParsedProxyCandidate, is_valid_proxy_url, parse_databay, parse_geonode, parse_hproxy,
     parse_lines, parse_monosans, parse_proxifly, parse_proxy_candidates, parse_proxyscrape,
@@ -1202,6 +1202,8 @@ struct NetCheckStdin {
     max_concurrency: Option<usize>,
     #[serde(default)]
     exit_ip_url: Option<String>,
+    #[serde(default)]
+    depth: Option<String>,
 }
 
 fn run_net_check_proxies(args: &[String]) -> Result<ExitCode> {
@@ -1245,15 +1247,19 @@ fn run_net_check_proxies(args: &[String]) -> Result<ExitCode> {
     let exit_ip_url = optional_value(args, "--exit-ip-url")
         .or(spec.exit_ip_url)
         .unwrap_or_default();
+    let depth = optional_value(args, "--depth")
+        .or(spec.depth)
+        .unwrap_or_else(|| mcc_net::proxy_check::CHECK_DEPTH_REQUEST.to_string());
 
     let rt = tokio::runtime::Runtime::new().context("create tokio runtime")?;
-    let results = rt.block_on(check_proxies(
+    let results = rt.block_on(mcc_net::proxy_check::check_proxies_with_depth(
         &spec.proxies,
         &spec.destination,
         timeout_secs,
         connect_timeout_secs,
         max_concurrency,
         &exit_ip_url,
+        &depth,
     ));
 
     println!(
