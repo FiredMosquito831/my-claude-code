@@ -561,7 +561,10 @@ fn requires_python_delegation(provider: &ProviderSnapshot, now_s: f64, has_backe
     ) {
         return true;
     }
+    let is_loopback_upstream =
+        provider.base_url.contains("127.0.0.1") || provider.base_url.contains("localhost");
     if has_backend
+        && !is_loopback_upstream
         && (matches!(
             ptype.as_str(),
             "anthropic_oauth" | "chatgpt_oauth" | "commandcode" | "kimi_coding"
