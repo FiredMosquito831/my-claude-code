@@ -19,7 +19,36 @@ use mcc_core::process::{
     stop_process,
 };
 use mcc_core::snapshot::{RedactedSnapshotSummary, RuntimeSnapshot};
-use serde::Serialize;
+use mcc_route::{
+    OutputTokenLimits, PromptCacheLifetimeChoice, ReasoningControl, ReasoningDialect,
+    ReasoningEffort, RecoveryContext, RouteRequest, adapt_reasoning_policy,
+    chat_prompt_cache_family_for, choose_prompt_cache_lifetime, classify_recovery_complaint,
+    prompt_cache_family_for, prompt_cache_gateway_family, resolve_max_output_tokens,
+    resolve_prompt_cache_ask, resolve_route_plan,
+};
+use mcc_wire::anthropic::{
+    ReasoningReplayMode, anthropic_message_to_openai_chat, anthropic_request_to_openai_chat,
+    anthropic_sse_to_openai_chat_sse,
+};
+use mcc_wire::gemini::{
+    anthropic_message_to_gemini, anthropic_request_to_gemini, anthropic_sse_to_gemini_sse,
+    gemini_request_to_anthropic, gemini_response_to_anthropic, gemini_sse_to_anthropic_sse,
+};
+use mcc_wire::openai_chat::{
+    openai_chat_request_to_anthropic, openai_chat_response_to_anthropic,
+    openai_chat_sse_to_anthropic_sse,
+};
+use mcc_wire::openai_responses::{
+    anthropic_message_to_openai_responses, anthropic_request_to_openai_responses,
+    anthropic_sse_to_openai_responses_sse, openai_responses_request_to_anthropic,
+    openai_responses_response_to_anthropic, openai_responses_sse_to_anthropic_sse,
+};
+use mcc_wire::{
+    ImageTokenFamily, TokenCountRequest, count_text_tokens, estimate_text_tokens, get_token_count,
+    parse_sse_events, sse::aggregate_anthropic_sse_to_message,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Serialize)]
 struct ProcessAliveOutput {
@@ -241,6 +270,10 @@ fn run() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "wire-translate" => run_wire_translate(rest),
+        "count-tokens" => run_count_tokens(rest),
+        "route-plan" => run_route_plan(rest),
+        "recovery-classify" => run_recovery_classify(rest),
         "version" | "--version" | "-V" => {
             let payload = VersionOutput {
                 name: env!("CARGO_PKG_NAME"),
@@ -526,6 +559,271 @@ Subcommands:
   health-probe --port <P> [--host <H>] [--timeout <S>] [--json]
   launch-env --agent <NAME> [--config-dir <DIR>] [--discover-models] [--json]
   snapshot-validate --path <FILE> [--json]
+  wire-translate --from <PROTO> --to <PROTO> --kind <request|response|sse> --stdin
+  count-tokens --stdin [--family <FAMILY>]
+  route-plan --snapshot <FILE> --tier <TIER> [--stdin]
+  recovery-classify --stdin
   version [--json]"
     );
+}
+
+#[derive(Deserialize, Default)]
+struct RoutePlanStdin {
+    #[serde(default)]
+    model_overrides: HashMap<String, String>,
+    #[serde(default)]
+    requested_max_tokens: Option<u64>,
+    #[serde(default)]
+    limits: Option<OutputTokenLimits>,
+    #[serde(default)]
+    reasoning_control: Option<ReasoningControl>,
+    #[serde(default)]
+    reasoning_dialect: Option<ReasoningDialect>,
+    #[serde(default)]
+    supported_efforts: Option<Vec<ReasoningEffort>>,
+    #[serde(default)]
+    rejected_efforts: Vec<ReasoningEffort>,
+    #[serde(default)]
+    reasoning_field_rejected: bool,
+    #[serde(default)]
+    wire_protocol: Option<String>,
+    #[serde(default)]
+    model_override_ttl: Option<String>,
+    #[serde(default)]
+    provider_override_ttl: Option<String>,
+    #[serde(default)]
+    tier_ttl: Option<String>,
+    #[serde(default)]
+    global_ttl: Option<String>,
+    #[serde(default)]
+    refused_ttls: Vec<String>,
+}
+
+fn read_stdin_string() -> Result<String> {
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input)?;
+    Ok(input)
+}
+
+fn run_wire_translate(args: &[String]) -> Result<ExitCode> {
+    if !has_flag(args, "--stdin") {
+        bail!("wire-translate requires --stdin");
+    }
+    let from = require_value(args, "--from")?.to_ascii_lowercase();
+    let to = require_value(args, "--to")?.to_ascii_lowercase();
+    let kind = require_value(args, "--kind")?.to_ascii_lowercase();
+    let raw = read_stdin_string()?;
+
+    let replay = optional_value(args, "--reasoning-replay")
+        .map(|s| ReasoningReplayMode::from_str_lossy(&s))
+        .unwrap_or(ReasoningReplayMode::Disabled);
+    let target_model = optional_value(args, "--model");
+
+    match kind.as_str() {
+        "request" => {
+            let input: Value = serde_json::from_str(&raw).context("parse input request JSON")?;
+            let canonical = match from.as_str() {
+                "anthropic" => input,
+                "openai_chat" => openai_chat_request_to_anthropic(&input),
+                "openai_responses" => openai_responses_request_to_anthropic(&input),
+                "gemini" => gemini_request_to_anthropic(
+                    &input,
+                    target_model.as_deref().unwrap_or("gemini-2.5-pro"),
+                ),
+                other => bail!("unsupported --from protocol '{other}'"),
+            };
+            let translated = match to.as_str() {
+                "anthropic" => canonical,
+                "openai_chat" => {
+                    anthropic_request_to_openai_chat(&canonical, replay, target_model.as_deref())
+                }
+                "openai_responses" => {
+                    anthropic_request_to_openai_responses(&canonical, target_model.as_deref())
+                }
+                "gemini" => anthropic_request_to_gemini(&canonical),
+                other => bail!("unsupported --to protocol '{other}'"),
+            };
+            println!("{}", serde_json::to_string(&translated)?);
+        }
+        "response" => {
+            let input: Value = serde_json::from_str(&raw).context("parse input response JSON")?;
+            let canonical = match from.as_str() {
+                "anthropic" => input,
+                "openai_chat" => openai_chat_response_to_anthropic(&input),
+                "openai_responses" => openai_responses_response_to_anthropic(&input),
+                "gemini" => gemini_response_to_anthropic(
+                    &input,
+                    target_model.as_deref().unwrap_or("gemini-2.5-pro"),
+                ),
+                other => bail!("unsupported --from protocol '{other}'"),
+            };
+            let translated = match to.as_str() {
+                "anthropic" => canonical,
+                "openai_chat" => anthropic_message_to_openai_chat(&canonical),
+                "openai_responses" => anthropic_message_to_openai_responses(&canonical),
+                "gemini" => anthropic_message_to_gemini(&canonical),
+                other => bail!("unsupported --to protocol '{other}'"),
+            };
+            println!("{}", serde_json::to_string(&translated)?);
+        }
+        "sse" => {
+            let anth_sse = match from.as_str() {
+                "anthropic" => raw,
+                "openai_chat" => openai_chat_sse_to_anthropic_sse(&raw),
+                "openai_responses" => openai_responses_sse_to_anthropic_sse(&raw),
+                "gemini" => gemini_sse_to_anthropic_sse(&raw),
+                other => bail!("unsupported --from protocol '{other}'"),
+            };
+            let target_sse = match to.as_str() {
+                "anthropic" => anth_sse.clone(),
+                "openai_chat" => anthropic_sse_to_openai_chat_sse(&anth_sse),
+                "openai_responses" => anthropic_sse_to_openai_responses_sse(&anth_sse),
+                "gemini" => anthropic_sse_to_gemini_sse(&anth_sse),
+                other => bail!("unsupported --to protocol '{other}'"),
+            };
+            let message = aggregate_anthropic_sse_to_message(&anth_sse);
+            let events = parse_sse_events(&target_sse);
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "sse": target_sse,
+                    "events": events,
+                    "message": message,
+                }))?
+            );
+        }
+        other => bail!("unsupported --kind '{other}'"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_count_tokens(args: &[String]) -> Result<ExitCode> {
+    if !has_flag(args, "--stdin") {
+        bail!("count-tokens requires --stdin");
+    }
+    let raw = read_stdin_string()?;
+    let payload: Value = serde_json::from_str(&raw).context("parse count-tokens JSON")?;
+
+    if let Some(text) = payload.get("text").and_then(Value::as_str) {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "text_tokens": count_text_tokens(text),
+                "estimate_tokens": estimate_text_tokens(text),
+            }))?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut req: TokenCountRequest =
+        serde_json::from_value(payload).context("decode TokenCountRequest")?;
+    if let Some(fam_flag) = optional_value(args, "--family") {
+        req.image_family = ImageTokenFamily::from_str_lossy(&fam_flag);
+    }
+    let count = get_token_count(
+        &req.messages,
+        req.system.as_ref(),
+        req.tools.as_deref(),
+        req.image_family,
+    );
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "input_tokens": count,
+            "image_family": req.image_family.as_str(),
+        }))?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_route_plan(args: &[String]) -> Result<ExitCode> {
+    let snap_path = PathBuf::from(require_value(args, "--snapshot")?);
+    let tier = require_value(args, "--tier")?;
+    let snap_raw = std::fs::read_to_string(&snap_path)
+        .with_context(|| format!("read {}", snap_path.display()))?;
+    let snapshot: RuntimeSnapshot =
+        serde_json::from_str(&snap_raw).context("parse RuntimeSnapshot JSON")?;
+    snapshot.validate().context("validate RuntimeSnapshot")?;
+
+    let extra: RoutePlanStdin = if has_flag(args, "--stdin") {
+        let raw = read_stdin_string()?;
+        if raw.trim().is_empty() {
+            RoutePlanStdin::default()
+        } else {
+            serde_json::from_str(&raw).context("parse route-plan stdin JSON")?
+        }
+    } else {
+        RoutePlanStdin::default()
+    };
+
+    let plan = resolve_route_plan(
+        &snapshot,
+        &RouteRequest {
+            tier_or_model: tier,
+            model_overrides: extra.model_overrides,
+        },
+    );
+
+    let limits = extra.limits.unwrap_or_default();
+    let max_output_tokens = resolve_max_output_tokens(extra.requested_max_tokens, &limits);
+    let rejected_efforts = extra.rejected_efforts.into_iter().collect();
+    let control = extra.reasoning_control.unwrap_or_default();
+    let dialect = extra.reasoning_dialect.unwrap_or(ReasoningDialect::None);
+    let reasoning = adapt_reasoning_policy(
+        &control,
+        dialect,
+        extra.supported_efforts.as_deref(),
+        &rejected_efforts,
+        extra.reasoning_field_rejected,
+        max_output_tokens,
+    );
+
+    let prompt_cache: Option<PromptCacheLifetimeChoice> =
+        if let Some(primary) = plan.active_candidates.first() {
+            let family = match extra.wire_protocol.as_deref() {
+                Some("anthropic") => prompt_cache_family_for(&primary.provider_id)
+                    .or_else(|| Some(prompt_cache_gateway_family())),
+                _ => chat_prompt_cache_family_for(&primary.provider_id, &primary.model_id)
+                    .or_else(|| prompt_cache_family_for(&primary.provider_id)),
+            };
+            if let Some(fam) = family {
+                resolve_prompt_cache_ask(
+                    extra.model_override_ttl.as_deref(),
+                    extra.provider_override_ttl.as_deref(),
+                    extra.tier_ttl.as_deref(),
+                    extra.global_ttl.as_deref(),
+                    &fam,
+                )
+                .map(|ask| {
+                    let refused = extra.refused_ttls.iter().cloned().collect();
+                    choose_prompt_cache_lifetime(ask, &fam, &refused)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "plan": plan,
+            "max_output_tokens": max_output_tokens,
+            "reasoning": reasoning,
+            "prompt_cache": prompt_cache,
+        }))?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_recovery_classify(args: &[String]) -> Result<ExitCode> {
+    if !has_flag(args, "--stdin") {
+        bail!("recovery-classify requires --stdin");
+    }
+    let raw = read_stdin_string()?;
+    let ctx: RecoveryContext = serde_json::from_str(&raw).context("parse RecoveryContext JSON")?;
+    let outcome = classify_recovery_complaint(&ctx);
+    println!("{}", serde_json::to_string(&outcome)?);
+    Ok(ExitCode::SUCCESS)
 }
