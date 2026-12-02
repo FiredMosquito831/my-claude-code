@@ -1,0 +1,46 @@
+//! Routing, rate-limit classification, IV.8 rotation, prompt caching, reasoning gating,
+//! and upstream refusal recovery ladder.
+
+pub mod credential_rotation;
+pub mod failure_policy;
+pub mod prompt_cache;
+pub mod proxy_rotation;
+pub mod rate_limit;
+pub mod reasoning_gating;
+pub mod recovery;
+pub mod rotating;
+pub mod routing;
+
+pub use credential_rotation::{
+    CredentialRotationState, PROVIDER_TUNING, PoolHealthState, PoolSlot, QUOTA_BENCH_REASON,
+    RotationEngine, RotationStrategy, RotationTuning,
+};
+pub use failure_policy::{ExecutionFailure, FailureKind, classify_provider_failure};
+pub use prompt_cache::{
+    ANTHROPIC_MESSAGES_GATEWAY_LIFETIMES, ANTHROPIC_MESSAGES_LIFETIMES, AUTOMATIC_PROMPT_CACHE,
+    CacheLifetime, OPENAI_RETENTION_LIFETIMES, OPENROUTER_ANTHROPIC_LIFETIMES,
+    PromptCacheLifetimeChoice, PromptCacheLifetimeFamily, apply_anthropic_prompt_cache_lifetime,
+    apply_chat_prompt_cache_lifetime, chat_prompt_cache_family_for, choose_prompt_cache_lifetime,
+    prompt_cache_family_for, prompt_cache_gateway_family, resolve_prompt_cache_ask,
+};
+pub use proxy_rotation::{
+    ExitMemory, InterceptionLedger, PROXY_TUNING, ProxyCandidate, ProxyHealthLedger,
+    ProxyRotationState, ReachabilityLedger,
+};
+pub use rate_limit::{
+    RateLimitCooldown, parse_rate_limit_duration, retry_after_from_body, retry_after_from_headers,
+};
+pub use reasoning_gating::{
+    OutputTokenLimits, ReasoningControl, ReasoningDialect, ReasoningEffort, ReasoningPolicy,
+    adapt_reasoning_policy, reconcile_reasoning_budget, resolve_max_output_tokens,
+};
+pub use recovery::{
+    ALLOWED_FACT_KINDS, ClassificationOutcome, INFERRED_FACT_TTL_SECONDS, RecoveryActionPlan,
+    RecoveryContext, RecoveryFact, STATED_FACT_TTL_SECONDS, WITHHELD_FACT_TTL_SECONDS,
+    classify_recovery_complaint, fact_ttl_seconds, prune_echoed_request,
+};
+pub use rotating::{AttemptSelection, RotatingAttemptPlanner};
+pub use routing::{
+    LazyRouteChain, RouteCandidate, RoutePlan, RouteRequest, parse_model_ref_chain,
+    parse_model_ref_list, resolve_route_plan,
+};
