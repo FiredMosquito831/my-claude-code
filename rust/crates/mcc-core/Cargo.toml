@@ -1,10 +1,14 @@
 [package]
 name = "mcc-core"
 version = "0.1.0"
-description = "GUI-free core constants, runtime isolation config, and shared primitives for My Claude Code"
+description = "GUI-free core constants, runtime isolation config, native process/port control, ACLs, and lockfiles for My Claude Code"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

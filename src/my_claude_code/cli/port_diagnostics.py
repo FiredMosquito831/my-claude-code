@@ -39,17 +39,25 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
+from my_claude_code.core.rust_bridge import (
+    run_rust_cli_json,
+    subprocess_is_monkeypatched,
+)
+
 _PORT_TOKEN = re.compile(r"(?<=[:\s])(\d+)(?=\s|$)")
 _PROCESS_TOKEN = re.compile(r'users?:\(\("([^"]*)",pid=(\d+)')
 _NETSTAT_PID = re.compile(r"(\d+)\s*$")
 
+_INITIAL_PLATFORM = sys.platform
+_DEFAULT_PROC_ROOT = Path("/proc")
+
 #: The platform the ladder is built for. A module attribute so a test can pin
 #: it (``monkeypatch.setattr(port_diagnostics, "_PLATFORM", "linux")``).
-_PLATFORM = sys.platform
+_PLATFORM = _INITIAL_PLATFORM
 
 #: Where Linux keeps its socket tables and process directories. A module
 #: attribute so a test can point it at a recorded tree.
-_PROC_ROOT = Path("/proc")
+_PROC_ROOT = _DEFAULT_PROC_ROOT
 
 #: ``TCP_LISTEN`` in the kernel's ``tcp_states.h``, as ``/proc/net/tcp`` prints
 #: the ``st`` column.
@@ -469,6 +477,51 @@ def _proc_rung(port: int, timeout: float) -> _RungAnswer:
     )
 
 
+_DEFAULT_LIST_DIR = _list_dir
+_DEFAULT_READ_LINK = _read_link
+_DEFAULT_READ_TEXT = _read_text
+
+
+def _lookup_port_owner_rust(port: int, timeout: float) -> PortOwnerLookup | None:
+    if (
+        subprocess_is_monkeypatched()
+        or _PLATFORM != _INITIAL_PLATFORM
+        or _PROC_ROOT != _DEFAULT_PROC_ROOT
+        or _list_dir is not _DEFAULT_LIST_DIR
+        or _read_link is not _DEFAULT_READ_LINK
+        or _read_text is not _DEFAULT_READ_TEXT
+    ):
+        return None
+    data = run_rust_cli_json(
+        ["port-owner", "--port", str(port), "--timeout", str(timeout), "--json"],
+        timeout=max(timeout, 2.0) + 2.0,
+    )
+    if not isinstance(data, dict):
+        return None
+    undetermined = data.get("undetermined")
+    if not isinstance(undetermined, bool):
+        return None
+    reason_raw = data.get("reason")
+    reason = reason_raw if isinstance(reason_raw, str) else None
+    owner_raw = data.get("owner")
+    owner: PortOwner | None = None
+    if isinstance(owner_raw, dict):
+        raw_pid = owner_raw.get("pid")
+        pid = (
+            raw_pid
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool)
+            else None
+        )
+        name_raw = owner_raw.get("name")
+        cmd_raw = owner_raw.get("command")
+        owner = PortOwner(
+            pid=pid,
+            name=name_raw if isinstance(name_raw, str) else None,
+            command=cmd_raw if isinstance(cmd_raw, str) else None,
+        )
+    return PortOwnerLookup(owner=owner, undetermined=undetermined, reason=reason)
+
+
 def _ladder() -> list[Callable[[int, float], _RungAnswer]]:
     """The rungs, in order: the two original commands first, always."""
 
@@ -488,6 +541,10 @@ def lookup_port_owner(host: str, port: int, *, timeout: float = 2.0) -> PortOwne
     listener on it; every other outcome is undetermined, with the reason.
     ``timeout`` bounds each rung, as it bounded each command before.
     """
+
+    del host
+    if (rust_lookup := _lookup_port_owner_rust(port, timeout)) is not None:
+        return rust_lookup
 
     listed = False
     failures: list[str] = []

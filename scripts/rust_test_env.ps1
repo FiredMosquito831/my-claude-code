@@ -31,6 +31,9 @@ $VenvPython = Join-Path $VenvScripts "python.exe"
 $ServerExe = Join-Path $VenvScripts "mcc-server.exe"
 $DesktopCommandExe = Join-Path $VenvScripts "mcc-desktop.exe"
 $BinDir = Join-Path $TestRoot "bin"
+$IsWinHost = ($env:OS -eq "Windows_NT") -or ([System.Environment]::OSVersion.Platform -eq "Win32NT")
+$RustCliName = if ($IsWinHost) { "mcc-cli.exe" } else { "mcc-cli" }
+$RustCliBin = Join-Path $BinDir $RustCliName
 $WebView2Dir = Join-Path $TestRoot "webview2"
 $ShellDataDir = Join-Path $TestRoot "shell-data"
 $LogsDir = Join-Path $DataDir "logs"
@@ -221,7 +224,7 @@ function Invoke-InstallAction {
     }
     if (Test-Path -LiteralPath $rustReleaseDir) {
         Get-ChildItem -LiteralPath $rustReleaseDir -File | Where-Object {
-            $_.Extension -in @(".exe", ".dll", ".rlib")
+            $_.Extension -in @(".exe", ".dll", ".rlib") -or $_.Name -eq "mcc-cli"
         } | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $BinDir $_.Name) -Force
         }
@@ -260,20 +263,21 @@ function Invoke-StartAction {
     $serverEnv = @{
         "MCC_CONFIG_DIR" = $DataDir
         "PORT" = "$Port"
+        "MCC_RUST_CLI_BIN" = $RustCliBin
         "MCC_OAUTH_SHARED_WRITE_BACK" = "0"
         "ANTHROPIC_OAUTH_WRITE_BACK" = "0"
         "CHATGPT_OAUTH_WRITE_BACK" = "0"
     }
 
     if ($DryRun) {
-        Write-Host "+ env MCC_CONFIG_DIR=$(Format-CommandArgument $DataDir) PORT=$Port $(Format-CommandLine -FilePath $ServerExe -Arguments @('--no-port-takeover'))"
+        Write-Host "+ env MCC_CONFIG_DIR=$(Format-CommandArgument $DataDir) PORT=$Port MCC_RUST_CLI_BIN=$(Format-CommandArgument $RustCliBin) $(Format-CommandLine -FilePath $ServerExe -Arguments @('--no-port-takeover'))"
         Write-Host "+ poll $HealthUrl (timeout=${HealthTimeoutSeconds}s)"
         if ($OpenBrowser) {
             Write-Host "+ open browser $AdminUrl"
         }
         if ($LaunchDesktop) {
             $desktopExe = Resolve-DesktopBinaryPath
-            Write-Host "+ launch desktop $(Format-CommandArgument $desktopExe) (MCC_SHELL_SEPARATE_INSTANCE=1, MCC_CONFIG_DIR=$(Format-CommandArgument $DataDir), MCC_SHELL_DESKTOP_COMMAND=$(Format-CommandArgument $DesktopCommandExe), MCC_SHELL_SERVER_COMMAND=$(Format-CommandArgument $ServerExe), WEBVIEW2_USER_DATA_FOLDER=$(Format-CommandArgument $WebView2Dir))"
+            Write-Host "+ launch desktop $(Format-CommandArgument $desktopExe) (MCC_SHELL_SEPARATE_INSTANCE=1, MCC_CONFIG_DIR=$(Format-CommandArgument $DataDir), MCC_RUST_CLI_BIN=$(Format-CommandArgument $RustCliBin), MCC_SHELL_DESKTOP_COMMAND=$(Format-CommandArgument $DesktopCommandExe), MCC_SHELL_SERVER_COMMAND=$(Format-CommandArgument $ServerExe), WEBVIEW2_USER_DATA_FOLDER=$(Format-CommandArgument $WebView2Dir))"
         }
         return
     }
@@ -356,6 +360,7 @@ function Invoke-StartAction {
         $desktopEnv = @{
             "MCC_SHELL_SEPARATE_INSTANCE" = "1"
             "MCC_CONFIG_DIR" = $DataDir
+            "MCC_RUST_CLI_BIN" = $RustCliBin
             "MCC_SHELL_DESKTOP_COMMAND" = $DesktopCommandExe
             "MCC_SHELL_SERVER_COMMAND" = $ServerExe
             "WEBVIEW2_USER_DATA_FOLDER" = $WebView2Dir

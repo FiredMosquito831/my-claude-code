@@ -27,8 +27,10 @@ store that cannot be saved loses the user's configuration, which is worse --
 and the failure is logged once, without the path's contents.
 """
 
+import json
 import os
 import stat
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -43,6 +45,51 @@ from my_claude_code.config.atomic_json import ATOMIC_TEMP_SUFFIX, json_document_
 WINDOWS_OWNER_ONLY_SDDL = "D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)"
 
 _WARNED = threading.Event()
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _rust_owner_only_apply(path: str) -> bool | None:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return None
+    if os.environ.get("MCC_USE_RUST_CORE", "").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return None
+    rust_bin = os.environ.get("MCC_RUST_CLI_BIN", "").strip()
+    if not rust_bin or not Path(rust_bin).is_file():
+        return None
+    try:
+        if sys.platform == "win32":
+            completed = _ORIG_SUBPROCESS_RUN(
+                [rust_bin, "owner-only-apply", "--path", path],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            completed = _ORIG_SUBPROCESS_RUN(
+                [rust_bin, "owner-only-apply", "--path", path],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+    except OSError, subprocess.SubprocessError:
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        payload = json.loads(completed.stdout)
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and isinstance(payload.get("restricted"), bool):
+        return payload["restricted"]
+    return None
 
 
 def write_owner_only_json(path: Path, data: object) -> bool:
@@ -110,6 +157,8 @@ def windows_owner_only(path: str) -> bool:
 
     if sys.platform != "win32":  # pragma: no cover - Windows only
         return False
+    if (rust_result := _rust_owner_only_apply(path)) is not None:
+        return rust_result
     try:
         # Imported here, not at module scope: ``ctypes.wintypes`` raises on
         # non-Windows, and this module is imported on every platform (the
