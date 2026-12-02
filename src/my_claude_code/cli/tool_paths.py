@@ -17,6 +17,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from my_claude_code.core.rust_bridge import no_window_creationflags
+
 #: Seconds allowed for ``uv tool dir --bin``. It is a local path lookup; a uv
 #: that has not answered in this long is not going to.
 UV_TOOL_DIR_TIMEOUT_SECONDS = 15
@@ -35,6 +37,7 @@ def uv_tool_bin_dir() -> Path | None:
             text=True,
             timeout=UV_TOOL_DIR_TIMEOUT_SECONDS,
             check=False,
+            creationflags=no_window_creationflags(),
         )
     except OSError, subprocess.SubprocessError:
         return None

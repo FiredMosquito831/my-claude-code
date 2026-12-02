@@ -36,6 +36,18 @@ def subprocess_is_monkeypatched() -> bool:
     return subprocess.run is not _ORIG_SUBPROCESS_RUN
 
 
+def no_window_creationflags() -> int:
+    """Return Windows ``CREATE_NO_WINDOW`` flags for hidden background probes.
+
+    Returns ``0`` on non-Windows platforms, which CPython's ``subprocess``
+    accepts as a no-op across Linux, macOS, and Windows.
+    """
+
+    if sys.platform != "win32":
+        return 0
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+
+
 def resolve_rust_cli_bin() -> str | None:
     """Return the path to ``mcc-cli`` if configured or installed beside Python."""
 

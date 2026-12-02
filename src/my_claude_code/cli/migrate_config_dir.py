@@ -50,6 +50,7 @@ from my_claude_code.config.paths import (
     new_config_dir_path,
     retired_config_dir_path,
 )
+from my_claude_code.core.rust_bridge import no_window_creationflags
 
 #: Seconds allowed for the ``/health`` liveness probe. The server is on
 #: loopback, so anything that has not answered by now is not answering.
@@ -166,6 +167,7 @@ def _running_mcc_processes_windows() -> list[str]:
             text=True,
             timeout=10,
             check=False,
+            creationflags=no_window_creationflags(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return [f"(could not list processes: {exc})"]

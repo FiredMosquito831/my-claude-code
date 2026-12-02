@@ -47,6 +47,7 @@ from my_claude_code.core.mcc_processes import (
     stop_process,
 )
 from my_claude_code.core.rust_bridge import (
+    no_window_creationflags,
     run_rust_cli_json,
     subprocess_is_monkeypatched,
 )
@@ -126,6 +127,7 @@ def _windows_image(pid: int, *, timeout: float) -> str | None:
             text=True,
             timeout=timeout,
             check=False,
+            creationflags=no_window_creationflags(),
         )
     except OSError, subprocess.SubprocessError:
         return None
@@ -154,6 +156,7 @@ def _windows_command(pid: int, *, timeout: float) -> str | None:
             text=True,
             timeout=timeout,
             check=False,
+            creationflags=no_window_creationflags(),
         )
     except OSError, subprocess.SubprocessError:
         return None

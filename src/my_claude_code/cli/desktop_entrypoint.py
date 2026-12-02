@@ -245,3 +245,7 @@ def _launch_host() -> None:
     from my_claude_code.cli.desktop import WindowOnlyHost, launch_desktop
 
     launch_desktop(WindowOnlyHost)
+
+
+if __name__ == "__main__":
+    launch()

@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from my_claude_code.core.rust_bridge import (
+    no_window_creationflags,
     run_rust_cli_json,
     subprocess_is_monkeypatched,
 )
@@ -240,6 +241,7 @@ def _run_command(
             text=True,
             timeout=timeout,
             check=False,
+            creationflags=no_window_creationflags(),
         )
     except subprocess.TimeoutExpired:
         return _RungAnswer(failure=f"{command[0]} timed out after {_seconds(timeout)}")

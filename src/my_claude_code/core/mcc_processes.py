@@ -45,6 +45,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from loguru import logger
 
 from my_claude_code.core.rust_bridge import (
+    no_window_creationflags,
     run_rust_cli_json,
     subprocess_is_monkeypatched,
 )
@@ -362,6 +363,7 @@ def _scan_windows(timeout: float) -> list[ProcessFacts]:
             text=True,
             timeout=timeout,
             check=False,
+            creationflags=no_window_creationflags(),
         )
     except OSError, subprocess.SubprocessError:
         return []
@@ -617,6 +619,7 @@ def listening_endpoints(*, timeout: float = 5.0) -> frozenset[tuple[int, int]]:
                 text=True,
                 timeout=timeout,
                 check=False,
+                creationflags=no_window_creationflags(),
             )
         except OSError, subprocess.SubprocessError:
             continue
@@ -708,6 +711,7 @@ def process_is_alive(pid: int) -> bool:
                 text=True,
                 timeout=5,
                 check=False,
+                creationflags=no_window_creationflags(),
             )
         except OSError, subprocess.SubprocessError:
             # Unknown means alive: refusing to answer must never be read as
@@ -766,6 +770,7 @@ def stop_process(pid: int, *, grace: float = TERMINATE_GRACE_SECONDS) -> bool:
                 capture_output=True,
                 timeout=10,
                 check=False,
+                creationflags=no_window_creationflags(),
             )
         except OSError, subprocess.SubprocessError:
             return False
