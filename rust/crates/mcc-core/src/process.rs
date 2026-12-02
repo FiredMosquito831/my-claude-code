@@ -893,6 +893,17 @@ mod win32 {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_proc_stat_is_dead_state(stat_text: &str) -> bool {
+    let Some((_, tail)) = stat_text.rsplit_once(')') else {
+        return false;
+    };
+    matches!(
+        tail.split_whitespace().next(),
+        Some("Z") | Some("X") | Some("x")
+    )
+}
+
 #[cfg(unix)]
 mod unix_common {
     use std::thread;
@@ -904,6 +915,12 @@ mod unix_common {
         };
         let rc = unsafe { libc::kill(raw_pid, 0) };
         if rc == 0 {
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if super::linux_proc_stat_is_dead_state(&stat) {
+                    return false;
+                }
+            }
             return true;
         }
         let err = std::io::Error::last_os_error().raw_os_error();
@@ -1306,5 +1323,25 @@ mod tests {
         assert!(process_is_alive(me));
         assert!(!process_is_alive(u32::MAX));
         assert!(!stop_process(me, 0.1));
+    }
+
+    #[test]
+    fn linux_proc_stat_recognizes_zombie_and_dead_states() {
+        assert!(linux_proc_stat_is_dead_state(
+            "1234 (python3) Z 100 1234 100 0 -1 4194304"
+        ));
+        assert!(linux_proc_stat_is_dead_state(
+            "1234 (my (weird) proc) X 100 1234 100"
+        ));
+        assert!(linux_proc_stat_is_dead_state(
+            "1234 (worker) x 100 1234 100"
+        ));
+        assert!(!linux_proc_stat_is_dead_state(
+            "1234 (python3) S 100 1234 100"
+        ));
+        assert!(!linux_proc_stat_is_dead_state(
+            "1234 (python3) R 100 1234 100"
+        ));
+        assert!(!linux_proc_stat_is_dead_state("malformed"));
     }
 }
