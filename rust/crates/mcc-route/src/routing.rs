@@ -324,6 +324,7 @@ mod tests {
                 port: 8082,
                 log_level: "INFO".to_string(),
                 has_inbound_auth_token: false,
+                inbound_auth_token_sha256: None,
                 proxy_runner_ports: String::new(),
                 remote_port: None,
             },

@@ -234,6 +234,14 @@ pub enum ThinkSegment {
 }
 
 impl ThinkTagParser {
+    pub fn parse_complete(text: &str) -> Vec<ThinkSegment> {
+        let mut parser = Self {
+            in_think: false,
+            buffer: text.to_string(),
+        };
+        parser.drain(true)
+    }
+
     pub fn push(&mut self, chunk: &str) -> Vec<ThinkSegment> {
         self.buffer.push_str(chunk);
         self.drain(false)

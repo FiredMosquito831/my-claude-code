@@ -1,0 +1,37 @@
+[package]
+name = "mcc-proxy"
+version = "0.1.0"
+description = "GUI-free high-performance Rust HTTP/SSE front-door gateway and data plane for My Claude Code"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "mcc_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mcc-proxy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["tokio", "http1", "http2", "json"] }
+bytes = "1"
+flate2 = "1"
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+mcc-core = { path = "../mcc-core" }
+mcc-route = { path = "../mcc-route" }
+mcc-sqlite = { path = "../mcc-sqlite" }
+mcc-wire = { path = "../mcc-wire" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.13"

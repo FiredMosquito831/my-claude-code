@@ -1,5 +1,6 @@
 """PR R2 cross-language RuntimeSnapshot parity and lifecycle emission tests."""
 
+import hashlib
 import json
 import os
 import stat
@@ -81,10 +82,10 @@ def test_build_and_emit_runtime_snapshot_validates_with_rust_cli_and_redacts_sec
         host="127.0.0.1",
         port=8083,
         nvidia_nim_api_key=secret_api_key,
-        anthropic_auth_token=inbound_token,
         model="nvidia_nim/meta/llama-3.3-70b-instruct",
     ).model_copy(
         update={
+            "anthropic_auth_token": inbound_token,
             "model_fallbacks": "custom_acme_gateway/gpt-5",
             "model_paused": "custom_acme_gateway/gpt-5",
         }
@@ -113,6 +114,18 @@ def test_build_and_emit_runtime_snapshot_validates_with_rust_cli_and_redacts_sec
     assert built["port"] == 8083
     assert built["internal_backend_port"] == 18083
     assert built["rust_data_plane_enabled"] is True
+    expected_token_sha256 = hashlib.sha256(inbound_token.encode("utf-8")).hexdigest()
+    assert built["server"]["has_inbound_auth_token"] is True
+    assert built["server"]["inbound_auth_token_sha256"] == expected_token_sha256
+
+    empty_auth_built = build_runtime_snapshot(
+        Settings(port=8083).model_copy(update={"anthropic_auth_token": "   "}),
+        generation_id=1,
+        trigger="empty_auth",
+        config_dir=config_dir,
+    )
+    assert empty_auth_built["server"]["has_inbound_auth_token"] is False
+    assert empty_auth_built["server"]["inbound_auth_token_sha256"] is None
 
     out_path = emit_runtime_snapshot(
         settings,
@@ -166,6 +179,8 @@ def test_build_and_emit_runtime_snapshot_validates_with_rust_cli_and_redacts_sec
     assert secret_api_key not in raw_stdout
     assert "sk-custom-super-secret-value-9999" not in raw_stdout
     assert inbound_token not in raw_stdout
+    assert expected_token_sha256 not in raw_stdout
+    assert "inbound_auth_token_sha256" not in raw_stdout
 
     parsed = json.loads(raw_stdout)
     assert parsed["valid"] is True

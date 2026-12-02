@@ -12,6 +12,7 @@ param(
     [switch] $LaunchDesktop,
     [string] $DesktopBinary = "",
     [int] $HealthTimeoutSeconds = 90,
+    [bool] $RustDataPlane = $true,
     [switch] $DryRun
 )
 
@@ -34,6 +35,17 @@ $BinDir = Join-Path $TestRoot "bin"
 $IsWinHost = ($env:OS -eq "Windows_NT") -or ([System.Environment]::OSVersion.Platform -eq "Win32NT")
 $RustCliName = if ($IsWinHost) { "mcc-cli.exe" } else { "mcc-cli" }
 $RustCliBin = Join-Path $BinDir $RustCliName
+$RustProxyName = if ($IsWinHost) { "mcc-proxy.exe" } else { "mcc-proxy" }
+$RustProxyBin = Join-Path $BinDir $RustProxyName
+$AdminStaticDir = Join-Path $RepoRoot "src\my_claude_code\api\admin_static"
+$SnapshotFile = Join-Path $DataDir "runtime_snapshot.json"
+$UseRustDataPlane = $RustDataPlane
+if (-not $PSBoundParameters.ContainsKey("RustDataPlane")) {
+    $envDataPlane = [Environment]::GetEnvironmentVariable("MCC_RUST_DATA_PLANE", "Process")
+    if ($envDataPlane -and ($envDataPlane.Trim().ToLowerInvariant() -in @("0", "false", "no", "off"))) {
+        $UseRustDataPlane = $false
+    }
+}
 $WebView2Dir = Join-Path $TestRoot "webview2"
 $ShellDataDir = Join-Path $TestRoot "shell-data"
 $LogsDir = Join-Path $DataDir "logs"
@@ -224,7 +236,7 @@ function Invoke-InstallAction {
     }
     if (Test-Path -LiteralPath $rustReleaseDir) {
         Get-ChildItem -LiteralPath $rustReleaseDir -File | Where-Object {
-            $_.Extension -in @(".exe", ".dll", ".rlib") -or $_.Name -eq "mcc-cli"
+            $_.Extension -in @(".exe", ".dll", ".rlib") -or $_.Name -in @("mcc-cli", "mcc-proxy")
         } | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $BinDir $_.Name) -Force
         }
@@ -259,18 +271,47 @@ function Invoke-StopAction {
 }
 
 function Invoke-StartAction {
-    Write-Host "==> Start: $ServerExe --no-port-takeover (MCC_CONFIG_DIR=$DataDir, PORT=$Port)"
-    $serverEnv = @{
-        "MCC_CONFIG_DIR" = $DataDir
-        "PORT" = "$Port"
-        "MCC_RUST_CLI_BIN" = $RustCliBin
-        "MCC_OAUTH_SHARED_WRITE_BACK" = "0"
-        "ANTHROPIC_OAUTH_WRITE_BACK" = "0"
-        "CHATGPT_OAUTH_WRITE_BACK" = "0"
+    if ($UseRustDataPlane) {
+        $targetExe = $RustProxyBin
+        $targetArgs = @(
+            "--host", "127.0.0.1",
+            "--port", "$Port",
+            "--snapshot", $SnapshotFile,
+            "--static-dir", $AdminStaticDir,
+            "--spawn-backend", $ServerExe,
+            "--",
+            "--no-port-takeover"
+        )
+        $serverEnv = @{
+            "MCC_CONFIG_DIR" = $DataDir
+            "PORT" = "$Port"
+            "MCC_RUST_CLI_BIN" = $RustCliBin
+            "MCC_RUST_PROXY_BIN" = $RustProxyBin
+            "MCC_RUST_DATA_PLANE" = "1"
+            "MCC_RUNTIME_SNAPSHOT_PATH" = $SnapshotFile
+            "MCC_OAUTH_SHARED_WRITE_BACK" = "0"
+            "ANTHROPIC_OAUTH_WRITE_BACK" = "0"
+            "CHATGPT_OAUTH_WRITE_BACK" = "0"
+        }
+        Write-Host "==> Start (Rust data plane): $(Format-CommandLine -FilePath $targetExe -Arguments $targetArgs)"
+    }
+    else {
+        $targetExe = $ServerExe
+        $targetArgs = @("--no-port-takeover")
+        $serverEnv = @{
+            "MCC_CONFIG_DIR" = $DataDir
+            "PORT" = "$Port"
+            "MCC_RUST_CLI_BIN" = $RustCliBin
+            "MCC_RUST_DATA_PLANE" = "0"
+            "MCC_OAUTH_SHARED_WRITE_BACK" = "0"
+            "ANTHROPIC_OAUTH_WRITE_BACK" = "0"
+            "CHATGPT_OAUTH_WRITE_BACK" = "0"
+        }
+        Write-Host "==> Start (Python only): $ServerExe --no-port-takeover (MCC_CONFIG_DIR=$DataDir, PORT=$Port)"
     }
 
     if ($DryRun) {
-        Write-Host "+ env MCC_CONFIG_DIR=$(Format-CommandArgument $DataDir) PORT=$Port MCC_RUST_CLI_BIN=$(Format-CommandArgument $RustCliBin) $(Format-CommandLine -FilePath $ServerExe -Arguments @('--no-port-takeover'))"
+        Write-Host "+ env MCC_CONFIG_DIR=$(Format-CommandArgument $DataDir) PORT=$Port MCC_RUST_CLI_BIN=$(Format-CommandArgument $RustCliBin) MCC_RUST_DATA_PLANE=$($serverEnv['MCC_RUST_DATA_PLANE']) $(Format-CommandLine -FilePath $targetExe -Arguments $targetArgs)"
         Write-Host "+ poll $HealthUrl (timeout=${HealthTimeoutSeconds}s)"
         if ($OpenBrowser) {
             Write-Host "+ open browser $AdminUrl"
@@ -285,6 +326,9 @@ function Invoke-StartAction {
     if (-not (Test-Path -LiteralPath $ServerExe)) {
         throw "Isolated server executable not found at '$ServerExe'. Run with -Action Install first."
     }
+    if ($UseRustDataPlane -and (-not (Test-Path -LiteralPath $RustProxyBin))) {
+        throw "Rust gateway executable not found at '$RustProxyBin'. Run with -Action Install first."
+    }
 
     $existingPid = Read-RecordedPid
     if ($null -ne $existingPid -and (Test-ProcessRunning -ProcessId $existingPid)) {
@@ -295,8 +339,8 @@ function Invoke-StartAction {
     $proc = $null
     Invoke-WithEnv -Overrides $serverEnv -Body {
         $script:startedProc = Start-Process `
-            -FilePath $ServerExe `
-            -ArgumentList @("--no-port-takeover") `
+            -FilePath $targetExe `
+            -ArgumentList $targetArgs `
             -WorkingDirectory $DataDir `
             -RedirectStandardOutput $OutLog `
             -RedirectStandardError $ErrLog `
@@ -305,7 +349,7 @@ function Invoke-StartAction {
     }
     $proc = $script:startedProc
     if ($null -eq $proc -or $proc.Id -le 0) {
-        throw "Failed to launch isolated server process '$ServerExe'."
+        throw "Failed to launch isolated server process '$targetExe'."
     }
 
     Set-Content -LiteralPath $PidFile -Value ([string] $proc.Id) -Encoding ascii -NoNewline
@@ -314,6 +358,7 @@ function Invoke-StartAction {
         port = $Port
         config_dir = $DataDir
         health_url = $HealthUrl
+        rust_data_plane = $UseRustDataPlane
         started_at = (Get-Date).ToUniversalTime().ToString("o")
     } | ConvertTo-Json
     Set-Content -LiteralPath $MetaFile -Value $meta -Encoding utf8
