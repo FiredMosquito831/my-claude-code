@@ -87,6 +87,13 @@ impl ChildBackendGuard {
         }
 
         #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        #[cfg(windows)]
         let job = win32_job::create_kill_on_close_job();
 
         let child = cmd

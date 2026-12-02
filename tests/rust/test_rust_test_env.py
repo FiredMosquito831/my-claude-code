@@ -1,6 +1,7 @@
 """Offline unit tests for ``scripts/rust_test_env.ps1`` and its helper."""
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from my_claude_code.core.rust_bridge import no_window_creationflags
 from scripts.rust_test_env_helper import (
     backup_sqlite_database,
     rewrite_dotenv_text,
@@ -114,9 +116,30 @@ def test_sqlite_backup_clones_live_wal_database_cleanly(tmp_path: Path) -> None:
     # desktop-profile WebView2 cache dir must be excluded from clone.
     (src_dir / "desktop-profile").mkdir()
     (src_dir / "desktop-profile" / "cache.db").write_bytes(b"sqlite")
-    resync = sync_config_dir(src_dir, dst_root / "data", port=18603)
+    # logs/ SQLite DBs (requests.db, requests-search.db, websearch.db) must be
+    # cloned via WAL-safe sqlite3 backup while text logs and manual copies skip.
+    logs_dir = src_dir / "logs"
+    logs_dir.mkdir()
+    (logs_dir / "server.log").write_text("old-prod-log\n", encoding="utf-8")
+    (logs_dir / "requests - Copy.db").write_bytes(b"stale-copy")
+    hist_db = logs_dir / "requests.db"
+    with closing(sqlite3.connect(hist_db)) as hist_conn:
+        hist_conn.execute("PRAGMA journal_mode=WAL;")
+        hist_conn.execute("CREATE TABLE history (id INTEGER PRIMARY KEY, model TEXT);")
+        hist_conn.execute("INSERT INTO history (id, model) VALUES (7, 'claude');")
+        hist_conn.commit()
+        resync = sync_config_dir(src_dir, dst_root / "data", port=18603)
     assert not (dst_root / "data" / "desktop-profile").exists()
     assert "cache.db" not in resync["backed_up_dbs"]
+    assert not (dst_root / "data" / "logs" / "server.log").exists()
+    assert not (dst_root / "data" / "logs" / "requests - Copy.db").exists()
+    assert (dst_root / "data" / "logs" / "requests.db").is_file()
+    with closing(
+        sqlite3.connect(dst_root / "data" / "logs" / "requests.db")
+    ) as cloned_hist:
+        assert cloned_hist.execute("SELECT id, model FROM history").fetchall() == [
+            (7, "claude")
+        ]
 
     # Source config dir and .env must remain completely untouched.
     assert src_env.read_text(encoding="utf-8") == "PORT=8082\nOPENAI_API_KEY=sk-test\n"
@@ -178,6 +201,8 @@ def test_rust_test_env_dry_run_command_generation(tmp_path: Path) -> None:
     assert "MCC_RUST_DATA_PLANE=1" in out
     assert "MCC_RUST_CLI_BIN=" in out
     assert "MCC_SHELL_SEPARATE_INSTANCE=1" in out
+    if sys.platform == "win32":
+        assert "desktop_entrypoint" in out
     assert "WEBVIEW2_USER_DATA_FOLDER=" in out
     assert not test_root.exists()
 
@@ -259,3 +284,39 @@ def test_rust_test_env_status_reports_not_running_when_empty(tmp_path: Path) -> 
     assert payload["running"] is False
     assert payload["healthy"] is False
     assert payload["port"] == 18603
+
+
+def test_desktop_entrypoint_module_invocation_prints_status(tmp_path: Path) -> None:
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    env = dict(os.environ)
+    env["MCC_CONFIG_DIR"] = str(cfg)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "my_claude_code.cli.desktop_entrypoint",
+            "--print-status",
+            "--presence-v2",
+        ],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    payload = json.loads(completed.stdout)
+    assert payload["config_dir"] == str(cfg)
+    assert "server_presence" in payload
+
+
+def test_no_window_creationflags_matches_platform(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("my_claude_code.core.rust_bridge.sys.platform", "win32")
+    assert no_window_creationflags() == int(
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    )
+    monkeypatch.setattr("my_claude_code.core.rust_bridge.sys.platform", "linux")
+    assert no_window_creationflags() == 0

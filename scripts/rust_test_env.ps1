@@ -33,6 +33,11 @@ $ServerExe = Join-Path $VenvScripts "mcc-server.exe"
 $DesktopCommandExe = Join-Path $VenvScripts "mcc-desktop.exe"
 $BinDir = Join-Path $TestRoot "bin"
 $IsWinHost = ($env:OS -eq "Windows_NT") -or ([System.Environment]::OSVersion.Platform -eq "Win32NT")
+# On Windows uv venvs create Scripts\pythonw.exe as a console-subsystem shim,
+# so uv's GUI trampoline (mcc-desktop.exe) opens visible Windows Terminal tabs
+# and hits ConPTY pipe errors (0x800700e8) under MyClaudeCode.exe. Invoking
+# python.exe directly lets CreateProcess(CREATE_NO_WINDOW) suppress windows.
+$DesktopCommandSpec = if ($IsWinHost) { "$VenvPython -m my_claude_code.cli.desktop_entrypoint" } else { $DesktopCommandExe }
 $RustCliName = if ($IsWinHost) { "mcc-cli.exe" } else { "mcc-cli" }
 $RustCliBin = Join-Path $BinDir $RustCliName
 $RustProxyName = if ($IsWinHost) { "mcc-proxy.exe" } else { "mcc-proxy" }
@@ -191,9 +196,9 @@ function Resolve-DesktopBinaryPath {
         return $DesktopBinary
     }
     $candidates = @(
+        (Join-Path $RepoRoot "desktop-shell\src-tauri\target\release\MyClaudeCode.exe"),
         (Join-Path $env:LOCALAPPDATA "Programs\My Claude Code\MyClaudeCode.exe"),
-        (Join-Path $env:USERPROFILE ".local\bin\MyClaudeCode.exe"),
-        (Join-Path $RepoRoot "desktop-shell\src-tauri\target\release\MyClaudeCode.exe")
+        (Join-Path $env:USERPROFILE ".local\bin\MyClaudeCode.exe")
     )
     foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate) {
@@ -318,7 +323,7 @@ function Invoke-StartAction {
         }
         if ($LaunchDesktop) {
             $desktopExe = Resolve-DesktopBinaryPath
-            Write-Host "+ launch desktop $(Format-CommandArgument $desktopExe) (MCC_SHELL_SEPARATE_INSTANCE=1, MCC_CONFIG_DIR=$(Format-CommandArgument $DataDir), MCC_RUST_CLI_BIN=$(Format-CommandArgument $RustCliBin), MCC_SHELL_DESKTOP_COMMAND=$(Format-CommandArgument $DesktopCommandExe), MCC_SHELL_SERVER_COMMAND=$(Format-CommandArgument $ServerExe), WEBVIEW2_USER_DATA_FOLDER=$(Format-CommandArgument $WebView2Dir))"
+            Write-Host "+ launch desktop $(Format-CommandArgument $desktopExe) (MCC_SHELL_SEPARATE_INSTANCE=1, MCC_CONFIG_DIR=$(Format-CommandArgument $DataDir), MCC_RUST_CLI_BIN=$(Format-CommandArgument $RustCliBin), MCC_SHELL_DESKTOP_COMMAND=$(Format-CommandArgument $DesktopCommandSpec), MCC_SHELL_SERVER_COMMAND=$(Format-CommandArgument $ServerExe), WEBVIEW2_USER_DATA_FOLDER=$(Format-CommandArgument $WebView2Dir))"
         }
         return
     }
@@ -406,7 +411,7 @@ function Invoke-StartAction {
             "MCC_SHELL_SEPARATE_INSTANCE" = "1"
             "MCC_CONFIG_DIR" = $DataDir
             "MCC_RUST_CLI_BIN" = $RustCliBin
-            "MCC_SHELL_DESKTOP_COMMAND" = $DesktopCommandExe
+            "MCC_SHELL_DESKTOP_COMMAND" = $DesktopCommandSpec
             "MCC_SHELL_SERVER_COMMAND" = $ServerExe
             "WEBVIEW2_USER_DATA_FOLDER" = $WebView2Dir
             "MCC_SHELL_DATA_DIR" = $ShellDataDir

@@ -32,9 +32,7 @@ SKIP_FILE_PATTERNS: tuple[str, ...] = (
     "*.tmp",
     "*.part",
 )
-SKIP_DIR_NAMES: frozenset[str] = frozenset(
-    {"__pycache__", ".venv", "logs", "desktop-profile"}
-)
+SKIP_DIR_NAMES: frozenset[str] = frozenset({"__pycache__", ".venv", "desktop-profile"})
 SQLITE_EXTENSIONS: frozenset[str] = frozenset({".db", ".sqlite", ".sqlite3"})
 
 
@@ -191,11 +189,17 @@ def sync_config_dir(
     skipped_files: list[str] = []
 
     for root, dirnames, filenames in os.walk(resolved_source):
-        dirnames[:] = [
-            name for name in sorted(dirnames) if name.lower() not in SKIP_DIR_NAMES
-        ]
         root_path = Path(root)
         rel_root = root_path.relative_to(resolved_source)
+        in_logs_dir = bool(rel_root.parts) and rel_root.parts[0].lower() == "logs"
+        if in_logs_dir:
+            # Only primary request/search/analytics SQLite DBs in logs/ are
+            # cloned; rotated text logs and nested dirs stay isolated per env.
+            dirnames[:] = []
+        else:
+            dirnames[:] = [
+                name for name in sorted(dirnames) if name.lower() not in SKIP_DIR_NAMES
+            ]
         target_root = resolved_dest / rel_root
         target_root.mkdir(parents=True, exist_ok=True)
 
@@ -203,6 +207,12 @@ def sync_config_dir(
             src_file = root_path / filename
             rel_file = filename if rel_root == Path(".") else str(rel_root / filename)
             if should_skip_file(filename):
+                skipped_files.append(rel_file)
+                continue
+            if in_logs_dir and (
+                src_file.suffix.lower() not in SQLITE_EXTENSIONS
+                or " - copy" in filename.lower()
+            ):
                 skipped_files.append(rel_file)
                 continue
 

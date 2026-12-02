@@ -72,6 +72,7 @@ from my_claude_code.core.port_holder_answer import (
 )
 from my_claude_code.core.process_handoff import external_upgrade_helper_pending
 from my_claude_code.core.request_log import set_server_bind_address
+from my_claude_code.core.rust_bridge import no_window_creationflags
 from my_claude_code.core.server_inventory import (
     observe_servers,
     report_servers,
@@ -137,6 +138,7 @@ def _uv_tool_bin_dir() -> Path | None:
             text=True,
             timeout=15,
             check=False,
+            creationflags=no_window_creationflags(),
         )
     except OSError, subprocess.SubprocessError:
         return None
