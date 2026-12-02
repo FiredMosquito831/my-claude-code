@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -99,6 +99,12 @@ from my_claude_code.application.model_metadata import (
     ModelListingProvenance,
     ProviderModelInfo,
     ProviderModelRefreshResult,
+)
+from my_claude_code.application.ports import (
+    AnthropicAccountRecordPort,
+    AnthropicOAuthTokensPort,
+    ChatGPTAccountRecordPort,
+    MaskedExit,
 )
 from my_claude_code.application.release_updates import (
     get_release_status,
@@ -284,133 +290,6 @@ from my_claude_code.core.success_reasons import REQUEST_STATUS_FILTER_VALUES
 from my_claude_code.core.tier_refs import tier_alias_by_route_env_var
 from my_claude_code.core.usage.reading import READINGS
 from my_claude_code.core.usage_capture import OBSERVER as USAGE_OBSERVER
-from my_claude_code.providers.anthropic_oauth.auth import (
-    AnthropicOAuthAuth,
-)
-from my_claude_code.providers.anthropic_oauth.constants import (
-    INFERENCE_SCOPE as ANTHROPIC_INFERENCE_SCOPE,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    AccountRecord as AnthropicAccountRecord,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    AnthropicOAuthRefreshError,
-    AnthropicOAuthUnavailableError,
-    OAuthTokens,
-    claude_code_oauth_account,
-    claude_credentials_path,
-    load_claude_code_tokens,
-    load_tokens,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    add_or_update_account as add_anthropic_oauth_account,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    is_shared_credential as is_shared_anthropic_credential,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    load_accounts as load_anthropic_oauth_accounts,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    load_tokens_for as load_anthropic_tokens_for,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    managed_store_path as anthropic_oauth_store_path,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    quarantine_managed_store as quarantine_anthropic_oauth_store,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    refresh_tokens as refresh_anthropic_oauth_tokens,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    remove_account as remove_anthropic_oauth_account,
-)
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    write_back_enabled as anthropic_write_back_enabled,
-)
-from my_claude_code.providers.anthropic_oauth.loopback import (
-    AnthropicOAuthLoopbackUnavailableError,
-    loopback_login_status,
-    start_loopback_login,
-)
-from my_claude_code.providers.anthropic_oauth.oauth_login import (
-    AnthropicOAuthLoginError,
-    build_authorize_url,
-    generate_pkce_verifier,
-    split_pasted_code,
-)
-from my_claude_code.providers.anthropic_oauth.oauth_login import (
-    exchange_code as exchange_anthropic_oauth_code,
-)
-from my_claude_code.providers.anthropic_oauth.rate_limit_headers import (
-    OBSERVER as ANTHROPIC_RATE_LIMIT_OBSERVER,
-)
-from my_claude_code.providers.anthropic_oauth.shared import (
-    FALLBACK_SLOT as ANTHROPIC_FALLBACK_SLOT,
-)
-from my_claude_code.providers.anthropic_oauth.shared import (
-    current_platform as anthropic_shared_platform,
-)
-from my_claude_code.providers.chatgpt_oauth.browser_login import (
-    ChatGPTOAuthBrowserUnavailableError,
-    browser_login_status,
-    start_browser_login,
-)
-from my_claude_code.providers.chatgpt_oauth.codex_catalogue import (
-    latest_live_codex_catalogue,
-    load_codex_catalogue,
-    load_codex_models_cache,
-    retired_entries,
-)
-from my_claude_code.providers.chatgpt_oauth.credentials import (
-    DEFINITIVE_REFRESH_STATUSES as CHATGPT_DEFINITIVE_REFRESH_STATUSES,
-)
-from my_claude_code.providers.chatgpt_oauth.credentials import (
-    ChatGPTAccountRecord,
-    ChatGPTOAuthError,
-    ChatGPTOAuthRefreshError,
-    chatgpt_write_back_enabled,
-    import_codex_cli_tokens,
-    stored_chatgpt_plan_type,
-)
-from my_claude_code.providers.chatgpt_oauth.credentials import (
-    force_refresh_managed_chatgpt_oauth_credentials as force_refresh_chatgpt_oauth_credentials,
-)
-from my_claude_code.providers.chatgpt_oauth.credentials import (
-    load_chatgpt_accounts as load_chatgpt_oauth_accounts,
-)
-from my_claude_code.providers.chatgpt_oauth.credentials import (
-    remove_chatgpt_account as remove_chatgpt_oauth_account,
-)
-from my_claude_code.providers.chatgpt_oauth.oauth_login import (
-    CHATGPT_OAUTH_DEVICE_VERIFICATION_URL,
-    _initiate_device_auth,
-    exchange_device_auth_for_tokens,
-)
-from my_claude_code.providers.chatgpt_oauth.oauth_login import (
-    ChatGPTOAuthLoginError as ChatGPTOAuthLoginFlowError,
-)
-from my_claude_code.providers.chatgpt_oauth.response_headers import (
-    OBSERVER as CHATGPT_RESPONSE_OBSERVER,
-)
-from my_claude_code.providers.oauth_account_store import ORIGIN_CLAUDE_CODE
-from my_claude_code.providers.oauth_names import (
-    account_name as oauth_account_name,
-)
-from my_claude_code.providers.oauth_ownership import (
-    MODE_NATIVE as OAUTH_MODE_NATIVE,
-)
-from my_claude_code.providers.oauth_ownership import (
-    MODE_SHARED as OAUTH_MODE_SHARED,
-)
-from my_claude_code.providers.oauth_ownership import (
-    last_decision as oauth_last_decision,
-)
-from my_claude_code.providers.oauth_ownership import (
-    read_only_reason as oauth_read_only_reason,
-)
-from my_claude_code.providers.runtime.config import masked_exit_for
 from my_claude_code.websearch.errors import WebSearchError
 from my_claude_code.websearch.registry import (
     search_with_logging,
@@ -433,6 +312,338 @@ from .web_tools.search_providers import (
     reset_cached_pool_key,
     runtime_provider,
 )
+
+type OAuthTokens = AnthropicOAuthTokensPort
+type AnthropicAccountRecord = AnthropicAccountRecordPort
+type ChatGPTAccountRecord = ChatGPTAccountRecordPort
+
+
+class _UnwiredAnthropicOAuthRefreshError(RuntimeError):
+    definitive: bool = False
+
+
+class _UnwiredAnthropicOAuthUnavailableError(RuntimeError):
+    pass
+
+
+class _UnwiredAnthropicOAuthLoopbackUnavailableError(RuntimeError):
+    pass
+
+
+class _UnwiredAnthropicOAuthLoginError(RuntimeError):
+    pass
+
+
+class _UnwiredChatGPTOAuthBrowserUnavailableError(RuntimeError):
+    pass
+
+
+class _UnwiredChatGPTOAuthError(RuntimeError):
+    pass
+
+
+class _UnwiredChatGPTOAuthRefreshError(RuntimeError):
+    status_code: int = 0
+
+
+class _UnwiredChatGPTOAuthLoginError(RuntimeError):
+    pass
+
+
+class _UnwiredObserver:
+    def latest_for(self, _account_id: str = "") -> Any | None:
+        return None
+
+
+def _unwired_none(*_args: Any, **_kwargs: Any) -> Any:
+    return None
+
+
+def _unwired_false(*_args: Any, **_kwargs: Any) -> bool:
+    return False
+
+
+def _unwired_str(*_args: Any, **_kwargs: Any) -> str:
+    return ""
+
+
+def _unwired_path() -> Path:
+    return Path()
+
+
+def _unwired_empty_seq(*_args: Any, **_kwargs: Any) -> Sequence[Any]:
+    return ()
+
+
+def _unwired_pair(_code: str) -> tuple[str, str]:
+    return ("", "")
+
+
+def _unwired_masked_exit(
+    _provider_id: str,
+    static_proxy: str,
+    _settings: Settings,
+    *,
+    name: str = "",
+) -> MaskedExit:
+    return MaskedExit(proxy=static_proxy or None)
+
+
+def _unwired_dict(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    return {}
+
+
+async def _unwired_async_dict(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    return {}
+
+
+async def _unwired_async_none(*_args: Any, **_kwargs: Any) -> Any:
+    return None
+
+
+def _unwired_raise(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("Admin OAuth collaborators are not wired")
+
+
+AnthropicOAuthAuth: Callable[..., Any] = _unwired_raise
+ANTHROPIC_INFERENCE_SCOPE: str = ""
+AnthropicOAuthRefreshError: type[Any] = _UnwiredAnthropicOAuthRefreshError
+AnthropicOAuthUnavailableError: type[Exception] = _UnwiredAnthropicOAuthUnavailableError
+claude_code_oauth_account: Callable[[], dict[str, str]] = _unwired_dict
+claude_credentials_path: Callable[[], Path] = _unwired_path
+load_claude_code_tokens: Callable[[], Any] = _unwired_none
+load_tokens: Callable[[], Any] = _unwired_none
+add_anthropic_oauth_account: Callable[..., Any] = _unwired_raise
+is_shared_anthropic_credential: Callable[[Any, str], bool] = _unwired_false
+load_anthropic_oauth_accounts: Callable[..., Sequence[Any]] = _unwired_empty_seq
+load_anthropic_tokens_for: Callable[[str], Any] = _unwired_none
+anthropic_oauth_store_path: Callable[[], Path] = _unwired_path
+quarantine_anthropic_oauth_store: Callable[[], Path | None] = _unwired_none
+refresh_anthropic_oauth_tokens: Callable[..., Awaitable[Any]] = _unwired_async_none
+remove_anthropic_oauth_account: Callable[[str], Any | None] = _unwired_none
+anthropic_write_back_enabled: Callable[[], bool] = _unwired_false
+AnthropicOAuthLoopbackUnavailableError: type[Exception] = (
+    _UnwiredAnthropicOAuthLoopbackUnavailableError
+)
+loopback_login_status: Callable[[], Awaitable[dict[str, Any]]] = _unwired_async_dict
+start_loopback_login: Callable[..., dict[str, Any]] = _unwired_raise
+AnthropicOAuthLoginError: type[Exception] = _UnwiredAnthropicOAuthLoginError
+build_authorize_url: Callable[[str], str] = _unwired_str
+generate_pkce_verifier: Callable[[], str] = _unwired_str
+split_pasted_code: Callable[[str], tuple[str, str | None]] = _unwired_pair
+exchange_anthropic_oauth_code: Callable[[str, str, str | None], Awaitable[Any]] = (
+    _unwired_async_none
+)
+ANTHROPIC_RATE_LIMIT_OBSERVER: Any = _UnwiredObserver()
+ANTHROPIC_FALLBACK_SLOT: str = ""
+anthropic_shared_platform: Callable[[], str] = _unwired_str
+ChatGPTOAuthBrowserUnavailableError: type[Exception] = (
+    _UnwiredChatGPTOAuthBrowserUnavailableError
+)
+browser_login_status: Callable[[], dict[str, Any]] = _unwired_dict
+start_browser_login: Callable[..., dict[str, Any]] = _unwired_raise
+latest_live_codex_catalogue: Callable[[], Any | None] = _unwired_none
+load_codex_catalogue: Callable[[], Any | None] = _unwired_none
+load_codex_models_cache: Callable[[], Any | None] = _unwired_none
+retired_entries: Callable[[Any], Sequence[Any]] = _unwired_empty_seq
+CHATGPT_DEFINITIVE_REFRESH_STATUSES: frozenset[int] = frozenset()
+ChatGPTOAuthError: type[Exception] = _UnwiredChatGPTOAuthError
+ChatGPTOAuthRefreshError: type[Any] = _UnwiredChatGPTOAuthRefreshError
+chatgpt_write_back_enabled: Callable[[], bool] = _unwired_false
+import_codex_cli_tokens: Callable[[], Any] = _unwired_raise
+stored_chatgpt_plan_type: Callable[..., str] = _unwired_str
+force_refresh_chatgpt_oauth_credentials: Callable[..., Any] = _unwired_raise
+load_chatgpt_oauth_accounts: Callable[..., Sequence[Any]] = _unwired_empty_seq
+remove_chatgpt_oauth_account: Callable[[str], Any | None] = _unwired_none
+CHATGPT_OAUTH_DEVICE_VERIFICATION_URL: str = ""
+_initiate_device_auth: Callable[[], Any] = _unwired_raise
+exchange_device_auth_for_tokens: Callable[..., Any] = _unwired_raise
+ChatGPTOAuthLoginFlowError: type[Exception] = _UnwiredChatGPTOAuthLoginError
+CHATGPT_RESPONSE_OBSERVER: Any = _UnwiredObserver()
+ORIGIN_CLAUDE_CODE: str = ""
+oauth_account_name: Callable[[str, str], str] = _unwired_str
+OAUTH_MODE_NATIVE: str = "native"
+OAUTH_MODE_SHARED: str = "shared"
+oauth_last_decision: Callable[[str, str], tuple[str, Any] | None] = _unwired_none
+oauth_read_only_reason: Callable[..., str | None] = _unwired_none
+masked_exit_for: Callable[..., MaskedExit] = _unwired_masked_exit
+
+
+def set_admin_oauth_collaborators(
+    *,
+    anthropic_auth_cls: Callable[..., Any],
+    anthropic_inference_scope: str,
+    anthropic_refresh_error: type[Any],
+    anthropic_unavailable_error: type[Exception],
+    anthropic_claude_code_account: Callable[[], dict[str, str]],
+    anthropic_claude_credentials_path: Callable[[], Path],
+    anthropic_load_claude_code_tokens: Callable[[], Any],
+    anthropic_load_tokens: Callable[[], Any],
+    anthropic_add_account: Callable[..., Any],
+    anthropic_is_shared: Callable[[Any, str], bool],
+    anthropic_load_accounts: Callable[..., Sequence[Any]],
+    anthropic_load_tokens_for: Callable[[str], Any],
+    anthropic_store_path: Callable[[], Path],
+    anthropic_quarantine_store: Callable[[], Path | None],
+    anthropic_refresh_tokens: Callable[..., Awaitable[Any]],
+    anthropic_remove_account: Callable[[str], Any | None],
+    anthropic_write_back: Callable[[], bool],
+    anthropic_loopback_error: type[Exception],
+    anthropic_loopback_status: Callable[[], Awaitable[dict[str, Any]]],
+    anthropic_start_loopback: Callable[..., dict[str, Any]],
+    anthropic_login_error: type[Exception],
+    anthropic_authorize_url: Callable[[str], str],
+    anthropic_pkce_verifier: Callable[[], str],
+    anthropic_split_code: Callable[[str], tuple[str, str | None]],
+    anthropic_exchange_code: Callable[[str, str, str | None], Awaitable[Any]],
+    anthropic_rate_limit_observer: Any,
+    anthropic_fallback_slot: str,
+    anthropic_platform: Callable[[], str],
+    chatgpt_browser_error: type[Exception],
+    chatgpt_browser_status: Callable[[], dict[str, Any]],
+    chatgpt_start_browser: Callable[..., dict[str, Any]],
+    chatgpt_latest_live_catalogue: Callable[[], Any | None],
+    chatgpt_load_catalogue: Callable[[], Any | None],
+    chatgpt_load_models_cache: Callable[[], Any | None],
+    chatgpt_retired_entries: Callable[[Any], Sequence[Any]],
+    chatgpt_definitive_statuses: frozenset[int],
+    chatgpt_oauth_error: type[Exception],
+    chatgpt_refresh_error: type[Any],
+    chatgpt_write_back: Callable[[], bool],
+    chatgpt_import_codex: Callable[[], Any],
+    chatgpt_plan_type: Callable[..., str],
+    chatgpt_force_refresh: Callable[..., Any],
+    chatgpt_load_accounts: Callable[..., Sequence[Any]],
+    chatgpt_remove_account: Callable[[str], Any | None],
+    chatgpt_device_url: str,
+    chatgpt_init_device: Callable[[], Any],
+    chatgpt_exchange_device: Callable[..., Any],
+    chatgpt_login_error: type[Exception],
+    chatgpt_response_observer: Any,
+    origin_claude_code: str,
+    account_name_fn: Callable[[str, str], str],
+    mode_native: str,
+    mode_shared: str,
+    last_decision_fn: Callable[[str, str], tuple[str, Any] | None],
+    read_only_reason_fn: Callable[..., str | None],
+    masked_exit_fn: Callable[..., MaskedExit],
+) -> None:
+    """Register provider-owned OAuth and proxy-exit collaborators for admin routes."""
+
+    global AnthropicOAuthAuth
+    global ANTHROPIC_INFERENCE_SCOPE
+    global AnthropicOAuthRefreshError
+    global AnthropicOAuthUnavailableError
+    global claude_code_oauth_account
+    global claude_credentials_path
+    global load_claude_code_tokens
+    global load_tokens
+    global add_anthropic_oauth_account
+    global is_shared_anthropic_credential
+    global load_anthropic_oauth_accounts
+    global load_anthropic_tokens_for
+    global anthropic_oauth_store_path
+    global quarantine_anthropic_oauth_store
+    global refresh_anthropic_oauth_tokens
+    global remove_anthropic_oauth_account
+    global anthropic_write_back_enabled
+    global AnthropicOAuthLoopbackUnavailableError
+    global loopback_login_status
+    global start_loopback_login
+    global AnthropicOAuthLoginError
+    global build_authorize_url
+    global generate_pkce_verifier
+    global split_pasted_code
+    global exchange_anthropic_oauth_code
+    global ANTHROPIC_RATE_LIMIT_OBSERVER
+    global ANTHROPIC_FALLBACK_SLOT
+    global anthropic_shared_platform
+    global ChatGPTOAuthBrowserUnavailableError
+    global browser_login_status
+    global start_browser_login
+    global latest_live_codex_catalogue
+    global load_codex_catalogue
+    global load_codex_models_cache
+    global retired_entries
+    global CHATGPT_DEFINITIVE_REFRESH_STATUSES
+    global ChatGPTOAuthError
+    global ChatGPTOAuthRefreshError
+    global chatgpt_write_back_enabled
+    global import_codex_cli_tokens
+    global stored_chatgpt_plan_type
+    global force_refresh_chatgpt_oauth_credentials
+    global load_chatgpt_oauth_accounts
+    global remove_chatgpt_oauth_account
+    global CHATGPT_OAUTH_DEVICE_VERIFICATION_URL
+    global _initiate_device_auth
+    global exchange_device_auth_for_tokens
+    global ChatGPTOAuthLoginFlowError
+    global CHATGPT_RESPONSE_OBSERVER
+    global ORIGIN_CLAUDE_CODE
+    global oauth_account_name
+    global OAUTH_MODE_NATIVE
+    global OAUTH_MODE_SHARED
+    global oauth_last_decision
+    global oauth_read_only_reason
+    global masked_exit_for
+
+    AnthropicOAuthAuth = anthropic_auth_cls
+    ANTHROPIC_INFERENCE_SCOPE = anthropic_inference_scope
+    AnthropicOAuthRefreshError = anthropic_refresh_error
+    AnthropicOAuthUnavailableError = anthropic_unavailable_error
+    claude_code_oauth_account = anthropic_claude_code_account
+    claude_credentials_path = anthropic_claude_credentials_path
+    load_claude_code_tokens = anthropic_load_claude_code_tokens
+    load_tokens = anthropic_load_tokens
+    add_anthropic_oauth_account = anthropic_add_account
+    is_shared_anthropic_credential = anthropic_is_shared
+    load_anthropic_oauth_accounts = anthropic_load_accounts
+    load_anthropic_tokens_for = anthropic_load_tokens_for
+    anthropic_oauth_store_path = anthropic_store_path
+    quarantine_anthropic_oauth_store = anthropic_quarantine_store
+    refresh_anthropic_oauth_tokens = anthropic_refresh_tokens
+    remove_anthropic_oauth_account = anthropic_remove_account
+    anthropic_write_back_enabled = anthropic_write_back
+    AnthropicOAuthLoopbackUnavailableError = anthropic_loopback_error
+    loopback_login_status = anthropic_loopback_status
+    start_loopback_login = anthropic_start_loopback
+    AnthropicOAuthLoginError = anthropic_login_error
+    build_authorize_url = anthropic_authorize_url
+    generate_pkce_verifier = anthropic_pkce_verifier
+    split_pasted_code = anthropic_split_code
+    exchange_anthropic_oauth_code = anthropic_exchange_code
+    ANTHROPIC_RATE_LIMIT_OBSERVER = anthropic_rate_limit_observer
+    ANTHROPIC_FALLBACK_SLOT = anthropic_fallback_slot
+    anthropic_shared_platform = anthropic_platform
+    ChatGPTOAuthBrowserUnavailableError = chatgpt_browser_error
+    browser_login_status = chatgpt_browser_status
+    start_browser_login = chatgpt_start_browser
+    latest_live_codex_catalogue = chatgpt_latest_live_catalogue
+    load_codex_catalogue = chatgpt_load_catalogue
+    load_codex_models_cache = chatgpt_load_models_cache
+    retired_entries = chatgpt_retired_entries
+    CHATGPT_DEFINITIVE_REFRESH_STATUSES = chatgpt_definitive_statuses
+    ChatGPTOAuthError = chatgpt_oauth_error
+    ChatGPTOAuthRefreshError = chatgpt_refresh_error
+    chatgpt_write_back_enabled = chatgpt_write_back
+    import_codex_cli_tokens = chatgpt_import_codex
+    stored_chatgpt_plan_type = chatgpt_plan_type
+    force_refresh_chatgpt_oauth_credentials = chatgpt_force_refresh
+    load_chatgpt_oauth_accounts = chatgpt_load_accounts
+    remove_chatgpt_oauth_account = chatgpt_remove_account
+    CHATGPT_OAUTH_DEVICE_VERIFICATION_URL = chatgpt_device_url
+    _initiate_device_auth = chatgpt_init_device
+    exchange_device_auth_for_tokens = chatgpt_exchange_device
+    ChatGPTOAuthLoginFlowError = chatgpt_login_error
+    CHATGPT_RESPONSE_OBSERVER = chatgpt_response_observer
+    ORIGIN_CLAUDE_CODE = origin_claude_code
+    oauth_account_name = account_name_fn
+    OAUTH_MODE_NATIVE = mode_native
+    OAUTH_MODE_SHARED = mode_shared
+    oauth_last_decision = last_decision_fn
+    oauth_read_only_reason = read_only_reason_fn
+    masked_exit_for = masked_exit_fn
+
 
 router = APIRouter()
 
@@ -2909,7 +3120,15 @@ async def save_model_override_row(
         updates=payload.updates,
     )
     await asyncio.to_thread(save_model_overrides, updated)
+    _notify_runtime_snapshot(services, "model_overrides")
     return await asyncio.to_thread(_models_page_payload, services)
+
+
+def _notify_runtime_snapshot(services: ApiServices, trigger: str) -> None:
+    """Emit a runtime snapshot if the active admin runtime supports it."""
+    notify = getattr(services.admin, "notify_runtime_snapshot", None)
+    if callable(notify):
+        notify(trigger)
 
 
 @router.post("/admin/api/model-admin/surface")
@@ -2950,6 +3169,7 @@ async def save_model_surface_override(
         current_model_overrides(), key=key, surface=surface
     )
     await asyncio.to_thread(save_model_overrides, updated)
+    _notify_runtime_snapshot(services, "model_overrides")
     return await asyncio.to_thread(_models_page_payload, services)
 
 
@@ -3013,6 +3233,7 @@ async def save_preferred_surface_override(
         key=payload.key,
         surface=payload.surface,
     )
+    _notify_runtime_snapshot(services, "model_overrides")
     return await asyncio.to_thread(_models_page_payload, services)
 
 

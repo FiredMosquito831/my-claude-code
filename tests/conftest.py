@@ -238,6 +238,17 @@ def _reset_request_task_registry():
 
 
 @pytest.fixture(autouse=True)
+def _wire_api_collaborators():
+    """Keep pure API collaborator ports wired for standalone unit tests."""
+
+    from my_claude_code.runtime.api_wiring import wire_api_collaborators
+
+    wire_api_collaborators(force=True)
+    yield
+    wire_api_collaborators(force=True)
+
+
+@pytest.fixture(autouse=True)
 def _reset_rejected_client_tracker():
     """No test may inherit another test's rejected-401-client memory.
 

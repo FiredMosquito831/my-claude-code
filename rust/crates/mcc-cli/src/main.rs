@@ -18,6 +18,7 @@ use mcc_core::process::{
     TERMINATE_GRACE_SECONDS, identify_process, mcc_server_chains, process_is_alive, scan_processes,
     stop_process,
 };
+use mcc_core::snapshot::{RedactedSnapshotSummary, RuntimeSnapshot};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -62,6 +63,13 @@ struct VersionOutput {
     name: &'static str,
     version: &'static str,
     core_version: &'static str,
+}
+
+#[derive(Serialize)]
+struct SnapshotValidateOutput {
+    valid: bool,
+    path: String,
+    summary: RedactedSnapshotSummary,
 }
 
 fn main() -> ExitCode {
@@ -205,6 +213,32 @@ fn run() -> Result<ExitCode> {
             let discover_models = has_flag(rest, "--discover-models");
             let resolution = resolve_launch_env(&agent, config_dir.as_deref(), discover_models);
             println!("{}", serde_json::to_string(&resolution)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        "snapshot-validate" => {
+            let path = PathBuf::from(require_value(rest, "--path")?);
+            let snapshot = RuntimeSnapshot::read_from_file(&path)
+                .with_context(|| format!("reading runtime snapshot {}", path.display()))?;
+            snapshot
+                .validate()
+                .with_context(|| format!("validating runtime snapshot {}", path.display()))?;
+            let summary = snapshot.redacted_summary();
+            if has_flag(rest, "--json") {
+                let out = SnapshotValidateOutput {
+                    valid: true,
+                    path: path.to_string_lossy().into_owned(),
+                    summary,
+                };
+                println!("{}", serde_json::to_string(&out)?);
+            } else {
+                println!(
+                    "valid runtime snapshot: schema_version={} generation_id={} port={} providers={}",
+                    summary.schema_version,
+                    summary.generation_id,
+                    summary.port,
+                    summary.provider_count
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         "version" | "--version" | "-V" => {
@@ -491,6 +525,7 @@ Subcommands:
   lock-test --path <P> [--stale <S>] [--retries <N>] [--hold-ms <MS>] [--touch] [--try] [--keep-locked]
   health-probe --port <P> [--host <H>] [--timeout <S>] [--json]
   launch-env --agent <NAME> [--config-dir <DIR>] [--discover-models] [--json]
+  snapshot-validate --path <FILE> [--json]
   version [--json]"
     );
 }

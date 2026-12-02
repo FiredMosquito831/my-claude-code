@@ -12,6 +12,7 @@ pub mod lockfile;
 pub mod net;
 pub mod owner_only;
 pub mod process;
+pub mod snapshot;
 
 /// Crate version reported by Cargo metadata.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

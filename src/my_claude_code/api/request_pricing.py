@@ -41,21 +41,91 @@ from my_claude_code.application.media_cost import (
     MediaUsage,
     resolve_media_cost,
 )
+from my_claude_code.application.openrouter_live import LiveWrite1hPrice
 from my_claude_code.core.model_ids import ResolutionTier
 from my_claude_code.core.request_log import CostBackfillPricer
-from my_claude_code.providers.runtime.litellm_prices import (
-    litellm_media_card,
-    litellm_rate_card,
+
+
+def _default_litellm_rate_card(_provider_id: str, _model_id: str) -> RateCard | None:
+    return None
+
+
+def _default_litellm_media_card(
+    _provider_id: str, _model_id: str
+) -> MediaRateCard | None:
+    return None
+
+
+def _default_tiered_prices(
+    _provider_id: str, _model_id: str
+) -> dict[str, tuple[float | None, ResolutionTier | None]]:
+    return {}
+
+
+def _default_read_models_dev_cache() -> Any | None:
+    return None
+
+
+def _default_listed_write_1h_per_million(_row: Mapping[str, Any]) -> float | None:
+    return None
+
+
+def _default_openrouter_live_write_1h_price(
+    _provider_id: str, _model_id: str
+) -> LiveWrite1hPrice | None:
+    return None
+
+
+litellm_rate_card: Callable[[str, str], RateCard | None] = _default_litellm_rate_card
+litellm_media_card: Callable[[str, str], MediaRateCard | None] = (
+    _default_litellm_media_card
 )
-from my_claude_code.providers.runtime.models_dev import (
-    model_audio_prices_tiered,
-    model_prices_tiered,
-    read_models_dev_cache,
+model_prices_tiered: Callable[
+    [str, str], dict[str, tuple[float | None, ResolutionTier | None]]
+] = _default_tiered_prices
+model_audio_prices_tiered: Callable[
+    [str, str], dict[str, tuple[float | None, ResolutionTier | None]]
+] = _default_tiered_prices
+read_models_dev_cache: Callable[[], Any | None] = _default_read_models_dev_cache
+listed_write_1h_per_million: Callable[[Mapping[str, Any]], float | None] = (
+    _default_listed_write_1h_per_million
 )
-from my_claude_code.providers.runtime.openrouter_catalogue import (
-    listed_write_1h_per_million,
-    openrouter_live_write_1h_price,
+openrouter_live_write_1h_price: Callable[[str, str], LiveWrite1hPrice | None] = (
+    _default_openrouter_live_write_1h_price
 )
+
+
+def set_pricing_catalog_readers(
+    *,
+    litellm_card: Callable[[str, str], RateCard | None],
+    litellm_media: Callable[[str, str], MediaRateCard | None],
+    models_dev_prices: Callable[
+        [str, str], dict[str, tuple[float | None, ResolutionTier | None]]
+    ],
+    models_dev_audio_prices: Callable[
+        [str, str], dict[str, tuple[float | None, ResolutionTier | None]]
+    ],
+    models_dev_cache_reader: Callable[[], Any | None],
+    openrouter_listed_write_1h: Callable[[Mapping[str, Any]], float | None],
+    openrouter_live_write_1h: Callable[[str, str], LiveWrite1hPrice | None],
+) -> None:
+    """Register the provider-owned catalogue price readers."""
+
+    global litellm_rate_card
+    global litellm_media_card
+    global model_prices_tiered
+    global model_audio_prices_tiered
+    global read_models_dev_cache
+    global listed_write_1h_per_million
+    global openrouter_live_write_1h_price
+    litellm_rate_card = litellm_card
+    litellm_media_card = litellm_media
+    model_prices_tiered = models_dev_prices
+    model_audio_prices_tiered = models_dev_audio_prices
+    read_models_dev_cache = models_dev_cache_reader
+    listed_write_1h_per_million = openrouter_listed_write_1h
+    openrouter_live_write_1h_price = openrouter_live_write_1h
+
 
 #: models.dev field name -> :class:`RateCard` field name. The names already
 #: agree; the map exists so a rename upstream fails here rather than silently

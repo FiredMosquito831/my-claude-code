@@ -21,7 +21,7 @@ renders byte-identically.
 """
 
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,15 +30,48 @@ from my_claude_code.config.constants import (
     ANTIGRAVITY_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
     CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
 )
-from my_claude_code.providers.anthropic_oauth.credentials import (
-    credential_viability,
-    load_accounts,
-    load_claude_code_tokens,
-)
-from my_claude_code.providers.antigravity_oauth.credentials import (
-    load_accounts as load_antigravity_accounts,
-)
-from my_claude_code.providers.chatgpt_oauth.credentials import load_chatgpt_accounts
+
+
+def _unwired_accounts(**_kwargs: Any) -> Sequence[Any]:
+    return ()
+
+
+def _unwired_tokens() -> Any:
+    return None
+
+
+def _unwired_viability(_tokens: Any) -> tuple[bool, str]:
+    return (False, "")
+
+
+load_chatgpt_accounts: Callable[..., Sequence[Any]] = _unwired_accounts
+load_accounts: Callable[..., Sequence[Any]] = _unwired_accounts
+load_claude_code_tokens: Callable[[], Any] = _unwired_tokens
+credential_viability: Callable[[Any], tuple[bool, str]] = _unwired_viability
+load_antigravity_accounts: Callable[..., Sequence[Any]] = _unwired_accounts
+
+
+def set_oauth_credential_readers(
+    *,
+    chatgpt_accounts: Callable[..., Sequence[Any]],
+    anthropic_accounts: Callable[..., Sequence[Any]],
+    claude_code_tokens: Callable[[], Any],
+    anthropic_viability: Callable[[Any], tuple[bool, str]],
+    antigravity_accounts: Callable[..., Sequence[Any]],
+) -> None:
+    """Register the provider-owned OAuth credential store readers."""
+
+    global load_chatgpt_accounts
+    global load_accounts
+    global load_claude_code_tokens
+    global credential_viability
+    global load_antigravity_accounts
+    load_chatgpt_accounts = chatgpt_accounts
+    load_accounts = anthropic_accounts
+    load_claude_code_tokens = claude_code_tokens
+    credential_viability = anthropic_viability
+    load_antigravity_accounts = antigravity_accounts
+
 
 #: The providers whose credential is a sign-in rather than a pasted key, with
 #: the setting that can still carry a raw token and the managed-store sentinel

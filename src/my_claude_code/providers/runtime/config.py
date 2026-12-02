@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from loguru import logger
 
 from my_claude_code.application.errors import ApplicationUnavailableError
+from my_claude_code.application.ports import MaskedExit
 from my_claude_code.config.credentials import mask_proxy_label, parse_credential_keys
 from my_claude_code.config.env_files import env_file_override
 from my_claude_code.config.provider_catalog import ProviderDescriptor
@@ -190,28 +191,6 @@ def resolve_proxy_route(
             until_served=chain.until_served,
         ),
     )
-
-
-@dataclass(frozen=True, slots=True)
-class MaskedExit:
-    """Where one out-of-band request to a provider leaves this computer from.
-
-    The Providers card's probes are not requests: nothing above them rotates,
-    retries or falls back, so they cannot be handed a chain. They are handed one
-    exit, picked by :func:`masked_exit_for` from the chain real requests are
-    built from.
-
-    ``proxy`` is what the probe passes to ``httpx`` -- ``None`` or ``""`` is this
-    computer's own address. ``label`` is the masked name of the chain entry that
-    decided it, and ``None`` when no chain did (the static ``<PROVIDER>_PROXY``
-    or the registry entry's proxy, the same value as before). ``refused`` is a
-    sentence when nothing may carry the request: the caller sends nothing and
-    shows it.
-    """
-
-    proxy: str | None
-    label: str | None = None
-    refused: str = ""
 
 
 #: The health states a probe never dials into. Both are the two sets
