@@ -47,6 +47,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import json
 import math
 import os
 import re
@@ -62,6 +63,9 @@ from my_claude_code.config.proxy_sources import (
     TOR_AUTH_COOKIE,
     TOR_AUTH_PASSWORD,
 )
+from my_claude_code.core.rust_bridge import run_rust_cli_json
+
+_ORIG_TOR_OPEN_CONNECTION = asyncio.open_connection
 
 #: How long the control port gets to accept, and to answer each command. A
 #: local tor answers in milliseconds; this bounds a port that accepts and
@@ -537,6 +541,43 @@ def _status_sentence(version: str, method: str, status: dict[str, Any]) -> str:
     return " · ".join(parts) + "."
 
 
+_ORIG_TOR_CONNECT: Any = TorControl.connect
+
+
+def _tor_reading_from_rust(data: object) -> TorReading | None:
+    if not isinstance(data, dict):
+        return None
+    sentence = data.get("sentence")
+    if not isinstance(sentence, str):
+        return None
+    listeners_raw = data.get("socks_listeners")
+    listeners = (
+        tuple(
+            p for p in listeners_raw if isinstance(p, int) and not isinstance(p, bool)
+        )
+        if isinstance(listeners_raw, list)
+        else None
+    )
+    circuit_raw = data.get("circuit_established")
+    circuit_established = circuit_raw if isinstance(circuit_raw, bool) else None
+    bootstrap_raw = data.get("bootstrap")
+    bootstrap = (
+        bootstrap_raw
+        if isinstance(bootstrap_raw, int) and not isinstance(bootstrap_raw, bool)
+        else None
+    )
+    return TorReading(
+        at=str(data.get("at") or _now_iso()),
+        ok=bool(data.get("ok")),
+        sentence=sentence,
+        version=str(data.get("version") or ""),
+        auth_method=str(data.get("auth_method") or ""),
+        circuit_established=circuit_established,
+        bootstrap=bootstrap,
+        socks_listeners=listeners,
+    )
+
+
 async def read_tor_status(
     control_port: int,
     *,
@@ -550,6 +591,30 @@ async def read_tor_status(
     Never raises for a tor that is not there or refuses: the reading says
     why, in a sentence.
     """
+
+    if (
+        LOCAL_HOST == "127.0.0.1"
+        and read_cookie is read_cookie_file
+        and asyncio.open_connection is _ORIG_TOR_OPEN_CONNECTION
+        and (_ORIG_TOR_CONNECT is None or TorControl.connect is _ORIG_TOR_CONNECT)
+    ):
+        payload = json.dumps(
+            {
+                "port": control_port,
+                "auth": auth,
+                "password": password,
+                "timeout": timeout,
+            }
+        )
+        rust_raw = await asyncio.to_thread(
+            run_rust_cli_json,
+            ["net-tor-probe", "--stdin"],
+            input_data=payload,
+            timeout=max(timeout + 2.0, 5.0),
+        )
+        rust_reading = _tor_reading_from_rust(rust_raw)
+        if rust_reading is not None:
+            return rust_reading
 
     try:
         control = await TorControl.connect(control_port, timeout=timeout)

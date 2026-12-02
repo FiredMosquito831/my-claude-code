@@ -2,6 +2,8 @@
 
 from html import escape
 
+from my_claude_code.core.rust_bridge import run_rust_cli_json
+
 # Reed-Solomon GF(256) with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D).
 _GF_EXP = [0] * 512
 _GF_LOG = [0] * 256
@@ -403,6 +405,24 @@ def encode_qr_matrix(text: str) -> list[list[bool]]:
 
 def render_qr_svg(text: str, *, quiet_zone: int = 4, module_px: int = 6) -> str:
     """Render ``text`` as a self-contained SVG QR code string."""
+
+    rust_res = run_rust_cli_json(
+        [
+            "remote-qr",
+            "--url",
+            text,
+            "--quiet-zone",
+            str(quiet_zone),
+            "--module-px",
+            str(module_px),
+        ]
+    )
+    if (
+        isinstance(rust_res, dict)
+        and rust_res.get("ok") is True
+        and isinstance(rust_res.get("svg"), str)
+    ):
+        return rust_res["svg"]
 
     matrix = encode_qr_matrix(text)
     size = len(matrix)
