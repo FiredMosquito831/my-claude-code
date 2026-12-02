@@ -26,6 +26,13 @@ use mcc_route::{
     prompt_cache_family_for, prompt_cache_gateway_family, resolve_max_output_tokens,
     resolve_prompt_cache_ask, resolve_route_plan,
 };
+use mcc_sqlite::export::{ExportFormat, ExportScope, export_from_store};
+use mcc_sqlite::search::{
+    RequestSearchStore, SearchIndexStats, SearchSupport, check_search_support,
+    extract_search_units, search_index_path,
+};
+use mcc_sqlite::store::{DictKind, QueryFilter, RequestLogStore, RequestRecord};
+use mcc_sqlite::zstd_codec::pack_input_blob;
 use mcc_wire::anthropic::{
     ReasoningReplayMode, anthropic_message_to_openai_chat, anthropic_request_to_openai_chat,
     anthropic_sse_to_openai_chat_sse,
@@ -274,6 +281,10 @@ fn run() -> Result<ExitCode> {
         "count-tokens" => run_count_tokens(rest),
         "route-plan" => run_route_plan(rest),
         "recovery-classify" => run_recovery_classify(rest),
+        "db-inspect" => run_db_inspect(rest),
+        "db-write-sample" => run_db_write_sample(rest),
+        "db-search" => run_db_search(rest),
+        "db-export" => run_db_export(rest),
         "version" | "--version" | "-V" => {
             let payload = VersionOutput {
                 name: env!("CARGO_PKG_NAME"),
@@ -563,6 +574,10 @@ Subcommands:
   count-tokens --stdin [--family <FAMILY>]
   route-plan --snapshot <FILE> --tier <TIER> [--stdin]
   recovery-classify --stdin
+  db-inspect --db <PATH> [--search-db <PATH>] [--limit <N>] [--json]
+  db-write-sample --db <PATH> --stdin [--json]
+  db-search --db <PATH> --query <TEXT> [--search-db <PATH>] [--limit <N>] [--json]
+  db-export --db <PATH> --format <xlsx|json|csv> --out <PATH> [--scope <requests|attempts|websearch>] [--fields <LIST>] [--limit <N>] [--json]
   version [--json]"
     );
 }
@@ -825,5 +840,218 @@ fn run_recovery_classify(args: &[String]) -> Result<ExitCode> {
     let ctx: RecoveryContext = serde_json::from_str(&raw).context("parse RecoveryContext JSON")?;
     let outcome = classify_recovery_complaint(&ctx);
     println!("{}", serde_json::to_string(&outcome)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct DbInspectOutput {
+    schema: mcc_sqlite::store::SchemaInventory,
+    summary: mcc_sqlite::store::SummaryStats,
+    totals: Vec<mcc_sqlite::store::TotalsBucket>,
+    recent_requests: Vec<mcc_sqlite::store::RequestRow>,
+    search_support: SearchSupport,
+    search_index: Option<SearchIndexStats>,
+}
+
+fn run_db_inspect(args: &[String]) -> Result<ExitCode> {
+    let db_path = PathBuf::from(require_value(args, "--db")?);
+    let search_db = optional_value(args, "--search-db").map(PathBuf::from);
+    let limit = optional_value(args, "--limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+
+    let store = RequestLogStore::open_read_only_with_search(&db_path, search_db.as_deref())?;
+    let schema = store.schema_inventory()?;
+    let summary = store.summary_stats(None, None)?;
+    let totals = store.totals_rows()?;
+    let recent_requests = store.list_requests(&QueryFilter {
+        limit,
+        ..QueryFilter::default()
+    })?;
+    let search_support = check_search_support();
+    let effective_search = store.search_db_path();
+    let search_index = if effective_search.is_file() {
+        Some(RequestSearchStore::open_read_only(effective_search)?.stats()?)
+    } else {
+        None
+    };
+
+    let out = DbInspectOutput {
+        schema,
+        summary,
+        totals,
+        recent_requests,
+        search_support,
+        search_index,
+    };
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WriteSampleStdin {
+    Batch {
+        records: Vec<RequestRecord>,
+        #[serde(default = "default_true")]
+        compress_bodies: bool,
+        #[serde(default)]
+        train_dicts: Vec<DictKind>,
+        #[serde(default)]
+        index_search: bool,
+    },
+    Single(Box<RequestRecord>),
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn run_db_write_sample(args: &[String]) -> Result<ExitCode> {
+    if !has_flag(args, "--stdin") {
+        bail!("db-write-sample requires --stdin");
+    }
+    let db_path = PathBuf::from(require_value(args, "--db")?);
+    let raw = read_stdin_string()?;
+    let parsed: WriteSampleStdin =
+        serde_json::from_str(&raw).context("parse db-write-sample stdin JSON")?;
+    let (records, compress_bodies, train_dicts, index_search) = match parsed {
+        WriteSampleStdin::Batch {
+            records,
+            compress_bodies,
+            train_dicts,
+            index_search,
+        } => (records, compress_bodies, train_dicts, index_search),
+        WriteSampleStdin::Single(rec) => (vec![*rec], true, Vec::new(), false),
+    };
+
+    let store = RequestLogStore::open_with_options(&db_path, compress_bodies, false)?;
+    let written = store.insert_batch(&records)?;
+
+    let mut trained_dicts = HashMap::new();
+    for kind in train_dicts {
+        if let Some(id) = store.train_dictionary(kind, 1024)? {
+            trained_dicts.insert(kind.as_str().to_string(), id);
+        }
+    }
+
+    let mut indexed_blobs = 0usize;
+    let mut indexed_chunks = 0usize;
+    if index_search {
+        let mut search = RequestSearchStore::open_for_log(&db_path)?;
+        let mut units = Vec::new();
+        for rec in &records {
+            if let Some(packed) = pack_input_blob(rec.input_text.as_deref())
+                && let Some(u) = extract_search_units(&packed)
+            {
+                units.push(u);
+            }
+        }
+        let (b, c) = search.add_blobs(&units)?;
+        indexed_blobs = b;
+        indexed_chunks = c;
+    }
+
+    let totals = store.totals_rows()?;
+    let summary = store.summary_stats(None, None)?;
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "db": db_path.to_string_lossy(),
+            "written": written,
+            "trained_dicts": trained_dicts,
+            "indexed_blobs": indexed_blobs,
+            "indexed_chunks": indexed_chunks,
+            "totals": totals,
+            "summary": summary,
+        }))?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_db_search(args: &[String]) -> Result<ExitCode> {
+    let db_path = PathBuf::from(require_value(args, "--db")?);
+    let query = require_value(args, "--query")?;
+    let explicit_search = optional_value(args, "--search-db").map(PathBuf::from);
+    let limit = optional_value(args, "--limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+
+    let is_search_file = db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.ends_with("-search"));
+
+    let search_path = if let Some(p) = explicit_search {
+        p
+    } else if is_search_file {
+        db_path.clone()
+    } else {
+        search_index_path(&db_path)
+    };
+
+    let search_store = RequestSearchStore::open_read_only(&search_path)?;
+    let search_result = search_store.search(&query, limit)?;
+
+    let requests = if is_search_file {
+        Vec::new()
+    } else {
+        let log_store = RequestLogStore::open_read_only_with_search(&db_path, Some(&search_path))?;
+        log_store.search_requests(&query, limit)?
+    };
+
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "query": query,
+            "search_db": search_path.to_string_lossy(),
+            "search": search_result,
+            "requests": requests,
+        }))?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_db_export(args: &[String]) -> Result<ExitCode> {
+    let db_path = PathBuf::from(require_value(args, "--db")?);
+    let format = ExportFormat::parse(&require_value(args, "--format")?)?;
+    let out_path = PathBuf::from(require_value(args, "--out")?);
+    let scope = optional_value(args, "--scope")
+        .map(|s| ExportScope::parse(&s))
+        .transpose()?
+        .unwrap_or(ExportScope::Requests);
+    let fields: Vec<String> = optional_value(args, "--fields")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let limit = optional_value(args, "--limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(500);
+    let search_db = optional_value(args, "--search-db").map(PathBuf::from);
+
+    let store = RequestLogStore::open_read_only_with_search(&db_path, search_db.as_deref())?;
+    let filter = QueryFilter {
+        limit,
+        ..QueryFilter::default()
+    };
+    let (row_count, byte_count, columns) =
+        export_from_store(&store, scope, format, &fields, &filter, &out_path)?;
+
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "db": db_path.to_string_lossy(),
+            "out": out_path.to_string_lossy(),
+            "format": format,
+            "scope": scope,
+            "rows": row_count,
+            "bytes": byte_count,
+            "columns": columns,
+        }))?
+    );
     Ok(ExitCode::SUCCESS)
 }
