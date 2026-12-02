@@ -775,7 +775,9 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
             length = int(self.headers.get("Content-Length", "0") or "0")
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             recorded_bodies.append(payload)
-            max_toks = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 0)
+            max_toks = int(
+                payload.get("max_tokens") or payload.get("max_completion_tokens") or 0
+            )
             if max_toks > 256:
                 body = json.dumps(
                     {
@@ -887,7 +889,9 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
         assert st_m == 200
         models_payload = json.loads(body_m)
         gpt5_entry = next(
-            d for d in models_payload["data"] if d["id"] == "anthropic/custom_mock/gpt-5"
+            d
+            for d in models_payload["data"]
+            if d["id"] == "anthropic/custom_mock/gpt-5"
         )
         assert gpt5_entry["metadata"]["context_length"] == 128000
         assert gpt5_entry["metadata"]["max_output_tokens"] == 16384
@@ -910,9 +914,7 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
         assert len(recorded_bodies) == 0
 
         # 3. Tool-result trimming + 400 recovery clamps max_tokens and writes learned_facts.json
-        long_read = "\n".join(
-            f"{i:04d}\t" + ("x" * 30) for i in range(1, 25)
-        )
+        long_read = "\n".join(f"{i:04d}\t" + ("x" * 30) for i in range(1, 25))
         st_rec, _, body_rec = _http_request(
             f"{base}/v1/messages",
             method="POST",

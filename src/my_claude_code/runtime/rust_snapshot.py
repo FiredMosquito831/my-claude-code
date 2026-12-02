@@ -104,8 +104,7 @@ def _provider_default_headers(provider_id: str) -> dict[str, str]:
         profile = OPENAI_CHAT_PROFILES.get(provider_id)
         if profile is not None and profile.client_identity is not None:
             return {
-                str(k): str(v)
-                for k, v in profile.client_identity.constant().items()
+                str(k): str(v) for k, v in profile.client_identity.constant().items()
             }
     except Exception:
         pass
@@ -168,80 +167,218 @@ def _settings_snapshot(settings: Settings) -> dict[str, Any]:
         return str(val.value if hasattr(val, "value") else val)
 
     return {
-        "connect_timeout": float(getattr(settings, "http_connect_timeout", 10.0) or 10.0),
+        "connect_timeout": float(
+            getattr(settings, "http_connect_timeout", 10.0) or 10.0
+        ),
         "read_timeout": float(getattr(settings, "http_read_timeout", 120.0) or 120.0),
-        "fallback_first_token_timeout": float(getattr(settings, "fallback_first_token_timeout", 0.0) or 0.0),
-        "fallback_total_timeout": float(getattr(settings, "fallback_total_timeout", 0.0) or 0.0),
-        "fallback_stall_timeout": float(getattr(settings, "fallback_stall_timeout", 0.0) or 0.0),
-        "fallback_attempt_share_floor": float(getattr(settings, "fallback_attempt_share_floor", 0.0) or 0.0),
-        "fallback_skip_kinds": _parse_skip_kinds(str(getattr(settings, "fallback_skip_kinds", "invalid_request") or "")),
-        "fallback_bench_enabled": bool(getattr(settings, "fallback_bench_enabled", False)),
-        "fallback_eject_after_failures": int(getattr(settings, "fallback_eject_after_failures", 3) or 3),
-        "fallback_eject_seconds": float(getattr(settings, "fallback_eject_seconds", 60.0) or 60.0),
-        "fallback_behavior": str(getattr(settings, "fallback_behavior", "rate_based") or "rate_based"),
-        "fallback_eject_window": int(getattr(settings, "fallback_eject_window", 20) or 20),
-        "fallback_eject_failure_rate": float(getattr(settings, "fallback_eject_failure_rate", 0.5) or 0.5),
-        "fallback_eject_min_samples": int(getattr(settings, "fallback_eject_min_samples", 5) or 5),
-        "stream_early_retry_attempts": int(getattr(settings, "stream_early_retry_attempts", 1) or 0),
-        "stream_midstream_recovery_attempts": int(getattr(settings, "stream_midstream_recovery_attempts", 1) or 0),
-        "stream_commit_holdback_seconds": float(getattr(settings, "stream_commit_holdback_seconds", 0.0) or 0.0),
-        "stream_commit_holdback_chars": int(getattr(settings, "stream_commit_holdback_chars", 0) or 0),
-        "stream_keepalive_idle_seconds": float(getattr(settings, "stream_keepalive_idle_seconds", 0.0) or 0.0),
-        "stream_keepalive_interval_seconds": float(getattr(settings, "stream_keepalive_interval_seconds", 15.0) or 15.0),
-        "stream_keepalive_max_seconds": float(getattr(settings, "stream_keepalive_max_seconds", 0.0) or 0.0),
-        "stream_keepalive_mode": str(getattr(settings, "stream_keepalive_mode", "ping") or "ping"),
-        "rate_limit_cooldown_seconds": float(getattr(settings, "rate_limit_cooldown_seconds", 60.0) or 60.0),
-        "rate_limit_cooldown_max_seconds": float(getattr(settings, "rate_limit_cooldown_max_seconds", 3600.0) or 0.0),
-        "rate_limit_cooldown_mode": str(getattr(settings, "rate_limit_cooldown_mode", "provider") or "provider"),
-        "credential_lockout_tiers": _parse_int_sequence(getattr(settings, "credential_lockout_tiers", "60,300,1800")),
-        "credential_model_bench_escalation": _parse_int_sequence(getattr(settings, "credential_model_bench_escalation", 0)),
-        "reasoning_adaptive": _enum_str(getattr(settings, "reasoning_adaptive", "auto"), "auto"),
-        "reasoning_mythos": _enum_str(getattr(settings, "reasoning_mythos", "inherit"), "inherit"),
-        "reasoning_fable": _enum_str(getattr(settings, "reasoning_fable", "inherit"), "inherit"),
-        "reasoning_opus": _enum_str(getattr(settings, "reasoning_opus", "inherit"), "inherit"),
-        "reasoning_sonnet": _enum_str(getattr(settings, "reasoning_sonnet", "inherit"), "inherit"),
-        "reasoning_haiku": _enum_str(getattr(settings, "reasoning_haiku", "inherit"), "inherit"),
-        "reasoning_effort_budget_ratios": _parse_budget_ratios(getattr(settings, "reasoning_effort_budget_ratios", "")),
-        "max_output_tokens_unknown_default": getattr(settings, "max_output_tokens_unknown_default", None),
+        "fallback_first_token_timeout": float(
+            getattr(settings, "fallback_first_token_timeout", 0.0) or 0.0
+        ),
+        "fallback_total_timeout": float(
+            getattr(settings, "fallback_total_timeout", 0.0) or 0.0
+        ),
+        "fallback_stall_timeout": float(
+            getattr(settings, "fallback_stall_timeout", 0.0) or 0.0
+        ),
+        "fallback_attempt_share_floor": float(
+            getattr(settings, "fallback_attempt_share_floor", 0.0) or 0.0
+        ),
+        "fallback_skip_kinds": _parse_skip_kinds(
+            str(getattr(settings, "fallback_skip_kinds", "invalid_request") or "")
+        ),
+        "fallback_bench_enabled": bool(
+            getattr(settings, "fallback_bench_enabled", False)
+        ),
+        "fallback_eject_after_failures": int(
+            getattr(settings, "fallback_eject_after_failures", 3) or 3
+        ),
+        "fallback_eject_seconds": float(
+            getattr(settings, "fallback_eject_seconds", 60.0) or 60.0
+        ),
+        "fallback_behavior": str(
+            getattr(settings, "fallback_behavior", "rate_based") or "rate_based"
+        ),
+        "fallback_eject_window": int(
+            getattr(settings, "fallback_eject_window", 20) or 20
+        ),
+        "fallback_eject_failure_rate": float(
+            getattr(settings, "fallback_eject_failure_rate", 0.5) or 0.5
+        ),
+        "fallback_eject_min_samples": int(
+            getattr(settings, "fallback_eject_min_samples", 5) or 5
+        ),
+        "stream_early_retry_attempts": int(
+            getattr(settings, "stream_early_retry_attempts", 1) or 0
+        ),
+        "stream_midstream_recovery_attempts": int(
+            getattr(settings, "stream_midstream_recovery_attempts", 1) or 0
+        ),
+        "stream_commit_holdback_seconds": float(
+            getattr(settings, "stream_commit_holdback_seconds", 0.0) or 0.0
+        ),
+        "stream_commit_holdback_chars": int(
+            getattr(settings, "stream_commit_holdback_chars", 0) or 0
+        ),
+        "stream_keepalive_idle_seconds": float(
+            getattr(settings, "stream_keepalive_idle_seconds", 0.0) or 0.0
+        ),
+        "stream_keepalive_interval_seconds": float(
+            getattr(settings, "stream_keepalive_interval_seconds", 15.0) or 15.0
+        ),
+        "stream_keepalive_max_seconds": float(
+            getattr(settings, "stream_keepalive_max_seconds", 0.0) or 0.0
+        ),
+        "stream_keepalive_mode": str(
+            getattr(settings, "stream_keepalive_mode", "ping") or "ping"
+        ),
+        "rate_limit_cooldown_seconds": float(
+            getattr(settings, "rate_limit_cooldown_seconds", 60.0) or 60.0
+        ),
+        "rate_limit_cooldown_max_seconds": float(
+            getattr(settings, "rate_limit_cooldown_max_seconds", 3600.0) or 0.0
+        ),
+        "rate_limit_cooldown_mode": str(
+            getattr(settings, "rate_limit_cooldown_mode", "provider") or "provider"
+        ),
+        "credential_lockout_tiers": _parse_int_sequence(
+            getattr(settings, "credential_lockout_tiers", "60,300,1800")
+        ),
+        "credential_model_bench_escalation": _parse_int_sequence(
+            getattr(settings, "credential_model_bench_escalation", 0)
+        ),
+        "reasoning_adaptive": _enum_str(
+            getattr(settings, "reasoning_adaptive", "auto"), "auto"
+        ),
+        "reasoning_mythos": _enum_str(
+            getattr(settings, "reasoning_mythos", "inherit"), "inherit"
+        ),
+        "reasoning_fable": _enum_str(
+            getattr(settings, "reasoning_fable", "inherit"), "inherit"
+        ),
+        "reasoning_opus": _enum_str(
+            getattr(settings, "reasoning_opus", "inherit"), "inherit"
+        ),
+        "reasoning_sonnet": _enum_str(
+            getattr(settings, "reasoning_sonnet", "inherit"), "inherit"
+        ),
+        "reasoning_haiku": _enum_str(
+            getattr(settings, "reasoning_haiku", "inherit"), "inherit"
+        ),
+        "reasoning_effort_budget_ratios": _parse_budget_ratios(
+            getattr(settings, "reasoning_effort_budget_ratios", "")
+        ),
+        "max_output_tokens_unknown_default": getattr(
+            settings, "max_output_tokens_unknown_default", None
+        ),
         "max_output_tokens_floor": getattr(settings, "max_output_tokens_floor", None),
-        "max_output_tokens_ceiling": getattr(settings, "max_output_tokens_ceiling", None),
-        "max_output_tokens_context_margin": int(getattr(settings, "max_output_tokens_context_margin", 0) or 0),
-        "max_output_tokens_context_floor": int(getattr(settings, "max_output_tokens_context_floor", 0) or 0),
-        "anthropic_default_max_output_tokens": getattr(settings, "anthropic_default_max_output_tokens", None),
-        "prompt_cache_ttl": str(getattr(settings, "prompt_cache_ttl", "client") or "client"),
-        "prompt_cache_ttl_mythos": str(getattr(settings, "prompt_cache_ttl_mythos", "inherit") or "inherit"),
-        "prompt_cache_ttl_fable": str(getattr(settings, "prompt_cache_ttl_fable", "inherit") or "inherit"),
-        "prompt_cache_ttl_opus": str(getattr(settings, "prompt_cache_ttl_opus", "inherit") or "inherit"),
-        "prompt_cache_ttl_sonnet": str(getattr(settings, "prompt_cache_ttl_sonnet", "inherit") or "inherit"),
-        "prompt_cache_ttl_haiku": str(getattr(settings, "prompt_cache_ttl_haiku", "inherit") or "inherit"),
-        "responses_parallel_tool_calls": bool(getattr(settings, "responses_parallel_tool_calls", True)),
-        "responses_carrier_replay": bool(getattr(settings, "responses_carrier_replay", False)),
-        "responses_plaintext_replay": bool(getattr(settings, "responses_plaintext_replay", False)),
-        "chat_structured_reasoning": bool(getattr(settings, "chat_structured_reasoning", False)),
-        "mistral_prompt_cache_affinity": bool(getattr(settings, "mistral_prompt_cache_affinity", False)),
-        "enable_title_generation_skip": bool(getattr(settings, "enable_title_generation_skip", True)),
-        "enable_suggestion_mode_skip": bool(getattr(settings, "enable_suggestion_mode_skip", True)),
-        "enable_probe_auto_response": bool(getattr(settings, "enable_probe_auto_response", True)),
-        "enable_tool_result_trimming": bool(getattr(settings, "enable_tool_result_trimming", False)),
-        "tool_result_trim_read": str(getattr(settings, "tool_result_trim_read", "off") or "off"),
-        "tool_result_trim_grep": str(getattr(settings, "tool_result_trim_grep", "off") or "off"),
-        "tool_result_trim_glob": str(getattr(settings, "tool_result_trim_glob", "off") or "off"),
-        "tool_result_trim_threshold_chars": int(getattr(settings, "tool_result_trim_threshold_chars", 24000) or 0),
-        "tool_result_trim_keep_head_chars": int(getattr(settings, "tool_result_trim_keep_head_chars", 4000) or 0),
-        "tool_result_trim_keep_tail_chars": int(getattr(settings, "tool_result_trim_keep_tail_chars", 4000) or 0),
-        "tool_result_trim_protect_recent_results": int(getattr(settings, "tool_result_trim_protect_recent_results", 2) or 0),
-        "vision_adapter_mode": str(getattr(settings, "vision_adapter_mode", "route") or "route"),
+        "max_output_tokens_ceiling": getattr(
+            settings, "max_output_tokens_ceiling", None
+        ),
+        "max_output_tokens_context_margin": int(
+            getattr(settings, "max_output_tokens_context_margin", 0) or 0
+        ),
+        "max_output_tokens_context_floor": int(
+            getattr(settings, "max_output_tokens_context_floor", 0) or 0
+        ),
+        "anthropic_default_max_output_tokens": getattr(
+            settings, "anthropic_default_max_output_tokens", None
+        ),
+        "prompt_cache_ttl": str(
+            getattr(settings, "prompt_cache_ttl", "client") or "client"
+        ),
+        "prompt_cache_ttl_mythos": str(
+            getattr(settings, "prompt_cache_ttl_mythos", "inherit") or "inherit"
+        ),
+        "prompt_cache_ttl_fable": str(
+            getattr(settings, "prompt_cache_ttl_fable", "inherit") or "inherit"
+        ),
+        "prompt_cache_ttl_opus": str(
+            getattr(settings, "prompt_cache_ttl_opus", "inherit") or "inherit"
+        ),
+        "prompt_cache_ttl_sonnet": str(
+            getattr(settings, "prompt_cache_ttl_sonnet", "inherit") or "inherit"
+        ),
+        "prompt_cache_ttl_haiku": str(
+            getattr(settings, "prompt_cache_ttl_haiku", "inherit") or "inherit"
+        ),
+        "responses_parallel_tool_calls": bool(
+            getattr(settings, "responses_parallel_tool_calls", True)
+        ),
+        "responses_carrier_replay": bool(
+            getattr(settings, "responses_carrier_replay", False)
+        ),
+        "responses_plaintext_replay": bool(
+            getattr(settings, "responses_plaintext_replay", False)
+        ),
+        "chat_structured_reasoning": bool(
+            getattr(settings, "chat_structured_reasoning", False)
+        ),
+        "mistral_prompt_cache_affinity": bool(
+            getattr(settings, "mistral_prompt_cache_affinity", False)
+        ),
+        "enable_title_generation_skip": bool(
+            getattr(settings, "enable_title_generation_skip", True)
+        ),
+        "enable_suggestion_mode_skip": bool(
+            getattr(settings, "enable_suggestion_mode_skip", True)
+        ),
+        "enable_probe_auto_response": bool(
+            getattr(settings, "enable_probe_auto_response", True)
+        ),
+        "enable_tool_result_trimming": bool(
+            getattr(settings, "enable_tool_result_trimming", False)
+        ),
+        "tool_result_trim_read": str(
+            getattr(settings, "tool_result_trim_read", "off") or "off"
+        ),
+        "tool_result_trim_grep": str(
+            getattr(settings, "tool_result_trim_grep", "off") or "off"
+        ),
+        "tool_result_trim_glob": str(
+            getattr(settings, "tool_result_trim_glob", "off") or "off"
+        ),
+        "tool_result_trim_threshold_chars": int(
+            getattr(settings, "tool_result_trim_threshold_chars", 24000) or 0
+        ),
+        "tool_result_trim_keep_head_chars": int(
+            getattr(settings, "tool_result_trim_keep_head_chars", 4000) or 0
+        ),
+        "tool_result_trim_keep_tail_chars": int(
+            getattr(settings, "tool_result_trim_keep_tail_chars", 4000) or 0
+        ),
+        "tool_result_trim_protect_recent_results": int(
+            getattr(settings, "tool_result_trim_protect_recent_results", 2) or 0
+        ),
+        "vision_adapter_mode": str(
+            getattr(settings, "vision_adapter_mode", "route") or "route"
+        ),
         "image_detail": str(getattr(settings, "image_detail", "auto") or "auto"),
-        "model_visibility_allow": str(getattr(settings, "model_visibility_allow", "") or ""),
-        "model_visibility_deny": str(getattr(settings, "model_visibility_deny", "") or ""),
+        "model_visibility_allow": str(
+            getattr(settings, "model_visibility_allow", "") or ""
+        ),
+        "model_visibility_deny": str(
+            getattr(settings, "model_visibility_deny", "") or ""
+        ),
         "harness_tier_aliases": bool(getattr(settings, "harness_tier_aliases", False)),
         "request_log_enabled": bool(getattr(settings, "request_log_enabled", True)),
-        "request_log_capture_bodies": bool(getattr(settings, "request_log_capture_bodies", True)),
-        "request_log_capture_folder": bool(getattr(settings, "request_log_capture_folder", True)),
-        "request_log_capture_session": bool(getattr(settings, "request_log_capture_session", True)),
-        "request_inflight_enabled": bool(getattr(settings, "request_inflight_enabled", True)),
-        "request_log_compress_bodies": bool(getattr(settings, "request_log_compress_bodies", True)),
-        "enable_web_server_tools": bool(getattr(settings, "enable_web_server_tools", True)),
+        "request_log_capture_bodies": bool(
+            getattr(settings, "request_log_capture_bodies", True)
+        ),
+        "request_log_capture_folder": bool(
+            getattr(settings, "request_log_capture_folder", True)
+        ),
+        "request_log_capture_session": bool(
+            getattr(settings, "request_log_capture_session", True)
+        ),
+        "request_inflight_enabled": bool(
+            getattr(settings, "request_inflight_enabled", True)
+        ),
+        "request_log_compress_bodies": bool(
+            getattr(settings, "request_log_compress_bodies", True)
+        ),
+        "enable_web_server_tools": bool(
+            getattr(settings, "enable_web_server_tools", True)
+        ),
     }
 
 
