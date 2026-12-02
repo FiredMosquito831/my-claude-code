@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use mcc_core::snapshot::{ProviderSnapshot, RuntimeSnapshot};
+use mcc_core::snapshot::{ModelMetaSnapshot, ProviderSnapshot, RuntimeSnapshot};
 use mcc_route::{CredentialRotationState, ProxyCandidate, ProxyRotationState, RotationStrategy};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::watch;
+
+use crate::learned_facts::LearnedFactsStore;
 
 /// Mutable per-provider `IV.8` rotation pools preserved across compatible snapshot reloads.
 #[derive(Debug, Clone)]
@@ -130,12 +132,235 @@ fn build_proxy_pool(
     (None, Vec::new(), RotationStrategy::Failover, false)
 }
 
+const BODY_OVERRIDE_KEYS: [&str; 9] = [
+    "frequency_penalty",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+    "seed",
+    "stop",
+    "temperature",
+    "top_k",
+    "top_p",
+];
+
+/// Merged provider + model override configuration from `model_overrides.json`.
+#[derive(Debug, Clone, Default)]
+pub struct OverrideParams {
+    pub target: Option<String>,
+    pub response_surface: Option<String>,
+    pub preferred_surface: Option<String>,
+    pub reasoning_preference: Option<String>,
+    pub max_output_tokens: Option<u64>,
+    pub context_length: Option<u64>,
+    pub prompt_cache_ttl: Option<String>,
+    pub marketplace_profile: Option<String>,
+    pub body_parameters: Map<String, Value>,
+}
+
+impl OverrideParams {
+    fn from_value(v: &Value) -> Self {
+        let mut out = Self::default();
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.target = Some(trimmed.to_string());
+            }
+            return out;
+        }
+        let Some(obj) = v.as_object() else {
+            return out;
+        };
+        if let Some(t) = obj.get("target").and_then(Value::as_str)
+            && !t.trim().is_empty()
+        {
+            out.target = Some(t.trim().to_string());
+        }
+        let source = obj
+            .get("parameters")
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
+        if let Some(s) = source.get("response_surface").and_then(Value::as_str) {
+            out.response_surface = Some(s.trim().to_ascii_lowercase());
+        }
+        if let Some(s) = source.get("preferred_surface").and_then(Value::as_str) {
+            out.preferred_surface = Some(s.trim().to_ascii_lowercase());
+        }
+        if let Some(s) = source.get("reasoning_preference").and_then(Value::as_str) {
+            out.reasoning_preference = Some(s.trim().to_ascii_lowercase());
+        }
+        if let Some(n) = source.get("max_output_tokens").and_then(Value::as_u64) {
+            out.max_output_tokens = Some(n);
+        }
+        if let Some(n) = source.get("context_length").and_then(Value::as_u64) {
+            out.context_length = Some(n);
+        }
+        if let Some(s) = source.get("prompt_cache_ttl").and_then(Value::as_str) {
+            out.prompt_cache_ttl = Some(s.trim().to_string());
+        }
+        if let Some(s) = source.get("marketplace_profile").and_then(Value::as_str) {
+            out.marketplace_profile = Some(s.trim().to_string());
+        }
+        for key in BODY_OVERRIDE_KEYS {
+            if let Some(val) = source.get(key)
+                && !val.is_null()
+            {
+                out.body_parameters.insert(key.to_string(), val.clone());
+            }
+        }
+        out
+    }
+
+    fn overlay_from(&mut self, other: &Self) {
+        if other.target.is_some() {
+            self.target = other.target.clone();
+        }
+        if other.response_surface.is_some() {
+            self.response_surface = other.response_surface.clone();
+        }
+        if other.preferred_surface.is_some() {
+            self.preferred_surface = other.preferred_surface.clone();
+        }
+        if other.reasoning_preference.is_some() {
+            self.reasoning_preference = other.reasoning_preference.clone();
+        }
+        if other.max_output_tokens.is_some() {
+            self.max_output_tokens = other.max_output_tokens;
+        }
+        if other.context_length.is_some() {
+            self.context_length = other.context_length;
+        }
+        if other.prompt_cache_ttl.is_some() {
+            self.prompt_cache_ttl = other.prompt_cache_ttl.clone();
+        }
+        if other.marketplace_profile.is_some() {
+            self.marketplace_profile = other.marketplace_profile.clone();
+        }
+        for (k, v) in &other.body_parameters {
+            self.body_parameters.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+/// Provider + model parameter override lookup table.
+#[derive(Debug, Clone, Default)]
+pub struct ModelOverridesIndex {
+    pub provider_entries: HashMap<String, OverrideParams>,
+    pub model_entries: HashMap<String, OverrideParams>,
+}
+
+impl ModelOverridesIndex {
+    pub fn from_snapshot(snapshot: &RuntimeSnapshot) -> Self {
+        let mut idx = Self::default();
+        if let Some(Value::Object(providers_map)) = snapshot.model_overrides.get("providers") {
+            for (k, v) in providers_map {
+                idx.provider_entries
+                    .insert(k.clone(), OverrideParams::from_value(v));
+            }
+        }
+        if let Some(Value::Object(models_map)) = snapshot.model_overrides.get("models") {
+            for (k, v) in models_map {
+                idx.model_entries
+                    .insert(k.clone(), OverrideParams::from_value(v));
+            }
+        }
+        for (k, v) in &snapshot.model_overrides {
+            if k == "providers" || k == "models" {
+                continue;
+            }
+            idx.model_entries
+                .entry(k.clone())
+                .or_insert_with(|| OverrideParams::from_value(v));
+        }
+        idx
+    }
+
+    pub fn resolve(&self, provider_id: &str, model_ref: &str) -> OverrideParams {
+        let mut merged = self
+            .provider_entries
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(m) = self.model_entries.get(model_ref) {
+            merged.overlay_from(m);
+        }
+        merged
+    }
+}
+
+/// Glob-based allow/deny visibility filter matching `core/model_visibility.py`.
+#[derive(Debug, Clone, Default)]
+pub struct ModelVisibility {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl ModelVisibility {
+    pub fn from_raw(allow_raw: &str, deny_raw: &str) -> Self {
+        Self {
+            allow: parse_visibility_patterns(allow_raw),
+            deny: parse_visibility_patterns(deny_raw),
+        }
+    }
+
+    pub fn is_visible(&self, model_ref: &str) -> bool {
+        let lower = model_ref.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        if self.deny.iter().any(|pat| glob_match_ci(pat, &lower)) {
+            return false;
+        }
+        if self.allow.is_empty() {
+            return true;
+        }
+        self.allow.iter().any(|pat| glob_match_ci(pat, &lower))
+    }
+}
+
+fn parse_visibility_patterns(raw: &str) -> Vec<String> {
+    raw.split([',', '\n', ';'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut match_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            match_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            match_t += 1;
+            ti = match_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Immutable compiled view of the current `RuntimeSnapshot`.
 #[derive(Debug, Clone, Default)]
 pub struct LiveSnapshotState {
     pub snapshot: Option<RuntimeSnapshot>,
     pub providers_by_id: HashMap<String, ProviderSnapshot>,
     pub model_overrides: HashMap<String, String>,
+    pub overrides_index: ModelOverridesIndex,
+    pub visibility: ModelVisibility,
+    pub models_metadata: HashMap<String, ModelMetaSnapshot>,
     pub generation_id: u64,
 }
 
@@ -147,11 +372,24 @@ impl LiveSnapshotState {
             .map(|p| (p.provider_id.clone(), p.clone()))
             .collect();
         let model_overrides = extract_model_overrides(&snapshot);
+        let overrides_index = ModelOverridesIndex::from_snapshot(&snapshot);
+        let visibility = ModelVisibility::from_raw(
+            &snapshot.settings.model_visibility_allow,
+            &snapshot.settings.model_visibility_deny,
+        );
+        let models_metadata: HashMap<String, ModelMetaSnapshot> = snapshot
+            .models_metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let generation_id = snapshot.generation_id;
         Self {
             snapshot: Some(snapshot),
             providers_by_id,
             model_overrides,
+            overrides_index,
+            visibility,
+            models_metadata,
             generation_id,
         }
     }
@@ -188,6 +426,7 @@ fn extract_model_overrides(snapshot: &RuntimeSnapshot) -> HashMap<String, String
 pub struct SharedSnapshot {
     live: Arc<RwLock<Arc<LiveSnapshotState>>>,
     pools: Arc<Mutex<HashMap<String, ProviderRuntimePools>>>,
+    learned_facts: LearnedFactsStore,
     snapshot_path: Option<PathBuf>,
 }
 
@@ -196,8 +435,13 @@ impl SharedSnapshot {
         Self {
             live: Arc::new(RwLock::new(Arc::new(LiveSnapshotState::default()))),
             pools: Arc::new(Mutex::new(HashMap::new())),
+            learned_facts: LearnedFactsStore::new(),
             snapshot_path,
         }
+    }
+
+    pub fn learned_facts(&self) -> &LearnedFactsStore {
+        &self.learned_facts
     }
 
     pub fn snapshot_path(&self) -> Option<&Path> {
@@ -219,6 +463,10 @@ impl SharedSnapshot {
         snapshot
             .validate()
             .context("validating incoming runtime snapshot")?;
+        if !snapshot.config_dir.trim().is_empty() {
+            self.learned_facts
+                .sync_dir(Path::new(snapshot.config_dir.trim()));
+        }
         let generation = snapshot.generation_id;
         let next_live = Arc::new(LiveSnapshotState::from_snapshot(snapshot.clone()));
 

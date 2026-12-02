@@ -37,11 +37,13 @@ const HEAD_HEADERS: [(&str, &str); 8] = [
     ("retry_after", "retry-after"),
 ];
 
+type ClientCacheKey = (Option<String>, u64, u64);
+type ClientCacheMap = HashMap<ClientCacheKey, reqwest::Client>;
+
 /// Pooled `reqwest::Client` cache supporting direct + `http://`, `https://`, `socks5://`, `socks5h://` proxies.
 #[derive(Clone)]
 pub struct UpstreamClientPool {
-    direct: reqwest::Client,
-    proxied: Arc<Mutex<HashMap<String, reqwest::Client>>>,
+    clients: Arc<Mutex<ClientCacheMap>>,
 }
 
 impl Default for UpstreamClientPool {
@@ -52,38 +54,62 @@ impl Default for UpstreamClientPool {
 
 impl UpstreamClientPool {
     pub fn new() -> Self {
-        let direct = build_client(None).expect("default rustls direct client");
         Self {
-            direct,
-            proxied: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn client_for_proxy(&self, proxy_url: Option<&str>) -> Result<reqwest::Client> {
-        let Some(raw_url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(self.direct.clone());
+        self.client_for_proxy_with_timeouts(proxy_url, 15.0, 120.0)
+    }
+
+    pub fn client_for_proxy_with_timeouts(
+        &self,
+        proxy_url: Option<&str>,
+        connect_timeout_s: f64,
+        read_timeout_s: f64,
+    ) -> Result<reqwest::Client> {
+        let normalized_url = proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let connect_ms = ((connect_timeout_s.max(0.5)) * 1000.0).round() as u64;
+        let read_ms = if read_timeout_s > 0.0 {
+            (read_timeout_s * 1000.0).round() as u64
+        } else {
+            0
         };
+        let key = (normalized_url.clone(), connect_ms, read_ms);
         {
-            let guard = self.proxied.lock().expect("proxy client cache lock");
-            if let Some(existing) = guard.get(raw_url) {
+            let guard = self.clients.lock().expect("proxy client cache lock");
+            if let Some(existing) = guard.get(&key) {
                 return Ok(existing.clone());
             }
         }
-        let client = build_client(Some(raw_url))
-            .with_context(|| format!("building reqwest client for proxy {raw_url}"))?;
-        let mut guard = self.proxied.lock().expect("proxy client cache lock");
-        Ok(guard
-            .entry(raw_url.to_string())
-            .or_insert_with(|| client)
-            .clone())
+        let client =
+            build_client(normalized_url.as_deref(), connect_ms, read_ms).with_context(|| {
+                format!(
+                    "building reqwest client for proxy {:?}",
+                    normalized_url.as_deref().unwrap_or("direct")
+                )
+            })?;
+        let mut guard = self.clients.lock().expect("proxy client cache lock");
+        Ok(guard.entry(key).or_insert_with(|| client).clone())
     }
 }
 
-fn build_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
+fn build_client(
+    proxy_url: Option<&str>,
+    connect_timeout_ms: u64,
+    read_timeout_ms: u64,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .pool_idle_timeout(Duration::from_secs(60));
+    if read_timeout_ms > 0 {
+        builder = builder.read_timeout(Duration::from_millis(read_timeout_ms));
+    }
     if let Some(url) = proxy_url {
         let proxy =
             reqwest::Proxy::all(url).with_context(|| format!("invalid proxy URL '{url}'"))?;

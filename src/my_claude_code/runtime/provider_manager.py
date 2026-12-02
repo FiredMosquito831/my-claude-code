@@ -297,6 +297,25 @@ class ProviderRuntimeManager:
             target_dir = self._snapshot_config_dir
         else:
             target_dir = config_dir
+        catalogue_records = None
+        with contextlib.suppress(Exception):
+            from my_claude_code.application.catalogue_model import (
+                build_catalogue_models,
+            )
+            from my_claude_code.application.catalogue_snapshot import (
+                read_catalogue_snapshot,
+            )
+            from my_claude_code.config.harness_tiers import current_harness_tiers
+
+            snap = read_catalogue_snapshot(self)
+            if snap is not None:
+                catalogue_records = snap.records
+            else:
+                catalogue_records = build_catalogue_models(
+                    self._current.settings,
+                    self,
+                    harness_tiers=current_harness_tiers(),
+                )
         return emit_runtime_snapshot(
             self._current.settings,
             generation_id=self._current.generation_id,
@@ -307,6 +326,7 @@ class ProviderRuntimeManager:
             last_refresh_at=self._last_refresh_at,
             catalogue_from_store=self._catalogue_from_store,
             connected_provider_ids=self._connected_provider_ids(),
+            catalogue_records=catalogue_records,
         )
 
     @property
