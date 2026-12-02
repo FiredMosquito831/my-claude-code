@@ -41,7 +41,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 from loguru import logger
@@ -76,7 +76,6 @@ from my_claude_code.core.websearch.models import (
     WebSearchRequestOptions,
     WebSearchResponse,
 )
-from my_claude_code.providers.failure_policy import classify_provider_failure
 from my_claude_code.websearch.base import BaseWebSearchProvider
 from my_claude_code.websearch.errors import (
     KIND_DETAIL_TIMEOUT,
@@ -111,6 +110,24 @@ from .search_books import (
     search_route_health,
 )
 from .search_providers import runtime_provider
+
+
+def _unwired_classify_provider_failure(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("Search chain failure classifier is not wired")
+
+
+classify_provider_failure: Callable[..., Any] = _unwired_classify_provider_failure
+
+
+def set_search_chain_collaborators(
+    *,
+    failure_classifier: Callable[..., Any],
+) -> None:
+    """Register the provider-owned failure classifier for raw search errors."""
+
+    global classify_provider_failure
+    classify_provider_failure = failure_classifier
+
 
 #: How a chain entry is named to the route-health registry and in its log
 #: lines. Namespaced: ``ollama`` is both a model provider and a search service.

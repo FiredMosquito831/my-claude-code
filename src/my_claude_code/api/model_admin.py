@@ -26,10 +26,14 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Any
 
 from my_claude_code.api.marketplace_admin import marketplace_profile_update_problem
 from my_claude_code.api.request_pricing import write_1h_price_statements
+from my_claude_code.application.catalogues.commandcode import (
+    PROVIDER_ID as COMMANDCODE_PROVIDER_ID,
+)
 from my_claude_code.application.litellm_model_map import (
     LITELLM_SOURCE,
     LITELLM_SOURCE_LABEL,
@@ -75,9 +79,16 @@ from my_claude_code.application.model_kinds import (
     resolve_model_kind,
 )
 from my_claude_code.application.model_knowledge import (
+    MODELS_DEV_RUNG_BUCKET,
+    MODELS_DEV_RUNG_REFERENCE,
+    MODELS_DEV_RUNG_VOTE,
     ROW_SOURCE_LITELLM,
     ROW_SOURCE_OPENROUTER_LIVE,
     ROW_SOURCE_PROVIDER,
+    ModelDisplayFacts,
+    ModelDisplayFactsLookup,
+    ModelsDevKnowledge,
+    ModelsDevStatement,
     PublishedRow,
 )
 from my_claude_code.application.model_metadata import (
@@ -160,45 +171,311 @@ from my_claude_code.core.reasoning import (
 )
 from my_claude_code.core.tier_refs import TIER_PROMPT_CACHE_TTL_SETTINGS
 from my_claude_code.core.wire_capture import redact_wire_value
-from my_claude_code.providers.commandcode import (
-    COMMANDCODE_PROVIDER_ID,
-    commandcode_uses_anthropic_messages,
+
+
+def _default_uses_anthropic_messages(_model_id: str) -> bool:
+    return False
+
+
+def _default_cached_http_endpoints(_provider_id: str, _model_id: str) -> Sequence[str]:
+    return ()
+
+
+def _default_cached_provider_http_endpoints(
+    _provider_id: str, _model_ids: Sequence[str]
+) -> Sequence[tuple[str, int]]:
+    return ()
+
+
+def _default_catalogue_discovered_surfaces(
+    _provider_id: str, _model_id: str
+) -> Sequence[Any]:
+    return ()
+
+
+def _default_catalogue_surface(_provider_id: str, _model_id: str) -> Any | None:
+    return None
+
+
+def _default_declared_surfaces_for(_provider_id: str) -> tuple[ResponseSurface, ...]:
+    return ()
+
+
+def _default_learned_effort_values(
+    _words: tuple[str, ...],
+) -> Sequence[tuple[str, str]]:
+    return ()
+
+
+def _default_learned_surface_last_confirmed(
+    _provider_id: str, _model_id: str
+) -> Any | None:
+    return None
+
+
+def _default_preferred_surface_refusal_time(
+    _provider_id: str, _model_id: str, _surface: ResponseSurface
+) -> Any | None:
+    return None
+
+
+def _default_surface_profile_for(_provider_id: str) -> Any | None:
+    return None
+
+
+def _default_cross_provider_match(_provider_id: str, _model_id: str) -> Any | None:
+    return None
+
+
+def _default_declared_modalities_lookup() -> ModalitiesLookup:
+    return lambda _provider_id, _model_id: (None, None)
+
+
+def _default_declared_modalities_tiered(
+    _provider_id: str, _model_id: str
+) -> tuple[DeclaredModalities | None, ResolutionTier | None]:
+    return (None, None)
+
+
+def _default_model_context_length_tiered(
+    _provider_id: str, _model_id: str
+) -> tuple[int | None, ResolutionTier | None]:
+    return (None, None)
+
+
+def _default_model_display_facts_lookup() -> ModelDisplayFactsLookup:
+    empty = ModelDisplayFacts(
+        release_date=(None, None),
+        knowledge_cutoff=(None, None),
+        description=(None, None),
+        deprecated=(None, None),
+    )
+    return lambda _provider_id, _model_id: empty
+
+
+def _default_model_output_limit_tiered(
+    _provider_id: str, _model_id: str
+) -> tuple[int | None, ResolutionTier | None]:
+    return (None, None)
+
+
+def _default_model_output_modalities_tiered(
+    _provider_id: str, _model_id: str
+) -> tuple[tuple[str, ...] | None, ResolutionTier | None]:
+    return (None, None)
+
+
+def _default_model_prices_tiered(
+    _provider_id: str, _model_id: str
+) -> dict[str, tuple[float | None, ResolutionTier | None]]:
+    return {}
+
+
+def _default_model_reasoning_capability_tiered(
+    _provider_id: str, _model_id: str
+) -> tuple[ModelReasoningCapability | None, Mapping[str, ResolutionTier]]:
+    return (None, {})
+
+
+def _default_model_tool_call_tiered(
+    _provider_id: str, _model_id: str
+) -> tuple[bool | None, ResolutionTier | None]:
+    return (None, None)
+
+
+def _default_model_vision_tiered(
+    _provider_id: str, _model_id: str
+) -> tuple[bool | None, ResolutionTier | None]:
+    return (None, None)
+
+
+def _default_models_dev_cache_path() -> Path:
+    return Path("models-dev.json")
+
+
+def _default_models_dev_describes_provider(_provider_id: str) -> bool:
+    return False
+
+
+def _default_models_dev_knowledge(
+    _provider_id: str, _model_id: str
+) -> ModelsDevKnowledge:
+    return ModelsDevKnowledge(
+        has_bucket=False,
+        fetched_at=None,
+        statements={},
+        rows=(),
+        discovery_fill={},
+    )
+
+
+def _default_models_dev_type_lookup() -> ModelTypeLookup:
+    return lambda _provider_id, _model_id: (None, None)
+
+
+commandcode_uses_anthropic_messages: Callable[[str], bool] = (
+    _default_uses_anthropic_messages
 )
-from my_claude_code.providers.openai_chat import (
-    CLIENT_FAMILY_ORDER,
-    cached_declared_http_endpoints,
-    cached_provider_http_endpoints,
-    catalogue_discovered_surfaces,
-    catalogue_surface,
-    declared_surfaces_for,
-    learned_effort_values,
-    learned_surface_last_confirmed,
-    preferred_surface_refusal_time,
-    surface_profile_for,
+CLIENT_FAMILY_ORDER: Mapping[Any, tuple[ResponseSurface, ...]] = {}
+cached_declared_http_endpoints: Callable[[str, str], Sequence[str]] = (
+    _default_cached_http_endpoints
 )
-from my_claude_code.providers.runtime.models_dev import (
-    MODELS_DEV_RUNG_BUCKET,
-    MODELS_DEV_RUNG_REFERENCE,
-    MODELS_DEV_RUNG_VOTE,
-    ModelDisplayFactsLookup,
-    ModelsDevKnowledge,
-    ModelsDevStatement,
-    cross_provider_match,
-    declared_modalities_lookup,
-    declared_modalities_tiered,
-    model_context_length_tiered,
-    model_display_facts_lookup,
-    model_output_limit_tiered,
-    model_output_modalities_tiered,
-    model_prices_tiered,
-    model_reasoning_capability_tiered,
-    model_tool_call_tiered,
-    model_vision_tiered,
-    models_dev_cache_path,
-    models_dev_describes_provider,
-    models_dev_knowledge,
-    models_dev_type_lookup,
+cached_provider_http_endpoints: Callable[
+    [str, Sequence[str]], Sequence[tuple[str, int]]
+] = _default_cached_provider_http_endpoints
+catalogue_discovered_surfaces: Callable[[str, str], Sequence[Any]] = (
+    _default_catalogue_discovered_surfaces
 )
+catalogue_surface: Callable[[str, str], Any | None] = _default_catalogue_surface
+declared_surfaces_for: Callable[[str], tuple[ResponseSurface, ...]] = (
+    _default_declared_surfaces_for
+)
+learned_effort_values: Callable[[tuple[str, ...]], Sequence[tuple[str, str]]] = (
+    _default_learned_effort_values
+)
+learned_surface_last_confirmed: Callable[[str, str], Any | None] = (
+    _default_learned_surface_last_confirmed
+)
+preferred_surface_refusal_time: Callable[[str, str, ResponseSurface], Any | None] = (
+    _default_preferred_surface_refusal_time
+)
+surface_profile_for: Callable[[str], Any | None] = _default_surface_profile_for
+cross_provider_match: Callable[[str, str], Any | None] = _default_cross_provider_match
+declared_modalities_lookup: Callable[[], ModalitiesLookup] = (
+    _default_declared_modalities_lookup
+)
+declared_modalities_tiered: Callable[
+    [str, str], tuple[DeclaredModalities | None, ResolutionTier | None]
+] = _default_declared_modalities_tiered
+model_context_length_tiered: Callable[
+    [str, str], tuple[int | None, ResolutionTier | None]
+] = _default_model_context_length_tiered
+model_display_facts_lookup: Callable[[], ModelDisplayFactsLookup] = (
+    _default_model_display_facts_lookup
+)
+model_output_limit_tiered: Callable[
+    [str, str], tuple[int | None, ResolutionTier | None]
+] = _default_model_output_limit_tiered
+model_output_modalities_tiered: Callable[
+    [str, str], tuple[tuple[str, ...] | None, ResolutionTier | None]
+] = _default_model_output_modalities_tiered
+model_prices_tiered: Callable[
+    [str, str], dict[str, tuple[float | None, ResolutionTier | None]]
+] = _default_model_prices_tiered
+model_reasoning_capability_tiered: Callable[
+    [str, str], tuple[ModelReasoningCapability | None, Mapping[str, ResolutionTier]]
+] = _default_model_reasoning_capability_tiered
+model_tool_call_tiered: Callable[
+    [str, str], tuple[bool | None, ResolutionTier | None]
+] = _default_model_tool_call_tiered
+model_vision_tiered: Callable[[str, str], tuple[bool | None, ResolutionTier | None]] = (
+    _default_model_vision_tiered
+)
+models_dev_cache_path: Callable[[], Path] = _default_models_dev_cache_path
+models_dev_describes_provider: Callable[[str], bool] = (
+    _default_models_dev_describes_provider
+)
+models_dev_knowledge: Callable[[str, str], ModelsDevKnowledge] = (
+    _default_models_dev_knowledge
+)
+models_dev_type_lookup: Callable[[], ModelTypeLookup] = _default_models_dev_type_lookup
+
+
+def set_model_admin_collaborators(
+    *,
+    commandcode_messages: Callable[[str], bool],
+    client_family_order: Mapping[Any, tuple[ResponseSurface, ...]],
+    declared_http_endpoints: Callable[[str, str], Sequence[str]],
+    provider_http_endpoints: Callable[[str, Sequence[str]], Sequence[tuple[str, int]]],
+    discovered_surfaces: Callable[[str, str], Sequence[Any]],
+    surface_resolver: Callable[[str, str], Any | None],
+    declared_surfaces: Callable[[str], tuple[ResponseSurface, ...]],
+    effort_values: Callable[[tuple[str, ...]], Sequence[tuple[str, str]]],
+    surface_last_confirmed: Callable[[str, str], Any | None],
+    surface_refusal_time: Callable[[str, str, ResponseSurface], Any | None],
+    surface_profile: Callable[[str], Any | None],
+    cross_match: Callable[[str, str], Any | None],
+    modalities_lookup: Callable[[], ModalitiesLookup],
+    modalities_tiered: Callable[
+        [str, str], tuple[DeclaredModalities | None, ResolutionTier | None]
+    ],
+    context_length_tiered: Callable[
+        [str, str], tuple[int | None, ResolutionTier | None]
+    ],
+    display_facts_lookup: Callable[[], ModelDisplayFactsLookup],
+    output_limit_tiered: Callable[[str, str], tuple[int | None, ResolutionTier | None]],
+    output_modalities_tiered: Callable[
+        [str, str], tuple[tuple[str, ...] | None, ResolutionTier | None]
+    ],
+    prices_tiered: Callable[
+        [str, str], dict[str, tuple[float | None, ResolutionTier | None]]
+    ],
+    reasoning_capability_tiered: Callable[
+        [str, str], tuple[ModelReasoningCapability | None, Mapping[str, ResolutionTier]]
+    ],
+    tool_call_tiered: Callable[[str, str], tuple[bool | None, ResolutionTier | None]],
+    vision_tiered: Callable[[str, str], tuple[bool | None, ResolutionTier | None]],
+    cache_path: Callable[[], Path],
+    describes_provider: Callable[[str], bool],
+    knowledge: Callable[[str, str], ModelsDevKnowledge],
+    type_lookup: Callable[[], ModelTypeLookup],
+) -> None:
+    """Register the provider-owned model inspection collaborators."""
+
+    global commandcode_uses_anthropic_messages
+    global CLIENT_FAMILY_ORDER
+    global cached_declared_http_endpoints
+    global cached_provider_http_endpoints
+    global catalogue_discovered_surfaces
+    global catalogue_surface
+    global declared_surfaces_for
+    global learned_effort_values
+    global learned_surface_last_confirmed
+    global preferred_surface_refusal_time
+    global surface_profile_for
+    global cross_provider_match
+    global declared_modalities_lookup
+    global declared_modalities_tiered
+    global model_context_length_tiered
+    global model_display_facts_lookup
+    global model_output_limit_tiered
+    global model_output_modalities_tiered
+    global model_prices_tiered
+    global model_reasoning_capability_tiered
+    global model_tool_call_tiered
+    global model_vision_tiered
+    global models_dev_cache_path
+    global models_dev_describes_provider
+    global models_dev_knowledge
+    global models_dev_type_lookup
+
+    commandcode_uses_anthropic_messages = commandcode_messages
+    CLIENT_FAMILY_ORDER = client_family_order
+    cached_declared_http_endpoints = declared_http_endpoints
+    cached_provider_http_endpoints = provider_http_endpoints
+    catalogue_discovered_surfaces = discovered_surfaces
+    catalogue_surface = surface_resolver
+    declared_surfaces_for = declared_surfaces
+    learned_effort_values = effort_values
+    learned_surface_last_confirmed = surface_last_confirmed
+    preferred_surface_refusal_time = surface_refusal_time
+    surface_profile_for = surface_profile
+    cross_provider_match = cross_match
+    declared_modalities_lookup = modalities_lookup
+    declared_modalities_tiered = modalities_tiered
+    model_context_length_tiered = context_length_tiered
+    model_display_facts_lookup = display_facts_lookup
+    model_output_limit_tiered = output_limit_tiered
+    model_output_modalities_tiered = output_modalities_tiered
+    model_prices_tiered = prices_tiered
+    model_reasoning_capability_tiered = reasoning_capability_tiered
+    model_tool_call_tiered = tool_call_tiered
+    model_vision_tiered = vision_tiered
+    models_dev_cache_path = cache_path
+    models_dev_describes_provider = describes_provider
+    models_dev_knowledge = knowledge
+    models_dev_type_lookup = type_lookup
+
 
 #: The ``model_id`` a fact about the whole provider is stored under.
 #:
@@ -364,14 +641,19 @@ PROMPT_CACHE_ROUTE_NOTE = (
     "provider/model ref."
 )
 
+
 #: Providers that send some of their models over Anthropic's Messages protocol
 #: by a rule of their own rather than through a declared wire surface
 #: (7.105.0). Each value is the very function the provider delegates on, so the
 #: page and the request can never disagree about which models a lifetime can
 #: reach. Every other gateway's Messages models are the ones whose resolved
 #: wire surface is ``messages``.
+def _commandcode_messages_rule(model_id: str) -> bool:
+    return commandcode_uses_anthropic_messages(model_id)
+
+
 MESSAGES_PROTOCOL_MODEL_RULES: Mapping[str, Callable[[str], bool]] = {
-    COMMANDCODE_PROVIDER_ID: commandcode_uses_anthropic_messages,
+    COMMANDCODE_PROVIDER_ID: _commandcode_messages_rule,
 }
 
 

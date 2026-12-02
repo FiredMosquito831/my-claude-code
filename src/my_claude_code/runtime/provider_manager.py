@@ -1,6 +1,7 @@
 """Single-owner provider generations and application model catalog."""
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
@@ -47,6 +48,7 @@ from my_claude_code.config.model_overrides import (
     current_model_overrides,
     model_ref_for,
 )
+from my_claude_code.config.paths import config_dir_path
 from my_claude_code.config.provider_catalog import (
     PROVIDER_CATALOG,
     configured_credential_values,
@@ -116,6 +118,7 @@ from my_claude_code.runtime.catalogue_store import (
     store_market_snapshot,
     store_provider_rows,
 )
+from my_claude_code.runtime.rust_snapshot import emit_runtime_snapshot
 
 ProviderRuntimeFactory = Callable[[Settings], ProviderRuntime]
 ConnectedProviderIds = Callable[[], tuple[str, ...]]
@@ -265,6 +268,11 @@ class ProviderRuntimeManager:
         self._unpublished: set[ProviderRuntime] = set()
         self._closing = False
         self._closed = False
+        self._snapshot_config_dir: Path | None = None
+        try:
+            self._snapshot_config_dir = config_dir_path()
+        except Exception:
+            self._snapshot_config_dir = None
         self._current = _ProviderGeneration(
             generation_id=1,
             settings=settings,
@@ -272,6 +280,34 @@ class ProviderRuntimeManager:
         )
         self._trace_published(self._current, previous=None, reason="startup")
         _install_credential_digests(settings)
+        self.emit_snapshot("startup", config_dir=self._snapshot_config_dir)
+
+    def emit_snapshot(
+        self,
+        trigger: str,
+        *,
+        config_dir: Path | None = None,
+    ) -> Path | None:
+        """Emit the current runtime snapshot non-fatally."""
+        if self._closing or self._closed:
+            return None
+        if config_dir is None:
+            with contextlib.suppress(Exception):
+                self._snapshot_config_dir = config_dir_path()
+            target_dir = self._snapshot_config_dir
+        else:
+            target_dir = config_dir
+        return emit_runtime_snapshot(
+            self._current.settings,
+            generation_id=self._current.generation_id,
+            trigger=trigger,
+            config_dir=target_dir,
+            cached_models=self._model_cache.cached_model_ids(),
+            catalogue_inputs=self.catalogue_snapshot_inputs(),
+            last_refresh_at=self._last_refresh_at,
+            catalogue_from_store=self._catalogue_from_store,
+            connected_provider_ids=self._connected_provider_ids(),
+        )
 
     @property
     def current_generation_id(self) -> int:
@@ -954,6 +990,7 @@ class ProviderRuntimeManager:
         if self._closing or self._closed:
             return
         self._publish_model_catalog()
+        self.emit_snapshot("models_dev_refresh", config_dir=self._snapshot_config_dir)
 
     def set_discovery_result_listener(
         self, listener: Callable[[ProviderModelRefreshResult], None] | None
@@ -1053,6 +1090,7 @@ class ProviderRuntimeManager:
                 self._model_cache.remove_provider(provider_id)
                 self._discovery_status.pop(provider_id, None)
                 self._publish_model_catalog()
+                self.emit_snapshot(f"connected_provider:{provider_id}")
                 return ProviderModelRefreshResult()
             self._model_cache.add_provider(provider_id)
             discovery = ProviderModelDiscovery(
@@ -1064,6 +1102,7 @@ class ProviderRuntimeManager:
             result = await discovery.refresh_provider(provider_id)
             self._record_discovery_results(result)
             self._publish_model_catalog()
+            self.emit_snapshot(f"connected_provider:{provider_id}")
             return result
 
     async def refresh_providers(
@@ -1095,6 +1134,7 @@ class ProviderRuntimeManager:
             self._record_discovery_results(result, notify=False)
             if result.refreshed_provider_ids:
                 self._publish_model_catalog()
+                self.emit_snapshot("refresh_providers")
             return result
 
     async def refresh_provider_models(
@@ -1131,6 +1171,7 @@ class ProviderRuntimeManager:
                     break
             self._record_discovery_results(result)
             self._publish_model_catalog()
+            self.emit_snapshot(f"refresh_provider:{provider_id}")
             return result
 
     def _sync_declared_endpoints_snapshot(self) -> None:
@@ -1276,6 +1317,7 @@ class ProviderRuntimeManager:
             loaded,
             max(0.0, time.time() - written_at),
         )
+        self.emit_snapshot("stored_catalogue", config_dir=self._snapshot_config_dir)
         return loaded
 
     def _store_catalogue(self, computed_at: float) -> None:
@@ -1438,6 +1480,7 @@ class ProviderRuntimeManager:
                 carried=carried,
             )
             self._trace_retired(previous, reason=reason)
+            self.emit_snapshot(reason)
 
             if background_refresh:
                 self._refresh_task = asyncio.create_task(
@@ -1552,6 +1595,7 @@ class ProviderRuntimeManager:
             self._catalogue_from_store = False
             self._record_discovery_results(result, at=self._last_refresh_at)
             self._publish_model_catalog()
+            self.emit_snapshot("discovery_sweep")
             # On a worker thread: a 1 MB document written under the event loop
             # is a stall on every configured provider's behalf, and nothing
             # waits for this.

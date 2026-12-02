@@ -19,6 +19,7 @@ from my_claude_code.providers.media.registry import MEDIA_REGISTRY
 from my_claude_code.providers.nvidia_nim.voice import NvidiaNimTranscriber
 from my_claude_code.providers.runtime.discovery import live_connected_provider_ids
 
+from .api_wiring import wire_api_collaborators
 from .application import ApplicationRuntime, RestartCallback
 from .asgi import RuntimeASGIApp
 from .harness_catalogues import HarnessCatalogueFanoutPublisher
@@ -38,6 +39,7 @@ def build_asgi_app(
     listening_socket: ListeningSocket | None = None,
 ) -> RuntimeASGIApp:
     """Construct the complete server application and its resource owner."""
+    wire_api_collaborators()
     log_path = Path(os.getenv("LOG_FILE", server_log_path()))
     configure_logging(
         log_path,

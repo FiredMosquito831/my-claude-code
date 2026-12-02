@@ -34,9 +34,9 @@ failures" rule (III.5) -- per the table in
 """
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from my_claude_code.application.route_health import RouteHealthRegistry
 from my_claude_code.config.constants import WEB_SEARCH_QUOTA_COOLDOWN_SECONDS_DEFAULT
@@ -47,9 +47,6 @@ from my_claude_code.core.rate_limit import (
     RateLimitCooldown,
     retry_after_from_body,
 )
-from my_claude_code.providers.credential_rotation import CredentialRotationState
-from my_claude_code.providers.failure_policy import is_quota_error, quota_failure
-from my_claude_code.providers.rate_limit import ProviderRateLimiter
 from my_claude_code.websearch.base import (
     BaseWebSearchProvider,
     WebSearchProviderConfig,
@@ -62,6 +59,58 @@ from my_claude_code.websearch.errors import (
     WebSearchError,
     WebSearchRateLimitError,
 )
+
+
+def _unwired_rotation_state(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("Search books rotation state factory is not wired")
+
+
+def _unwired_rate_limiter(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("Search books rate limiter factory is not wired")
+
+
+def _unwired_is_quota_error(_error: BaseException) -> bool:
+    return False
+
+
+def _unwired_quota_failure(
+    error: BaseException, cooldown_seconds: float
+) -> ExecutionFailure:
+    return ExecutionFailure(
+        kind=FailureKind.QUOTA,
+        status_code=402,
+        message=str(error),
+        retryable=False,
+        retry_after_seconds=cooldown_seconds,
+    )
+
+
+CredentialRotationState: Callable[..., Any] = _unwired_rotation_state
+ProviderRateLimiter: Callable[..., Any] = _unwired_rate_limiter
+is_quota_error: Callable[[BaseException], bool] = _unwired_is_quota_error
+quota_failure: Callable[[BaseException, float], ExecutionFailure] = (
+    _unwired_quota_failure
+)
+
+
+def set_search_books_collaborators(
+    *,
+    rotation_state_cls: Callable[..., Any],
+    rate_limiter_cls: Callable[..., Any],
+    quota_error_check: Callable[[BaseException], bool],
+    quota_failure_builder: Callable[[BaseException, float], ExecutionFailure],
+) -> None:
+    """Register provider-owned rotation, limiter, and quota helpers."""
+
+    global CredentialRotationState
+    global ProviderRateLimiter
+    global is_quota_error
+    global quota_failure
+    CredentialRotationState = rotation_state_cls
+    ProviderRateLimiter = rate_limiter_cls
+    is_quota_error = quota_error_check
+    quota_failure = quota_failure_builder
+
 
 #: The limiter's constructor insists on a positive concurrency bound. The door
 #: never takes a concurrency slot (``ProviderRateLimiter.concurrency_slot``),

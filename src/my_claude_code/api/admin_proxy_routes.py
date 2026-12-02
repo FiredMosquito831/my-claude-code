@@ -37,7 +37,7 @@ import asyncio
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 from my_claude_code.api.admin_routes import require_loopback_admin
 from my_claude_code.api.dependencies import get_services
 from my_claude_code.api.ports import AdminRuntimePort, ApiServices
+from my_claude_code.application.ports import MaskedExit
 from my_claude_code.application.proxy_check import (
     check_budget,
     check_endpoints,
@@ -147,11 +148,43 @@ from my_claude_code.core.proxy_exit_memory import (
     forget_exits,
 )
 from my_claude_code.core.proxy_rotation import PROXY_HEALTH, PROXY_INTERCEPTION
-from my_claude_code.providers.runtime.config import (
-    MaskedExit,
-    direct_exit_refusal,
-    masked_exit_for,
-)
+
+
+def _default_direct_exit_refusal(
+    _provider_id: str,
+    _static_proxy: str,
+    _settings: Settings,
+    *,
+    name: str = "",
+) -> str:
+    return ""
+
+
+def _default_masked_exit_for(
+    _provider_id: str,
+    static_proxy: str,
+    _settings: Settings,
+    *,
+    name: str = "",
+) -> MaskedExit:
+    return MaskedExit(proxy=static_proxy or None)
+
+
+direct_exit_refusal: Callable[..., str] = _default_direct_exit_refusal
+masked_exit_for: Callable[..., MaskedExit] = _default_masked_exit_for
+
+
+def set_proxy_exit_collaborators(
+    *,
+    direct_refusal: Callable[..., str],
+    masked_exit: Callable[..., MaskedExit],
+) -> None:
+    """Register the provider-owned proxy exit resolvers."""
+
+    global direct_exit_refusal, masked_exit_for
+    direct_exit_refusal = direct_refusal
+    masked_exit_for = masked_exit
+
 
 router = APIRouter()
 

@@ -29,6 +29,16 @@ from typing import Any
 import httpx
 from loguru import logger
 
+from my_claude_code.application.model_knowledge import (
+    MODELS_DEV_RUNG_BUCKET,
+    MODELS_DEV_RUNG_REFERENCE,
+    MODELS_DEV_RUNG_VOTE,
+    ModelDisplayFacts,
+    ModelDisplayFactsLookup,
+    ModelsDevKnowledge,
+    ModelsDevRow,
+    ModelsDevStatement,
+)
 from my_claude_code.application.model_metadata import (
     DeclaredModalities,
     ModelReasoningCapability,
@@ -2888,23 +2898,6 @@ def model_audio_prices_tiered(
     }
 
 
-@dataclass(frozen=True, slots=True)
-class ModelDisplayFacts:
-    """models.dev's four display facts for one model, each with its rung (7.85.0).
-
-    ``(None, None)`` for a fact no rung states. ``deprecated`` is ``False``
-    where models.dev lists the model as current, which is not a retirement.
-    """
-
-    release_date: tuple[str | None, ResolutionTier | None]
-    knowledge_cutoff: tuple[str | None, ResolutionTier | None]
-    description: tuple[str | None, ResolutionTier | None]
-    deprecated: tuple[bool | None, ResolutionTier | None]
-
-
-type ModelDisplayFactsLookup = Callable[[str, str], ModelDisplayFacts]
-
-
 #: The four display facts' own memo (7.85.0), keyed exactly as
 #: :data:`_field_answer_cache` is but held apart from it: the Models page asks
 #: four more questions per model, and sharing the 20,000-entry memo would make
@@ -3068,63 +3061,6 @@ def resolve_model_reasoning_capability(
 # index directly rather than through :func:`cross_provider_match`, so asking
 # about a provider that HAS a bucket never writes that function's
 # "approximate match" log line about a provider it was never run for.
-
-#: The three models.dev rungs, in the order the ladder reads them.
-MODELS_DEV_RUNG_BUCKET = "bucket"
-MODELS_DEV_RUNG_REFERENCE = "openrouter_copy"
-MODELS_DEV_RUNG_VOTE = "vote"
-
-
-@dataclass(frozen=True, slots=True)
-class ModelsDevStatement:
-    """What one models.dev rung states about one field of one model (7.86.0).
-
-    ``consulted`` is whether the ladder reads this rung for this provider at
-    all: a provider with a models.dev bucket never reads outside it, so its
-    OpenRouter-copy and vote statements are shown for completeness and are
-    never an answer. ``reporters``/``agreement`` are the vote's sample (rows
-    that stated the field at the rung that answered, and the share that
-    agreed); ``None`` for a single-row rung.
-    """
-
-    rung: str
-    tier: ResolutionTier
-    value: Any
-    consulted: bool = True
-    reporters: int | None = None
-    agreement: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ModelsDevRow:
-    """One models.dev row a rung matched, verbatim (7.86.0)."""
-
-    rung: str
-    tier: ResolutionTier
-    #: The models.dev provider id (bucket) the row is filed under.
-    bucket: str
-    #: The row's own id in that bucket.
-    model_key: str
-    row: Mapping[str, Any]
-    consulted: bool = True
-
-
-@dataclass(frozen=True, slots=True)
-class ModelsDevKnowledge:
-    """Every models.dev statement and row about one model (7.86.0)."""
-
-    #: Whether models.dev has a bucket of this provider's own.
-    has_bucket: bool
-    #: When the bytes on disk were fetched, ISO-8601; ``None`` with no file.
-    fetched_at: str | None
-    statements: Mapping[str, tuple[ModelsDevStatement, ...]]
-    rows: tuple[ModelsDevRow, ...]
-    #: What :func:`enrich_model_infos` fills into the record at discovery --
-    #: the provider-blind name match, own bucket first, field by field -- for
-    #: the four fields it fills (``context_length``, ``input_price``,
-    #: ``output_price``, ``supports_vision``). It records no rung, which is why
-    #: the page says "provider /models or models.dev" for those fields.
-    discovery_fill: Mapping[str, Any]
 
 
 def _discovery_fill(

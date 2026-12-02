@@ -96,7 +96,7 @@ first as *not measured by this provider*.
 
 import asyncio
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -128,18 +128,75 @@ from my_claude_code.core.usage.reading import (
     state_of,
 )
 from my_claude_code.core.usage_capture import OBSERVER, PassiveQuotaSnapshot
-from my_claude_code.providers.runtime.usage_reads import (
-    eligible_oauth_accounts,
-    is_default_credential_resolver,
-    live_observer_snapshots,
-    perform_account_reads,
-    perform_read,
-)
 
 from .admin_routes import require_loopback_admin
 from .credential_display import configured_oauth_pools, configured_pools
 from .dependencies import get_services
 from .ports import ApiServices
+
+
+def _default_eligible_oauth_accounts(_provider_id: str) -> list[str]:
+    return []
+
+
+def _default_is_default_credential_resolver() -> bool:
+    return True
+
+
+def _default_live_observer_snapshots() -> dict[str, Any]:
+    return {}
+
+
+async def _default_perform_read(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("Usage reader collaborator not wired")
+
+
+async def _default_perform_account_reads(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    return {}
+
+
+def _default_models_dev_api_hosts() -> Mapping[str, frozenset[str]]:
+    return {}
+
+
+eligible_oauth_accounts: Callable[[str], list[str]] = _default_eligible_oauth_accounts
+is_default_credential_resolver: Callable[[], bool] = (
+    _default_is_default_credential_resolver
+)
+live_observer_snapshots: Callable[[], dict[str, Any]] = _default_live_observer_snapshots
+perform_read: Callable[..., Awaitable[Any]] = _default_perform_read
+perform_account_reads: Callable[..., Awaitable[Mapping[str, Any]]] = (
+    _default_perform_account_reads
+)
+models_dev_api_hosts: Callable[[], Mapping[str, frozenset[str]]] = (
+    _default_models_dev_api_hosts
+)
+
+
+def set_usage_read_collaborators(
+    *,
+    eligible_accounts: Callable[[str], list[str]],
+    default_resolver_check: Callable[[], bool],
+    observer_snapshots: Callable[[], dict[str, Any]],
+    single_read: Callable[..., Awaitable[Any]],
+    account_reads: Callable[..., Awaitable[Mapping[str, Any]]],
+    api_hosts: Callable[[], Mapping[str, frozenset[str]]],
+) -> None:
+    """Register the provider-owned usage read and models.dev host collaborators."""
+
+    global eligible_oauth_accounts
+    global is_default_credential_resolver
+    global live_observer_snapshots
+    global perform_read
+    global perform_account_reads
+    global models_dev_api_hosts
+    eligible_oauth_accounts = eligible_accounts
+    is_default_credential_resolver = default_resolver_check
+    live_observer_snapshots = observer_snapshots
+    perform_read = single_read
+    perform_account_reads = account_reads
+    models_dev_api_hosts = api_hosts
+
 
 router = APIRouter()
 
@@ -768,10 +825,6 @@ def _recognise(provider_id: str, base_url: str) -> tuple[str, str] | None:
 
     host = _host_of(base_url)
     if host:
-        from my_claude_code.providers.runtime.models_dev import (
-            models_dev_api_hosts,
-        )
-
         claimants = models_dev_api_hosts().get(host)
         if claimants is not None and len(claimants) == 1:
             name = next(iter(claimants))

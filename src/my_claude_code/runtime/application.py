@@ -156,6 +156,7 @@ from my_claude_code.providers.runtime.reasoning_probe import (
 )
 from my_claude_code.websearch.analytics import retune_shared_store
 
+from .api_wiring import ensure_api_collaborators_wired
 from .discovery_timer import ProviderDiscoveryTimer, resolve_refresh_interval
 from .loop_heartbeat import LoopHeartbeat
 from .provider_manager import ProviderRuntimeManager
@@ -349,6 +350,7 @@ class ApplicationRuntime:
         process_restart_callback: RestartCallback | None = None,
         remote_hub: RemoteRuntimeHub | None = None,
     ) -> None:
+        ensure_api_collaborators_wired()
         self.provider_manager = provider_manager
         self._transcriber = transcriber
         self._restart_callback = restart_callback
@@ -744,6 +746,7 @@ class ApplicationRuntime:
             self._pending_fields = (
                 [] if restart["automatic"] else list(prepared.pending_fields)
             )
+            self.provider_manager.emit_snapshot("admin_apply_pending")
             return result
 
         result: dict[str, Any] = {}
@@ -1657,7 +1660,13 @@ class ApplicationRuntime:
                 return await self.provider_manager.connected_provider_changed(
                     provider_id, connected=True
                 )
+            if not rebuild:
+                self.provider_manager.emit_snapshot(f"oauth:{provider_id}")
             return ProviderModelRefreshResult()
+
+    def notify_runtime_snapshot(self, trigger: str) -> None:
+        """Emit a fresh runtime snapshot after an out-of-band config mutation."""
+        self.provider_manager.emit_snapshot(trigger)
 
     async def refresh_models(self) -> ProviderModelRefreshResult:
         # Deliberately not named again here: ``refresh_model_list_cache``

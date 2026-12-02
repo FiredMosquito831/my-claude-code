@@ -17,11 +17,40 @@ failures charge a key; only the bench lengths stay each pool's own (the
 default route keeps its pool's lockout ladder and 429 window).
 """
 
+from collections.abc import Callable
+
 from my_claude_code.core.rate_limit import DEFAULT_RATE_LIMIT_COOLDOWN
-from my_claude_code.providers.credential_rotation import credential_failure_class
-from my_claude_code.providers.recovery import region_refusal_on_cause_chain
 
 from .search_books import translate_search_error
+
+
+def _unwired_credential_failure_class(_error: BaseException) -> str | None:
+    return None
+
+
+def _unwired_region_refusal_on_cause_chain(_error: BaseException) -> bool:
+    return False
+
+
+credential_failure_class: Callable[[BaseException], str | None] = (
+    _unwired_credential_failure_class
+)
+region_refusal_on_cause_chain: Callable[[BaseException], bool] = (
+    _unwired_region_refusal_on_cause_chain
+)
+
+
+def set_search_key_charge_collaborators(
+    *,
+    failure_classifier: Callable[[BaseException], str | None],
+    region_refusal_checker: Callable[[BaseException], bool],
+) -> None:
+    """Register provider-owned credential failure classification helpers."""
+
+    global credential_failure_class
+    global region_refusal_on_cause_chain
+    credential_failure_class = failure_classifier
+    region_refusal_on_cause_chain = region_refusal_checker
 
 
 def no_chain_key_charge(error: BaseException) -> str | None:

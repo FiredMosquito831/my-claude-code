@@ -170,6 +170,18 @@ def live_fills_gap(existing: object, live: object) -> bool:
     return existing is None and live is not None
 
 
+@dataclass(frozen=True, slots=True)
+class LiveWrite1hPrice:
+    """What OpenRouter's live list states as one route's 1-hour write price (7.111.0)."""
+
+    per_million: float
+    #: The rows' ids and how the asking id met them -- the rung's own words.
+    slugs: tuple[str, ...]
+    match: str
+    #: True when the asking provider IS OpenRouter: the price is its own list's.
+    own_list: bool
+
+
 __all__ = [
     "LIVE_MATCH_BARE",
     "LIVE_MATCH_BARE_TAGGED",
@@ -181,6 +193,7 @@ __all__ = [
     "LiveCatalogue",
     "LiveLookup",
     "LiveModel",
+    "LiveWrite1hPrice",
     "live_fills_gap",
     "live_wins_intrinsic",
 ]

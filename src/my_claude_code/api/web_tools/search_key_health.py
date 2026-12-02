@@ -26,9 +26,18 @@ from typing import Any
 
 from my_claude_code.config.model_refs import parse_model_ref_chain
 from my_claude_code.config.settings import Settings
-from my_claude_code.providers.credential_rotation import QUOTA_BENCH_REASON
 
 from .search_books import SearchKeyBooks
+
+QUOTA_BENCH_REASON: str = ""
+
+
+def set_search_key_health_collaborators(*, quota_bench_reason: str) -> None:
+    """Register the provider-owned quota bench reason sentinel."""
+
+    global QUOTA_BENCH_REASON
+    QUOTA_BENCH_REASON = quota_bench_reason
+
 
 #: The model metrics' state names (``PoolHealthState.name``) -> the one
 #: spelling the page reads (``PoolHealthState.value``, the pool snapshot's).
@@ -141,7 +150,7 @@ def _books_reason(state: str, cooldown_reason: object) -> str | None:
     if state == "cooldown":
         return (
             REASON_OUT_OF_CREDITS
-            if cooldown_reason == QUOTA_BENCH_REASON
+            if QUOTA_BENCH_REASON and cooldown_reason == QUOTA_BENCH_REASON
             else REASON_RATE_LIMITED
         )
     return REASON_FAILURES

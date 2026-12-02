@@ -65,6 +65,7 @@ from my_claude_code.application.openrouter_live import (
     LIVE_MATCH_TAG_STRIPPED,
     LiveCatalogue,
     LiveModel,
+    LiveWrite1hPrice,
 )
 from my_claude_code.config.paths import config_dir_path
 from my_claude_code.config.provider_catalog import (
@@ -474,18 +475,6 @@ def listed_write_1h_per_million(row: Mapping[str, Any]) -> float | None:
     if not isinstance(pricing, Mapping):
         return None
     return listed_price_per_million(pricing.get(LISTED_WRITE_1H_KEY))
-
-
-@dataclass(frozen=True, slots=True)
-class LiveWrite1hPrice:
-    """What OpenRouter's live list states as one route's 1-hour write price (7.111.0)."""
-
-    per_million: float
-    #: The rows' ids and how the asking id met them -- the rung's own words.
-    slugs: tuple[str, ...]
-    match: str
-    #: True when the asking provider IS OpenRouter: the price is its own list's.
-    own_list: bool
 
 
 def openrouter_live_write_1h_price(

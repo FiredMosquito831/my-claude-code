@@ -17,7 +17,7 @@ name rather than to a guess.
 """
 
 import contextlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 from my_claude_code.config.admin.values import load_value_state
 from my_claude_code.config.credential_names import (
@@ -76,14 +76,29 @@ def credential_name_index() -> dict[str, str]:
     return index
 
 
+type OAuthAccountIdsLookup = Callable[[str], Sequence[str]]
+
+
+def _default_oauth_account_ids(_provider_id: str) -> Sequence[str]:
+    return ()
+
+
+_oauth_account_ids: OAuthAccountIdsLookup = _default_oauth_account_ids
+
+
+def set_oauth_account_ids_lookup(lookup: OAuthAccountIdsLookup | None) -> None:
+    """Register (or reset) the provider-backed OAuth account-id enumerator."""
+
+    global _oauth_account_ids
+    _oauth_account_ids = lookup if lookup is not None else _default_oauth_account_ids
+
+
 def _iter_oauth_pools() -> Iterator[tuple[str, Sequence[tuple[str, str]]]]:
     """The fourth loop. One entry per OAuth provider that has accounts."""
 
-    from my_claude_code.providers.runtime.factory import oauth_account_ids
-
     for provider_id in ("anthropic_oauth", "chatgpt_oauth", "antigravity_oauth"):
         try:
-            account_ids = oauth_account_ids(provider_id)
+            account_ids = _oauth_account_ids(provider_id)
         except Exception:  # pragma: no cover - defensive
             continue
         if account_ids:

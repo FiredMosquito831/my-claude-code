@@ -1,8 +1,8 @@
 """Typed capabilities consumed by application use cases."""
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from my_claude_code.config.settings import Settings
 from my_claude_code.core.anthropic import MessagesRequest
@@ -87,6 +87,37 @@ class PooledCredentialPort(Protocol):
     ) -> bool:
         """Promote a (key, model) bench to a whole-key cooldown."""
         ...
+
+
+@runtime_checkable
+class KeyHealthPort(Protocol):
+    """A provider that exposes per-credential health snapshots."""
+
+    def key_health(self) -> list[dict[str, Any]]:
+        """Return per-key health rows for admin display."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class MaskedExit:
+    """Where one out-of-band request to a provider leaves this computer from.
+
+    The Providers card's probes are not requests: nothing above them rotates,
+    retries or falls back, so they cannot be handed a chain. They are handed one
+    exit, picked by ``masked_exit_for`` from the chain real requests are built
+    from.
+
+    ``proxy`` is what the probe passes to ``httpx`` -- ``None`` or ``""`` is this
+    computer's own address. ``label`` is the masked name of the chain entry that
+    decided it, and ``None`` when no chain did (the static ``<PROVIDER>_PROXY``
+    or the registry entry's proxy, the same value as before). ``refused`` is a
+    sentence when nothing may carry the request: the caller sends nothing and
+    shows it.
+    """
+
+    proxy: str | None
+    label: str | None = None
+    refused: str = ""
 
 
 ProviderResolver = Callable[[str], ProviderPort]
@@ -224,3 +255,49 @@ class TaskController(Protocol):
     """Stop managed work without exposing messaging or CLI resources."""
 
     async def stop_all(self) -> StopResult | None: ...
+
+
+class AnthropicOAuthTokensPort(Protocol):
+    """Read-only view of stored Anthropic subscription OAuth tokens."""
+
+    access_token: str
+    refresh_token: str
+    expires_at: int | None
+    subscription_type: str | None
+    refresh_token_expires_at: int | None
+    rate_limit_tier: str | None
+    scopes: Sequence[str]
+    source: str
+
+    @property
+    def has_refresh_token(self) -> bool: ...
+
+    def is_expired(self) -> bool: ...
+
+
+class AnthropicAccountRecordPort(Protocol):
+    """Read-only view of one managed Anthropic OAuth account record."""
+
+    id: str
+    tokens: Any
+    is_shared: bool
+    origin: str
+    origin_path: str
+    write_back: bool
+    pending_write_back: bool
+    owns_a_source_file: bool
+    ordinal: int
+
+
+class ChatGPTAccountRecordPort(Protocol):
+    """Read-only view of one managed ChatGPT OAuth account record."""
+
+    id: str
+    tokens: Mapping[str, Any]
+    is_shared: bool
+    origin: str
+    origin_path: str
+    write_back: bool
+    pending_write_back: bool
+    owns_a_source_file: bool
+    ordinal: int

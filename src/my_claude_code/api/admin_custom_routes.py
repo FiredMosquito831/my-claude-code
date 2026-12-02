@@ -17,6 +17,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from my_claude_code.api.model_admin import provider_endpoint_summary
+from my_claude_code.application.ports import KeyHealthPort
 from my_claude_code.config.admin.route_refs import (
     PausedPair,
     updates_pausing_provider,
@@ -55,7 +56,6 @@ from my_claude_code.config.reasoning_enum import normalize_effort_words
 from my_claude_code.config.settings import Settings
 from my_claude_code.core.usage.reading import READINGS
 from my_claude_code.core.usage_capture import OBSERVER as USAGE_OBSERVER
-from my_claude_code.providers.runtime.rotating import RotatingProvider
 
 from .admin_routes import (
     _CredentialKeyNameRequest,
@@ -901,7 +901,7 @@ async def list_custom_provider_keys(
         async with await services.requests.acquire() as lease:
             if lease.is_provider_cached(provider_id):
                 provider = lease.resolve_provider(provider_id)
-                if isinstance(provider, RotatingProvider):
+                if isinstance(provider, KeyHealthPort):
                     snapshots = provider.key_health()
                     for index in range(min(len(keys), len(snapshots))):
                         health[index] = snapshots[index]

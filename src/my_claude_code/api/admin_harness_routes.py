@@ -401,6 +401,9 @@ async def set_harness_surface(
             )
 
     await asyncio.to_thread(commit_harness_surface, harness_id, provider_id, surface)
+    notify = getattr(services.admin, "notify_runtime_snapshot", None)
+    if callable(notify):
+        notify("model_overrides")
     return await asyncio.to_thread(_harness_surfaces_payload, services)
 
 
