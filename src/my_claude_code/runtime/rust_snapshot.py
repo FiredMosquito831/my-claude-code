@@ -1,5 +1,6 @@
 """Versioned atomic runtime snapshot builder and emitter for Rust parity/data-plane."""
 
+import contextlib
 import hashlib
 import os
 import threading
@@ -10,6 +11,7 @@ from typing import Any
 
 from loguru import logger
 
+from my_claude_code.application.catalogue_model import CatalogueModel
 from my_claude_code.application.ports import CatalogueSnapshotInputs
 from my_claude_code.config.admin.values import ROUTE_PAUSE_KEYS
 from my_claude_code.config.atomic_json import json_document_bytes
@@ -23,6 +25,7 @@ from my_claude_code.config.credentials import (
     mask_proxy_label,
     parse_credential_keys,
 )
+from my_claude_code.config.harness_tiers import current_harness_tiers
 from my_claude_code.config.model_overrides import current_model_overrides
 from my_claude_code.config.model_refs import parse_model_ref_list
 from my_claude_code.config.owner_only import write_owner_only_bytes
@@ -49,7 +52,10 @@ from my_claude_code.providers.antigravity_oauth.credentials import (
 from my_claude_code.providers.chatgpt_oauth.credentials import (
     load_chatgpt_accounts,
 )
-from my_claude_code.providers.openai_chat import declared_surfaces_for
+from my_claude_code.providers.openai_chat import (
+    OPENAI_CHAT_PROFILES,
+    declared_surfaces_for,
+)
 
 RUNTIME_SNAPSHOT_SCHEMA_VERSION = 1
 RUNTIME_SNAPSHOT_FILENAME = "runtime_snapshot.json"
@@ -90,6 +96,346 @@ def _safe_proxy_chains() -> ProxyChains:
         return current_proxy_chains()
     except Exception:
         return ProxyChains()
+
+
+def _provider_default_headers(provider_id: str) -> dict[str, str]:
+    """Return non-secret static client-identity headers declared for a provider."""
+    try:
+        profile = OPENAI_CHAT_PROFILES.get(provider_id)
+        if profile is not None and profile.client_identity is not None:
+            return {
+                str(k): str(v) for k, v in profile.client_identity.constant().items()
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _safe_harness_tiers_document() -> dict[str, Any]:
+    try:
+        return dict(current_harness_tiers().as_document())
+    except Exception:
+        return {"harnesses": {}}
+
+
+def _parse_skip_kinds(raw: str) -> list[str]:
+    return [part.strip() for part in str(raw or "").split(",") if part.strip()]
+
+
+def _parse_int_sequence(value: Any) -> list[int]:
+    if isinstance(value, (list, tuple)):
+        out: list[int] = []
+        for item in value:
+            with contextlib.suppress(TypeError, ValueError):
+                out.append(int(item))
+        return out
+    if isinstance(value, str):
+        out = []
+        for part in value.split(","):
+            part = part.strip()
+            if part:
+                with contextlib.suppress(ValueError):
+                    out.append(int(part))
+        return out
+    if isinstance(value, (int, float)) and int(value) > 0:
+        return [int(value)]
+    return []
+
+
+def _parse_budget_ratios(value: Any) -> list[float]:
+    if isinstance(value, (list, tuple)):
+        out: list[float] = []
+        for item in value:
+            with contextlib.suppress(TypeError, ValueError):
+                out.append(float(item))
+        return out
+    if isinstance(value, str) and value.strip():
+        out = []
+        for part in value.split(","):
+            part = part.strip()
+            if part:
+                with contextlib.suppress(ValueError):
+                    out.append(float(part))
+        return out
+    return []
+
+
+def _settings_snapshot(settings: Settings) -> dict[str, Any]:
+    def _enum_str(val: Any, default: str) -> str:
+        if val is None:
+            return default
+        return str(val.value if hasattr(val, "value") else val)
+
+    return {
+        "connect_timeout": float(
+            getattr(settings, "http_connect_timeout", 10.0) or 10.0
+        ),
+        "read_timeout": float(getattr(settings, "http_read_timeout", 120.0) or 120.0),
+        "fallback_first_token_timeout": float(
+            getattr(settings, "fallback_first_token_timeout", 0.0) or 0.0
+        ),
+        "fallback_total_timeout": float(
+            getattr(settings, "fallback_total_timeout", 0.0) or 0.0
+        ),
+        "fallback_stall_timeout": float(
+            getattr(settings, "fallback_stall_timeout", 0.0) or 0.0
+        ),
+        "fallback_attempt_share_floor": float(
+            getattr(settings, "fallback_attempt_share_floor", 0.0) or 0.0
+        ),
+        "fallback_skip_kinds": _parse_skip_kinds(
+            str(getattr(settings, "fallback_skip_kinds", "invalid_request") or "")
+        ),
+        "fallback_bench_enabled": bool(
+            getattr(settings, "fallback_bench_enabled", False)
+        ),
+        "fallback_eject_after_failures": int(
+            getattr(settings, "fallback_eject_after_failures", 3) or 3
+        ),
+        "fallback_eject_seconds": float(
+            getattr(settings, "fallback_eject_seconds", 60.0) or 60.0
+        ),
+        "fallback_behavior": str(
+            getattr(settings, "fallback_behavior", "rate_based") or "rate_based"
+        ),
+        "fallback_eject_window": int(
+            getattr(settings, "fallback_eject_window", 20) or 20
+        ),
+        "fallback_eject_failure_rate": float(
+            getattr(settings, "fallback_eject_failure_rate", 0.5) or 0.5
+        ),
+        "fallback_eject_min_samples": int(
+            getattr(settings, "fallback_eject_min_samples", 5) or 5
+        ),
+        "stream_early_retry_attempts": int(
+            getattr(settings, "stream_early_retry_attempts", 1) or 0
+        ),
+        "stream_midstream_recovery_attempts": int(
+            getattr(settings, "stream_midstream_recovery_attempts", 1) or 0
+        ),
+        "stream_commit_holdback_seconds": float(
+            getattr(settings, "stream_commit_holdback_seconds", 0.0) or 0.0
+        ),
+        "stream_commit_holdback_chars": int(
+            getattr(settings, "stream_commit_holdback_chars", 0) or 0
+        ),
+        "stream_keepalive_idle_seconds": float(
+            getattr(settings, "stream_keepalive_idle_seconds", 0.0) or 0.0
+        ),
+        "stream_keepalive_interval_seconds": float(
+            getattr(settings, "stream_keepalive_interval_seconds", 15.0) or 15.0
+        ),
+        "stream_keepalive_max_seconds": float(
+            getattr(settings, "stream_keepalive_max_seconds", 0.0) or 0.0
+        ),
+        "stream_keepalive_mode": str(
+            getattr(settings, "stream_keepalive_mode", "ping") or "ping"
+        ),
+        "rate_limit_cooldown_seconds": float(
+            getattr(settings, "rate_limit_cooldown_seconds", 60.0) or 60.0
+        ),
+        "rate_limit_cooldown_max_seconds": float(
+            getattr(settings, "rate_limit_cooldown_max_seconds", 3600.0) or 0.0
+        ),
+        "rate_limit_cooldown_mode": str(
+            getattr(settings, "rate_limit_cooldown_mode", "provider") or "provider"
+        ),
+        "credential_lockout_tiers": _parse_int_sequence(
+            getattr(settings, "credential_lockout_tiers", "60,300,1800")
+        ),
+        "credential_model_bench_escalation": _parse_int_sequence(
+            getattr(settings, "credential_model_bench_escalation", 0)
+        ),
+        "reasoning_adaptive": _enum_str(
+            getattr(settings, "reasoning_adaptive", "auto"), "auto"
+        ),
+        "reasoning_mythos": _enum_str(
+            getattr(settings, "reasoning_mythos", "inherit"), "inherit"
+        ),
+        "reasoning_fable": _enum_str(
+            getattr(settings, "reasoning_fable", "inherit"), "inherit"
+        ),
+        "reasoning_opus": _enum_str(
+            getattr(settings, "reasoning_opus", "inherit"), "inherit"
+        ),
+        "reasoning_sonnet": _enum_str(
+            getattr(settings, "reasoning_sonnet", "inherit"), "inherit"
+        ),
+        "reasoning_haiku": _enum_str(
+            getattr(settings, "reasoning_haiku", "inherit"), "inherit"
+        ),
+        "reasoning_effort_budget_ratios": _parse_budget_ratios(
+            getattr(settings, "reasoning_effort_budget_ratios", "")
+        ),
+        "max_output_tokens_unknown_default": getattr(
+            settings, "max_output_tokens_unknown_default", None
+        ),
+        "max_output_tokens_floor": getattr(settings, "max_output_tokens_floor", None),
+        "max_output_tokens_ceiling": getattr(
+            settings, "max_output_tokens_ceiling", None
+        ),
+        "max_output_tokens_context_margin": int(
+            getattr(settings, "max_output_tokens_context_margin", 0) or 0
+        ),
+        "max_output_tokens_context_floor": int(
+            getattr(settings, "max_output_tokens_context_floor", 0) or 0
+        ),
+        "anthropic_default_max_output_tokens": getattr(
+            settings, "anthropic_default_max_output_tokens", None
+        ),
+        "prompt_cache_ttl": str(
+            getattr(settings, "prompt_cache_ttl", "client") or "client"
+        ),
+        "prompt_cache_ttl_mythos": str(
+            getattr(settings, "prompt_cache_ttl_mythos", "inherit") or "inherit"
+        ),
+        "prompt_cache_ttl_fable": str(
+            getattr(settings, "prompt_cache_ttl_fable", "inherit") or "inherit"
+        ),
+        "prompt_cache_ttl_opus": str(
+            getattr(settings, "prompt_cache_ttl_opus", "inherit") or "inherit"
+        ),
+        "prompt_cache_ttl_sonnet": str(
+            getattr(settings, "prompt_cache_ttl_sonnet", "inherit") or "inherit"
+        ),
+        "prompt_cache_ttl_haiku": str(
+            getattr(settings, "prompt_cache_ttl_haiku", "inherit") or "inherit"
+        ),
+        "responses_parallel_tool_calls": bool(
+            getattr(settings, "responses_parallel_tool_calls", True)
+        ),
+        "responses_carrier_replay": bool(
+            getattr(settings, "responses_carrier_replay", False)
+        ),
+        "responses_plaintext_replay": bool(
+            getattr(settings, "responses_plaintext_replay", False)
+        ),
+        "chat_structured_reasoning": bool(
+            getattr(settings, "chat_structured_reasoning", False)
+        ),
+        "mistral_prompt_cache_affinity": bool(
+            getattr(settings, "mistral_prompt_cache_affinity", False)
+        ),
+        "enable_title_generation_skip": bool(
+            getattr(settings, "enable_title_generation_skip", True)
+        ),
+        "enable_suggestion_mode_skip": bool(
+            getattr(settings, "enable_suggestion_mode_skip", True)
+        ),
+        "enable_probe_auto_response": bool(
+            getattr(settings, "enable_probe_auto_response", True)
+        ),
+        "enable_tool_result_trimming": bool(
+            getattr(settings, "enable_tool_result_trimming", False)
+        ),
+        "tool_result_trim_read": str(
+            getattr(settings, "tool_result_trim_read", "off") or "off"
+        ),
+        "tool_result_trim_grep": str(
+            getattr(settings, "tool_result_trim_grep", "off") or "off"
+        ),
+        "tool_result_trim_glob": str(
+            getattr(settings, "tool_result_trim_glob", "off") or "off"
+        ),
+        "tool_result_trim_threshold_chars": int(
+            getattr(settings, "tool_result_trim_threshold_chars", 24000) or 0
+        ),
+        "tool_result_trim_keep_head_chars": int(
+            getattr(settings, "tool_result_trim_keep_head_chars", 4000) or 0
+        ),
+        "tool_result_trim_keep_tail_chars": int(
+            getattr(settings, "tool_result_trim_keep_tail_chars", 4000) or 0
+        ),
+        "tool_result_trim_protect_recent_results": int(
+            getattr(settings, "tool_result_trim_protect_recent_results", 2) or 0
+        ),
+        "vision_adapter_mode": str(
+            getattr(settings, "vision_adapter_mode", "route") or "route"
+        ),
+        "image_detail": str(getattr(settings, "image_detail", "auto") or "auto"),
+        "model_visibility_allow": str(
+            getattr(settings, "model_visibility_allow", "") or ""
+        ),
+        "model_visibility_deny": str(
+            getattr(settings, "model_visibility_deny", "") or ""
+        ),
+        "harness_tier_aliases": bool(getattr(settings, "harness_tier_aliases", False)),
+        "request_log_enabled": bool(getattr(settings, "request_log_enabled", True)),
+        "request_log_capture_bodies": bool(
+            getattr(settings, "request_log_capture_bodies", True)
+        ),
+        "request_log_capture_folder": bool(
+            getattr(settings, "request_log_capture_folder", True)
+        ),
+        "request_log_capture_session": bool(
+            getattr(settings, "request_log_capture_session", True)
+        ),
+        "request_inflight_enabled": bool(
+            getattr(settings, "request_inflight_enabled", True)
+        ),
+        "request_log_compress_bodies": bool(
+            getattr(settings, "request_log_compress_bodies", True)
+        ),
+        "enable_web_server_tools": bool(
+            getattr(settings, "enable_web_server_tools", True)
+        ),
+    }
+
+
+def _models_metadata_snapshot(
+    records: Iterable[CatalogueModel] | None,
+) -> dict[str, dict[str, Any]]:
+    if records is None:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for record in records:
+        reasoning_obj = None
+        if record.reasoning is not None:
+            r = record.reasoning
+            reasoning_obj = {
+                "can_reason": r.can_reason,
+                "supports_effort_control": r.supports_effort_control,
+                "supports_toggle_control": r.supports_toggle_control,
+                "supports_budget_control": r.supports_budget_control,
+                "supported_efforts": (
+                    None
+                    if r.supported_efforts is None
+                    else sorted(
+                        effort.value if hasattr(effort, "value") else str(effort)
+                        for effort in r.supported_efforts
+                    )
+                ),
+                "mandatory": r.mandatory,
+                "default_enabled": r.default_enabled,
+            }
+        entry = {
+            "kind": "chat",
+            "display_name": record.display_name,
+            "context_length": record.context_length,
+            "max_output_tokens": record.max_output_tokens,
+            "supports_vision": record.supports_vision,
+            "supports_tool_calls": record.supports_tool_calls,
+            "reasoning": reasoning_obj,
+            "input_price": record.input_price,
+            "output_price": record.output_price,
+            "cache_read_price": record.cache_read_price,
+            "cache_write_price": record.cache_write_price,
+            "supported_parameters": (
+                None
+                if record.supported_parameters is None
+                else sorted(record.supported_parameters)
+            ),
+            "default_parameters": (
+                None
+                if record.default_parameters is None
+                else [[str(k), v] for k, v in record.default_parameters]
+            ),
+            "declared_surfaces": [],
+        }
+        out.setdefault(record.gateway_id, entry)
+        if record.provider_model_ref:
+            out.setdefault(record.provider_model_ref, entry)
+    return out
 
 
 def _safe_model_overrides_document() -> dict[str, Any]:
@@ -385,7 +731,7 @@ def _static_provider_snapshot(
         "enabled": True,
         "connected": connected,
         "models": sorted(set(cached_models.get(provider_id, ()))),
-        "headers": {},
+        "headers": _provider_default_headers(provider_id),
         "effective_surfaces": surfaces,
         "proxy_chain": _provider_proxy_chain_values(provider_id, static_proxy, chains),
         "credentials": credentials,
@@ -511,6 +857,7 @@ def build_runtime_snapshot(
     catalogue_from_store: bool = False,
     connected_provider_ids: Sequence[str] | None = None,
     emitted_at_unix_ms: int | None = None,
+    catalogue_records: Iterable[CatalogueModel] | None = None,
 ) -> dict[str, Any]:
     """Build the versioned runtime snapshot strictly offline (zero network calls)."""
     resolved_config_dir = config_dir if config_dir is not None else config_dir_path()
@@ -612,6 +959,9 @@ def build_runtime_snapshot(
             "last_refresh_at_unix_s": last_refresh_at,
             "from_store": bool(catalogue_from_store),
         },
+        "settings": _settings_snapshot(settings),
+        "models_metadata": _models_metadata_snapshot(catalogue_records),
+        "harness_tiers": _safe_harness_tiers_document(),
     }
 
 
@@ -627,6 +977,7 @@ def emit_runtime_snapshot(
     catalogue_from_store: bool = False,
     connected_provider_ids: Sequence[str] | None = None,
     snapshot_path: Path | None = None,
+    catalogue_records: Iterable[CatalogueModel] | None = None,
 ) -> Path | None:
     """Build and atomically write the owner-only runtime snapshot, never failing callers."""
     try:
@@ -646,6 +997,7 @@ def emit_runtime_snapshot(
             last_refresh_at=last_refresh_at,
             catalogue_from_store=catalogue_from_store,
             connected_provider_ids=connected_provider_ids,
+            catalogue_records=catalogue_records,
         )
         raw_bytes = json_document_bytes(payload)
         with _EMIT_LOCK:

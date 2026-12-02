@@ -759,3 +759,222 @@ def test_dual_mode_python_vs_rust_data_plane_differential(
         except subprocess.TimeoutExpired:
             proc.kill()
         asyncio.run(runtime_for_app(py_app).close())
+
+
+def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
+    tmp_path: Path,
+) -> None:
+    proxy_bin = _resolve_mcc_proxy_bin()
+    recorded_bodies: list[dict[str, Any]] = []
+
+    class _RecoveryHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            recorded_bodies.append(payload)
+            max_toks = int(
+                payload.get("max_tokens") or payload.get("max_completion_tokens") or 0
+            )
+            if max_toks > 256:
+                body = json.dumps(
+                    {
+                        "error": {
+                            "message": "max_tokens must be <= 256",
+                            "type": "invalid_request_error",
+                        }
+                    }
+                ).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            ok = json.dumps(
+                {
+                    "id": "chatcmpl-rec-1",
+                    "object": "chat.completion",
+                    "model": payload.get("model", "gpt-5"),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Recovered OK"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(ok)))
+            self.end_headers()
+            self.wfile.write(ok)
+
+    upstream_port = _free_port()
+    upstream_srv = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", upstream_port), _RecoveryHandler
+    )
+    threading.Thread(target=upstream_srv.serve_forever, daemon=True).start()
+
+    config_dir = tmp_path / "mcc-r12-cfg"
+    config_dir.mkdir()
+    snapshot_path = config_dir / "runtime_snapshot.json"
+    db_path = config_dir / "requests.db"
+    auth_token = "r12-proxy-secret"
+    snap = _write_test_snapshot(
+        snapshot_path,
+        config_dir=config_dir,
+        port=0,
+        upstream_port=upstream_port,
+        auth_token=auth_token,
+    )
+    proxy_port = _free_port()
+    snap["port"] = proxy_port
+    snap["server"]["port"] = proxy_port
+    snap["settings"]["enable_tool_result_trimming"] = True
+    snap["settings"]["tool_result_trim_read"] = "on"
+    snap["settings"]["tool_result_trim_threshold_chars"] = 120
+    snap["settings"]["tool_result_trim_keep_head_chars"] = 20
+    snap["settings"]["tool_result_trim_keep_tail_chars"] = 20
+    snap["settings"]["tool_result_trim_protect_recent_results"] = 0
+    snap["models_metadata"] = {
+        "anthropic/custom_mock/gpt-5": {
+            "kind": "chat",
+            "display_name": "GPT-5",
+            "context_length": 128000,
+            "max_output_tokens": 16384,
+            "supports_vision": True,
+            "supports_tool_calls": True,
+            "reasoning": {"can_reason": True, "supported_efforts": ["low", "high"]},
+            "input_price": 0.000001,
+            "output_price": 0.000002,
+            "supported_parameters": ["max_tokens", "temperature"],
+            "default_parameters": [],
+            "declared_surfaces": [],
+        },
+        "custom_mock/gpt-5": {
+            "kind": "chat",
+            "display_name": "GPT-5",
+            "context_length": 128000,
+            "max_output_tokens": 16384,
+            "supports_vision": True,
+            "supports_tool_calls": True,
+            "reasoning": {"can_reason": True, "supported_efforts": ["low", "high"]},
+            "input_price": 0.000001,
+            "output_price": 0.000002,
+            "supported_parameters": ["max_tokens", "temperature"],
+            "default_parameters": [],
+            "declared_surfaces": [],
+        },
+    }
+    snapshot_path.write_text(json.dumps(snap), encoding="utf-8")
+
+    proc = _start_mcc_proxy(
+        proxy_bin,
+        port=proxy_port,
+        snapshot_path=snapshot_path,
+        db_path=db_path,
+    )
+    base = f"http://127.0.0.1:{proxy_port}"
+    try:
+        # 1. /v1/models returns populated metadata
+        st_m, _, body_m = _http_request(
+            f"{base}/v1/models",
+            headers={"Authorization": f"Bearer {auth_token}"},
+        )
+        assert st_m == 200
+        models_payload = json.loads(body_m)
+        gpt5_entry = next(
+            d
+            for d in models_payload["data"]
+            if d["id"] == "anthropic/custom_mock/gpt-5"
+        )
+        assert gpt5_entry["metadata"]["context_length"] == 128000
+        assert gpt5_entry["metadata"]["max_output_tokens"] == 16384
+
+        # 2. Early probe + title skip execute locally without calling upstream
+        st_probe, _, body_probe = _http_request(
+            f"{base}/v1/messages",
+            method="POST",
+            headers={"x-api-key": auth_token, "Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "model": "claude-sonnet-4-20250514",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "Say OK"}],
+                }
+            ).encode(),
+        )
+        assert st_probe == 200
+        assert json.loads(body_probe)["content"][0]["text"] == "OK"
+        assert len(recorded_bodies) == 0
+
+        # 3. Tool-result trimming + 400 recovery clamps max_tokens and writes learned_facts.json
+        long_read = "\n".join(f"{i:04d}\t" + ("x" * 30) for i in range(1, 25))
+        st_rec, _, body_rec = _http_request(
+            f"{base}/v1/messages",
+            method="POST",
+            headers={"x-api-key": auth_token, "Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "model": "custom_mock/gpt-5",
+                    "max_tokens": 1024,
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "tu_read_1",
+                                    "name": "Read",
+                                    "input": {"file_path": "a.txt"},
+                                }
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "tu_read_1",
+                                    "content": long_read,
+                                },
+                                {"type": "text", "text": "summarize"},
+                            ],
+                        },
+                    ],
+                }
+            ).encode(),
+        )
+        assert st_rec == 200
+        assert json.loads(body_rec)["content"][0]["text"] == "Recovered OK"
+        assert len(recorded_bodies) == 2
+        assert recorded_bodies[1]["max_tokens"] == 256
+        wire_str = json.dumps(recorded_bodies[1])
+        assert "TRIMMED THIS TOOL RESULT" in wire_str
+
+        facts_file = config_dir / "learned_facts.json"
+        assert facts_file.is_file()
+        facts_doc = json.loads(facts_file.read_text(encoding="utf-8"))
+        assert any(
+            f["fact_kind"] == "output_cap" and f["value"] == 256
+            for f in facts_doc["facts"]
+        )
+
+        # 4. /admin/api/requests/in-flight responds cleanly
+        st_inf, _, body_inf = _http_request(f"{base}/admin/api/requests/in-flight")
+        assert st_inf == 200
+        inf_json = json.loads(body_inf)
+        assert inf_json["enabled"] is True
+        assert inf_json["total"] == 0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        upstream_srv.shutdown()

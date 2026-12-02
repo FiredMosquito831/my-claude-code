@@ -6,21 +6,34 @@
 //! the supervised internal Python backend.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use mcc_core::snapshot::{CredentialSlotSnapshot, ProviderSnapshot, RuntimeSnapshot};
+use mcc_core::snapshot::{
+    CredentialSlotSnapshot, ModelMetaSnapshot, ProviderSnapshot, RuntimeSnapshot,
+};
+use mcc_route::prompt_cache::{
+    apply_anthropic_prompt_cache_lifetime, apply_chat_prompt_cache_lifetime,
+    chat_prompt_cache_family_for, choose_prompt_cache_lifetime, prompt_cache_family_for,
+    resolve_prompt_cache_ask, strip_cache_control,
+};
+use mcc_route::reasoning_gating::{
+    OutputTokenLimits, ReasoningControl, ReasoningDialect, ReasoningEffort, adapt_reasoning_policy,
+    resolve_max_output_tokens,
+};
+use mcc_route::recovery::{RecoveryActionPlan, RecoveryContext, classify_recovery_complaint};
 use mcc_route::{
     ExecutionFailure, FailureKind, LazyRouteChain, RotatingAttemptPlanner, RouteRequest,
     classify_provider_failure, resolve_route_plan,
@@ -28,7 +41,7 @@ use mcc_route::{
 use mcc_sqlite::store::RouteAttemptInput;
 use mcc_wire::anthropic::{
     AnthropicToOpenAIChatStream, ReasoningReplayMode, anthropic_error_payload,
-    anthropic_request_to_openai_chat,
+    anthropic_message_to_openai_chat, anthropic_request_to_openai_chat,
 };
 use mcc_wire::gemini::{
     GeminiStreamAssembler, anthropic_request_to_gemini, gemini_response_to_anthropic,
@@ -39,8 +52,8 @@ use mcc_wire::openai_chat::{
 };
 use mcc_wire::openai_responses::{
     AnthropicToOpenAIResponsesStream, ResponsesStreamAssembler,
-    anthropic_request_to_openai_responses, openai_responses_request_to_anthropic,
-    openai_responses_response_to_anthropic,
+    anthropic_message_to_openai_responses, anthropic_request_to_openai_responses,
+    openai_responses_request_to_anthropic, openai_responses_response_to_anthropic,
 };
 use mcc_wire::sse::{
     AnthropicStreamLedger, IncrementalSseParser, SseEvent, format_anthropic_sse,
@@ -50,20 +63,26 @@ use mcc_wire::{ImageTokenFamily, RecoveryHoldbackBuffer, TokenCountRequest, get_
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use crate::auth::verify_proxy_auth;
+use crate::auth::{require_loopback_admin, verify_proxy_auth};
 use crate::health::{
     RUST_DATA_PLANE_HEADER, RUST_GATEWAY_HEADER, attach_gateway_headers, health_get, health_probe,
     new_request_id, post_door_probe, root_get, root_probe,
+};
+use crate::learned_facts::{ModelLearnedFacts, RecordFactParams};
+use crate::optimizations::{
+    apply_tool_result_trimming, build_optimization_anthropic_message,
+    build_optimization_anthropic_sse, detect_early_optimization,
 };
 use crate::proxy_fallback::{
     admin_asset, admin_design_asset, admin_image, admin_index, fallback_proxy_handler,
     forward_raw_post_to_backend, forward_to_backend,
 };
-use crate::snapshot_watch::SharedSnapshot;
+use crate::snapshot_watch::{LiveSnapshotState, OverrideParams, SharedSnapshot};
 use crate::telemetry::{
-    TelemetryRecordParams, TelemetryRecorder, build_request_record,
-    extract_anthropic_output_summary, extract_client_meta, extract_input_text_summary,
-    now_unix_seconds,
+    InFlightAttemptUpdate, InFlightEntry, InFlightRegistry, TelemetryRecordParams,
+    TelemetryRecorder, build_request_record, compute_cost_usd, count_request_images,
+    extract_anthropic_output_summary, extract_client_meta_with_settings,
+    extract_input_text_summary, extract_request_params_json, now_unix_seconds,
 };
 use crate::upstream::{
     UpstreamClientPool, UpstreamErrorBody, decode_wire_bytes, encode_chatgpt_request_body,
@@ -138,6 +157,7 @@ pub struct GatewayState {
     pub spawned_backend: bool,
     pub static_dir: Option<PathBuf>,
     pub telemetry: TelemetryRecorder,
+    pub inflight: InFlightRegistry,
     pub start_time: Instant,
 }
 
@@ -163,6 +183,7 @@ impl GatewayState {
             spawned_backend,
             static_dir,
             telemetry: TelemetryRecorder::new(db_path),
+            inflight: InFlightRegistry::new(),
             start_time: Instant::now(),
         }
     }
@@ -181,6 +202,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/admin/assets/{filename}", get(admin_asset))
         .route("/admin/designs/{filename}", get(admin_design_asset))
         .route("/admin/img/{filename}", get(admin_image))
+        .route(
+            "/admin/api/requests/in-flight",
+            get(admin_requests_inflight),
+        )
         .route(
             "/v1/messages/count_tokens",
             post(count_tokens)
@@ -297,6 +322,88 @@ async fn count_tokens(
     resp
 }
 
+async fn admin_requests_inflight(
+    State(state): State<Arc<GatewayState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err((status, body)) = require_loopback_admin(Some(peer), &headers) {
+        return (status, body).into_response();
+    }
+    let live = state.snapshot.current();
+    let inflight_enabled = live
+        .snapshot
+        .as_ref()
+        .is_none_or(|s| s.settings.request_inflight_enabled);
+    if !inflight_enabled {
+        return (StatusCode::OK, Json(json!({ "enabled": false }))).into_response();
+    }
+
+    let limit = uri
+        .query()
+        .and_then(|q| {
+            q.split('&').find_map(|pair| {
+                pair.strip_prefix("limit=")
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+        })
+        .unwrap_or(200)
+        .max(1);
+
+    let mut rows = state.inflight.rows_json();
+    let mut seen_ids: HashSet<String> = rows
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let mut reaped = 0u64;
+
+    if let Some(ref backend_url) = state.backend_url {
+        let pq = uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/admin/api/requests/in-flight");
+        let url = format!("{}{pq}", backend_url.trim_end_matches('/'));
+        if let Ok(resp) = state
+            .backend_client
+            .get(&url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            && let Ok(bytes) = resp.bytes().await
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+        {
+            if let Some(r) = val.get("reaped").and_then(Value::as_u64) {
+                reaped = r;
+            }
+            if let Some(backend_rows) = val.get("rows").and_then(Value::as_array) {
+                for row in backend_rows {
+                    let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() || seen_ids.insert(id.to_string()) {
+                        rows.push(row.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let total = rows.len();
+    let truncated = total > limit;
+    rows.truncate(limit);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "enabled": true,
+            "total": total,
+            "shown": rows.len(),
+            "truncated": truncated,
+            "reaped": reaped,
+            "rows": rows,
+        })),
+    )
+        .into_response()
+}
+
 async fn list_models(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -317,15 +424,24 @@ async fn list_models(
         if state.backend_url.is_some() {
             return forward_to_backend(&state, req).await;
         }
-        return (StatusCode::OK, Json(build_snapshot_models_list(None))).into_response();
+        return (
+            StatusCode::OK,
+            Json(build_snapshot_models_list(&live, None)),
+        )
+            .into_response();
     };
 
+    let has_non_key_query = uri.query().is_some_and(|q| {
+        q.split('&')
+            .filter(|part| !part.is_empty())
+            .any(|part| !part.starts_with("key="))
+    });
     let has_cached_models = snap.providers.iter().any(|p| !p.models.is_empty());
-    if !has_cached_models && state.backend_url.is_some() && uri.query().is_none() {
+    if (!has_cached_models || has_non_key_query) && state.backend_url.is_some() {
         return forward_to_backend(&state, req).await;
     }
 
-    let payload = build_snapshot_models_list(Some(snap));
+    let payload = build_snapshot_models_list(&live, Some(snap));
     let mut resp = (StatusCode::OK, Json(payload)).into_response();
     if let Ok(val) = HeaderValue::from_str(&request_id) {
         resp.headers_mut().insert("x-request-id", val);
@@ -334,12 +450,82 @@ async fn list_models(
     resp
 }
 
-fn build_snapshot_models_list(snapshot: Option<&RuntimeSnapshot>) -> Value {
+fn model_metadata_json(meta: Option<&ModelMetaSnapshot>) -> Value {
+    let Some(m) = meta else {
+        return Value::Null;
+    };
+    let reasoning_val = match &m.reasoning {
+        None => Value::Null,
+        Some(r) => json!({
+            "can_reason": r.can_reason,
+            "supports_effort_control": r.supports_effort_control,
+            "supports_toggle_control": r.supports_toggle_control,
+            "supports_budget_control": r.supports_budget_control,
+            "supported_efforts": r.supported_efforts,
+            "mandatory": r.mandatory,
+            "default_enabled": r.default_enabled,
+        }),
+    };
+    json!({
+        "context_length": m.context_length,
+        "max_output_tokens": m.max_output_tokens,
+        "supports_vision": m.supports_vision,
+        "supports_tool_calls": m.supports_tool_calls,
+        "reasoning": reasoning_val,
+        "input_price": m.input_price,
+        "output_price": m.output_price,
+        "cache_read_price": m.cache_read_price,
+        "cache_write_price": m.cache_write_price,
+        "supported_parameters": m.supported_parameters,
+        "default_parameters": m.default_parameters,
+    })
+}
+
+fn gateway_model_id_for_ref(model_ref: &str) -> String {
+    format!("anthropic/{model_ref}")
+}
+
+fn no_thinking_gateway_model_id_for_ref(model_ref: &str) -> String {
+    format!("{NO_THINKING_PREFIX}{model_ref}")
+}
+
+fn tier_primary_ref(snap: &RuntimeSnapshot, tier: &str) -> Option<String> {
+    if tier == "vision" {
+        return snap
+            .routes
+            .rails
+            .get("model_vision")
+            .or_else(|| snap.routes.rails.get("vision"))
+            .and_then(|v| v.first())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    let rail_key = format!("model_{tier}");
+    snap.routes
+        .rails
+        .get(&rail_key)
+        .or_else(|| snap.routes.rails.get(tier))
+        .and_then(|v| v.first())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (!snap.routes.default_model.trim().is_empty())
+                .then(|| snap.routes.default_model.trim().to_string())
+        })
+}
+
+fn build_snapshot_models_list(
+    live: &LiveSnapshotState,
+    snapshot: Option<&RuntimeSnapshot>,
+) -> Value {
     let mut models: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
+    // 1. Tier aliases (`mcc/*` + `anthropic/mcc/*`) mirror Python leading entries when metadata present,
+    //    followed by configured refs and discovered models. Wait: existing R5 parity puts configured -> discovered -> aliases -> tiers,
+    //    so keep stable ordering while populating real metadata & display names!
     if let Some(snap) = snapshot {
-        // 1. Configured refs from routes
+        // Configured refs from routes
         let mut configured_refs: Vec<String> = Vec::new();
         if !snap.routes.default_model.trim().is_empty() {
             configured_refs.push(snap.routes.default_model.trim().to_string());
@@ -353,10 +539,13 @@ fn build_snapshot_models_list(snapshot: Option<&RuntimeSnapshot>) -> Value {
             }
         }
         for model_ref in configured_refs {
-            push_model_variants(&mut models, &mut seen, &model_ref);
+            if !live.visibility.is_visible(&model_ref) {
+                continue;
+            }
+            push_model_variants(&mut models, &mut seen, &model_ref, live, false);
         }
 
-        // 2. Cached provider models (connected & enabled providers only, matching Python)
+        // Cached provider models (connected & enabled providers only, matching Python)
         for provider in &snap.providers {
             if !provider.enabled || !provider.connected {
                 continue;
@@ -373,7 +562,10 @@ fn build_snapshot_models_list(snapshot: Option<&RuntimeSnapshot>) -> Value {
                 } else {
                     format!("{}/{}", provider.provider_id, trimmed)
                 };
-                push_model_variants(&mut models, &mut seen, &model_ref);
+                if !live.visibility.is_visible(&model_ref) {
+                    continue;
+                }
+                push_model_variants(&mut models, &mut seen, &model_ref, live, true);
             }
         }
     }
@@ -381,6 +573,7 @@ fn build_snapshot_models_list(snapshot: Option<&RuntimeSnapshot>) -> Value {
     // 3. Compatibility Claude protocol aliases
     for (id, display_name, created_at) in SUPPORTED_CLAUDE_MODELS {
         if seen.insert(id.to_string()) {
+            let meta = live.models_metadata.get(id);
             models.push(json!({
                 "object": "model",
                 "created": 0,
@@ -391,29 +584,67 @@ fn build_snapshot_models_list(snapshot: Option<&RuntimeSnapshot>) -> Value {
                 "type": "model",
                 "anthropic_family_tier": Value::Null,
                 "is_family_default": Value::Null,
-                "metadata": Value::Null,
+                "metadata": model_metadata_json(meta),
             }));
         }
     }
 
     // 4. Tier aliases (`mcc/*` + `anthropic/mcc/*`)
+    let emit_harness_aliases = snapshot.is_some_and(|s| s.settings.harness_tier_aliases);
     for (tier, label, family_tier, is_default) in TIER_SPECS {
         let bare = format!("mcc/{tier}");
         let gw = format!("anthropic/{bare}");
-        for (id, fam_default) in [(bare, is_default), (gw, false)] {
+        let primary = snapshot.and_then(|s| tier_primary_ref(s, tier));
+        let display = match &primary {
+            Some(p) => format!("{label} — {p}"),
+            None => label.to_string(),
+        };
+        let tier_meta = live
+            .models_metadata
+            .get(&gw)
+            .or_else(|| primary.as_deref().and_then(|p| live.models_metadata.get(p)));
+        for (id, fam_default) in [(bare.clone(), is_default), (gw.clone(), false)] {
             if seen.insert(id.clone()) {
                 models.push(json!({
                     "object": "model",
                     "created": 0,
                     "owned_by": DEFAULT_DISTRIBUTION,
                     "created_at": DISCOVERED_MODEL_CREATED_AT,
-                    "display_name": label,
+                    "display_name": display,
                     "id": id,
                     "type": "model",
                     "anthropic_family_tier": family_tier,
                     "is_family_default": fam_default,
-                    "metadata": Value::Null,
+                    "metadata": model_metadata_json(tier_meta),
                 }));
+            }
+        }
+        if emit_harness_aliases
+            && let Some(snap) = snapshot
+            && let Some(harnesses) = snap
+                .harness_tiers
+                .get("harnesses")
+                .and_then(Value::as_object)
+        {
+            for (harness_id, per_tier) in harnesses {
+                if per_tier.get(tier).is_some() {
+                    let h_id = format!("anthropic/mcc/{harness_id}/{tier}");
+                    if seen.insert(h_id.clone()) {
+                        let h_meta = live.models_metadata.get(&h_id).or(tier_meta);
+                        models.push(json!({
+                            "object": "model",
+                            "created": 0,
+                            "owned_by": DEFAULT_DISTRIBUTION,
+                            "created_at": DISCOVERED_MODEL_CREATED_AT,
+                            "display_name": format!("{label} ({harness_id})"),
+                            "id": h_id,
+                            "type": "model",
+                            "anthropic_family_tier": family_tier,
+                            "is_family_default": false,
+                            "metadata": model_metadata_json(h_meta),
+                        }));
+                    }
+                }
             }
         }
     }
@@ -438,22 +669,53 @@ fn build_snapshot_models_list(snapshot: Option<&RuntimeSnapshot>) -> Value {
     })
 }
 
-fn push_model_variants(models: &mut Vec<Value>, seen: &mut HashSet<String>, model_ref: &str) {
-    if seen.insert(model_ref.to_string()) {
+fn push_model_variants(
+    models: &mut Vec<Value>,
+    seen: &mut HashSet<String>,
+    model_ref: &str,
+    live: &LiveSnapshotState,
+    check_kind: bool,
+) {
+    let gw_id = gateway_model_id_for_ref(model_ref);
+    let meta = live
+        .models_metadata
+        .get(&gw_id)
+        .or_else(|| live.models_metadata.get(model_ref));
+
+    if check_kind
+        && let Some(m) = meta
+        && !m.kind.is_empty()
+        && m.kind != "chat"
+    {
+        return;
+    }
+
+    let supports_thinking = meta
+        .and_then(|m| m.reasoning.as_ref())
+        .and_then(|r| r.can_reason);
+
+    let canonical_id = if live.models_metadata.contains_key(&gw_id) {
+        gw_id.as_str()
+    } else {
+        model_ref
+    };
+    if supports_thinking != Some(false) && seen.insert(canonical_id.to_string()) {
         models.push(json!({
             "object": "model",
             "created": 0,
             "owned_by": DEFAULT_DISTRIBUTION,
             "created_at": DISCOVERED_MODEL_CREATED_AT,
-            "display_name": model_ref,
-            "id": model_ref,
+            "display_name": meta.and_then(|m| m.display_name.clone()).unwrap_or_else(|| model_ref.to_string()),
+            "id": canonical_id,
             "type": "model",
             "anthropic_family_tier": Value::Null,
             "is_family_default": Value::Null,
-            "metadata": Value::Null,
+            "metadata": model_metadata_json(meta),
         }));
     }
-    let twin = format!("{NO_THINKING_PREFIX}{model_ref}");
+
+    let twin = no_thinking_gateway_model_id_for_ref(model_ref);
+    let twin_meta = live.models_metadata.get(&twin);
     if seen.insert(twin.clone()) {
         models.push(json!({
             "object": "model",
@@ -465,7 +727,7 @@ fn push_model_variants(models: &mut Vec<Value>, seen: &mut HashSet<String>, mode
             "type": "model",
             "anthropic_family_tier": Value::Null,
             "is_family_default": Value::Null,
-            "metadata": Value::Null,
+            "metadata": model_metadata_json(twin_meta),
         }));
     }
 }
@@ -655,6 +917,413 @@ fn door_error_response(
     resp
 }
 
+struct InFlightGuard {
+    registry: InFlightRegistry,
+    id: String,
+    disarmed: bool,
+}
+
+impl InFlightGuard {
+    fn new(registry: InFlightRegistry, id: String) -> Self {
+        Self {
+            registry,
+            id,
+            disarmed: false,
+        }
+    }
+
+    fn arm_clone(&mut self) -> Self {
+        self.disarmed = true;
+        Self {
+            registry: self.registry.clone(),
+            id: self.id.clone(),
+            disarmed: false,
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.registry.remove(&self.id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AttemptAdaptation {
+    clamped_max_tokens: Option<u64>,
+    strip_reasoning: bool,
+    max_effort_cap: Option<ReasoningEffort>,
+    strip_history_thinking: bool,
+    strip_structured_output: bool,
+    sanitize_tool_schemas: bool,
+    cap_tools_count: Option<usize>,
+    force_tool_choice_auto: bool,
+    strip_prompt_cache_ttl: bool,
+    strip_stream_usage: bool,
+    applied_reason: Option<String>,
+}
+
+impl AttemptAdaptation {
+    fn from_facts(facts: &ModelLearnedFacts) -> Self {
+        Self {
+            clamped_max_tokens: facts.output_cap,
+            strip_reasoning: !facts.rejected_reasoning_fields.is_empty(),
+            max_effort_cap: None,
+            strip_history_thinking: facts.history_thinking_rejected,
+            strip_structured_output: facts.structured_output_unsupported,
+            sanitize_tool_schemas: false,
+            cap_tools_count: facts.responses_tools_max_count,
+            force_tool_choice_auto: facts.responses_tool_choice_auto_only,
+            strip_prompt_cache_ttl: false,
+            strip_stream_usage: facts.stream_usage_unsupported,
+            applied_reason: None,
+        }
+    }
+}
+
+fn dialect_surface_name(dialect: UpstreamDialect) -> &'static str {
+    match dialect {
+        UpstreamDialect::Anthropic => "messages",
+        UpstreamDialect::OpenAiChat => "chat_completions",
+        UpstreamDialect::OpenAiResponses => "responses",
+        UpstreamDialect::Gemini => "gemini",
+    }
+}
+
+fn surface_str_to_dialect(raw: &str) -> Option<UpstreamDialect> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "messages" | "anthropic" | "anthropic_messages" => Some(UpstreamDialect::Anthropic),
+        "responses" | "openai_responses" => Some(UpstreamDialect::OpenAiResponses),
+        "chat" | "chat_completions" | "openai_chat" => Some(UpstreamDialect::OpenAiChat),
+        "gemini" => Some(UpstreamDialect::Gemini),
+        _ => None,
+    }
+}
+
+fn resolve_candidate_dialects(
+    provider: &ProviderSnapshot,
+    overrides: &OverrideParams,
+    facts: &ModelLearnedFacts,
+    door: WireDoor,
+    meta: Option<&ModelMetaSnapshot>,
+) -> Vec<UpstreamDialect> {
+    let default_dialect = detect_upstream_dialect(provider);
+    if matches!(
+        default_dialect,
+        UpstreamDialect::Anthropic | UpstreamDialect::Gemini
+    ) {
+        return vec![default_dialect];
+    }
+
+    let mut ordered: Vec<UpstreamDialect> = Vec::new();
+    let mut push_if_valid = |d: UpstreamDialect| {
+        if !ordered.contains(&d) {
+            ordered.push(d);
+        }
+    };
+
+    if let Some(ref ov_s) = overrides.response_surface
+        && let Some(d) = surface_str_to_dialect(ov_s)
+    {
+        return vec![d];
+    }
+    if let Some(ref learned_s) = facts.response_surface
+        && let Some(d) = surface_str_to_dialect(learned_s)
+        && !facts.refused_surfaces.contains(dialect_surface_name(d))
+    {
+        push_if_valid(d);
+    }
+    if let Some(ref pref_s) = overrides.preferred_surface
+        && let Some(d) = surface_str_to_dialect(pref_s)
+        && !facts.refused_surfaces.contains(dialect_surface_name(d))
+    {
+        push_if_valid(d);
+    }
+
+    if let Some(m) = meta {
+        let mut declared: Vec<UpstreamDialect> = m
+            .declared_surfaces
+            .iter()
+            .filter_map(|s| surface_str_to_dialect(s))
+            .collect();
+        // Order matching client door family when multiple declared surfaces exist
+        let door_pref = match door {
+            WireDoor::Messages => UpstreamDialect::Anthropic,
+            WireDoor::Responses => UpstreamDialect::OpenAiResponses,
+            WireDoor::ChatCompletions => UpstreamDialect::OpenAiChat,
+        };
+        if declared.contains(&door_pref) {
+            push_if_valid(door_pref);
+        }
+        for d in declared.drain(..) {
+            if !facts.refused_surfaces.contains(dialect_surface_name(d)) {
+                push_if_valid(d);
+            }
+        }
+    }
+
+    for s in &provider.effective_surfaces {
+        if let Some(d) = surface_str_to_dialect(s)
+            && !facts.refused_surfaces.contains(dialect_surface_name(d))
+        {
+            push_if_valid(d);
+        }
+    }
+
+    push_if_valid(default_dialect);
+    ordered
+}
+
+fn infer_reasoning_control(
+    canonical_anthropic: &Value,
+    raw_door_body: &Value,
+    no_thinking: bool,
+    overrides: &OverrideParams,
+    settings: &mcc_core::snapshot::SettingsSnapshot,
+    tier_hint: Option<&str>,
+) -> ReasoningControl {
+    if no_thinking {
+        return ReasoningControl {
+            enabled: false,
+            effort: None,
+            budget_tokens: None,
+        };
+    }
+
+    let tier_pref = match tier_hint {
+        Some("cyber") | Some("mythos") => Some(settings.reasoning_mythos.as_str()),
+        Some("best") | Some("fable") => Some(settings.reasoning_fable.as_str()),
+        Some("good") | Some("opus") => Some(settings.reasoning_opus.as_str()),
+        Some("medium") | Some("sonnet") => Some(settings.reasoning_sonnet.as_str()),
+        Some("cheap") | Some("haiku") => Some(settings.reasoning_haiku.as_str()),
+        _ => None,
+    };
+
+    let effective_pref = overrides
+        .reasoning_preference
+        .as_deref()
+        .or(tier_pref)
+        .unwrap_or("inherit");
+
+    if effective_pref == "off" {
+        return ReasoningControl {
+            enabled: false,
+            effort: None,
+            budget_tokens: None,
+        };
+    }
+
+    if let Some(thinking) = canonical_anthropic
+        .get("thinking")
+        .and_then(Value::as_object)
+    {
+        let ty = thinking.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "disabled" {
+            return ReasoningControl {
+                enabled: false,
+                effort: None,
+                budget_tokens: None,
+            };
+        }
+        let budget = thinking.get("budget_tokens").and_then(Value::as_u64);
+        let effort = canonical_anthropic
+            .get("output_config")
+            .and_then(|o| o.get("effort"))
+            .and_then(Value::as_str)
+            .and_then(ReasoningEffort::from_str_lossy)
+            .or_else(|| ReasoningEffort::from_str_lossy(effective_pref));
+        return ReasoningControl {
+            enabled: true,
+            effort,
+            budget_tokens: budget,
+        };
+    }
+
+    if let Some(eff_str) = raw_door_body
+        .get("reasoning_effort")
+        .or_else(|| raw_door_body.get("reasoning").and_then(|r| r.get("effort")))
+        .and_then(Value::as_str)
+        && let Some(eff) = ReasoningEffort::from_str_lossy(eff_str)
+    {
+        return ReasoningControl {
+            enabled: !matches!(eff, ReasoningEffort::Off | ReasoningEffort::None),
+            effort: Some(eff),
+            budget_tokens: None,
+        };
+    }
+
+    if let Some(eff) = ReasoningEffort::from_str_lossy(effective_pref)
+        && eff != ReasoningEffort::Off
+    {
+        return ReasoningControl {
+            enabled: true,
+            effort: Some(eff),
+            budget_tokens: None,
+        };
+    }
+
+    ReasoningControl {
+        enabled: false,
+        effort: None,
+        budget_tokens: None,
+    }
+}
+
+fn tier_name_from_model(raw_model: &str) -> Option<&'static str> {
+    let lower = raw_model.trim().to_ascii_lowercase();
+    if lower.contains("mythos") || lower.ends_with("/cyber") || lower == "cyber" {
+        Some("cyber")
+    } else if lower.contains("fable") || lower.ends_with("/best") || lower == "best" {
+        Some("best")
+    } else if lower.contains("opus") || lower.ends_with("/good") || lower == "good" {
+        Some("good")
+    } else if lower.contains("sonnet") || lower.ends_with("/medium") || lower == "medium" {
+        Some("medium")
+    } else if lower.contains("haiku") || lower.ends_with("/cheap") || lower == "cheap" {
+        Some("cheap")
+    } else {
+        None
+    }
+}
+
+fn tier_prompt_cache_ttl<'a>(
+    tier: Option<&str>,
+    settings: &'a mcc_core::snapshot::SettingsSnapshot,
+) -> Option<&'a str> {
+    match tier {
+        Some("cyber") | Some("mythos") => Some(settings.prompt_cache_ttl_mythos.as_str()),
+        Some("best") | Some("fable") => Some(settings.prompt_cache_ttl_fable.as_str()),
+        Some("good") | Some("opus") => Some(settings.prompt_cache_ttl_opus.as_str()),
+        Some("medium") | Some("sonnet") => Some(settings.prompt_cache_ttl_sonnet.as_str()),
+        Some("cheap") | Some("haiku") => Some(settings.prompt_cache_ttl_haiku.as_str()),
+        _ => None,
+    }
+}
+
+fn build_optimization_http_response(
+    door: WireDoor,
+    raw_model: &str,
+    request_id: &str,
+    is_stream: bool,
+    opt_text: &str,
+) -> Response {
+    if !is_stream {
+        let anthropic_msg = build_optimization_anthropic_message(raw_model, opt_text, request_id);
+        let outbound_json = match door {
+            WireDoor::Messages => anthropic_msg,
+            WireDoor::ChatCompletions => anthropic_message_to_openai_chat(&anthropic_msg),
+            WireDoor::Responses => anthropic_message_to_openai_responses(&anthropic_msg),
+        };
+        let mut response = (StatusCode::OK, Json(outbound_json)).into_response();
+        response
+            .headers_mut()
+            .insert(RUST_GATEWAY_HEADER, HeaderValue::from_static("1"));
+        if door.needs_openai_request_id()
+            && let Ok(val) = HeaderValue::from_str(request_id)
+        {
+            response.headers_mut().insert("x-request-id", val);
+        }
+        attach_gateway_headers(response.headers_mut(), request_id);
+        return response;
+    }
+
+    let frames = build_optimization_anthropic_sse(raw_model, opt_text, request_id);
+    let mut outbound = OutboundSseTranslator::new(door);
+    let payload: String = frames
+        .iter()
+        .map(|f| outbound.translate_frame(f))
+        .collect::<Vec<_>>()
+        .concat();
+    let stream =
+        futures_util::stream::once(
+            async move { Ok::<Bytes, std::io::Error>(Bytes::from(payload)) },
+        );
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    response
+        .headers_mut()
+        .insert(RUST_GATEWAY_HEADER, HeaderValue::from_static("1"));
+    if door.needs_openai_request_id()
+        && let Ok(val) = HeaderValue::from_str(request_id)
+    {
+        response.headers_mut().insert("x-request-id", val);
+    }
+    attach_gateway_headers(response.headers_mut(), request_id);
+    response
+}
+
+fn sanitize_tool_schemas_in_body(body: &mut Value) {
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for tool in tools {
+        if let Some(params) = tool.get_mut("parameters") {
+            strip_unsupported_schema_keywords(params);
+        }
+        if let Some(params) = tool
+            .get_mut("function")
+            .and_then(|f| f.get_mut("parameters"))
+        {
+            strip_unsupported_schema_keywords(params);
+        }
+        if let Some(params) = tool.get_mut("input_schema") {
+            strip_unsupported_schema_keywords(params);
+        }
+    }
+}
+
+fn strip_unsupported_schema_keywords(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            for k in ["additionalProperties", "$schema", "default", "examples"] {
+                map.remove(k);
+            }
+            for v in map.values_mut() {
+                strip_unsupported_schema_keywords(v);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                strip_unsupported_schema_keywords(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_thinking_from_messages(body: &mut Value) {
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in msgs {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("reasoning_content");
+                obj.remove("reasoning");
+                obj.remove("reasoning_details");
+            }
+            if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                blocks.retain(|b| {
+                    !matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                });
+            }
+        }
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        input.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+    }
+}
+
 async fn create_messages(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -835,9 +1504,11 @@ async fn handle_model_door(
         .await;
     }
 
-    // Ensure telemetry DB is initialized if snapshot specifies config_dir
+    // Ensure telemetry DB + learned_facts are synchronized with snapshot config_dir
     if !snap.config_dir.trim().is_empty() {
-        let db_path = PathBuf::from(&snap.config_dir).join("requests.db");
+        let cfg_path = Path::new(snap.config_dir.trim());
+        state.snapshot.learned_facts().sync_dir(cfg_path);
+        let db_path = cfg_path.join("requests.db");
         let _ = state.telemetry.ensure_open(&db_path);
     }
 
@@ -845,8 +1516,10 @@ async fn handle_model_door(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let client_meta = extract_client_meta(&headers);
+    let client_meta =
+        extract_client_meta_with_settings(&headers, Some(&body_json), Some(&snap.settings));
     let input_text = extract_input_text_summary(&body_json);
+    let request_params = extract_request_params_json(&body_json);
     let request_tools = body_json
         .get("tools")
         .and_then(Value::as_array)
@@ -875,11 +1548,145 @@ async fn handle_model_door(
         obj.remove("thinking");
     }
 
+    let input_image_count = count_request_images(&canonical_anthropic);
+    let est_tokens_in = serde_json::from_value::<TokenCountRequest>(canonical_anthropic.clone())
+        .ok()
+        .map(|req| {
+            get_token_count(
+                &req.messages,
+                req.system.as_ref(),
+                req.tools.as_deref(),
+                ImageTokenFamily::Anthropic,
+            ) as i64
+        })
+        .unwrap_or_else(|| (input_text.chars().count() / 4) as i64);
+
+    // Delegate vision-adapter routes when image blocks target a non-vision model
+    if input_image_count > 0 && has_backend {
+        let primary_lacks_vision = plan.active_candidates.first().is_some_and(|cand| {
+            let cand_meta = live.models_metadata.get(&cand.model_ref).or_else(|| {
+                live.models_metadata
+                    .get(&gateway_model_id_for_ref(&cand.model_ref))
+            });
+            cand_meta.is_some_and(|m| m.supports_vision == Some(false))
+        });
+        if primary_lacks_vision {
+            return forward_raw_post_to_backend(
+                &state,
+                &path_and_query,
+                &headers,
+                body_bytes,
+                &request_id,
+            )
+            .await;
+        }
+    }
+
+    // Early request-shape optimizations (title generation, suggestion mode, routing probe)
+    if let Some(opt) = detect_early_optimization(&canonical_anthropic, &snap.settings) {
+        let duration_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+        let opt_text = opt.text().to_string();
+        let record = build_request_record(TelemetryRecordParams {
+            request_id: request_id.clone(),
+            endpoint: door.path().to_string(),
+            protocol: door.protocol().to_string(),
+            requested_model: Some(raw_model.clone()),
+            resolved_model: Some(raw_model.clone()),
+            route_primary_model: route_primary_model.clone(),
+            route_chain: route_chain_str.clone(),
+            stream: is_stream,
+            capture_bodies: snap.settings.request_log_capture_bodies,
+            input_text,
+            output_text: opt_text.clone(),
+            params: request_params,
+            headers: client_meta.captured_headers,
+            est_tokens_in: Some(est_tokens_in),
+            input_image_count: (input_image_count > 0).then_some(input_image_count),
+            ttft_ms: Some(duration_ms),
+            duration_ms,
+            status: "success".to_string(),
+            optimization: Some(opt.as_str().to_string()),
+            optimization_tokens_saved: Some(est_tokens_in.max(0)),
+            harness: client_meta.harness,
+            session_id: client_meta.session_id,
+            agent_id: client_meta.agent_id,
+            parent_session_id: client_meta.parent_session_id,
+            project_dir: client_meta.project_dir,
+            tools: request_tools,
+            ..TelemetryRecordParams::default()
+        });
+        state.telemetry.enqueue(Some(&snap.config_dir), record);
+        return build_optimization_http_response(
+            door,
+            &raw_model,
+            &request_id,
+            is_stream,
+            &opt_text,
+        );
+    }
+
+    let trim_summary = apply_tool_result_trimming(&mut canonical_anthropic, &snap.settings);
+    let request_optimization = trim_summary
+        .as_ref()
+        .filter(|t| t.applied)
+        .map(|_| "tool_result_trim".to_string());
+    let request_opt_saved = trim_summary
+        .as_ref()
+        .filter(|t| t.applied)
+        .map(|t| t.tokens_saved_est());
+
+    let mut inflight_guard = if snap.settings.request_inflight_enabled {
+        state.inflight.insert(InFlightEntry {
+            id: request_id.clone(),
+            started_mono: started_at,
+            phase_since_mono: Instant::now(),
+            endpoint: door.path().to_string(),
+            protocol: door.protocol().to_string(),
+            stream: is_stream,
+            harness: client_meta.harness.clone(),
+            requested_model: Some(raw_model.clone()),
+            provider: plan.candidates.first().map(|c| c.provider_id.clone()),
+            model_ref: route_primary_model.clone(),
+            attempt_index: None,
+            phase: "routing".to_string(),
+            chunks: 0,
+            ttft_ms: None,
+            output_chars: 0,
+            thinking_chars: 0,
+            key_label: None,
+            proxy_label: None,
+            tools_count: request_tools.len(),
+            input_chars: input_text.chars().count(),
+            image_count: input_image_count as usize,
+            session_id: client_meta.session_id.clone(),
+            agent_id: client_meta.agent_id.clone(),
+            parent_session_id: client_meta.parent_session_id.clone(),
+            project_dir: client_meta.project_dir.clone(),
+        });
+        Some(InFlightGuard::new(
+            state.inflight.clone(),
+            request_id.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let any_non_withheld = plan.active_candidates.iter().any(|c| {
+        !state
+            .snapshot
+            .learned_facts()
+            .for_model(&c.provider_id, &c.model_id)
+            .model_withheld
+    });
+
     let mut chain = LazyRouteChain::from_plan(&plan);
     let mut attempts_log: Vec<RouteAttemptInput> = Vec::new();
     let mut attempt_counter: i64 = 0;
     let mut last_error: Option<(UpstreamErrorBody, ExecutionFailure)> = None;
     let mut last_transport_error: Option<String> = None;
+    let tier_hint = tier_name_from_model(&raw_model);
+    let config_dir_path =
+        (!snap.config_dir.trim().is_empty()).then(|| PathBuf::from(snap.config_dir.trim()));
 
     while let Some(candidate) = chain.next_candidate() {
         let Some(provider) = live.providers_by_id.get(&candidate.provider_id) else {
@@ -888,7 +1695,21 @@ async fn handle_model_door(
         if requires_python_delegation(provider, now_unix_seconds(), has_backend) {
             continue;
         }
-        let dialect = detect_upstream_dialect(provider);
+        let facts = state
+            .snapshot
+            .learned_facts()
+            .for_model(&candidate.provider_id, &candidate.model_id);
+        if facts.model_withheld && any_non_withheld {
+            continue;
+        }
+        let overrides = live
+            .overrides_index
+            .resolve(&candidate.provider_id, &candidate.model_ref);
+        let cand_meta = live.models_metadata.get(&candidate.model_ref).or_else(|| {
+            live.models_metadata
+                .get(&gateway_model_id_for_ref(&candidate.model_ref))
+        });
+        let dialects = resolve_candidate_dialects(provider, &overrides, &facts, door, cand_meta);
         let upstream_host = extract_host(&provider.base_url);
         let mut planner = RotatingAttemptPlanner::new(
             &candidate.provider_id,
@@ -897,113 +1718,60 @@ async fn handle_model_door(
         );
         let cred_count = provider.credentials.len();
 
-        let mut force_zstd = false;
-        let max_attempts = (cred_count.max(1)) * (provider.proxy_chain.len().max(1) + 1) + 2;
-        for _ in 0..max_attempts {
-            let attempt_now = now_unix_seconds();
-            let (selection, selected_slot) = if cred_count == 0 && provider.connected {
-                (
-                    Some(mcc_route::AttemptSelection {
-                        key_index: 0,
-                        proxy: None,
-                    }),
-                    None,
-                )
-            } else {
-                let mut pools_guard = state.snapshot.pools().lock().expect("provider pools lock");
-                let Some(pool) = pools_guard.get_mut(&candidate.provider_id) else {
-                    break;
-                };
-                let sel = planner.select_next_attempt(
-                    &mut pool.creds,
-                    pool.proxies.as_mut(),
-                    attempt_now,
-                );
-                let slot = sel
-                    .as_ref()
-                    .and_then(|s| provider.credentials.get(s.key_index))
-                    .cloned();
-                (sel, slot)
-            };
+        'surface_loop: for (surface_idx, dialect) in dialects.iter().copied().enumerate() {
+            let mut adaptation = AttemptAdaptation::from_facts(&facts);
+            let mut recovery_steps: u8 = 0;
+            let mut force_zstd = false;
+            let max_attempts = (cred_count.max(1)) * (provider.proxy_chain.len().max(1) + 1) + 5;
 
-            let Some(sel) = selection else {
-                break;
-            };
-            let proxy_url = sel
-                .proxy
-                .as_ref()
-                .filter(|p| !p.candidate.is_direct && !p.candidate.url.is_empty())
-                .map(|p| p.candidate.url.as_str());
-            let proxy_label = sel.proxy.as_ref().map(|p| p.candidate.label.clone());
-            let key_label = selected_slot.as_ref().map(|s| s.label.clone());
-
-            let client = match state.upstream_pool.client_for_proxy(proxy_url) {
-                Ok(c) => c,
-                Err(err) => {
-                    last_transport_error = Some(err.to_string());
-                    let fail = classify_provider_failure(None, &err.to_string(), &[]);
+            'attempt_loop: for _ in 0..max_attempts {
+                let attempt_now = now_unix_seconds();
+                let (selection, selected_slot) = if cred_count == 0 && provider.connected {
+                    (
+                        Some(mcc_route::AttemptSelection {
+                            key_index: 0,
+                            proxy: None,
+                        }),
+                        None,
+                    )
+                } else {
                     let mut pools_guard =
                         state.snapshot.pools().lock().expect("provider pools lock");
-                    if let Some(pool) = pools_guard.get_mut(&candidate.provider_id) {
-                        planner.record_pre_commit_failure(
-                            &mut pool.creds,
-                            pool.proxies.as_mut(),
-                            now_unix_seconds(),
-                            &fail,
-                            proxy_url.is_some(),
-                        );
-                    }
-                    continue;
-                }
-            };
+                    let Some(pool) = pools_guard.get_mut(&candidate.provider_id) else {
+                        break 'surface_loop;
+                    };
+                    let sel = planner.select_next_attempt(
+                        &mut pool.creds,
+                        pool.proxies.as_mut(),
+                        attempt_now,
+                    );
+                    let slot = sel
+                        .as_ref()
+                        .and_then(|s| provider.credentials.get(s.key_index))
+                        .cloned();
+                    (sel, slot)
+                };
 
-            let built = match build_upstream_request(BuildUpstreamParams {
-                door,
-                dialect,
-                provider,
-                slot: selected_slot.as_ref(),
-                model_id: &candidate.model_id,
-                raw_door_body: &body_json,
-                canonical_anthropic: &canonical_anthropic,
-                is_stream,
-                force_zstd,
-            }) {
-                Ok(b) => b,
-                Err(err) => {
-                    last_transport_error = Some(err.to_string());
-                    break;
-                }
-            };
+                let Some(sel) = selection else {
+                    break 'attempt_loop;
+                };
+                let proxy_url = sel
+                    .proxy
+                    .as_ref()
+                    .filter(|p| !p.candidate.is_direct && !p.candidate.url.is_empty())
+                    .map(|p| p.candidate.url.as_str());
+                let proxy_label = sel.proxy.as_ref().map(|p| p.candidate.label.clone());
+                let key_label = selected_slot.as_ref().map(|s| s.label.clone());
 
-            attempt_counter += 1;
-            let attempt_start = Instant::now();
-            let send_res = client
-                .post(&built.url)
-                .headers(built.headers)
-                .body(built.body)
-                .send()
-                .await;
-
-            let resp = match send_res {
-                Ok(r) => r,
-                Err(err) => {
-                    let msg = err.to_string();
-                    last_transport_error = Some(msg.clone());
-                    let fail = classify_provider_failure(None, &msg, &[]);
-                    attempts_log.push(RouteAttemptInput {
-                        attempt: attempt_counter,
-                        provider: Some(candidate.provider_id.clone()),
-                        model_ref: Some(candidate.model_ref.clone()),
-                        outcome: "error".to_string(),
-                        error_kind: Some("transport".to_string()),
-                        error_message: Some(msg),
-                        duration_ms: Some(attempt_start.elapsed().as_secs_f64() * 1000.0),
-                        key_index: Some(sel.key_index as i64),
-                        key_label,
-                        proxy_label,
-                        ..RouteAttemptInput::default()
-                    });
-                    if cred_count > 0 {
+                let client = match state.upstream_pool.client_for_proxy_with_timeouts(
+                    proxy_url,
+                    snap.settings.connect_timeout,
+                    snap.settings.read_timeout,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        last_transport_error = Some(err.to_string());
+                        let fail = classify_provider_failure(None, &err.to_string(), &[]);
                         let mut pools_guard =
                             state.snapshot.pools().lock().expect("provider pools lock");
                         if let Some(pool) = pools_guard.get_mut(&candidate.provider_id) {
@@ -1015,248 +1783,236 @@ async fn handle_model_door(
                                 proxy_url.is_some(),
                             );
                         }
+                        continue 'attempt_loop;
                     }
-                    continue;
-                }
-            };
+                };
 
-            let status_code = resp.status().as_u16();
-            if status_code >= 400 {
-                let err_body = read_upstream_error_body(resp).await;
-                if built.is_chatgpt_oauth && status_code == 413 && !built.used_zstd && !force_zstd {
-                    force_zstd = true;
-                    continue;
-                }
-                let err_text = String::from_utf8_lossy(&err_body.content).into_owned();
-                let failure =
-                    classify_provider_failure(Some(status_code), &err_text, &err_body.headers);
-                attempts_log.push(RouteAttemptInput {
-                    attempt: attempt_counter,
-                    provider: Some(candidate.provider_id.clone()),
-                    model_ref: Some(candidate.model_ref.clone()),
-                    outcome: "error".to_string(),
-                    error_kind: Some(format!("{:?}", failure.kind).to_ascii_lowercase()),
-                    error_message: Some(err_text.clone()),
-                    duration_ms: Some(attempt_start.elapsed().as_secs_f64() * 1000.0),
-                    key_index: Some(sel.key_index as i64),
-                    key_label,
-                    proxy_label,
-                    ..RouteAttemptInput::default()
-                });
-
-                if cred_count > 0 {
-                    let mut pools_guard =
-                        state.snapshot.pools().lock().expect("provider pools lock");
-                    if let Some(pool) = pools_guard.get_mut(&candidate.provider_id) {
-                        planner.record_pre_commit_failure(
-                            &mut pool.creds,
-                            pool.proxies.as_mut(),
-                            now_unix_seconds(),
-                            &failure,
-                            false,
-                        );
-                    }
-                }
-
-                let multi_key_auth_retry = matches!(status_code, 401 | 403) && cred_count > 1;
-                let can_retry_same_provider = failure.retryable || multi_key_auth_retry;
-                last_error = Some((err_body, failure));
-                if can_retry_same_provider {
-                    continue;
-                }
-                break;
-            }
-
-            // Success < 400!
-            if !is_stream {
-                let content_encoding = resp
-                    .headers()
-                    .get("content-encoding")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let raw_ok = match resp.bytes().await {
+                let built = match build_upstream_request(BuildUpstreamParams {
+                    door,
+                    dialect,
+                    provider,
+                    slot: selected_slot.as_ref(),
+                    model_id: &candidate.model_id,
+                    raw_door_body: &body_json,
+                    canonical_anthropic: &canonical_anthropic,
+                    is_stream,
+                    force_zstd,
+                    no_thinking,
+                    overrides: &overrides,
+                    facts: &facts,
+                    adaptation: &adaptation,
+                    meta: cand_meta,
+                    settings: &snap.settings,
+                    tier_hint,
+                }) {
                     Ok(b) => b,
                     Err(err) => {
                         last_transport_error = Some(err.to_string());
-                        continue;
-                    }
-                };
-                let decoded_ok = match decode_wire_bytes(&raw_ok, content_encoding.as_deref()) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        last_transport_error = Some(err);
-                        continue;
-                    }
-                };
-                let upstream_json: Value = match serde_json::from_slice(&decoded_ok) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        last_transport_error = Some(format!("Invalid upstream JSON: {err}"));
-                        continue;
+                        break 'attempt_loop;
                     }
                 };
 
-                let anthropic_msg = match dialect {
-                    UpstreamDialect::Anthropic => upstream_json.clone(),
-                    UpstreamDialect::OpenAiChat => {
-                        openai_chat_response_to_anthropic(&upstream_json)
-                    }
-                    UpstreamDialect::OpenAiResponses => {
-                        openai_responses_response_to_anthropic(&upstream_json)
-                    }
-                    UpstreamDialect::Gemini => {
-                        gemini_response_to_anthropic(&upstream_json, &candidate.model_id)
+                attempt_counter += 1;
+                if snap.settings.request_inflight_enabled {
+                    state.inflight.update_attempt(InFlightAttemptUpdate {
+                        id: &request_id,
+                        attempt_index: attempt_counter,
+                        provider: &candidate.provider_id,
+                        model_ref: &candidate.model_ref,
+                        key_label: key_label.clone(),
+                        proxy_label: proxy_label.clone(),
+                        phase: "awaiting_first_byte",
+                    });
+                }
+
+                let attempt_start = Instant::now();
+                let send_res = client
+                    .post(&built.url)
+                    .headers(built.headers)
+                    .body(built.body)
+                    .send()
+                    .await;
+
+                let resp = match send_res {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        last_transport_error = Some(msg.clone());
+                        let fail = classify_provider_failure(None, &msg, &[]);
+                        attempts_log.push(RouteAttemptInput {
+                            attempt: attempt_counter,
+                            provider: Some(candidate.provider_id.clone()),
+                            model_ref: Some(candidate.model_ref.clone()),
+                            outcome: "error".to_string(),
+                            error_kind: Some("transport".to_string()),
+                            error_message: Some(msg),
+                            duration_ms: Some(attempt_start.elapsed().as_secs_f64() * 1000.0),
+                            key_index: Some(sel.key_index as i64),
+                            key_label,
+                            proxy_label,
+                            ..RouteAttemptInput::default()
+                        });
+                        if cred_count > 0 {
+                            let mut pools_guard =
+                                state.snapshot.pools().lock().expect("provider pools lock");
+                            if let Some(pool) = pools_guard.get_mut(&candidate.provider_id) {
+                                planner.record_pre_commit_failure(
+                                    &mut pool.creds,
+                                    pool.proxies.as_mut(),
+                                    now_unix_seconds(),
+                                    &fail,
+                                    proxy_url.is_some(),
+                                );
+                            }
+                        }
+                        continue 'attempt_loop;
                     }
                 };
-                let outbound_json = match door {
-                    WireDoor::Messages => anthropic_msg.clone(),
-                    WireDoor::ChatCompletions => {
-                        if dialect == UpstreamDialect::OpenAiChat {
-                            upstream_json
-                        } else {
-                            mcc_wire::anthropic::anthropic_message_to_openai_chat(&anthropic_msg)
+
+                let status_code = resp.status().as_u16();
+                if status_code >= 400 {
+                    let err_body = read_upstream_error_body(resp).await;
+                    if built.is_chatgpt_oauth
+                        && status_code == 413
+                        && !built.used_zstd
+                        && !force_zstd
+                    {
+                        force_zstd = true;
+                        continue 'attempt_loop;
+                    }
+                    let err_text = String::from_utf8_lossy(&err_body.content).into_owned();
+                    let recovery = classify_recovery_complaint(&RecoveryContext {
+                        status_code: Some(status_code),
+                        body: err_text.clone(),
+                        headers: err_body.headers.clone(),
+                        surface: dialect_surface_name(dialect).to_string(),
+                        sent_reasoning_field: built.sent_reasoning_field.clone(),
+                        sent_structured_output: built.sent_structured_output,
+                        sent_tools_count: built.sent_tools_count,
+                        sent_prompt_cache_ttl: built.sent_prompt_cache_ttl.clone(),
+                        echoed_fragments: Vec::new(),
+                    });
+                    for rf in &recovery.facts {
+                        let detail = match rf.fact_kind.as_str() {
+                            mcc_route::recovery::FACT_REASONING_FIELD_REJECTED => {
+                                rf.value.as_str().unwrap_or("reasoning").to_string()
+                            }
+                            mcc_route::recovery::FACT_PREFERRED_SURFACE_REFUSED
+                            | mcc_route::recovery::FACT_PROMPT_CACHE_LIFETIME_REFUSED => {
+                                rf.value.as_str().unwrap_or("").to_string()
+                            }
+                            _ => String::new(),
+                        };
+                        state.snapshot.learned_facts().record(RecordFactParams {
+                            config_dir: config_dir_path.as_deref(),
+                            provider_id: &candidate.provider_id,
+                            model_id: &candidate.model_id,
+                            fact_kind: &rf.fact_kind,
+                            detail: &detail,
+                            value: rf.value.clone(),
+                            source: "rejection",
+                            evidence: &recovery.pruned_complaint,
+                        });
+                    }
+
+                    let failure = recovery.failure.clone();
+                    attempts_log.push(RouteAttemptInput {
+                        attempt: attempt_counter,
+                        provider: Some(candidate.provider_id.clone()),
+                        model_ref: Some(candidate.model_ref.clone()),
+                        outcome: "error".to_string(),
+                        error_kind: Some(format!("{:?}", failure.kind).to_ascii_lowercase()),
+                        error_message: Some(err_text.clone()),
+                        duration_ms: Some(attempt_start.elapsed().as_secs_f64() * 1000.0),
+                        params: request_params.clone(),
+                        wire_body: Some(built.wire_body_preview.clone()),
+                        key_index: Some(sel.key_index as i64),
+                        key_label: key_label.clone(),
+                        proxy_label: proxy_label.clone(),
+                        ..RouteAttemptInput::default()
+                    });
+
+                    if matches!(status_code, 400 | 422) && recovery_steps < 3 {
+                        let mut locally_recovered = true;
+                        match recovery.action {
+                            RecoveryActionPlan::ClampMaxTokens => {
+                                if let Some(cap) = recovery.extracted_limit {
+                                    adaptation.clamped_max_tokens = Some(cap);
+                                    adaptation.applied_reason =
+                                        Some(format!("clamped_output_cap_{cap}"));
+                                } else {
+                                    locally_recovered = false;
+                                }
+                            }
+                            RecoveryActionPlan::StripReasoningField => {
+                                adaptation.strip_reasoning = true;
+                                adaptation.applied_reason =
+                                    Some("stripped_rejected_reasoning".to_string());
+                            }
+                            RecoveryActionPlan::DowngradeReasoningEffort => {
+                                let next_eff = match adaptation
+                                    .max_effort_cap
+                                    .or(built.effective_effort)
+                                {
+                                    Some(ReasoningEffort::Max) => Some(ReasoningEffort::High),
+                                    Some(ReasoningEffort::XHigh) => Some(ReasoningEffort::High),
+                                    Some(ReasoningEffort::High) => Some(ReasoningEffort::Medium),
+                                    Some(ReasoningEffort::Medium) => Some(ReasoningEffort::Low),
+                                    Some(ReasoningEffort::Low) => Some(ReasoningEffort::Minimal),
+                                    _ => {
+                                        adaptation.strip_reasoning = true;
+                                        None
+                                    }
+                                };
+                                adaptation.max_effort_cap = next_eff;
+                                adaptation.applied_reason =
+                                    Some("downgraded_reasoning_effort".to_string());
+                            }
+                            RecoveryActionPlan::StripHistoryThinking => {
+                                adaptation.strip_history_thinking = true;
+                                adaptation.applied_reason =
+                                    Some("stripped_history_thinking".to_string());
+                            }
+                            RecoveryActionPlan::StripStructuredOutput => {
+                                adaptation.strip_structured_output = true;
+                            }
+                            RecoveryActionPlan::SanitizeToolSchemas => {
+                                adaptation.sanitize_tool_schemas = true;
+                            }
+                            RecoveryActionPlan::CapToolsCount => {
+                                adaptation.cap_tools_count = recovery
+                                    .extracted_limit
+                                    .map(|v| v as usize)
+                                    .or_else(|| Some(built.sent_tools_count.saturating_sub(1)));
+                            }
+                            RecoveryActionPlan::ForceToolChoiceAuto => {
+                                adaptation.force_tool_choice_auto = true;
+                            }
+                            RecoveryActionPlan::StripPromptCacheTtl => {
+                                adaptation.strip_prompt_cache_ttl = true;
+                            }
+                            RecoveryActionPlan::SwitchSurface => {
+                                if surface_idx + 1 < dialects.len() {
+                                    last_error = Some((err_body, failure));
+                                    break 'attempt_loop;
+                                }
+                                locally_recovered = false;
+                            }
+                            RecoveryActionPlan::FailWithholdModel => {
+                                last_error = Some((err_body, failure));
+                                break 'surface_loop;
+                            }
+                            _ => {
+                                locally_recovered = false;
+                            }
+                        }
+                        if locally_recovered {
+                            recovery_steps += 1;
+                            last_error = Some((err_body, failure));
+                            continue 'attempt_loop;
                         }
                     }
-                    WireDoor::Responses => {
-                        if dialect == UpstreamDialect::OpenAiResponses {
-                            upstream_json
-                        } else {
-                            mcc_wire::openai_responses::anthropic_message_to_openai_responses(
-                                &anthropic_msg,
-                            )
-                        }
-                    }
-                };
 
-                mark_attempt_success(
-                    &state,
-                    &candidate.provider_id,
-                    sel.key_index,
-                    sel.proxy.as_ref().and_then(|p| p.slot_index),
-                    proxy_url,
-                );
-
-                let (output_text, thinking_text, tool_calls) =
-                    extract_anthropic_output_summary(&anthropic_msg);
-                let usage = anthropic_msg.get("usage");
-                let tokens_in = usage
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(Value::as_i64);
-                let tokens_out = usage
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Value::as_i64);
-                let cache_read = usage
-                    .and_then(|u| u.get("cache_read_input_tokens"))
-                    .and_then(Value::as_i64);
-                let cache_write = usage
-                    .and_then(|u| u.get("cache_creation_input_tokens"))
-                    .and_then(Value::as_i64);
-
-                let total_ms = started_at.elapsed().as_secs_f64() * 1000.0;
-                attempts_log.push(RouteAttemptInput {
-                    attempt: attempt_counter,
-                    provider: Some(candidate.provider_id.clone()),
-                    model_ref: Some(candidate.model_ref.clone()),
-                    outcome: "success".to_string(),
-                    duration_ms: Some(attempt_start.elapsed().as_secs_f64() * 1000.0),
-                    tokens_in,
-                    tokens_out,
-                    key_index: Some(sel.key_index as i64),
-                    key_label: key_label.clone(),
-                    proxy_label,
-                    ..RouteAttemptInput::default()
-                });
-
-                let record = build_request_record(TelemetryRecordParams {
-                    request_id: request_id.clone(),
-                    endpoint: door.path().to_string(),
-                    protocol: door.protocol().to_string(),
-                    requested_model: Some(raw_model.clone()),
-                    provider: Some(candidate.provider_id.clone()),
-                    resolved_model: Some(candidate.model_ref.clone()),
-                    route_attempt: Some(attempt_counter),
-                    route_primary_model,
-                    route_chain: route_chain_str,
-                    stream: false,
-                    input_text,
-                    output_text,
-                    thinking_text,
-                    tool_calls,
-                    tokens_in,
-                    tokens_out,
-                    cache_read_tokens: cache_read,
-                    cache_write_tokens: cache_write,
-                    ttft_ms: Some(total_ms),
-                    duration_ms: total_ms,
-                    status: "success".to_string(),
-                    key_index: Some(sel.key_index as i64),
-                    key_label,
-                    harness: client_meta.harness,
-                    session_id: client_meta.session_id,
-                    tools: request_tools,
-                    attempts: attempts_log,
-                    ..TelemetryRecordParams::default()
-                });
-                state.telemetry.enqueue(Some(&snap.config_dir), record);
-
-                let mut response = (StatusCode::OK, Json(outbound_json)).into_response();
-                response
-                    .headers_mut()
-                    .insert(RUST_GATEWAY_HEADER, HeaderValue::from_static("1"));
-                if door.needs_openai_request_id()
-                    && let Ok(val) = HeaderValue::from_str(&request_id)
-                {
-                    response.headers_mut().insert("x-request-id", val);
-                }
-                attach_gateway_headers(response.headers_mut(), &request_id);
-                return response;
-            }
-
-            // Streaming SSE path with IV.8 RecoveryHoldbackBuffer pre-commit barrier!
-            let stream_ctx = StreamAttemptContext {
-                door,
-                dialect,
-                provider_id: candidate.provider_id.clone(),
-                model_id: candidate.model_id.clone(),
-                model_ref: candidate.model_ref.clone(),
-                requested_model: raw_model.clone(),
-                route_primary_model: route_primary_model.clone(),
-                route_chain: route_chain_str.clone(),
-                attempt_counter,
-                key_index: sel.key_index,
-                key_label: key_label.clone(),
-                proxy_label: proxy_label.clone(),
-                proxy_slot_index: sel.proxy.as_ref().and_then(|p| p.slot_index),
-                proxy_url: proxy_url.map(str::to_string),
-                config_dir: snap.config_dir.clone(),
-                input_text: input_text.clone(),
-                harness: client_meta.harness.clone(),
-                session_id: client_meta.session_id.clone(),
-                request_tools: request_tools.clone(),
-                request_id: request_id.clone(),
-                started_at,
-                attempt_start,
-            };
-
-            match drive_streaming_attempt(state.clone(), resp, stream_ctx, &mut attempts_log).await
-            {
-                StreamOutcome::Response(response) => {
-                    planner.mark_bytes_committed();
-                    mark_attempt_success(
-                        &state,
-                        &candidate.provider_id,
-                        sel.key_index,
-                        sel.proxy.as_ref().and_then(|p| p.slot_index),
-                        proxy_url,
-                    );
-                    return response;
-                }
-                StreamOutcome::PreCommitFailure {
-                    status,
-                    message,
-                    retryable,
-                } => {
-                    let fail = classify_provider_failure(status, &message, &[]);
                     if cred_count > 0 {
                         let mut pools_guard =
                             state.snapshot.pools().lock().expect("provider pools lock");
@@ -1265,16 +2021,297 @@ async fn handle_model_door(
                                 &mut pool.creds,
                                 pool.proxies.as_mut(),
                                 now_unix_seconds(),
-                                &fail,
+                                &failure,
                                 false,
                             );
                         }
                     }
-                    last_transport_error = Some(message);
-                    if retryable {
-                        continue;
+
+                    let multi_key_auth_retry = matches!(status_code, 401 | 403) && cred_count > 1;
+                    let can_retry_same_provider = failure.retryable || multi_key_auth_retry;
+                    last_error = Some((err_body, failure));
+                    if can_retry_same_provider {
+                        continue 'attempt_loop;
                     }
-                    break;
+                    break 'surface_loop;
+                }
+
+                // If previous surface failed before switching and this alternate surface succeeded, remember it!
+                if surface_idx > 0 {
+                    state.snapshot.learned_facts().record(RecordFactParams {
+                        config_dir: config_dir_path.as_deref(),
+                        provider_id: &candidate.provider_id,
+                        model_id: &candidate.model_id,
+                        fact_kind: mcc_route::recovery::FACT_RESPONSE_SURFACE,
+                        detail: "",
+                        value: Value::String(dialect_surface_name(dialect).to_string()),
+                        source: "probe",
+                        evidence: dialect_surface_name(dialect),
+                    });
+                }
+
+                // Success < 400!
+                if !is_stream {
+                    let content_encoding = resp
+                        .headers()
+                        .get("content-encoding")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let raw_ok = match resp.bytes().await {
+                        Ok(b) => b,
+                        Err(err) => {
+                            last_transport_error = Some(err.to_string());
+                            continue 'attempt_loop;
+                        }
+                    };
+                    let decoded_ok = match decode_wire_bytes(&raw_ok, content_encoding.as_deref()) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            last_transport_error = Some(err);
+                            continue 'attempt_loop;
+                        }
+                    };
+                    let upstream_json: Value = match serde_json::from_slice(&decoded_ok) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            last_transport_error = Some(format!("Invalid upstream JSON: {err}"));
+                            continue 'attempt_loop;
+                        }
+                    };
+
+                    let anthropic_msg = match dialect {
+                        UpstreamDialect::Anthropic => upstream_json.clone(),
+                        UpstreamDialect::OpenAiChat => {
+                            openai_chat_response_to_anthropic(&upstream_json)
+                        }
+                        UpstreamDialect::OpenAiResponses => {
+                            openai_responses_response_to_anthropic(&upstream_json)
+                        }
+                        UpstreamDialect::Gemini => {
+                            gemini_response_to_anthropic(&upstream_json, &candidate.model_id)
+                        }
+                    };
+                    let outbound_json = match door {
+                        WireDoor::Messages => anthropic_msg.clone(),
+                        WireDoor::ChatCompletions => {
+                            if dialect == UpstreamDialect::OpenAiChat {
+                                upstream_json
+                            } else {
+                                anthropic_message_to_openai_chat(&anthropic_msg)
+                            }
+                        }
+                        WireDoor::Responses => {
+                            if dialect == UpstreamDialect::OpenAiResponses {
+                                upstream_json
+                            } else {
+                                anthropic_message_to_openai_responses(&anthropic_msg)
+                            }
+                        }
+                    };
+
+                    mark_attempt_success(
+                        &state,
+                        &candidate.provider_id,
+                        sel.key_index,
+                        sel.proxy.as_ref().and_then(|p| p.slot_index),
+                        proxy_url,
+                    );
+
+                    let (output_text, thinking_text, tool_calls) =
+                        extract_anthropic_output_summary(&anthropic_msg);
+                    let usage = anthropic_msg.get("usage");
+                    let tokens_in = usage
+                        .and_then(|u| u.get("input_tokens"))
+                        .and_then(Value::as_i64);
+                    let tokens_out = usage
+                        .and_then(|u| u.get("output_tokens"))
+                        .and_then(Value::as_i64);
+                    let cache_read = usage
+                        .and_then(|u| u.get("cache_read_input_tokens"))
+                        .and_then(Value::as_i64);
+                    let cache_write = usage
+                        .and_then(|u| u.get("cache_creation_input_tokens"))
+                        .and_then(Value::as_i64);
+                    let (cost_usd, cost_source) =
+                        compute_cost_usd(cand_meta, tokens_in, tokens_out, cache_read, cache_write);
+
+                    let total_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                    attempts_log.push(RouteAttemptInput {
+                        attempt: attempt_counter,
+                        provider: Some(candidate.provider_id.clone()),
+                        model_ref: Some(candidate.model_ref.clone()),
+                        outcome: "success".to_string(),
+                        duration_ms: Some(attempt_start.elapsed().as_secs_f64() * 1000.0),
+                        params: request_params.clone(),
+                        wire_body: Some(built.wire_body_preview.clone()),
+                        reasoning_emitted: (!thinking_text.is_empty()).then_some(true),
+                        tokens_in,
+                        tokens_out,
+                        cost_usd,
+                        cost_source: cost_source.clone(),
+                        key_index: Some(sel.key_index as i64),
+                        key_label: key_label.clone(),
+                        proxy_label,
+                        ..RouteAttemptInput::default()
+                    });
+
+                    let record = build_request_record(TelemetryRecordParams {
+                        request_id: request_id.clone(),
+                        endpoint: door.path().to_string(),
+                        protocol: door.protocol().to_string(),
+                        requested_model: Some(raw_model.clone()),
+                        provider: Some(candidate.provider_id.clone()),
+                        resolved_model: Some(candidate.model_ref.clone()),
+                        route_attempt: Some(attempt_counter),
+                        route_primary_model,
+                        route_chain: route_chain_str,
+                        stream: false,
+                        capture_bodies: snap.settings.request_log_capture_bodies,
+                        input_text,
+                        output_text,
+                        thinking_text,
+                        tool_calls,
+                        reasoning: built.effective_effort.map(|e| e.as_str().to_string()),
+                        requested_reasoning: built.requested_effort.map(|e| e.as_str().to_string()),
+                        reasoning_adaptation: adaptation
+                            .applied_reason
+                            .clone()
+                            .or(built.adaptation_reason.clone()),
+                        params: request_params,
+                        headers: client_meta.captured_headers,
+                        tokens_in,
+                        tokens_out,
+                        est_tokens_in: Some(est_tokens_in),
+                        input_image_count: (input_image_count > 0).then_some(input_image_count),
+                        cache_read_tokens: cache_read,
+                        cache_write_tokens: cache_write,
+                        ttft_ms: Some(total_ms),
+                        duration_ms: total_ms,
+                        status: "success".to_string(),
+                        key_index: Some(sel.key_index as i64),
+                        key_label,
+                        optimization: request_optimization,
+                        optimization_tokens_saved: request_opt_saved,
+                        cost_usd,
+                        cost_source,
+                        harness: client_meta.harness,
+                        session_id: client_meta.session_id,
+                        agent_id: client_meta.agent_id,
+                        parent_session_id: client_meta.parent_session_id,
+                        project_dir: client_meta.project_dir,
+                        tools: request_tools,
+                        attempts: attempts_log,
+                        ..TelemetryRecordParams::default()
+                    });
+                    state.telemetry.enqueue(Some(&snap.config_dir), record);
+
+                    let mut response = (StatusCode::OK, Json(outbound_json)).into_response();
+                    response
+                        .headers_mut()
+                        .insert(RUST_GATEWAY_HEADER, HeaderValue::from_static("1"));
+                    if door.needs_openai_request_id()
+                        && let Ok(val) = HeaderValue::from_str(&request_id)
+                    {
+                        response.headers_mut().insert("x-request-id", val);
+                    }
+                    attach_gateway_headers(response.headers_mut(), &request_id);
+                    return response;
+                }
+
+                // Streaming SSE path with IV.8 RecoveryHoldbackBuffer pre-commit barrier!
+                let stream_ctx = StreamAttemptContext {
+                    door,
+                    dialect,
+                    provider_id: candidate.provider_id.clone(),
+                    model_id: candidate.model_id.clone(),
+                    model_ref: candidate.model_ref.clone(),
+                    requested_model: raw_model.clone(),
+                    route_primary_model: route_primary_model.clone(),
+                    route_chain: route_chain_str.clone(),
+                    attempt_counter,
+                    key_index: sel.key_index,
+                    key_label: key_label.clone(),
+                    proxy_label: proxy_label.clone(),
+                    proxy_slot_index: sel.proxy.as_ref().and_then(|p| p.slot_index),
+                    proxy_url: proxy_url.map(str::to_string),
+                    config_dir: snap.config_dir.clone(),
+                    capture_bodies: snap.settings.request_log_capture_bodies,
+                    input_text: input_text.clone(),
+                    est_tokens_in,
+                    input_image_count,
+                    request_params: request_params.clone(),
+                    wire_body_preview: built.wire_body_preview.clone(),
+                    captured_headers: client_meta.captured_headers.clone(),
+                    effective_effort: built.effective_effort.map(|e| e.as_str().to_string()),
+                    requested_effort: built.requested_effort.map(|e| e.as_str().to_string()),
+                    adaptation_reason: adaptation
+                        .applied_reason
+                        .clone()
+                        .or(built.adaptation_reason.clone()),
+                    optimization: request_optimization.clone(),
+                    optimization_tokens_saved: request_opt_saved,
+                    model_meta: cand_meta.cloned(),
+                    holdback_seconds: snap.settings.stream_commit_holdback_seconds,
+                    holdback_chars: snap.settings.stream_commit_holdback_chars,
+                    keepalive_idle_seconds: snap.settings.stream_keepalive_idle_seconds,
+                    keepalive_interval_seconds: snap.settings.stream_keepalive_interval_seconds,
+                    keepalive_max_seconds: snap.settings.stream_keepalive_max_seconds,
+                    harness: client_meta.harness.clone(),
+                    session_id: client_meta.session_id.clone(),
+                    agent_id: client_meta.agent_id.clone(),
+                    parent_session_id: client_meta.parent_session_id.clone(),
+                    project_dir: client_meta.project_dir.clone(),
+                    request_tools: request_tools.clone(),
+                    request_id: request_id.clone(),
+                    started_at,
+                    attempt_start,
+                };
+
+                match drive_streaming_attempt(
+                    state.clone(),
+                    resp,
+                    stream_ctx,
+                    &mut attempts_log,
+                    &mut inflight_guard,
+                )
+                .await
+                {
+                    StreamOutcome::Response(response) => {
+                        planner.mark_bytes_committed();
+                        mark_attempt_success(
+                            &state,
+                            &candidate.provider_id,
+                            sel.key_index,
+                            sel.proxy.as_ref().and_then(|p| p.slot_index),
+                            proxy_url,
+                        );
+                        return response;
+                    }
+                    StreamOutcome::PreCommitFailure {
+                        status,
+                        message,
+                        retryable,
+                    } => {
+                        let fail = classify_provider_failure(status, &message, &[]);
+                        if cred_count > 0 {
+                            let mut pools_guard =
+                                state.snapshot.pools().lock().expect("provider pools lock");
+                            if let Some(pool) = pools_guard.get_mut(&candidate.provider_id) {
+                                planner.record_pre_commit_failure(
+                                    &mut pool.creds,
+                                    pool.proxies.as_mut(),
+                                    now_unix_seconds(),
+                                    &fail,
+                                    false,
+                                );
+                            }
+                        }
+                        last_transport_error = Some(message);
+                        if retryable {
+                            continue 'attempt_loop;
+                        }
+                        break 'surface_loop;
+                    }
                 }
             }
         }
@@ -1323,13 +2360,23 @@ async fn handle_model_door(
         route_primary_model,
         route_chain: route_chain_str,
         stream: is_stream,
+        capture_bodies: snap.settings.request_log_capture_bodies,
         input_text,
+        params: request_params,
+        headers: client_meta.captured_headers,
+        est_tokens_in: Some(est_tokens_in),
+        input_image_count: (input_image_count > 0).then_some(input_image_count),
         duration_ms,
         status: "error".to_string(),
         error_kind: Some(error_type.to_string()),
         error_message: Some(error_msg.clone()),
+        optimization: request_optimization,
+        optimization_tokens_saved: request_opt_saved,
         harness: client_meta.harness,
         session_id: client_meta.session_id,
+        agent_id: client_meta.agent_id,
+        parent_session_id: client_meta.parent_session_id,
+        project_dir: client_meta.project_dir,
         tools: request_tools,
         attempts: attempts_log,
         ..TelemetryRecordParams::default()
@@ -1405,8 +2452,16 @@ struct BuiltUpstreamRequest {
     url: String,
     headers: reqwest::header::HeaderMap,
     body: Vec<u8>,
+    wire_body_preview: String,
     is_chatgpt_oauth: bool,
     used_zstd: bool,
+    sent_reasoning_field: Option<String>,
+    sent_structured_output: bool,
+    sent_tools_count: usize,
+    sent_prompt_cache_ttl: Option<String>,
+    requested_effort: Option<ReasoningEffort>,
+    effective_effort: Option<ReasoningEffort>,
+    adaptation_reason: Option<String>,
 }
 
 struct BuildUpstreamParams<'a> {
@@ -1419,6 +2474,13 @@ struct BuildUpstreamParams<'a> {
     canonical_anthropic: &'a Value,
     is_stream: bool,
     force_zstd: bool,
+    no_thinking: bool,
+    overrides: &'a OverrideParams,
+    facts: &'a ModelLearnedFacts,
+    adaptation: &'a AttemptAdaptation,
+    meta: Option<&'a ModelMetaSnapshot>,
+    settings: &'a mcc_core::snapshot::SettingsSnapshot,
+    tier_hint: Option<&'a str>,
 }
 
 fn build_upstream_request(p: BuildUpstreamParams<'_>) -> anyhow::Result<BuiltUpstreamRequest> {
@@ -1432,6 +2494,13 @@ fn build_upstream_request(p: BuildUpstreamParams<'_>) -> anyhow::Result<BuiltUps
         canonical_anthropic,
         is_stream,
         force_zstd,
+        no_thinking,
+        overrides,
+        facts,
+        adaptation,
+        meta,
+        settings,
+        tier_hint,
     } = p;
     let base = provider.base_url.trim().trim_end_matches('/');
     let is_chatgpt = is_chatgpt_oauth_provider(provider);
@@ -1473,59 +2542,283 @@ fn build_upstream_request(p: BuildUpstreamParams<'_>) -> anyhow::Result<BuiltUps
         }
     };
 
+    // Reconcile output caps + reasoning gating before dialect conversion
+    let limits = OutputTokenLimits {
+        model_max: meta.and_then(|m| m.max_output_tokens),
+        config_cap: overrides
+            .max_output_tokens
+            .or(settings.max_output_tokens_ceiling),
+        learned_cap: adaptation.clamped_max_tokens.or(facts.output_cap),
+        default_max: settings
+            .anthropic_default_max_output_tokens
+            .or(settings.max_output_tokens_unknown_default)
+            .unwrap_or(8192),
+    };
+    let req_max_tokens = canonical_anthropic
+        .get("max_tokens")
+        .or_else(|| raw_door_body.get("max_completion_tokens"))
+        .or_else(|| raw_door_body.get("max_output_tokens"))
+        .and_then(Value::as_u64);
+    let max_output_tokens = resolve_max_output_tokens(req_max_tokens, &limits);
+
+    let mut control = infer_reasoning_control(
+        canonical_anthropic,
+        raw_door_body,
+        no_thinking,
+        overrides,
+        settings,
+        tier_hint,
+    );
+    let requested_effort = control.effort;
+    if let Some(cap_eff) = adaptation.max_effort_cap {
+        control.effort = Some(control.effort.map_or(cap_eff, |e| e.min(cap_eff)));
+    }
+    let reasoning_dialect = match dialect {
+        UpstreamDialect::Anthropic => ReasoningDialect::AnthropicBudget,
+        UpstreamDialect::OpenAiChat => ReasoningDialect::OpenAIChat,
+        UpstreamDialect::OpenAiResponses => ReasoningDialect::OpenAIResponses,
+        UpstreamDialect::Gemini => ReasoningDialect::GeminiBudget,
+    };
+    let supported_efforts: Option<Vec<ReasoningEffort>> = facts.effort_enum.clone().or_else(|| {
+        meta.and_then(|m| m.reasoning.as_ref())
+            .and_then(|r| r.supported_efforts.as_ref())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|s| ReasoningEffort::from_str_lossy(s))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+    });
+    let policy = adapt_reasoning_policy(
+        &control,
+        reasoning_dialect,
+        supported_efforts.as_deref(),
+        &facts.rejected_efforts,
+        adaptation.strip_reasoning || !facts.rejected_reasoning_fields.is_empty(),
+        max_output_tokens,
+    );
+    let effective_effort = if policy.enabled { policy.effort } else { None };
+
+    let mut adjusted_canonical = canonical_anthropic.clone();
+    if let Some(obj) = adjusted_canonical.as_object_mut() {
+        obj.insert("max_tokens".to_string(), json!(max_output_tokens));
+        if adaptation.strip_reasoning || !policy.enabled {
+            obj.remove("thinking");
+            obj.remove("reasoning");
+        } else if let Some(budget) = policy.budget_tokens {
+            obj.insert(
+                "thinking".to_string(),
+                json!({ "type": "enabled", "budget_tokens": budget }),
+            );
+        }
+    }
+
+    let chat_replay_mode = if settings.chat_structured_reasoning {
+        ReasoningReplayMode::ReasoningContent
+    } else {
+        ReasoningReplayMode::Disabled
+    };
+
     let mut payload_val = match dialect {
         UpstreamDialect::Anthropic => {
-            let mut body = canonical_anthropic.clone();
+            let mut body = adjusted_canonical.clone();
             if let Some(obj) = body.as_object_mut() {
                 obj.insert("model".to_string(), Value::String(model_id.to_string()));
+                if let Some(eff) = policy.effort
+                    && policy.enabled
+                {
+                    let mut oc = obj
+                        .get("output_config")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    oc.insert("effort".to_string(), json!(eff.as_str()));
+                    obj.insert("output_config".to_string(), Value::Object(oc));
+                }
             }
             body
         }
         UpstreamDialect::OpenAiChat => {
-            if door == WireDoor::ChatCompletions {
-                let mut body = raw_door_body.clone();
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("model".to_string(), Value::String(model_id.to_string()));
+            let mut body =
+                if door == WireDoor::ChatCompletions && adaptation.clamped_max_tokens.is_none() {
+                    let mut b = raw_door_body.clone();
+                    if let Some(obj) = b.as_object_mut() {
+                        obj.insert("model".to_string(), Value::String(model_id.to_string()));
+                    }
+                    b
+                } else {
+                    anthropic_request_to_openai_chat(
+                        &adjusted_canonical,
+                        chat_replay_mode,
+                        Some(model_id),
+                    )
+                };
+            if let Some(obj) = body.as_object_mut() {
+                if obj.contains_key("max_completion_tokens") {
+                    obj.insert(
+                        "max_completion_tokens".to_string(),
+                        json!(max_output_tokens),
+                    );
+                } else {
+                    obj.insert("max_tokens".to_string(), json!(max_output_tokens));
                 }
-                body
-            } else {
-                let mut body = anthropic_request_to_openai_chat(
-                    canonical_anthropic,
-                    ReasoningReplayMode::Disabled,
-                    Some(model_id),
-                );
-                if is_stream && let Some(obj) = body.as_object_mut() {
+                if adaptation.strip_reasoning || !policy.enabled {
+                    obj.remove("reasoning_effort");
+                    obj.remove("reasoning");
+                } else if let Some(eff) = policy.effort {
+                    obj.insert("reasoning_effort".to_string(), json!(eff.as_str()));
+                }
+                if is_stream && !adaptation.strip_stream_usage {
                     obj.entry("stream_options".to_string())
                         .or_insert_with(|| json!({ "include_usage": true }));
+                } else if adaptation.strip_stream_usage {
+                    obj.remove("stream_options");
                 }
-                body
             }
+            body
         }
         UpstreamDialect::OpenAiResponses => {
-            if door == WireDoor::Responses {
-                let mut body = raw_door_body.clone();
-                if let Some(obj) = body.as_object_mut() {
+            let mut body = if door == WireDoor::Responses && adaptation.clamped_max_tokens.is_none()
+            {
+                let mut b = raw_door_body.clone();
+                if let Some(obj) = b.as_object_mut() {
                     obj.insert("model".to_string(), Value::String(model_id.to_string()));
                 }
-                body
+                b
             } else {
-                let mut body =
-                    anthropic_request_to_openai_responses(canonical_anthropic, Some(model_id));
-                if is_chatgpt && let Some(obj) = body.as_object_mut() {
+                anthropic_request_to_openai_responses(&adjusted_canonical, Some(model_id))
+            };
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("max_output_tokens".to_string(), json!(max_output_tokens));
+                if is_chatgpt {
                     obj.insert("store".to_string(), Value::Bool(false));
                 }
-                body
+                if !obj.contains_key("parallel_tool_calls") {
+                    obj.insert(
+                        "parallel_tool_calls".to_string(),
+                        Value::Bool(settings.responses_parallel_tool_calls),
+                    );
+                }
+                if adaptation.strip_reasoning || !policy.enabled {
+                    obj.remove("reasoning");
+                } else if let Some(eff) = policy.effort {
+                    obj.insert("reasoning".to_string(), json!({ "effort": eff.as_str() }));
+                }
             }
+            body
         }
-        UpstreamDialect::Gemini => anthropic_request_to_gemini(canonical_anthropic),
+        UpstreamDialect::Gemini => anthropic_request_to_gemini(&adjusted_canonical),
     };
 
-    if is_stream
-        && dialect != UpstreamDialect::Gemini
+    // Apply body parameter overrides (`temperature`, `top_p`, `top_k`, `seed`, `stop`, ...)
+    if let Some(obj) = payload_val.as_object_mut() {
+        for (k, v) in &overrides.body_parameters {
+            obj.insert(k.clone(), v.clone());
+        }
+        if is_stream && dialect != UpstreamDialect::Gemini {
+            obj.insert("stream".to_string(), Value::Bool(true));
+        }
+    }
+
+    // Apply prompt cache lifetime adaptation / refusal stripping
+    let mut sent_prompt_cache_ttl: Option<String> = None;
+    if adaptation.strip_prompt_cache_ttl {
+        strip_cache_control(&mut payload_val);
+        if let Some(obj) = payload_val.as_object_mut() {
+            obj.remove("prompt_cache_retention");
+            if let Some(extra) = obj.get_mut("extra_body").and_then(Value::as_object_mut) {
+                extra.remove("cache_control");
+            }
+        }
+    } else {
+        let tier_ttl = tier_prompt_cache_ttl(tier_hint, settings);
+        match dialect {
+            UpstreamDialect::Anthropic => {
+                if let Some(fam) = prompt_cache_family_for(&provider.provider_id)
+                    && let Some(ask) = resolve_prompt_cache_ask(
+                        overrides.prompt_cache_ttl.as_deref(),
+                        None,
+                        tier_ttl,
+                        Some(&settings.prompt_cache_ttl),
+                        &fam,
+                    )
+                {
+                    let choice = choose_prompt_cache_lifetime(ask, &fam, &facts.refused_cache_ttls);
+                    if let Some(ref sent) = choice.sent {
+                        sent_prompt_cache_ttl = Some(sent.wire.clone());
+                    }
+                    apply_anthropic_prompt_cache_lifetime(&mut payload_val, Some(&choice));
+                }
+            }
+            UpstreamDialect::OpenAiChat => {
+                if let Some(fam) = chat_prompt_cache_family_for(&provider.provider_id, model_id)
+                    && let Some(ask) = resolve_prompt_cache_ask(
+                        overrides.prompt_cache_ttl.as_deref(),
+                        None,
+                        tier_ttl,
+                        Some(&settings.prompt_cache_ttl),
+                        &fam,
+                    )
+                {
+                    let choice = choose_prompt_cache_lifetime(ask, &fam, &facts.refused_cache_ttls);
+                    if let Some(ref sent) = choice.sent {
+                        sent_prompt_cache_ttl = Some(sent.wire.clone());
+                    }
+                    apply_chat_prompt_cache_lifetime(&mut payload_val, Some(&choice));
+                }
+            }
+            UpstreamDialect::OpenAiResponses | UpstreamDialect::Gemini => {}
+        }
+    }
+
+    // Apply progressive refusal recovery mutations
+    if adaptation.strip_history_thinking || facts.responses_reasoning_item_rejected {
+        strip_thinking_from_messages(&mut payload_val);
+    }
+    if adaptation.strip_structured_output
         && let Some(obj) = payload_val.as_object_mut()
     {
-        obj.insert("stream".to_string(), Value::Bool(true));
+        obj.remove("response_format");
+        obj.remove("output_config");
+        if let Some(txt) = obj.get_mut("text").and_then(Value::as_object_mut) {
+            txt.remove("format");
+        }
     }
+    if adaptation.sanitize_tool_schemas {
+        sanitize_tool_schemas_in_body(&mut payload_val);
+    }
+    if let Some(cap) = adaptation.cap_tools_count
+        && let Some(tools) = payload_val.get_mut("tools").and_then(Value::as_array_mut)
+        && tools.len() > cap
+    {
+        tools.truncate(cap);
+    }
+    if adaptation.force_tool_choice_auto
+        && let Some(obj) = payload_val.as_object_mut()
+        && obj.contains_key("tool_choice")
+    {
+        obj.insert("tool_choice".to_string(), json!("auto"));
+    }
+
+    let sent_reasoning_field = payload_val.as_object().and_then(|obj| {
+        ["thinking", "reasoning_effort", "reasoning"]
+            .into_iter()
+            .find(|&k| obj.contains_key(k))
+            .map(str::to_string)
+    });
+    let sent_structured_output = payload_val.as_object().is_some_and(|obj| {
+        obj.contains_key("response_format")
+            || obj
+                .get("output_config")
+                .and_then(|o| o.get("format"))
+                .is_some()
+            || obj.get("text").and_then(|t| t.get("format")).is_some()
+    });
+    let sent_tools_count = payload_val
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let wire_body_preview = serde_json::to_string(&payload_val).unwrap_or_default();
 
     let mut req_headers = reqwest::header::HeaderMap::new();
     req_headers.insert(
@@ -1612,8 +2905,16 @@ fn build_upstream_request(p: BuildUpstreamParams<'_>) -> anyhow::Result<BuiltUps
         url,
         headers: req_headers,
         body,
+        wire_body_preview,
         is_chatgpt_oauth: is_chatgpt,
         used_zstd,
+        sent_reasoning_field,
+        sent_structured_output,
+        sent_tools_count,
+        sent_prompt_cache_ttl,
+        requested_effort,
+        effective_effort,
+        adaptation_reason: policy.reason,
     })
 }
 
@@ -1633,9 +2934,29 @@ struct StreamAttemptContext {
     proxy_slot_index: Option<usize>,
     proxy_url: Option<String>,
     config_dir: String,
+    capture_bodies: bool,
     input_text: String,
+    est_tokens_in: i64,
+    input_image_count: i64,
+    request_params: Option<Value>,
+    wire_body_preview: String,
+    captured_headers: Option<Value>,
+    effective_effort: Option<String>,
+    requested_effort: Option<String>,
+    adaptation_reason: Option<String>,
+    optimization: Option<String>,
+    optimization_tokens_saved: Option<i64>,
+    model_meta: Option<ModelMetaSnapshot>,
+    holdback_seconds: f64,
+    holdback_chars: usize,
+    keepalive_idle_seconds: f64,
+    keepalive_interval_seconds: f64,
+    keepalive_max_seconds: f64,
     harness: Option<String>,
     session_id: Option<String>,
+    agent_id: Option<String>,
+    parent_session_id: Option<String>,
+    project_dir: Option<String>,
     request_tools: Vec<Value>,
     request_id: String,
     started_at: Instant,
@@ -1764,6 +3085,7 @@ async fn drive_streaming_attempt(
     resp: reqwest::Response,
     ctx: StreamAttemptContext,
     attempts_log: &mut Vec<RouteAttemptInput>,
+    inflight_guard: &mut Option<InFlightGuard>,
 ) -> StreamOutcome {
     let mut byte_stream = resp.bytes_stream();
     let mut line_buf: Vec<u8> = Vec::new();
@@ -1771,6 +3093,12 @@ async fn drive_streaming_attempt(
     let mut converter = UpstreamConverter::new(ctx.dialect, &ctx.model_id);
     let mut outbound = OutboundSseTranslator::new(ctx.door);
     let mut holdback = RecoveryHoldbackBuffer::default();
+    if ctx.holdback_seconds > 0.0 {
+        holdback.holdback_seconds = ctx.holdback_seconds;
+    }
+    if ctx.holdback_chars > 0 {
+        holdback.holdback_chars = ctx.holdback_chars;
+    }
     let mut ledger = AnthropicStreamLedger::new();
     let mut ttft_ms: Option<f64> = None;
     let mut eof_reached = false;
@@ -1941,9 +3269,51 @@ async fn drive_streaming_attempt(
     let resp_request_id = ctx.request_id.clone();
     let needs_openai_rid = ctx.door.needs_openai_request_id();
     let attempts_snapshot = attempts_log.clone();
+    let stream_inflight_guard = inflight_guard.as_mut().map(InFlightGuard::arm_clone);
     tokio::spawn(async move {
+        let _inflight_guard = stream_inflight_guard;
+        let mut keepalive_frames: i64 = 0;
+        let mut silence_elapsed_s = 0.0f64;
+        let mut idle_wait_s = ctx.keepalive_idle_seconds;
         if !eof_reached {
-            while let Some(next_chunk) = byte_stream.next().await {
+            loop {
+                let next_res = if ctx.keepalive_idle_seconds > 0.0
+                    && (ctx.keepalive_max_seconds <= 0.0
+                        || silence_elapsed_s < ctx.keepalive_max_seconds)
+                {
+                    let wait = idle_wait_s.max(0.5);
+                    match tokio::time::timeout(Duration::from_secs_f64(wait), byte_stream.next())
+                        .await
+                    {
+                        Ok(Some(item)) => Some(item),
+                        Ok(None) => None,
+                        Err(_) => {
+                            silence_elapsed_s += wait;
+                            idle_wait_s = ctx.keepalive_interval_seconds.max(1.0);
+                            let ka_frame = match ctx.door {
+                                WireDoor::Messages => {
+                                    format_anthropic_sse("ping", &json!({ "type": "ping" }))
+                                }
+                                WireDoor::ChatCompletions | WireDoor::Responses => {
+                                    ": keepalive\n\n".to_string()
+                                }
+                            };
+                            keepalive_frames += 1;
+                            if tx.send(Ok(Bytes::from(ka_frame))).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    byte_stream.next().await
+                };
+
+                let Some(next_chunk) = next_res else {
+                    break;
+                };
+                silence_elapsed_s = 0.0;
+                idle_wait_s = ctx.keepalive_idle_seconds;
                 match next_chunk {
                     Ok(chunk) => {
                         line_buf.extend_from_slice(&chunk);
@@ -1964,7 +3334,15 @@ async fn drive_streaming_attempt(
                                                 ctx.started_at.elapsed().as_secs_f64() * 1000.0,
                                             );
                                         }
-                                        out_batch.push_str(&outbound.translate_frame(&frame));
+                                        let translated = outbound.translate_frame(&frame);
+                                        if !translated.is_empty() {
+                                            state.inflight.mark_stream_chunk(
+                                                &ctx.request_id,
+                                                translated.chars().count() as i64,
+                                                ttft_ms,
+                                            );
+                                        }
+                                        out_batch.push_str(&translated);
                                     }
                                 }
                                 Err((_, msg)) => {
@@ -2044,6 +3422,13 @@ async fn drive_streaming_attempt(
         let cache_write = usage
             .and_then(|u| u.get("cache_creation_input_tokens"))
             .and_then(Value::as_i64);
+        let (cost_usd, cost_source) = compute_cost_usd(
+            ctx.model_meta.as_ref(),
+            tokens_in,
+            tokens_out,
+            cache_read,
+            cache_write,
+        );
         let duration_ms = ctx.started_at.elapsed().as_secs_f64() * 1000.0;
 
         let mut final_attempts = attempts_snapshot;
@@ -2053,8 +3438,13 @@ async fn drive_streaming_attempt(
             model_ref: Some(ctx.model_ref.clone()),
             outcome: "success".to_string(),
             duration_ms: Some(ctx.attempt_start.elapsed().as_secs_f64() * 1000.0),
+            params: ctx.request_params.clone(),
+            wire_body: Some(ctx.wire_body_preview.clone()),
+            reasoning_emitted: (!thinking_text.is_empty()).then_some(true),
             tokens_in,
             tokens_out,
+            cost_usd,
+            cost_source: cost_source.clone(),
             ttft_ms,
             key_index: Some(ctx.key_index as i64),
             key_label: ctx.key_label.clone(),
@@ -2073,12 +3463,20 @@ async fn drive_streaming_attempt(
             route_primary_model: ctx.route_primary_model,
             route_chain: ctx.route_chain,
             stream: true,
+            capture_bodies: ctx.capture_bodies,
             input_text: ctx.input_text,
             output_text,
             thinking_text,
             tool_calls,
+            reasoning: ctx.effective_effort,
+            requested_reasoning: ctx.requested_effort,
+            reasoning_adaptation: ctx.adaptation_reason,
+            params: ctx.request_params,
+            headers: ctx.captured_headers,
             tokens_in,
             tokens_out,
+            est_tokens_in: Some(ctx.est_tokens_in),
+            input_image_count: (ctx.input_image_count > 0).then_some(ctx.input_image_count),
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
             ttft_ms,
@@ -2086,8 +3484,16 @@ async fn drive_streaming_attempt(
             status: "success".to_string(),
             key_index: Some(ctx.key_index as i64),
             key_label: ctx.key_label,
+            optimization: ctx.optimization,
+            optimization_tokens_saved: ctx.optimization_tokens_saved,
+            cost_usd,
+            cost_source,
             harness: ctx.harness,
             session_id: ctx.session_id,
+            agent_id: ctx.agent_id,
+            parent_session_id: ctx.parent_session_id,
+            project_dir: ctx.project_dir,
+            keepalive_frames: (keepalive_frames > 0).then_some(keepalive_frames),
             tools: ctx.request_tools,
             attempts: final_attempts,
             ..TelemetryRecordParams::default()

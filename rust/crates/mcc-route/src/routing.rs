@@ -371,6 +371,9 @@ mod tests {
             model_overrides: BTreeMap::new(),
             proxy_chains: BTreeMap::new(),
             catalogue: CatalogueSnapshot::default(),
+            settings: Default::default(),
+            models_metadata: BTreeMap::new(),
+            harness_tiers: serde_json::Value::Null,
         };
 
         // Unset `sonnet` inherits `default`, skips paused `anthropic/claude-opus-5` in active list

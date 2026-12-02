@@ -298,3 +298,72 @@ def test_emit_runtime_snapshot_is_non_fatal_when_write_fails(
         config_dir=tmp_path,
     )
     assert result is None
+
+
+def test_runtime_snapshot_includes_settings_metadata_headers_and_harness_tiers(
+    tmp_path: Path,
+) -> None:
+    from my_claude_code.application.catalogue_model import CatalogueModel
+    from my_claude_code.application.model_metadata import ModelReasoningCapability
+    from my_claude_code.core.reasoning import ReasoningEffort
+
+    bin_path = _resolve_mcc_cli_bin()
+    snap_path = tmp_path / "runtime_snapshot.json"
+    record = CatalogueModel(
+        gateway_id="anthropic/openai/gpt-5",
+        provider_model_ref="openai/gpt-5",
+        display_name="GPT-5",
+        context_length=200_000,
+        max_output_tokens=16_384,
+        supports_vision=True,
+        supports_tool_calls=True,
+        reasoning=ModelReasoningCapability(
+            can_reason=True,
+            supports_effort_control=True,
+            supports_toggle_control=False,
+            supports_budget_control=False,
+            supported_efforts=frozenset(
+                {ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH}
+            ),
+            mandatory=False,
+            default_enabled=True,
+        ),
+        input_price=0.0000025,
+        output_price=0.00001,
+    )
+    settings = Settings(port=8083).model_copy(
+        update={
+            "enable_tool_result_trimming": True,
+            "tool_result_trim_read": "on",
+            "request_log_capture_bodies": False,
+            "prompt_cache_ttl": "60m",
+        }
+    )
+    out_path = emit_runtime_snapshot(
+        settings,
+        generation_id=5,
+        trigger="r12_test",
+        config_dir=tmp_path,
+        snapshot_path=snap_path,
+        catalogue_records=(record,),
+    )
+    assert out_path == snap_path
+    loaded = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert loaded["settings"]["enable_tool_result_trimming"] is True
+    assert loaded["settings"]["tool_result_trim_read"] == "on"
+    assert loaded["settings"]["request_log_capture_bodies"] is False
+    assert loaded["settings"]["prompt_cache_ttl"] == "60m"
+    assert "anthropic/openai/gpt-5" in loaded["models_metadata"]
+    meta = loaded["models_metadata"]["anthropic/openai/gpt-5"]
+    assert meta["context_length"] == 200_000
+    assert meta["max_output_tokens"] == 16_384
+    assert meta["supports_vision"] is True
+    assert meta["reasoning"]["supported_efforts"] == ["high", "low", "medium"]
+
+    opencode_zen = next(
+        p for p in loaded["providers"] if p["provider_id"] == "opencode"
+    )
+    assert "user-agent" in {k.lower() for k in opencode_zen["headers"]}
+
+    validated = _run_snapshot_validate(bin_path, snap_path)
+    assert validated["summary"]["generation_id"] == 5
