@@ -69,6 +69,8 @@ use mcc_wire::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod media_cmd;
+
 #[derive(Serialize)]
 struct ProcessAliveOutput {
     pid: u32,
@@ -301,6 +303,12 @@ fn run() -> Result<ExitCode> {
         "net-check-proxies" => run_net_check_proxies(rest),
         "net-tor-probe" => run_net_tor_probe(rest),
         "net-wireproxy-render" => run_net_wireproxy_render(rest),
+        "media-inspect-image" => media_cmd::run_media_inspect_image(rest),
+        "media-translate-request" => media_cmd::run_media_translate_request(rest),
+        "media-translate-response" => media_cmd::run_media_translate_response(rest),
+        "media-classify-refusal" => media_cmd::run_media_classify_refusal(rest),
+        "media-video-job" => media_cmd::run_media_video_job(rest),
+        "media-endpoint-ladder" => media_cmd::run_media_endpoint_ladder(rest),
         "version" | "--version" | "-V" => {
             let payload = VersionOutput {
                 name: env!("CARGO_PKG_NAME"),
@@ -598,6 +606,12 @@ Subcommands:
   net-check-proxies [--input <PATH|->] [--stdin] [--destination <URL>] [--proxy <URL>...] [--timeout <S>] [--connect-timeout <S>] [--concurrency <N>] [--exit-ip-url <URL>]
   net-tor-probe [--input <PATH|->] [--stdin] [--port <P>] [--auth <cookie|password|null>] [--password <PW>] [--timeout <S>] [--newnym] [--newnym-count <N>]
   net-wireproxy-render [--input <PATH|->] [--stdin] [--filename <NAME>] [--source-id <ID>] [--socks-port <P>] [--username <U>] [--password <P>] [--http-port <P>] [--parse-only] [--creation-token-pid <PID>]
+  media-inspect-image [--input <PATH|->] [--stdin]
+  media-translate-request [--input <PATH|->] [--stdin]
+  media-translate-response [--input <PATH|->] [--stdin]
+  media-classify-refusal [--input <PATH|->] [--stdin]
+  media-video-job [--input <PATH|->] [--stdin]
+  media-endpoint-ladder [--input <PATH|->] [--stdin]
   version [--json]"
     );
 }

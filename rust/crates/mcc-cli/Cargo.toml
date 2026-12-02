@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 mcc-core = { path = "../mcc-core" }
+mcc-media = { path = "../mcc-media" }
 mcc-net = { path = "../mcc-net" }
 mcc-route = { path = "../mcc-route" }
 mcc-sqlite = { path = "../mcc-sqlite" }
