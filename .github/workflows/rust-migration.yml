@@ -86,9 +86,10 @@ jobs:
           set -euo pipefail
           mkdir -p dist-rust
           cp rust/Cargo.lock dist-rust/Cargo.lock
-          find rust/target/release -maxdepth 1 -type f \( -name '*.rlib' -o -name '*.exe' -o -name 'mcc-cli' -o -perm -111 \) -exec cp {} dist-rust/ \;
+          find rust/target/release -maxdepth 1 -type f \( -name '*.rlib' -o -name '*.exe' -o -name 'mcc-cli' -o -name 'mcc-proxy' -o -perm -111 \) -exec cp {} dist-rust/ \;
           ls -la dist-rust
           test -f dist-rust/mcc-cli || test -f dist-rust/mcc-cli.exe
+          test -f dist-rust/mcc-proxy || test -f dist-rust/mcc-proxy.exe
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -178,8 +179,10 @@ jobs:
           set -euo pipefail
           if [ -f dist-rust/mcc-cli.exe ]; then
             export MCC_RUST_CLI_BIN="$PWD/dist-rust/mcc-cli.exe"
+            export MCC_RUST_PROXY_BIN="$PWD/dist-rust/mcc-proxy.exe"
           else
-            chmod +x dist-rust/mcc-cli
+            chmod +x dist-rust/mcc-cli dist-rust/mcc-proxy
             export MCC_RUST_CLI_BIN="$PWD/dist-rust/mcc-cli"
+            export MCC_RUST_PROXY_BIN="$PWD/dist-rust/mcc-proxy"
           fi
           uv run pytest -v --tb=short tests/rust/

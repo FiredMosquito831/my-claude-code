@@ -1,0 +1,27 @@
+[package]
+name = "mcc-net"
+version = "0.1.0"
+description = "GUI-free proxy checker, proxy feed parser, Tor control client, and WireGuard/wireproxy manager for My Claude Code"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+hmac = "0.12"
+ipnet = "2"
+mcc-core = { path = "../mcc-core" }
+rand = "0.10"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
