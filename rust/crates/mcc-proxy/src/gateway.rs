@@ -581,17 +581,13 @@ fn requires_python_delegation(provider: &ProviderSnapshot, now_s: f64, has_backe
     // If all enabled credentials are OAuth with expired tokens + refresh_token, Python handles PKCE/lockfile refresh.
     let enabled_creds: Vec<&CredentialSlotSnapshot> =
         provider.credentials.iter().filter(|c| c.enabled).collect();
-    if !enabled_creds.is_empty()
+    !enabled_creds.is_empty()
         && enabled_creds.iter().all(|c| {
             c.kind == "oauth"
                 && c.refresh_token.as_deref().is_some_and(|r| !r.is_empty())
                 && c.expires_at_unix_s
                     .is_some_and(|exp| (exp as f64) <= now_s + 60.0)
         })
-    {
-        return true;
-    }
-    false
 }
 
 fn has_python_only_request_features(body: &Value) -> bool {
