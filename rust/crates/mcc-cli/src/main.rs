@@ -19,6 +19,18 @@ use mcc_core::process::{
     stop_process,
 };
 use mcc_core::snapshot::{RedactedSnapshotSummary, RuntimeSnapshot};
+use mcc_net::proxy_check::{PROXY_CHECK_TIMEOUT_SECONDS, check_proxies};
+use mcc_net::proxy_fetch::{
+    ParsedProxyCandidate, is_valid_proxy_url, parse_databay, parse_geonode, parse_hproxy,
+    parse_lines, parse_monosans, parse_proxifly, parse_proxy_candidates, parse_proxyscrape,
+};
+use mcc_net::tor_control::{
+    NewnymGuard, TOR_AUTH_COOKIE, TOR_CONTROL_TIMEOUT_SECONDS, read_tor_status, send_newnym,
+};
+use mcc_net::wireproxy::{
+    RunnerTunnel, WireproxyRenderOptions, creation_token, parse_wireguard_file,
+    render_wireproxy_config,
+};
 use mcc_route::{
     OutputTokenLimits, PromptCacheLifetimeChoice, ReasoningControl, ReasoningDialect,
     ReasoningEffort, RecoveryContext, RouteRequest, adapt_reasoning_policy,
@@ -285,6 +297,10 @@ fn run() -> Result<ExitCode> {
         "db-write-sample" => run_db_write_sample(rest),
         "db-search" => run_db_search(rest),
         "db-export" => run_db_export(rest),
+        "net-parse-proxies" => run_net_parse_proxies(rest),
+        "net-check-proxies" => run_net_check_proxies(rest),
+        "net-tor-probe" => run_net_tor_probe(rest),
+        "net-wireproxy-render" => run_net_wireproxy_render(rest),
         "version" | "--version" | "-V" => {
             let payload = VersionOutput {
                 name: env!("CARGO_PKG_NAME"),
@@ -578,6 +594,10 @@ Subcommands:
   db-write-sample --db <PATH> --stdin [--json]
   db-search --db <PATH> --query <TEXT> [--search-db <PATH>] [--limit <N>] [--json]
   db-export --db <PATH> --format <xlsx|json|csv> --out <PATH> [--scope <requests|attempts|websearch>] [--fields <LIST>] [--limit <N>] [--json]
+  net-parse-proxies [--input <PATH|->] [--stdin] [--default-scheme <SCHEME>] [--format <FORMAT>]
+  net-check-proxies [--input <PATH|->] [--stdin] [--destination <URL>] [--proxy <URL>...] [--timeout <S>] [--connect-timeout <S>] [--concurrency <N>] [--exit-ip-url <URL>]
+  net-tor-probe [--input <PATH|->] [--stdin] [--port <P>] [--auth <cookie|password|null>] [--password <PW>] [--timeout <S>] [--newnym] [--newnym-count <N>]
+  net-wireproxy-render [--input <PATH|->] [--stdin] [--filename <NAME>] [--source-id <ID>] [--socks-port <P>] [--username <U>] [--password <P>] [--http-port <P>] [--parse-only] [--creation-token-pid <PID>]
   version [--json]"
     );
 }
@@ -1051,6 +1071,419 @@ fn run_db_export(args: &[String]) -> Result<ExitCode> {
             "rows": row_count,
             "bytes": byte_count,
             "columns": columns,
+        }))?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn all_values(args: &[String], flag: &str) -> Vec<String> {
+    let prefix = format!("{flag}=");
+    let mut values = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            values.push(rest.to_string());
+        } else if arg == flag
+            && let Some(next) = args.get(idx + 1)
+        {
+            values.push(next.clone());
+            idx += 1;
+        }
+        idx += 1;
+    }
+    values
+}
+
+fn read_input_arg_or_stdin(args: &[String]) -> Result<Option<String>> {
+    if let Some(path) = optional_value(args, "--input") {
+        if path == "-" {
+            return Ok(Some(read_stdin_string()?));
+        }
+        let content =
+            std::fs::read_to_string(&path).with_context(|| format!("reading input file {path}"))?;
+        return Ok(Some(content));
+    }
+    if has_flag(args, "--stdin") {
+        return Ok(Some(read_stdin_string()?));
+    }
+    Ok(None)
+}
+
+fn run_net_parse_proxies(args: &[String]) -> Result<ExitCode> {
+    let raw = read_input_arg_or_stdin(args)?
+        .context("net-parse-proxies requires --input <PATH|-> or --stdin")?;
+    let default_scheme =
+        optional_value(args, "--default-scheme").unwrap_or_else(|| "http".to_string());
+    let format = optional_value(args, "--format")
+        .unwrap_or_else(|| "auto".to_string())
+        .to_ascii_lowercase();
+
+    let candidates: Vec<ParsedProxyCandidate> = match format.as_str() {
+        "" | "auto" => parse_proxy_candidates(&raw, &default_scheme),
+        other => {
+            let endpoints = match other {
+                "proxyscrape" => parse_proxyscrape(&raw),
+                "hproxy" => parse_hproxy(&raw),
+                "databay" => parse_databay(&raw),
+                "proxifly" => parse_proxifly(&raw),
+                "monosans" => parse_monosans(&raw),
+                "geonode" => parse_geonode(&raw),
+                "lines" => parse_lines(&raw, &default_scheme),
+                unknown => bail!("unsupported proxy format '{unknown}'"),
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::with_capacity(endpoints.len());
+            for ep in &endpoints {
+                let cand = ParsedProxyCandidate::from(ep);
+                if is_valid_proxy_url(&cand.url) && seen.insert(cand.url.clone()) {
+                    out.push(cand);
+                }
+            }
+            out
+        }
+    };
+
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "count": candidates.len(),
+            "candidates": candidates,
+        }))?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Deserialize, Default)]
+struct NetCheckStdin {
+    #[serde(default)]
+    proxies: Vec<String>,
+    #[serde(default)]
+    destination: String,
+    #[serde(default)]
+    timeout_secs: Option<f64>,
+    #[serde(default)]
+    connect_timeout_secs: Option<f64>,
+    #[serde(default)]
+    max_concurrency: Option<usize>,
+    #[serde(default)]
+    exit_ip_url: Option<String>,
+}
+
+fn run_net_check_proxies(args: &[String]) -> Result<ExitCode> {
+    let mut spec = if let Some(raw) = read_input_arg_or_stdin(args)? {
+        if raw.trim().starts_with('[') {
+            let proxies: Vec<String> =
+                serde_json::from_str(&raw).context("parse net-check-proxies array JSON")?;
+            NetCheckStdin {
+                proxies,
+                ..NetCheckStdin::default()
+            }
+        } else {
+            serde_json::from_str(&raw).context("parse net-check-proxies stdin JSON")?
+        }
+    } else {
+        NetCheckStdin::default()
+    };
+
+    let cli_proxies = all_values(args, "--proxy");
+    if !cli_proxies.is_empty() {
+        spec.proxies.extend(cli_proxies);
+    }
+    if let Some(dest) = optional_value(args, "--destination") {
+        spec.destination = dest;
+    }
+    if spec.destination.trim().is_empty() {
+        bail!("net-check-proxies requires --destination <URL>");
+    }
+
+    let timeout_secs = optional_value(args, "--timeout")
+        .and_then(|v| v.parse::<f64>().ok())
+        .or(spec.timeout_secs)
+        .unwrap_or(PROXY_CHECK_TIMEOUT_SECONDS);
+    let connect_timeout_secs = optional_value(args, "--connect-timeout")
+        .and_then(|v| v.parse::<f64>().ok())
+        .or(spec.connect_timeout_secs);
+    let max_concurrency = optional_value(args, "--concurrency")
+        .and_then(|v| v.parse::<usize>().ok())
+        .or(spec.max_concurrency)
+        .unwrap_or(4);
+    let exit_ip_url = optional_value(args, "--exit-ip-url")
+        .or(spec.exit_ip_url)
+        .unwrap_or_default();
+
+    let rt = tokio::runtime::Runtime::new().context("create tokio runtime")?;
+    let results = rt.block_on(check_proxies(
+        &spec.proxies,
+        &spec.destination,
+        timeout_secs,
+        connect_timeout_secs,
+        max_concurrency,
+        &exit_ip_url,
+    ));
+
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "destination": spec.destination,
+            "count": results.len(),
+            "results": results,
+        }))?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Deserialize, Default)]
+struct NetTorStdin {
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    timeout: Option<f64>,
+    #[serde(default)]
+    newnym: bool,
+    #[serde(default)]
+    newnym_count: Option<usize>,
+}
+
+fn run_net_tor_probe(args: &[String]) -> Result<ExitCode> {
+    let spec = if let Some(raw) = read_input_arg_or_stdin(args)? {
+        serde_json::from_str::<NetTorStdin>(&raw).context("parse net-tor-probe stdin JSON")?
+    } else {
+        NetTorStdin::default()
+    };
+
+    let port = optional_value(args, "--port")
+        .and_then(|v| v.parse::<u16>().ok())
+        .or(spec.port)
+        .context("net-tor-probe requires --port <PORT>")?;
+    let auth = optional_value(args, "--auth")
+        .or(spec.auth)
+        .unwrap_or_else(|| TOR_AUTH_COOKIE.to_string());
+    let password = optional_value(args, "--password")
+        .or(spec.password)
+        .unwrap_or_default();
+    let timeout_secs = optional_value(args, "--timeout")
+        .and_then(|v| v.parse::<f64>().ok())
+        .or(spec.timeout)
+        .unwrap_or(TOR_CONTROL_TIMEOUT_SECONDS);
+    let newnym_count = optional_value(args, "--newnym-count")
+        .and_then(|v| v.parse::<usize>().ok())
+        .or(spec.newnym_count);
+    let do_newnym = has_flag(args, "--newnym") || spec.newnym || newnym_count.is_some();
+
+    let rt = tokio::runtime::Runtime::new().context("create tokio runtime")?;
+    if do_newnym {
+        let count = newnym_count.unwrap_or(1);
+        let guard = NewnymGuard::default();
+        if newnym_count.is_some() {
+            let outcomes = rt.block_on(async {
+                let mut list = Vec::with_capacity(count);
+                for _ in 0..count {
+                    list.push(send_newnym(port, &auth, &password, &guard, timeout_secs).await);
+                }
+                list
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "outcomes": outcomes,
+                }))?
+            );
+        } else {
+            let outcome = rt.block_on(send_newnym(port, &auth, &password, &guard, timeout_secs));
+            println!("{}", serde_json::to_string(&outcome)?);
+        }
+    } else {
+        let reading = rt.block_on(read_tor_status(port, &auth, &password, timeout_secs));
+        println!("{}", serde_json::to_string(&reading)?);
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Deserialize)]
+struct NetWireproxyStdin {
+    conf: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default = "default_source_id")]
+    source_id: String,
+    #[serde(default = "default_socks_port")]
+    socks_port: u16,
+    #[serde(default = "default_wireproxy_user")]
+    username: String,
+    #[serde(default = "default_wireproxy_pass")]
+    password: String,
+    #[serde(default)]
+    http_port: Option<u16>,
+    #[serde(default)]
+    tunnels: Vec<RunnerTunnel>,
+    #[serde(default)]
+    parse_only: bool,
+}
+
+fn default_source_id() -> String {
+    "src_runner".to_string()
+}
+
+fn default_socks_port() -> u16 {
+    41000
+}
+
+fn default_wireproxy_user() -> String {
+    "mcc-local".to_string()
+}
+
+fn default_wireproxy_pass() -> String {
+    "mcc-local-pass".to_string()
+}
+
+fn parse_tunnel_flag(raw: &str) -> Result<RunnerTunnel> {
+    let parts: Vec<&str> = raw.splitn(3, ':').collect();
+    if parts.len() != 3 {
+        bail!("invalid --tunnel '{raw}' (expected local_port:host:port)");
+    }
+    let local_port: u16 = parts[0].parse().context("invalid tunnel local_port")?;
+    let host = parts[1].trim().to_string();
+    let port: u16 = parts[2].parse().context("invalid tunnel target port")?;
+    Ok(RunnerTunnel {
+        local_port,
+        host,
+        port,
+    })
+}
+
+fn run_net_wireproxy_render(args: &[String]) -> Result<ExitCode> {
+    if let Some(pid_raw) = optional_value(args, "--creation-token-pid") {
+        let pid: u32 = pid_raw
+            .parse()
+            .context("invalid --creation-token-pid value")?;
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "pid": pid,
+                "token": creation_token(pid),
+            }))?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let raw = read_input_arg_or_stdin(args)?
+        .context("net-wireproxy-render requires --input <PATH|-> or --stdin")?;
+
+    let (conf, filename, mut opts, mut parse_only) = if raw.trim_start().starts_with('{') {
+        let parsed: NetWireproxyStdin =
+            serde_json::from_str(&raw).context("parse net-wireproxy-render stdin JSON")?;
+        let opts = WireproxyRenderOptions {
+            source_id: parsed.source_id,
+            socks_port: parsed.socks_port,
+            username: parsed.username,
+            password: parsed.password,
+            http_port: parsed.http_port,
+            tunnels: parsed.tunnels,
+        };
+        (parsed.conf, parsed.filename, opts, parsed.parse_only)
+    } else {
+        (
+            raw,
+            String::new(),
+            WireproxyRenderOptions {
+                source_id: default_source_id(),
+                socks_port: default_socks_port(),
+                username: default_wireproxy_user(),
+                password: default_wireproxy_pass(),
+                http_port: None,
+                tunnels: Vec::new(),
+            },
+            false,
+        )
+    };
+
+    let filename = optional_value(args, "--filename").unwrap_or(filename);
+    if let Some(src) = optional_value(args, "--source-id") {
+        opts.source_id = src;
+    }
+    if let Some(sp) = optional_value(args, "--socks-port") {
+        opts.socks_port = sp.parse().context("invalid --socks-port")?;
+    }
+    if let Some(u) = optional_value(args, "--username") {
+        opts.username = u;
+    }
+    if let Some(p) = optional_value(args, "--password") {
+        opts.password = p;
+    }
+    if let Some(hp) = optional_value(args, "--http-port") {
+        opts.http_port = Some(hp.parse().context("invalid --http-port")?);
+    }
+    for t in all_values(args, "--tunnel") {
+        opts.tunnels.push(parse_tunnel_flag(&t)?);
+    }
+    if has_flag(args, "--parse-only") {
+        parse_only = true;
+    }
+
+    let imported = match parse_wireguard_file(&conf, &filename) {
+        Ok(imp) => imp,
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "ok": false,
+                    "error": err.0,
+                }))?
+            );
+            return Ok(ExitCode::from(1));
+        }
+    };
+
+    let is_warp = imported.profile.is_warp();
+    let check_alive = imported.profile.check_alive();
+
+    if parse_only {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "ok": true,
+                "name": imported.name,
+                "vendor": imported.vendor,
+                "notes": imported.notes,
+                "profile": imported.profile,
+                "is_warp": is_warp,
+                "check_alive": check_alive,
+            }))?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let toml = match render_wireproxy_config(&imported.profile, &opts) {
+        Ok(rendered) => rendered,
+        Err(err) => {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "ok": false,
+                    "error": err.0,
+                }))?
+            );
+            return Ok(ExitCode::from(1));
+        }
+    };
+
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "name": imported.name,
+            "vendor": imported.vendor,
+            "notes": imported.notes,
+            "profile": imported.profile,
+            "is_warp": is_warp,
+            "check_alive": check_alive,
+            "toml": toml,
         }))?
     );
     Ok(ExitCode::SUCCESS)
