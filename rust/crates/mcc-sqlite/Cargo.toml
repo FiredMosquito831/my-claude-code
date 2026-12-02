@@ -1,0 +1,20 @@
+[package]
+name = "mcc-sqlite"
+version = "0.1.0"
+description = "SQLite request log, FTS5 trigram search index, Zstd dict/chunk codecs, and streaming XLSX export for My Claude Code"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake2 = "0.10"
+crc32fast = "1"
+rusqlite = { version = "0.32", features = ["bundled", "functions", "vtab"] }
+rust_xlsxwriter = "0.79"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zstd = "0.13"
