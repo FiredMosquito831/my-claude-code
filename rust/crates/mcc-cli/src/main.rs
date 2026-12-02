@@ -70,6 +70,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod media_cmd;
+mod remote_cmd;
 
 #[derive(Serialize)]
 struct ProcessAliveOutput {
@@ -309,6 +310,12 @@ fn run() -> Result<ExitCode> {
         "media-classify-refusal" => media_cmd::run_media_classify_refusal(rest),
         "media-video-job" => media_cmd::run_media_video_job(rest),
         "media-endpoint-ladder" => media_cmd::run_media_endpoint_ladder(rest),
+        "remote-qr" => remote_cmd::run_remote_qr(rest),
+        "remote-store-inspect" => remote_cmd::run_remote_store_inspect(rest),
+        "remote-store-roundtrip" => remote_cmd::run_remote_store_roundtrip(rest),
+        "remote-pty-run" => remote_cmd::run_remote_pty_run(rest),
+        "remote-hub-event" => remote_cmd::run_remote_hub_event(rest),
+        "remote-notify-build" => remote_cmd::run_remote_notify_build(rest),
         "version" | "--version" | "-V" => {
             let payload = VersionOutput {
                 name: env!("CARGO_PKG_NAME"),
@@ -612,6 +619,12 @@ Subcommands:
   media-classify-refusal [--input <PATH|->] [--stdin]
   media-video-job [--input <PATH|->] [--stdin]
   media-endpoint-ladder [--input <PATH|->] [--stdin]
+  remote-qr (--url <URL> | --input <PATH|-> | --stdin) [--quiet-zone <N>] [--module-px <N>]
+  remote-store-inspect --db <PATH> [--session-id <ID>] [--since-seq <N>] [--limit <N>]
+  remote-store-roundtrip --db <PATH> [--input <PATH|->] [--stdin]
+  remote-pty-run [--input <PATH|->] [--stdin]
+  remote-hub-event [--input <PATH|->] [--stdin]
+  remote-notify-build [--input <PATH|->] [--stdin]
   version [--json]"
     );
 }

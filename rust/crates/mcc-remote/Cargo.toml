@@ -1,0 +1,44 @@
+[package]
+name = "mcc-remote"
+version = "0.1.0"
+description = "GUI-free Remote Control (/rc) SQLite store, ConPTY/POSIX PTY bridge, QR SVG generator, hub/sidecar/tunnel state, and Web Push VAPID notifications for My Claude Code"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+axum = { version = "0.8", features = ["tokio", "http1", "http2", "json", "ws"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+hkdf = "0.12"
+hmac = "0.12"
+mcc-core = { path = "../mcc-core" }
+mcc-net = { path = "../mcc-net" }
+mcc-sqlite = { path = "../mcc-sqlite" }
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pem", "pkcs8"] }
+rand = "0.10"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
