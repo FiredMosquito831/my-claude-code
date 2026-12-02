@@ -41,9 +41,9 @@
 | **Linux desktop app** (Ubuntu 22.04+/Debian 12+) | [`MyClaudeCode-linux-x86_64.deb`](https://github.com/FiredMosquito831/my-claude-code/releases/latest/download/MyClaudeCode-linux-x86_64.deb) |
 | **Linux desktop app** (Fedora/Arch/no root) | [`MyClaudeCode-linux-x86_64.tar.gz`](https://github.com/FiredMosquito831/my-claude-code/releases/latest/download/MyClaudeCode-linux-x86_64.tar.gz) |
 | **macOS desktop app** (universal) | [`MyClaudeCode-macos-universal.dmg`](https://github.com/FiredMosquito831/my-claude-code/releases/latest/download/MyClaudeCode-macos-universal.dmg) |
-| **Windows server** (Command Prompt) | `curl -fsSL -o "%TEMP%\install-mcc.cmd" https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/main/scripts/install.cmd && "%TEMP%\install-mcc.cmd"` |
-| **Windows server** (PowerShell) | `& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/main/scripts/install.ps1")))` |
-| **Linux / macOS / WSL server** | `curl -fsSL "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/main/scripts/install.sh" \| sh` |
+| **Windows server** (Command Prompt) | `curl -fsSL -o "%TEMP%\install-mcc.cmd" https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/rust-migration/scripts/install.cmd && "%TEMP%\install-mcc.cmd"` |
+| **Windows server** (PowerShell) | `& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/rust-migration/scripts/install.ps1")))` |
+| **Linux / macOS / WSL server** | `curl -fsSL "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/rust-migration/scripts/install.sh" \| sh` |
 | **npm** (any platform, server + app) | `npm install -g @firedmosquito831/my-claude-code` |
 | **npx** (run without installing) | `npx @firedmosquito831/my-claude-code` |
 | **PyPI** (you already manage Python 3.14) | `uv tool install my-claude-code` — or `pip install my-claude-code` |

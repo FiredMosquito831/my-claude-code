@@ -12,7 +12,7 @@
 /// The base the install scripts are fetched from. One string, so a fork can
 /// change it in one place.
 const SCRIPT_BASE: &str =
-    "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/main/scripts";
+    "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/rust-migration/scripts";
 
 /// A command to run, plus the exact text to show the user before running it.
 #[derive(Debug, Clone, PartialEq, Eq)]

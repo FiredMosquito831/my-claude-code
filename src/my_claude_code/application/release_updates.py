@@ -113,7 +113,18 @@ from my_claude_code.core.version import (
 PACKAGE_NAME = NATIVE_DISTRIBUTION
 # Kept in step with the URLs in scripts/install.sh and scripts/install.ps1.
 RELEASE_REPO = "FiredMosquito831/my-claude-code"
+RELEASE_BRANCH = "rust-migration"
+_RELEASE_BRANCH_ENV = "MCC_RELEASE_BRANCH"
 _LATEST_RELEASE_URL = f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
+
+
+def release_branch() -> str:
+    """Return the repository branch tracked for update checks and upgrades."""
+
+    configured = os.environ.get(_RELEASE_BRANCH_ENV, "").strip()
+    return configured or RELEASE_BRANCH
+
+
 _CACHE_TTL_SECONDS = 6 * 3600.0
 _HTTP_TIMEOUT_SECONDS = 10.0
 _UPGRADE_TIMEOUT_SECONDS = 900.0
@@ -242,6 +253,7 @@ class ReleaseStatus:
     shell_installed_tag: str | None = None
     shell_pinned_tag: str | None = None
     shell_update_available: bool = False
+    release_branch: str = field(default_factory=release_branch)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -263,6 +275,7 @@ class ReleaseStatus:
             "shell_installed_tag": self.shell_installed_tag,
             "shell_pinned_tag": self.shell_pinned_tag,
             "shell_update_available": self.shell_update_available,
+            "release_branch": self.release_branch,
         }
 
 
@@ -332,27 +345,120 @@ class _ReleaseCache:
 _CACHE = _ReleaseCache()
 
 
+def _is_default_latest_url() -> bool:
+    default_latest = f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
+    return default_latest == _LATEST_RELEASE_URL
+
+
+def _branch_releases_url(branch: str) -> str:
+    if not _is_default_latest_url() or branch == "main":
+        return _LATEST_RELEASE_URL
+    return f"https://api.github.com/repos/{RELEASE_REPO}/releases?per_page=20"
+
+
+def _branch_pyproject_url(branch: str) -> str:
+    return f"https://raw.githubusercontent.com/{RELEASE_REPO}/{branch}/pyproject.toml"
+
+
+def _branch_archive_url(branch: str) -> str:
+    return f"https://github.com/{RELEASE_REPO}/archive/refs/heads/{branch}.tar.gz"
+
+
+def _select_branch_release(payload: object, branch: str) -> dict[str, Any] | None:
+    if isinstance(payload, dict):
+        return {str(k): v for k, v in payload.items()}
+    if not isinstance(payload, list):
+        return None
+    for raw_entry in payload:
+        if not isinstance(raw_entry, dict) or raw_entry.get("draft"):
+            continue
+        entry: dict[str, Any] = {str(k): v for k, v in raw_entry.items()}
+        if _select_wheel_asset(entry) is None:
+            continue
+        target = str(entry.get("target_commitish") or "").strip()
+        prerelease = bool(entry.get("prerelease"))
+        tag_name = str(entry.get("tag_name") or "").strip()
+        matches_branch = (
+            target == branch
+            or (branch == "main" and not prerelease)
+            or (
+                branch != "main"
+                and prerelease
+                and (
+                    f"-{branch}" in tag_name
+                    or (branch == "rust-migration" and "-rust" in tag_name)
+                )
+            )
+        )
+        if matches_branch:
+            return entry
+    return None
+
+
+def _branch_synthetic_release(branch: str, version: str) -> dict[str, Any]:
+    return {
+        "tag_name": f"v{version}",
+        "name": f"v{version} ({branch})",
+        "html_url": f"https://github.com/{RELEASE_REPO}/tree/{branch}",
+        "body": (f"Tracking branch `{branch}` (`pyproject.toml` version `{version}`)."),
+        "published_at": None,
+        "target_commitish": branch,
+        "_branch_head": True,
+        "assets": [
+            {
+                "name": f"my_claude_code-{version}-py3-none-any.whl",
+                "browser_download_url": _branch_archive_url(branch),
+            }
+        ],
+    }
+
+
 async def _fetch_latest_release() -> tuple[dict[str, Any] | None, str | None]:
-    """Read the latest release, returning ``(payload, error)``; never raises."""
+    """Read the latest release for the active branch; never raises."""
+    branch = release_branch()
+    feed_url = _branch_releases_url(branch)
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    release_payload: dict[str, Any] | None = None
+    feed_error: str | None = None
+
     try:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_SECONDS) as client:
-            response = await client.get(
-                _LATEST_RELEASE_URL,
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                },
-            )
+            response = await client.get(feed_url, headers=headers)
             response.raise_for_status()
-            payload = response.json()
+            release_payload = _select_branch_release(response.json(), branch)
     except (httpx.HTTPError, ValueError) as exc:
-        # Offline or rate-limited is an expected, non-fatal condition: the
-        # dashboard still renders the running version.
         logger.debug("Release check failed: {}", type(exc).__name__)
-        return None, f"Could not reach the release feed ({type(exc).__name__})."
-    if not isinstance(payload, dict):
-        return None, "Unexpected release feed response."
-    return payload, None
+        feed_error = f"Could not reach the release feed ({type(exc).__name__})."
+
+    if branch != "main" and _is_default_latest_url():
+        try:
+            async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_SECONDS) as client:
+                pyproject_resp = await client.get(_branch_pyproject_url(branch))
+                pyproject_resp.raise_for_status()
+                pyproject_data = tomllib.loads(pyproject_resp.text)
+                branch_version = str(
+                    (pyproject_data.get("project") or {}).get("version") or ""
+                ).strip()
+        except (httpx.HTTPError, tomllib.TOMLDecodeError, ValueError) as exc:
+            logger.debug("Branch pyproject check failed: {}", type(exc).__name__)
+            branch_version = ""
+        if branch_version:
+            release_tag = (
+                str(release_payload.get("tag_name") or "")
+                if release_payload is not None
+                else ""
+            )
+            if release_payload is None or is_newer(branch_version, release_tag):
+                return _branch_synthetic_release(branch, branch_version), None
+
+    if release_payload is not None:
+        return release_payload, None
+    if feed_error is not None:
+        return None, feed_error
+    return None, "Unexpected release feed response."
 
 
 async def get_release_status(*, force: bool = False) -> ReleaseStatus:
@@ -1118,6 +1224,8 @@ if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {{
 # ===========================================================================
 $env:MCC_INSTALL_LOG = $installLog
 $env:MCC_CONFIG_DIR = $configDir
+$env:MCC_RELEASE_BRANCH = {_powershell_literal(release_branch())}
+$env:MCC_INSTALL_REF = {_powershell_literal(release_branch())}
 Write-InstallLog ('Running ' + $installer + ' {" ".join(installer_args)}.')
 $installerArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $installer) + @({quoted_installer_args})
 $exitCode = 1
@@ -1369,6 +1477,9 @@ def _spawn_posix_upgrade(
     # because the restart means the server of the directory this update is for.
     environment["MCC_INSTALL_LOG"] = str(install_log)
     environment["MCC_CONFIG_DIR"] = str(config_dir_path())
+    branch = release_branch()
+    environment["MCC_RELEASE_BRANCH"] = branch
+    environment["MCC_INSTALL_REF"] = branch
     try:
         subprocess.Popen(
             arguments,
@@ -1429,7 +1540,11 @@ def upgrade_to_latest(
     """
 
     log: list[str] = []
-    tag = str(payload.get("tag_name") or "").lstrip("vV")
+    tag = (
+        ""
+        if payload.get("_branch_head")
+        else str(payload.get("tag_name") or "").lstrip("vV")
+    )
     if _select_wheel_asset(payload) is None:
         return UpgradeResult(ok=False, message="That release publishes no wheel.")
 

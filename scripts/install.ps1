@@ -1,5 +1,6 @@
 param(
     [string] $Version = "",
+    [string] $Branch = "",
     [switch] $VoiceNim,
     [switch] $VoiceLocal,
     [switch] $VoiceAll,
@@ -60,7 +61,24 @@ $ProgressPreference = "SilentlyContinue"
 $env:NO_COLOR = "1"
 
 $FccRepo = "FiredMosquito831/my-claude-code"
-$FccLatestReleaseUrl = "https://api.github.com/repos/$FccRepo/releases/latest"
+$FccDefaultBranch = "rust-migration"
+$FccBranch = if (-not [string]::IsNullOrWhiteSpace($Branch)) {
+    $Branch.Trim()
+}
+elseif (-not [string]::IsNullOrWhiteSpace($env:MCC_RELEASE_BRANCH)) {
+    $env:MCC_RELEASE_BRANCH.Trim()
+}
+else {
+    $FccDefaultBranch
+}
+$FccLatestReleaseUrl = if ($FccBranch -eq "main") {
+    "https://api.github.com/repos/$FccRepo/releases/latest"
+}
+else {
+    "https://api.github.com/repos/$FccRepo/releases?per_page=20"
+}
+$FccBranchPyprojectUrl = "https://raw.githubusercontent.com/$FccRepo/$FccBranch/pyproject.toml"
+$FccBranchArchiveUrl = "https://github.com/$FccRepo/archive/refs/heads/$FccBranch.zip"
 $PythonVersion = "3.14.0"
 $MinUvVersion = "0.11.0"
 # What a complete install actually costs on disk, so a full-disk failure can
@@ -260,6 +278,7 @@ and left alone. Use -NoRestart or -NoStart to opt out.
 
 Options:
   -Version VALUE         Install this exact release instead of the latest.
+  -Branch VALUE          Install from this branch channel (default: $FccDefaultBranch).
   -VoiceNim              Install NVIDIA NIM voice transcription support.
   -VoiceLocal            Install local Whisper voice transcription support.
   -VoiceAll              Install all voice transcription backends.
@@ -876,57 +895,234 @@ function Ensure-Uv {
     Confirm-Uv
 }
 
+function Get-ObjectPropertyValue {
+    param(
+        [object] $InputObject,
+        [string] $Name,
+        [object] $Default = $null
+    )
+
+    if ($null -eq $InputObject) {
+        return $Default
+    }
+    $prop = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $prop) {
+        return $Default
+    }
+    return $prop.Value
+}
+
+function Select-BranchRelease {
+    param(
+        [object] $Feed,
+        [string] $BranchName
+    )
+
+    if ($null -eq $Feed) {
+        return $null
+    }
+    if (-not ($Feed -is [System.Array])) {
+        return $Feed
+    }
+    foreach ($candidate in $Feed) {
+        if ($null -eq $candidate) { continue }
+        if ([bool](Get-ObjectPropertyValue $candidate "draft" $false)) { continue }
+        $assets = @(Get-ObjectPropertyValue $candidate "assets" @())
+        $wheelAssets = @($assets | Where-Object { ([string](Get-ObjectPropertyValue $_ "name" "")) -like "*.whl" })
+        if ($wheelAssets.Count -eq 0) { continue }
+
+        $target = ([string](Get-ObjectPropertyValue $candidate "target_commitish" "")).Trim()
+        $prerelease = [bool](Get-ObjectPropertyValue $candidate "prerelease" $false)
+        $tagName = ([string](Get-ObjectPropertyValue $candidate "tag_name" "")).Trim()
+        $matchesBranch = ($target -eq $BranchName) -or (
+            $BranchName -eq "main" -and (-not $prerelease)
+        ) -or (
+            $BranchName -ne "main" -and $prerelease -and (
+                ($tagName -like "*-$BranchName*") -or
+                (($BranchName -eq "rust-migration") -and ($tagName -like "*-rust*"))
+            )
+        )
+        if ($matchesBranch) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
 function Resolve-Release {
     if ($Version) {
         $resolvedVersion = $Version -replace '^v', ''
         $resolvedSha256 = ""
-    }
-    else {
-        # A GET that changes nothing, so it also runs during -DryRun and can
-        # report the version that would actually install.
-        Write-Host "+ irm $FccLatestReleaseUrl"
+        $tagName = "v$resolvedVersion"
+        $tagFeedUrl = "https://api.github.com/repos/$FccRepo/releases/tags/$tagName"
+        Write-Host "+ irm $tagFeedUrl"
+        $release = $null
         try {
-            $release = Invoke-RestMethod -Uri $FccLatestReleaseUrl -Headers @{
+            $release = Invoke-RestMethod -Uri $tagFeedUrl -Headers @{
                 "Accept" = "application/vnd.github+json"
             } -ErrorAction Stop
         }
         catch {
-            throw "Could not reach the release feed to find the latest version: $($_.Exception.Message)"
+            Write-Warning "Could not reach the release feed to verify v$resolvedVersion -- proceeding unverified."
         }
-        $resolvedVersion = ([string] $release.tag_name) -replace '^v', ''
-        if ([string]::IsNullOrWhiteSpace($resolvedVersion)) {
-            throw "Could not read the latest release version from the release feed."
+        $assets = @(Get-ObjectPropertyValue $release "assets" @())
+        $wheelAsset = @($assets | Where-Object { ([string](Get-ObjectPropertyValue $_ "name" "")) -like "*.whl" })
+        $wheelName = if ($wheelAsset.Count -gt 0) { [string]$wheelAsset[0].name } else { "my_claude_code-$resolvedVersion-py3-none-any.whl" }
+        $wheelUrl = if ($wheelAsset.Count -gt 0 -and (Get-ObjectPropertyValue $wheelAsset[0] "browser_download_url" "")) {
+            [string](Get-ObjectPropertyValue $wheelAsset[0] "browser_download_url" "")
         }
-        $resolvedSha256 = ""
-        # GitHub publishes a sha256 digest per asset, so the download is still
-        # verified even though no checksum is pinned in this script.
-        $wheelAsset = @($release.assets | Where-Object { $_.name -like "*.whl" })
-        if ($wheelAsset.Count -gt 0 -and $wheelAsset[0].digest) {
-            $resolvedSha256 = ([string] $wheelAsset[0].digest) -replace '^sha256:', ''
+        else {
+            "https://github.com/$FccRepo/releases/download/$tagName/$wheelName"
+        }
+        if ($wheelName -match '^my_claude_code-(?<ver>.+?)-py3-none-any\.whl$') {
+            $resolvedVersion = $Matches["ver"]
+        }
+        if ($null -ne $release) {
+            $digest = if ($wheelAsset.Count -gt 0) { [string](Get-ObjectPropertyValue $wheelAsset[0] "digest" "") } else { "" }
+            if ([string]::IsNullOrWhiteSpace($digest)) {
+                throw "No digest published for this asset ($wheelName in release $tagName); refusing to install."
+            }
+            $resolvedSha256 = $digest -replace '^sha256:', ''
+        }
+        $rustAsset = @($assets | Where-Object { ([string](Get-ObjectPropertyValue $_ "name" "")) -eq "mcc-rust-windows-x86_64.zip" })
+        $rustBundleName = ""
+        $rustBundleUrl = ""
+        $rustBundleSha256 = ""
+        if ($rustAsset.Count -gt 0) {
+            $rustDigest = [string](Get-ObjectPropertyValue $rustAsset[0] "digest" "")
+            $rustUrl = [string](Get-ObjectPropertyValue $rustAsset[0] "browser_download_url" "")
+            if (-not [string]::IsNullOrWhiteSpace($rustDigest) -and -not [string]::IsNullOrWhiteSpace($rustUrl)) {
+                $rustBundleName = [string]$rustAsset[0].name
+                $rustBundleUrl = $rustUrl
+                $rustBundleSha256 = $rustDigest -replace '^sha256:', ''
+            }
+        }
+        return [pscustomobject]@{
+            Version          = $resolvedVersion
+            WheelName        = $wheelName
+            WheelUrl         = $wheelUrl
+            Sha256           = $resolvedSha256
+            IsSourceArchive  = $false
+            RustBundleName   = $rustBundleName
+            RustBundleUrl    = $rustBundleUrl
+            RustBundleSha256 = $rustBundleSha256
         }
     }
-    $wheelName = "my_claude_code-$resolvedVersion-py3-none-any.whl"
+
+    # A GET that changes nothing, so it also runs during -DryRun and can
+    # report the version that would actually install.
+    Write-Host "+ irm $FccLatestReleaseUrl"
+    try {
+        $feedResponse = Invoke-RestMethod -Uri $FccLatestReleaseUrl -Headers @{
+            "Accept" = "application/vnd.github+json"
+        } -ErrorAction Stop
+    }
+    catch {
+        throw "Could not reach the release feed to find the latest version: $($_.Exception.Message)"
+    }
+    $release = Select-BranchRelease -Feed $feedResponse -BranchName $FccBranch
+    if ($null -eq $release) {
+        Write-Host "+ irm $FccBranchPyprojectUrl"
+        try {
+            $pyprojectText = [string](Invoke-RestMethod -Uri $FccBranchPyprojectUrl -ErrorAction Stop)
+        }
+        catch {
+            throw "Could not find a release for branch '$FccBranch' or read its pyproject.toml: $($_.Exception.Message)"
+        }
+        if ($pyprojectText -notmatch '(?m)^\s*version\s*=\s*"(?<ver>[^"]+)"') {
+            throw "Could not read version from pyproject.toml on branch '$FccBranch'."
+        }
+        $branchVersion = $Matches["ver"].Trim()
+        return [pscustomobject]@{
+            Version          = $branchVersion
+            WheelName        = "my-claude-code-$FccBranch.zip"
+            WheelUrl         = $FccBranchArchiveUrl
+            Sha256           = ""
+            IsSourceArchive  = $true
+            RustBundleName   = ""
+            RustBundleUrl    = ""
+            RustBundleSha256 = ""
+        }
+    }
+
+    $tagName = ([string](Get-ObjectPropertyValue $release "tag_name" "")).Trim()
+    $assets = @(Get-ObjectPropertyValue $release "assets" @())
+    $wheelAsset = @($assets | Where-Object { ([string](Get-ObjectPropertyValue $_ "name" "")) -like "*.whl" })
+    $wheelName = if ($wheelAsset.Count -gt 0) { [string]$wheelAsset[0].name } else { "" }
+    if ($wheelName -match '^my_claude_code-(?<ver>.+?)-py3-none-any\.whl$') {
+        $resolvedVersion = $Matches["ver"]
+    }
+    else {
+        $resolvedVersion = $tagName -replace '^[vV]', ''
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedVersion)) {
+        throw "Could not read the latest release version from the release feed."
+    }
+    if (-not $wheelName) {
+        $wheelName = "my_claude_code-$resolvedVersion-py3-none-any.whl"
+    }
+    $resolvedSha256 = ""
+    # GitHub publishes a sha256 digest per asset, so the download is still
+    # verified even though no checksum is pinned in this script.
+    if ($wheelAsset.Count -gt 0) {
+        $digest = [string](Get-ObjectPropertyValue $wheelAsset[0] "digest" "")
+        if (-not [string]::IsNullOrWhiteSpace($digest)) {
+            $resolvedSha256 = $digest -replace '^sha256:', ''
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedSha256)) {
+        throw "No digest published for this asset ($wheelName in release v$resolvedVersion); refusing to install."
+    }
+    $wheelUrl = if ($wheelAsset.Count -gt 0 -and (Get-ObjectPropertyValue $wheelAsset[0] "browser_download_url" "")) {
+        [string](Get-ObjectPropertyValue $wheelAsset[0] "browser_download_url" "")
+    }
+    else {
+        "https://github.com/$FccRepo/releases/download/v$resolvedVersion/$wheelName"
+    }
+    $rustAsset = @($assets | Where-Object { ([string](Get-ObjectPropertyValue $_ "name" "")) -eq "mcc-rust-windows-x86_64.zip" })
+    $rustBundleName = ""
+    $rustBundleUrl = ""
+    $rustBundleSha256 = ""
+    if ($rustAsset.Count -gt 0) {
+        $rustDigest = [string](Get-ObjectPropertyValue $rustAsset[0] "digest" "")
+        $rustUrl = [string](Get-ObjectPropertyValue $rustAsset[0] "browser_download_url" "")
+        if (-not [string]::IsNullOrWhiteSpace($rustDigest) -and -not [string]::IsNullOrWhiteSpace($rustUrl)) {
+            $rustBundleName = [string]$rustAsset[0].name
+            $rustBundleUrl = $rustUrl
+            $rustBundleSha256 = $rustDigest -replace '^sha256:', ''
+        }
+    }
     # Returned rather than stored in script scope: when this file is run as a
     # scriptblock (the published `irm | iex` form) a function's `$script:`
     # writes are not visible to the rest of the script.
     return [pscustomobject]@{
-        Version   = $resolvedVersion
-        WheelName = $wheelName
-        WheelUrl  = "https://github.com/$FccRepo/releases/download/v$resolvedVersion/$wheelName"
-        Sha256    = $resolvedSha256
+        Version          = $resolvedVersion
+        WheelName        = $wheelName
+        WheelUrl         = $wheelUrl
+        Sha256           = $resolvedSha256
+        IsSourceArchive  = $false
+        RustBundleName   = $rustBundleName
+        RustBundleUrl    = $rustBundleUrl
+        RustBundleSha256 = $rustBundleSha256
     }
 }
 
 function Get-VerifiedReleaseWheel {
     param([Parameter(Mandatory = $true)] $Release)
 
+    $isSourceArchive = [bool](Get-ObjectPropertyValue $Release "IsSourceArchive" $false)
     if ($DryRun) {
-        Write-Host "+ irm $($Release.WheelUrl) -OutFile <temporary-wheel>"
-        if ($($Release.Sha256)) {
-            Write-Host "+ verify SHA-256 $($Release.Sha256) for <temporary-wheel>"
+        if ($isSourceArchive) {
+            Write-Host "+ irm $($Release.WheelUrl) -OutFile <temporary-source.zip>"
         }
         else {
-            Write-Host "+ verify the SHA-256 published for this release"
+            Write-Host "+ irm $($Release.WheelUrl) -OutFile <temporary-wheel>"
+            if ($($Release.Sha256)) {
+                Write-Host "+ verify SHA-256 $($Release.Sha256) for <temporary-wheel>"
+            }
+            else {
+                Write-Host "+ verify the SHA-256 published for this release"
+            }
         }
         return "<verified-release-wheel>"
     }
@@ -946,6 +1142,17 @@ function Get-VerifiedReleaseWheel {
             throw "The downloaded My Claude Code release wheel was empty."
         }
 
+        if ($isSourceArchive) {
+            $extractDir = Join-Path $temporaryDirectory "src"
+            Expand-Archive -LiteralPath $wheelPath -DestinationPath $extractDir -Force
+            Remove-Item -LiteralPath $wheelPath -Force -ErrorAction SilentlyContinue
+            $pyprojectMatch = @(Get-ChildItem -LiteralPath $extractDir -Filter "pyproject.toml" -Recurse -ErrorAction SilentlyContinue)
+            if ($pyprojectMatch.Count -eq 0) {
+                throw "Branch archive did not contain pyproject.toml."
+            }
+            return $pyprojectMatch[0].Directory.FullName
+        }
+
         $actualSha256 = Get-FileSha256 -Path $wheelPath
         if ($($Release.Sha256)) {
             if ($actualSha256 -ne $($Release.Sha256)) {
@@ -963,6 +1170,64 @@ function Get-VerifiedReleaseWheel {
     catch {
         Remove-Item -LiteralPath $temporaryDirectory -Recurse -Force -ErrorAction SilentlyContinue
         throw
+    }
+}
+
+function Get-VerifiedRustBundle {
+    param(
+        [Parameter(Mandatory = $true)] $Release,
+        [string] $WorkParent = ""
+    )
+
+    $bundleUrl = [string](Get-ObjectPropertyValue $Release "RustBundleUrl" "")
+    $bundleName = [string](Get-ObjectPropertyValue $Release "RustBundleName" "")
+    $bundleSha = [string](Get-ObjectPropertyValue $Release "RustBundleSha256" "")
+    if ([string]::IsNullOrWhiteSpace($bundleUrl) -or [string]::IsNullOrWhiteSpace($bundleSha) -or $DryRun) {
+        if ($DryRun -and -not [string]::IsNullOrWhiteSpace($bundleUrl)) {
+            Write-Host "+ irm $bundleUrl -OutFile <temporary-rust-bundle>"
+            Write-Host "+ verify SHA-256 $bundleSha for <temporary-rust-bundle>"
+        }
+        return ""
+    }
+    if ([string]::IsNullOrWhiteSpace($WorkParent)) {
+        return ""
+    }
+    $bundleZip = Join-Path $WorkParent $bundleName
+    $rustDir = Join-Path $WorkParent "rust-bin"
+    New-Item -ItemType Directory -Path $rustDir -Force | Out-Null
+    Write-Host "+ irm $bundleUrl -OutFile $(Format-Argument $bundleZip)"
+    Invoke-RestMethod -Uri $bundleUrl -OutFile $bundleZip -ErrorAction Stop
+    $actualSha = Get-FileSha256 -Path $bundleZip
+    if ($actualSha -ne $bundleSha) {
+        throw "My Claude Code Rust bundle checksum mismatch; refusing to install."
+    }
+    Expand-Archive -LiteralPath $bundleZip -DestinationPath $rustDir -Force
+    Remove-Item -LiteralPath $bundleZip -Force -ErrorAction SilentlyContinue
+    Write-Host "Verified My Claude Code Rust binaries SHA-256."
+    return $rustDir
+}
+
+function Install-RustToolBinaries {
+    param(
+        [string] $EnvironmentDir,
+        [string] $RustBinDir = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RustBinDir) -or [string]::IsNullOrWhiteSpace($EnvironmentDir)) {
+        return
+    }
+    if (-not (Test-Path -LiteralPath $RustBinDir -PathType Container)) {
+        return
+    }
+    $scriptsDir = Join-Path $EnvironmentDir "Scripts"
+    if (-not (Test-Path -LiteralPath $scriptsDir -PathType Container)) {
+        return
+    }
+    foreach ($exeName in @("mcc-cli.exe", "mcc-proxy.exe")) {
+        $matches = @(Get-ChildItem -LiteralPath $RustBinDir -Filter $exeName -Recurse -File -ErrorAction SilentlyContinue)
+        if ($matches.Count -gt 0) {
+            Copy-Item -LiteralPath $matches[0].FullName -Destination (Join-Path $scriptsDir $exeName) -Force
+        }
     }
 }
 
@@ -1399,6 +1664,16 @@ function Get-InstallPlan {
 
     $release = Resolve-Release
     $wheelPath = Get-VerifiedReleaseWheel -Release $release
+    $workParent = if ($DryRun) { "" } else { Split-Path -Parent $wheelPath }
+    if ($release.IsSourceArchive -and -not $DryRun) {
+        # Source archive unpacks into <temp>\src\<repo-branch>; keep the cleanup
+        # parent as <temp>\src or clean up <temp> safely, so get parent of src.
+        $srcContainer = Split-Path -Parent $wheelPath
+        if ((Split-Path -Leaf $srcContainer) -eq "src") {
+            $workParent = Split-Path -Parent $srcContainer
+        }
+    }
+    $rustBinDir = Get-VerifiedRustBundle -Release $release -WorkParent $workParent
     $packageUrl = if ($DryRun) {
         "file:///<verified-release-wheel>"
     }
@@ -1422,9 +1697,26 @@ function Get-InstallPlan {
     $arguments += $packageSpec
 
     return [pscustomobject]@{
-        Version   = $release.Version
-        WheelPath = $wheelPath
-        Arguments = $arguments
+        Version    = $release.Version
+        WheelPath  = $wheelPath
+        WorkParent = $workParent
+        RustBinDir = $rustBinDir
+        Arguments  = $arguments
+    }
+}
+
+function Remove-InstallPlanTemp {
+    param([object] $Plan)
+
+    if ($null -eq $Plan) { return }
+    $workParent = [string](Get-ObjectPropertyValue $Plan "WorkParent" "")
+    if (-not [string]::IsNullOrWhiteSpace($workParent)) {
+        Remove-Item -LiteralPath $workParent -Recurse -Force -ErrorAction SilentlyContinue
+        return
+    }
+    $wheelPath = [string](Get-ObjectPropertyValue $Plan "WheelPath" "")
+    if (-not [string]::IsNullOrWhiteSpace($wheelPath)) {
+        Remove-Item -LiteralPath (Split-Path -Parent $wheelPath) -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -1442,6 +1734,7 @@ function Install-MyClaudeCode {
         $Plan = Get-InstallPlan
     }
     $wheelPath = $Plan.WheelPath
+    $rustBinDir = [string](Get-ObjectPropertyValue $Plan "RustBinDir" "")
     $arguments = $Plan.Arguments
     $release = [pscustomobject]@{ Version = $Plan.Version }
 
@@ -1473,6 +1766,10 @@ function Install-MyClaudeCode {
                     -ToolDir $toolDir `
                     -Version $release.Version
                 if ($renamed) {
+                    $installedToolDir = Get-UvToolDir -UvPath $uvPath
+                    if ($null -ne $installedToolDir) {
+                        Install-RustToolBinaries -EnvironmentDir $installedToolDir -RustBinDir $rustBinDir
+                    }
                     return $release.Version
                 }
                 # Rename or install failed; fall back to the previous deferral.
@@ -1486,7 +1783,7 @@ function Install-MyClaudeCode {
         }
         finally {
             # The wheel temp dir is consumed by whichever path ran; clean it up.
-            Remove-Item -LiteralPath (Split-Path -Parent $wheelPath) -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-InstallPlanTemp -Plan $Plan
         }
     }
 
@@ -1494,6 +1791,10 @@ function Install-MyClaudeCode {
     try {
         try {
             Invoke-NativeCommand -FilePath $uvPath -Arguments $arguments -CaptureTo $capturePath
+            $installedToolDir = Get-UvToolDir -UvPath $uvPath
+            if ($null -ne $installedToolDir) {
+                Install-RustToolBinaries -EnvironmentDir $installedToolDir -RustBinDir $rustBinDir
+            }
         }
         catch {
             # Nothing of ours looked like it was running, yet uv could not write.
@@ -1528,10 +1829,11 @@ function Install-MyClaudeCode {
             if (-not $renamed) {
                 throw
             }
+            Install-RustToolBinaries -EnvironmentDir $toolDir -RustBinDir $rustBinDir
         }
     }
     finally {
-        Remove-Item -LiteralPath (Split-Path -Parent $wheelPath) -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-InstallPlanTemp -Plan $Plan
         Remove-Item -LiteralPath $capturePath -Force -ErrorAction SilentlyContinue
     }
     return $release.Version
@@ -6901,6 +7203,9 @@ if (-not $DryRun) {
         Write-InstallProgress -Stage 'staging' -Message 'Building the new version beside the running one.'
         Write-Host "Building My Claude Code $($Plan.Version) beside the running one; nothing is replaced until it is proved."
         $Staged = New-StagedEnvironment -UvPath $StagedUvPath -Arguments $Plan.Arguments -ToolsRoot $toolsRoot -Stamp $script:StagedStamp
+        if ($Staged.Ok) {
+            Install-RustToolBinaries -EnvironmentDir $Staged.StagingEnv -RustBinDir ([string](Get-ObjectPropertyValue $Plan "RustBinDir" ""))
+        }
         $script:StagedStagingRoot = $Staged.StagingRoot
         if ((-not $Staged.Ok) -and ($Staged.Reason -eq "disk-full")) {
             # A staging directory is one more copy of the same files on the
@@ -7086,7 +7391,7 @@ if ($null -ne $Staged) {
                     -MayStart $MayStart `
                     -HealthUrl $HealthUrl `
                     -Port $(if ($null -ne $Address) { [int] $Address.Port } else { 0 })
-                Remove-Item -LiteralPath (Split-Path -Parent $Plan.WheelPath) -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-InstallPlanTemp -Plan $Plan
                 exit 1
             }
         }
@@ -7108,7 +7413,7 @@ if ($null -ne $Staged) {
         # never touched -- and together they are seconds of file copying that
         # would otherwise sit inside the outage.
         Complete-EnvironmentSwap -ToolDir $StagedToolDir -BinDir $StagedBinDir -StagingBin $Staged.StagingBin
-        Remove-Item -LiteralPath (Split-Path -Parent $Plan.WheelPath) -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-InstallPlanTemp -Plan $Plan
     }
     else {
         # The swap did not happen and the live environment is back (or never

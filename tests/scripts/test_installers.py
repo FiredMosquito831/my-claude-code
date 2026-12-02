@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -63,7 +64,7 @@ _POWERSHELL_HELPER_NAMES = frozenset(
 )
 
 FCC_LATEST_RELEASE_URL = (
-    "https://api.github.com/repos/FiredMosquito831/my-claude-code/releases/latest"
+    "https://api.github.com/repos/FiredMosquito831/my-claude-code/releases?per_page=20"
 )
 
 # Mirrors the shape the installers parse: the first "tag_name" line and the
@@ -2206,7 +2207,8 @@ def test_installers_use_native_clients_and_single_python_selection() -> None:
         # The wheel URL is now assembled from the release the feed reports, so
         # the script must carry the repo and the feed, not a pinned version.
         assert "FiredMosquito831/my-claude-code" in text
-        assert "releases/latest" in text
+        assert "releases?per_page=20" in text
+        assert "rust-migration" in text
         assert "releases/download/" in text
         assert FCC_VERSION not in text, "no product version may be pinned"
         assert FCC_WHEEL_SHA256 not in text, "no checksum may be pinned"
@@ -4128,6 +4130,7 @@ def test_install_cmd_forwards_every_flag_the_ps1_accepts() -> None:
         "--dry-run": "-DryRun",
         "--help": "-Help",
         "--version": "-Version",
+        "--branch": "-Branch",
         "--voice-nim": "-VoiceNim",
         "--voice-local": "-VoiceLocal",
         "--voice-all": "-VoiceAll",
@@ -4193,14 +4196,13 @@ def test_install_cmd_downloads_the_same_script_the_readme_publishes() -> None:
         _repo_root() / "packaging" / "npm" / "bin" / "runtime-install.js"
     ).read_text(encoding="utf-8")
 
-    raw = (
-        "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/main/scripts"
-    )
+    raw = "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/rust-migration/scripts"
     # 6.82.0: the batch file builds the URL from a ref rather than hard-coding
     # `main`, so `--version X` fetches the installer that shipped with X and
-    # MCC_INSTALL_REF can prove a branch's installer before it is merged. The
-    # default is still main, and still the URL the README publishes.
-    assert 'set "MCC_REF=main"' in batch
+    # MCC_INSTALL_REF can prove a branch's installer before it is merged. On the
+    # `rust-migration` branch, that branch is the default channel across the batch
+    # file, npm wrapper, and README.
+    assert 'set "MCC_REF=rust-migration"' in batch
     assert (
         "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/"
         "%MCC_REF%/scripts/install.ps1" in batch
@@ -4230,9 +4232,9 @@ def test_install_cmd_pins_the_installer_to_the_release_it_was_asked_for() -> Non
     # improvement on the default, not a new way to fail.
     assert ":ref_fallback" in batch
     fallback = batch.split(":ref_fallback", 1)[1].split("\n:", 1)[0]
-    assert 'if "%MCC_REF%"=="main" goto download_failed' in fallback
-    assert "falling back to main" in fallback
-    assert "/main/scripts/install.ps1" in fallback
+    assert 'if "%MCC_REF%"=="rust-migration" goto download_failed' in fallback
+    assert "falling back to rust-migration" in fallback
+    assert "/rust-migration/scripts/install.ps1" in fallback
 
 
 def test_install_cmd_keeps_the_downloaded_script_when_a_run_fails() -> None:
@@ -4549,3 +4551,95 @@ def test_install_ps1_has_no_utf8_bom() -> None:
         "scripts/install.ps1 must be saved without a UTF-8 BOM"
     )
     assert raw.startswith(b"param(")
+
+
+@pytest.mark.local_serial
+def test_install_ps1_array_feed_selects_rust_migration_prerelease_over_main(
+    powershell_harness: PowerShellHarness,
+) -> None:
+    array_feed = json.dumps(
+        [
+            {
+                "tag_name": "v8.84.1",
+                "target_commitish": "main",
+                "prerelease": False,
+                "draft": False,
+                "assets": [
+                    {
+                        "name": "my_claude_code-8.84.1-py3-none-any.whl",
+                        "digest": f"sha256:{'c' * 64}",
+                        "browser_download_url": "https://example.invalid/main.whl",
+                    }
+                ],
+            },
+            {
+                "tag_name": f"v{FCC_VERSION}-rust.1",
+                "target_commitish": "rust-migration",
+                "prerelease": True,
+                "draft": False,
+                "assets": [
+                    {
+                        "name": FCC_WHEEL_NAME,
+                        "digest": f"sha256:{FCC_WHEEL_SHA256}",
+                        "browser_download_url": FCC_WHEEL_URL,
+                    }
+                ],
+            },
+        ],
+        indent=2,
+    )
+    (powershell_harness.fixtures / "release-feed.json").write_text(
+        array_feed, encoding="utf-8"
+    )
+
+    result = powershell_harness.run()
+
+    assert result.returncode == 0, result.stderr
+    assert "is installed and verified." in result.stdout
+    assert f"download:{FCC_WHEEL_URL}" in powershell_harness.calls()
+
+
+@pytest.mark.local_serial
+def test_install_sh_array_feed_selects_rust_migration_prerelease_over_main(
+    posix_harness: PosixHarness,
+) -> None:
+    array_feed = json.dumps(
+        [
+            {
+                "tag_name": "v8.84.1",
+                "target_commitish": "main",
+                "prerelease": False,
+                "draft": False,
+                "assets": [
+                    {
+                        "name": "my_claude_code-8.84.1-py3-none-any.whl",
+                        "digest": f"sha256:{'c' * 64}",
+                        "browser_download_url": "https://example.invalid/main.whl",
+                    }
+                ],
+            },
+            {
+                "tag_name": f"v{FCC_VERSION}-rust.1",
+                "target_commitish": "rust-migration",
+                "prerelease": True,
+                "draft": False,
+                "assets": [
+                    {
+                        "name": FCC_WHEEL_NAME,
+                        "digest": f"sha256:{FCC_WHEEL_SHA256}",
+                        "browser_download_url": FCC_WHEEL_URL,
+                    }
+                ],
+            },
+        ],
+        indent=2,
+    )
+    (posix_harness.fixtures / "release-feed.json").write_text(
+        array_feed, encoding="utf-8"
+    )
+
+    result = posix_harness.run()
+
+    assert result.returncode == 0, result.stderr
+    assert "is installed and verified." in result.stdout
+    assert f"download:{FCC_WHEEL_URL}" in posix_harness.calls()
