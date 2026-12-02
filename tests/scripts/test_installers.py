@@ -4538,3 +4538,14 @@ def test_the_in_place_install_is_now_the_repair_not_the_ordinary_path() -> None:
     # shared, so the repair path never downloads the wheel a second time.
     assert "function Get-InstallPlan" in powershell
     assert "resolve_install_plan()" in _install_sh()
+
+
+def test_install_ps1_has_no_utf8_bom() -> None:
+    """Issue #463: HTTP-fetched script passed to [scriptblock]::Create keeps a
+    leading U+FEFF intact in Windows PowerShell 5.1, failing before param()."""
+
+    raw = (_repo_root() / "scripts" / "install.ps1").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), (
+        "scripts/install.ps1 must be saved without a UTF-8 BOM"
+    )
+    assert raw.startswith(b"param(")

@@ -33,7 +33,9 @@ pub struct InstallCommand {
 /// same way.
 pub fn install_command(os: &str) -> InstallCommand {
     if os == "windows" {
-        let script = format!("& ([scriptblock]::Create((irm \"{SCRIPT_BASE}/install.ps1\")))");
+        let script = format!(
+            "& ([scriptblock]::Create(([string](irm \"{SCRIPT_BASE}/install.ps1\")).TrimStart([char]0xFEFF)))"
+        );
         return InstallCommand {
             program: "powershell.exe".to_owned(),
             args: vec![
@@ -120,11 +122,17 @@ mod tests {
         assert!(
             command
                 .display
-                .starts_with("& ([scriptblock]::Create((irm \"https://"),
+                .starts_with("& ([scriptblock]::Create(([string](irm \"https://"),
             "{}",
             command.display
         );
-        assert!(command.display.ends_with("/scripts/install.ps1\")))"));
+        assert!(
+            command
+                .display
+                .ends_with("/scripts/install.ps1\")).TrimStart([char]0xFEFF)))"),
+            "{}",
+            command.display
+        );
     }
 
     #[test]
