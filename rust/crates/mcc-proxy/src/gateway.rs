@@ -370,7 +370,8 @@ async fn admin_requests_inflight(
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            && let Ok(val) = resp.json::<Value>().await
+            && let Ok(bytes) = resp.bytes().await
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
         {
             if let Some(r) = val.get("reaped").and_then(Value::as_u64) {
                 reaped = r;

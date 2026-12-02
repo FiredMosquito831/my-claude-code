@@ -245,24 +245,16 @@ fn apply_fact_row(out: &mut ModelLearnedFacts, row: &LearnedFactRow) {
             }
         }
         FACT_HISTORY_THINKING_REJECTED => {
-            if row.value.as_bool() == Some(true) {
-                out.history_thinking_rejected = true;
-            }
+            out.history_thinking_rejected |= row.value.as_bool() == Some(true);
         }
         FACT_RESPONSES_REASONING_ITEM_REJECTED => {
-            if row.value.as_bool() == Some(true) {
-                out.responses_reasoning_item_rejected = true;
-            }
+            out.responses_reasoning_item_rejected |= row.value.as_bool() == Some(true);
         }
         FACT_STRUCTURED_OUTPUT_UNSUPPORTED => {
-            if row.value.as_bool() == Some(true) {
-                out.structured_output_unsupported = true;
-            }
+            out.structured_output_unsupported |= row.value.as_bool() == Some(true);
         }
         FACT_STREAM_USAGE_UNSUPPORTED => {
-            if row.value.as_bool() == Some(true) {
-                out.stream_usage_unsupported = true;
-            }
+            out.stream_usage_unsupported |= row.value.as_bool() == Some(true);
         }
         FACT_RESPONSES_TOOLS_MAX_COUNT => {
             if let Some(cap) = row.value.as_u64() {
@@ -272,9 +264,7 @@ fn apply_fact_row(out: &mut ModelLearnedFacts, row: &LearnedFactRow) {
             }
         }
         FACT_RESPONSES_TOOL_CHOICE_AUTO_ONLY => {
-            if row.value.as_bool() == Some(true) {
-                out.responses_tool_choice_auto_only = true;
-            }
+            out.responses_tool_choice_auto_only |= row.value.as_bool() == Some(true);
         }
         FACT_RESPONSE_SURFACE => {
             if let Some(surface) = row.value.as_str()
@@ -304,9 +294,7 @@ fn apply_fact_row(out: &mut ModelLearnedFacts, row: &LearnedFactRow) {
             }
         }
         FACT_MODEL_WITHHELD => {
-            if row.value.as_bool() == Some(true) {
-                out.model_withheld = true;
-            }
+            out.model_withheld |= row.value.as_bool() == Some(true);
         }
         _ => {}
     }
