@@ -1075,9 +1075,9 @@ mod platform {
                     libc::kill(target_pid, libc::SIGTERM);
                 }
             }
-            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let mut exited = false;
-            while Instant::now() < deadline {
+            while std::time::Instant::now() < deadline {
                 let mut status: libc::c_int = 0;
                 let waited = unsafe { libc::waitpid(target_pid, &mut status, libc::WNOHANG) };
                 if waited == target_pid || waited < 0 {
