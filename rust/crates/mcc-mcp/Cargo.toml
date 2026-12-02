@@ -1,0 +1,21 @@
+[package]
+name = "mcc-mcp"
+version = "0.1.0"
+description = "GUI-free MCP tool derivation, output formatting, JSON-RPC 2.0 stdio/Streamable-HTTP server for My Claude Code"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["tokio", "http1", "http2", "json"] }
+base64 = "0.22"
+mcc-core = { path = "../mcc-core" }
+mcc-media = { path = "../mcc-media" }
+mcc-wire = { path = "../mcc-wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+url = "2"

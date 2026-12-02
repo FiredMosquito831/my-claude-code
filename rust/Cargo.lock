@@ -1041,6 +1041,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "mcc-core",
+ "mcc-mcp",
  "mcc-media",
  "mcc-net",
  "mcc-remote",
@@ -1059,6 +1060,23 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mcc-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "mcc-core",
+ "mcc-media",
+ "mcc-wire",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
 ]
 
 [[package]]

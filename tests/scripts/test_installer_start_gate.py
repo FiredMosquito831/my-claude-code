@@ -428,6 +428,7 @@ printf 'CEILING=%s\\n' "$(server_start_ceiling_seconds)"
 
 
 GATE_FUNCTIONS = (
+    "Get-MccProcessTable",
     "Get-StartedProcessStartTime",
     "Test-StartedProcessAlive",
     "Get-HeaderPid",
@@ -799,6 +800,7 @@ printf 'MESSAGE=%s\\n' "$serve_message"
 
 
 STOP_FUNCTIONS = (
+    "Get-MccProcessTable",
     "Get-StartedProcessStartTime",
     "Test-AnswerIsFromStartedServer",
     "Get-StartedProcessTree",
@@ -983,6 +985,7 @@ printf 'MESSAGE=%s\\n' "$stop_started_message"
 
 
 RESTORE_FUNCTIONS = (
+    "Get-MccProcessTable",
     "Get-StartedProcessStartTime",
     "Test-AnswerIsFromStartedServer",
     "Get-StartedProcessTree",
