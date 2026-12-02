@@ -78,7 +78,12 @@ from my_claude_code.config.proxy_chains import (
     save_proxy_chains,
 )
 from my_claude_code.core.proxy_rotation import PROXY_INTERCEPTION, PROXY_REACHABILITY
+from my_claude_code.core.rust_bridge import run_rust_cli_json
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
+
+_ORIG_HTTPX_CLIENT = httpx.AsyncClient
+_ORIG_OPEN_CONNECTION = asyncio.open_connection
+_ORIG_CHECK_PROXY: Any = None
 
 #: How long any single leg of the check may take. Deliberately shorter than the
 #: request path's own connect timeout: a checker that waits sixty seconds on a
@@ -1520,6 +1525,46 @@ def _persist_checks(outcomes: Mapping[str, ProxyCheckOutcome]) -> None:
         save_proxy_chains(fresh)
 
 
+_ORIG_CHECK_PROXY = check_proxy
+
+
+def _opt_int(val: object) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
+
+
+def _proxy_record_from_rust(row: object) -> ProxyCheckRecord | None:
+    if not isinstance(row, dict):
+        return None
+    rec = row.get("record")
+    if not isinstance(rec, dict):
+        return None
+    at = rec.get("at")
+    if not isinstance(at, str):
+        return None
+    return ProxyCheckRecord(
+        at=at,
+        ok=bool(rec.get("ok")),
+        latency_ms=_opt_int(rec.get("latency_ms")),
+        tls=str(rec.get("tls") or TLS_UNKNOWN),
+        detail=str(rec.get("detail") or ""),
+        exit_ip=str(rec.get("exit_ip") or ""),
+        depth=str(rec.get("depth") or CHECK_DEPTH_REQUEST),
+        connect_ms=_opt_int(rec.get("connect_ms")),
+        tunnel_ms=_opt_int(rec.get("tunnel_ms")),
+        tls_ms=_opt_int(rec.get("tls_ms")),
+        first_byte_ms=_opt_int(rec.get("first_byte_ms")),
+        failure=str(rec.get("failure") or ""),
+        tries=_opt_int(rec.get("tries")),
+        state=str(rec.get("state") or ""),
+        exit_country=str(rec.get("exit_country") or ""),
+        exit_asn=str(rec.get("exit_asn") or ""),
+        exit_warp=str(rec.get("exit_warp") or ""),
+        exit_via=str(rec.get("exit_via") or ""),
+    )
+
+
 async def check_endpoints(
     proxy_ids: Iterable[str],
     destinations: dict[str, str],
@@ -1630,6 +1675,85 @@ async def check_endpoints(
 
     tries_allowed = max(1, int(attempts))
     gap = max(0.0, float(spacing))
+
+    # Fast native Rust batch probe for multi-proxy sweeps when test doubles aren't active.
+    if (
+        len(wanted) >= 4
+        and tries_allowed == 1
+        and sleep is None
+        and not exit_ip_url
+        and check_proxy is _ORIG_CHECK_PROXY
+        and httpx.AsyncClient is _ORIG_HTTPX_CLIENT
+        and asyncio.open_connection is _ORIG_OPEN_CONNECTION
+    ):
+        grouped: dict[str, list[str]] = {}
+        for proxy_id in wanted:
+            grouped.setdefault(destinations[proxy_id], []).append(proxy_id)
+        batch_ok = True
+        rust_outcomes: dict[str, ProxyCheckOutcome] = {}
+        for dest, batch_ids in grouped.items():
+            proxy_urls = []
+            for pid in batch_ids:
+                ep = table.endpoint(pid)
+                if ep is None:
+                    batch_ok = False
+                    break
+                proxy_urls.append(ep.url)
+            if not batch_ok:
+                break
+            req_payload = json.dumps(
+                {
+                    "proxies": proxy_urls,
+                    "destination": dest,
+                    "timeout_secs": float(timeout),
+                    "max_concurrency": max(1, min(int(concurrency), ceiling)),
+                    "depth": CHECK_DEPTH_REQUEST,
+                }
+            )
+            per_dest_timeout = max(15.0, float(timeout) * 4.0)
+            rust_data = await asyncio.to_thread(
+                run_rust_cli_json,
+                ["net-check-proxies", "--stdin"],
+                input_data=req_payload,
+                timeout=per_dest_timeout,
+            )
+            results_list = (
+                rust_data.get("results") if isinstance(rust_data, dict) else None
+            )
+            if not isinstance(results_list, list) or len(results_list) != len(
+                batch_ids
+            ):
+                batch_ok = False
+                break
+            for pid, raw_item in zip(batch_ids, results_list, strict=True):
+                parsed = _proxy_record_from_rust(raw_item)
+                if parsed is None:
+                    batch_ok = False
+                    break
+                label = table.ledger_label(pid)
+                held = hold_refusal(label, parsed)
+                if held.ok or charge_failures:
+                    record_check(label, provider_for(pid), held)
+                rust_outcomes[pid] = ProxyCheckOutcome(label=label, record=held)
+            if not batch_ok:
+                break
+        if batch_ok:
+            for pid, outcome in rust_outcomes.items():
+                if outcome.record.ok or outcome.record.intercepted or charge_failures:
+                    apply_outcome(outcome.label, outcome.record)
+                    outcomes[pid] = outcome
+                else:
+                    skipped[pid] = outcome
+            outcomes = {pid: outcomes[pid] for pid in wanted if pid in outcomes}
+            if persist and outcomes:
+                await asyncio.to_thread(_persist_checks, outcomes)
+            if skipped:
+                outcomes = outcomes | {
+                    pid: skipped[pid] for pid in wanted if pid in skipped
+                }
+            return outcomes
+        outcomes.clear()
+        skipped.clear()
     pause = sleep if sleep is not None else asyncio.sleep
 
     async def one_try(url: str, destination: str, label: str) -> ProxyCheckRecord:

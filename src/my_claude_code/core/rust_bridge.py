@@ -71,7 +71,12 @@ def resolve_rust_cli_bin() -> str | None:
     return None
 
 
-def run_rust_cli_json(args: list[str], *, timeout: float = 5.0) -> Any | None:
+def run_rust_cli_json(
+    args: list[str],
+    *,
+    timeout: float = 5.0,
+    input_data: bytes | str | None = None,
+) -> Any | None:
     """Invoke ``mcc-cli`` and parse its JSON stdout, or return ``None`` on fallback."""
 
     if subprocess_is_monkeypatched():
@@ -79,12 +84,21 @@ def run_rust_cli_json(args: list[str], *, timeout: float = 5.0) -> Any | None:
     binary = resolve_rust_cli_bin()
     if binary is None:
         return None
+    stdin_text: str | None = None
+    if input_data is not None:
+        stdin_text = (
+            input_data.decode("utf-8")
+            if isinstance(input_data, (bytes, bytearray))
+            else str(input_data)
+        )
     try:
         if sys.platform == "win32":
             completed = _ORIG_SUBPROCESS_RUN(
                 [binary, *args],
+                input=stdin_text,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=timeout,
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -92,8 +106,10 @@ def run_rust_cli_json(args: list[str], *, timeout: float = 5.0) -> Any | None:
         else:
             completed = _ORIG_SUBPROCESS_RUN(
                 [binary, *args],
+                input=stdin_text,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=timeout,
                 check=False,
             )
