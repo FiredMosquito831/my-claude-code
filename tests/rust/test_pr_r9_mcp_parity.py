@@ -737,12 +737,17 @@ def test_install_ps1_is_wmi_free_ascii_no_bom_and_parses_cleanly() -> None:
                     "if ($src[$i] -eq '{') { $d++ } elseif ($src[$i] -eq '}') { $d--; if ($d -eq 0) { return $src.Substring($s, $i - $s + 1) } } } }; "
                     "Invoke-Expression (& $fn 'Get-MccProcessTable'); "
                     "Invoke-Expression (& $fn 'Test-AnswerIsFromStartedServer'); "
+                    "Invoke-Expression (& $fn 'Get-StartedProcessStartTime'); "
+                    "Invoke-Expression (& $fn 'Get-StartedProcessTree'); "
+                    "Invoke-Expression (& $fn 'Get-McmHolders'); "
                     "$tbl = @(Get-MccProcessTable); "
                     "$self = $tbl | Where-Object { $_.ProcessId -eq $PID } | Select-Object -First 1; "
                     "$ansSelf = Test-AnswerIsFromStartedServer -AnswerPid $PID -StartedPid $PID; "
                     "$ansParent = Test-AnswerIsFromStartedServer -AnswerPid $PID -StartedPid ([int]$self.ParentProcessId); "
                     "$ansMissing = Test-AnswerIsFromStartedServer -AnswerPid 999999 -StartedPid $PID; "
-                    "Write-Output ('COUNT=' + $tbl.Count + ' EXE=' + [bool]$self.ExecutablePath + ' CREATED=' + ($null -ne $self.CreationDate) + ' SELF=' + $ansSelf + ' PARENT=' + $ansParent + ' MISSING=' + $ansMissing)"
+                    "$tree = @(Get-StartedProcessTree -Child ([pscustomobject]@{ Id = $PID; StartTime = $self.CreationDate })); "
+                    "$holders = @(Get-McmHolders -Roots @('Z:\\__nonexistent_mcc_root__')); "
+                    "Write-Output ('COUNT=' + $tbl.Count + ' EXE=' + [bool]$self.ExecutablePath + ' CREATED=' + ($null -ne $self.CreationDate) + ' SELF=' + $ansSelf + ' PARENT=' + $ansParent + ' MISSING=' + $ansMissing + ' TREE=' + ($tree.Count -ge 1) + ' HOLDERS=' + $holders.Count)"
                 ),
             ],
             capture_output=True,
@@ -751,6 +756,7 @@ def test_install_ps1_is_wmi_free_ascii_no_bom_and_parses_cleanly() -> None:
             check=False,
         )
         assert live_proc.returncode == 0, live_proc.stdout + live_proc.stderr
-        assert "EXE=True CREATED=True SELF=0 PARENT=0 MISSING=2" in live_proc.stdout, (
-            live_proc.stdout
-        )
+        assert (
+            "EXE=True CREATED=True SELF=0 PARENT=0 MISSING=2 TREE=True HOLDERS=0"
+            in live_proc.stdout
+        ), live_proc.stdout
