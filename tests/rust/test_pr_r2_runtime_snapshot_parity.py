@@ -132,6 +132,7 @@ def test_build_and_emit_runtime_snapshot_validates_with_rust_cli_and_redacts_sec
         catalogue_from_store=False,
         connected_provider_ids=("nvidia_nim",),
     )
+    assert out_path is not None
     assert out_path == config_dir / "runtime_snapshot.json"
     assert out_path.is_file()
 
