@@ -32,7 +32,9 @@ SKIP_FILE_PATTERNS: tuple[str, ...] = (
     "*.tmp",
     "*.part",
 )
-SKIP_DIR_NAMES: frozenset[str] = frozenset({"__pycache__", ".venv", "logs"})
+SKIP_DIR_NAMES: frozenset[str] = frozenset(
+    {"__pycache__", ".venv", "logs", "desktop-profile"}
+)
 SQLITE_EXTENSIONS: frozenset[str] = frozenset({".db", ".sqlite", ".sqlite3"})
 
 

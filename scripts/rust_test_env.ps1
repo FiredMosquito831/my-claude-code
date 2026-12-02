@@ -11,7 +11,7 @@ param(
     [switch] $OpenBrowser,
     [switch] $LaunchDesktop,
     [string] $DesktopBinary = "",
-    [int] $HealthTimeoutSeconds = 30,
+    [int] $HealthTimeoutSeconds = 90,
     [switch] $DryRun
 )
 
@@ -240,7 +240,7 @@ function Invoke-StopAction {
     }
     Write-Host "==> Stop: stopping isolated PID $recordedPid recorded in $PidFile"
     if (Test-ProcessRunning -ProcessId $recordedPid) {
-        if ($IsWindows -or $env:OS -eq "Windows_NT") {
+        if (($env:OS -eq "Windows_NT") -or ([System.Environment]::OSVersion.Platform -eq "Win32NT")) {
             & taskkill /PID $recordedPid /T /F | Out-Null
         }
         else {
