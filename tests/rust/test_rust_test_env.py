@@ -24,6 +24,10 @@ def test_ps1_script_has_no_utf8_bom() -> None:
     raw = _SCRIPT_PATH.read_bytes()
     assert not raw.startswith(b"\xef\xbb\xbf"), "PowerShell script must be UTF-8 no BOM"
     assert not raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    text = raw.decode("utf-8")
+    assert "$IsWindows" not in text, (
+        "Avoid PS6+ $IsWindows under Set-StrictMode -Version Latest for PS 5.1 compatibility"
+    )
 
 
 def test_rewrite_dotenv_text_isolates_ports_and_write_back_without_losing_keys() -> (
@@ -106,6 +110,13 @@ def test_sqlite_backup_clones_live_wal_database_cleanly(tmp_path: Path) -> None:
             "SELECT id, path FROM requests ORDER BY id"
         ).fetchall()
     assert rows == [(1, "/v1/messages"), (2, "/v1/responses")]
+
+    # desktop-profile WebView2 cache dir must be excluded from clone.
+    (src_dir / "desktop-profile").mkdir()
+    (src_dir / "desktop-profile" / "cache.db").write_bytes(b"sqlite")
+    resync = sync_config_dir(src_dir, dst_root / "data", port=18603)
+    assert not (dst_root / "data" / "desktop-profile").exists()
+    assert "cache.db" not in resync["backed_up_dbs"]
 
     # Source config dir and .env must remain completely untouched.
     assert src_env.read_text(encoding="utf-8") == "PORT=8082\nOPENAI_API_KEY=sk-test\n"
