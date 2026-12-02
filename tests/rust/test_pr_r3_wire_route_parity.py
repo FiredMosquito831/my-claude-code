@@ -338,6 +338,62 @@ def test_tokens_and_image_billing_differential_parity() -> None:
                 f"mismatch for {label} / {fam.value}"
             )
 
+    # Multi-block system (+4 once for whole system, NOT +4 per block) + tool_result document & text mix
+    multi_req: dict[str, Any] = {
+        "model": "claude-sonnet-5",
+        "max_tokens": 128,
+        "system": [
+            {"type": "text", "text": "System block one."},
+            {"type": "text", "text": "System block two."},
+            {"type": "text", "text": "System block three."},
+        ],
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_doc_1",
+                        "name": "read_pdf",
+                        "input": {"path": "spec.pdf"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_doc_1",
+                        "content": [
+                            {"type": "text", "text": "Attached PDF summary"},
+                            {
+                                "type": "document",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "application/pdf",
+                                    "data": "JVBERi0xLjQKJcOkw7zDtsOfCjIgMCBvYmoK",
+                                },
+                            },
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+    parsed_multi = MessagesRequest.model_validate(multi_req)
+    py_multi = get_token_count(
+        parsed_multi.messages,
+        system=parsed_multi.system,
+        tools=parsed_multi.tools,
+        image_token_family=ImageTokenFamily.ANTHROPIC,
+    )
+    rust_multi = _run_cli(
+        ["count-tokens", "--stdin", "--family", "anthropic"],
+        stdin_text=json.dumps({**multi_req, "image_family": "anthropic"}),
+    )
+    assert rust_multi["input_tokens"] == py_multi
+
 
 def test_cross_protocol_and_gemini_wire_translation_parity() -> None:
     anth_req = {

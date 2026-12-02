@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Exact `PROXY_TUNING` parameters from `core/proxy_rotation.py`.
 pub const PROXY_TUNING: RotationTuning = RotationTuning {
-    rate_limit_mode: RateLimitMode::Exponential,
+    rate_limit_mode: RateLimitMode::Fixed,
     rate_limit_seconds: 300.0,
     rate_limit_max_seconds: 3600.0,
     model_bench_escalation: 0,
@@ -215,7 +215,7 @@ impl ProxyRotationState {
         retry_after: Option<f64>,
     ) {
         self.engine
-            .record_rate_limit(slot_index, now_s, retry_after);
+            .record_rate_limit(slot_index, now_s, retry_after, None);
     }
 }
 
@@ -272,5 +272,30 @@ mod tests {
                 .select_proxy(103.0, "api.anthropic.com", 3, &excluded)
                 .is_none()
         );
+
+        // Fixed-mode rate limit cooldown uses PROXY_TUNING.rate_limit_seconds (300s) without exponential doubling
+        assert_eq!(PROXY_TUNING.rate_limit_mode, RateLimitMode::Fixed);
+        let mut fixed_state = ProxyRotationState::new(
+            "openai",
+            vec![
+                ProxyCandidate {
+                    url: "http://p1:8080".to_string(),
+                    label: "p1".to_string(),
+                    is_direct: false,
+                },
+                ProxyCandidate {
+                    url: "http://p2:8080".to_string(),
+                    label: "p2".to_string(),
+                    is_direct: false,
+                },
+            ],
+            RotationStrategy::Failover,
+            false,
+            2,
+        );
+        fixed_state.record_proxy_rate_limit(0, 100.0, None);
+        assert_eq!(fixed_state.engine.slots[0].cooldown_until_s, Some(400.0));
+        fixed_state.record_proxy_rate_limit(0, 500.0, None);
+        assert_eq!(fixed_state.engine.slots[0].cooldown_until_s, Some(800.0));
     }
 }

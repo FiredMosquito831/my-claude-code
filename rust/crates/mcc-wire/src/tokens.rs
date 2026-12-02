@@ -46,26 +46,11 @@ pub struct TokenCountRequest {
     pub image_family: ImageTokenFamily,
 }
 
-fn count_tool_result_item(item: &Value, family: ImageTokenFamily) -> u64 {
-    match item {
-        Value::String(s) => count_text_tokens(s),
-        Value::Object(map) => {
-            let block_type = map.get("type").and_then(Value::as_str).unwrap_or("");
-            match block_type {
-                "text" => count_text_tokens(map.get("text").and_then(Value::as_str).unwrap_or("")),
-                "image" => estimate_image_tokens_from_block(item, family),
-                _ => {
-                    // Check nested image media inside tool_result items
-                    let serialized = dumps_python_default(item, false);
-                    count_text_tokens(&serialized)
-                }
-            }
-        }
-        other => {
-            let serialized = dumps_python_default(other, false);
-            count_text_tokens(&serialized)
-        }
-    }
+fn is_visual_block(val: &Value) -> bool {
+    matches!(
+        val.get("type").and_then(Value::as_str),
+        Some("image" | "document")
+    )
 }
 
 fn count_content_block(block: &Value, family: ImageTokenFamily) -> u64 {
@@ -89,33 +74,36 @@ fn count_content_block(block: &Value, family: ImageTokenFamily) -> u64 {
                 .unwrap_or_else(|| "{}".to_string());
             15 + count_text_tokens(name) + count_text_tokens(&input_json) + count_text_tokens(id)
         }
-        "server_tool_use" => {
-            let name = map.get("name").and_then(Value::as_str).unwrap_or("");
-            let input_json = map
-                .get("input")
-                .map(|v| dumps_python_default(v, false))
-                .unwrap_or_default();
-            12 + count_text_tokens(name) + count_text_tokens(&input_json)
-        }
-        "web_search_tool_result" | "web_fetch_tool_result" => {
-            let content_json = map
-                .get("content")
-                .map(|v| dumps_python_default(v, false))
-                .unwrap_or_default();
-            12 + count_text_tokens(&content_json)
+        "server_tool_use" | "web_search_tool_result" | "web_fetch_tool_result" => {
+            12 + count_text_tokens(&dumps_python_default(block, false))
         }
         "tool_result" => {
             let mut sum = 8;
             if let Some(tid) = map.get("tool_use_id").and_then(Value::as_str) {
                 sum += count_text_tokens(tid);
             }
-            if let Some(content) = map.get("content") {
-                match content {
+            if let Some(raw) = map.get("content") {
+                match raw {
                     Value::String(s) => sum += count_text_tokens(s),
                     Value::Array(items) => {
+                        let mut remainder: Vec<Value> = Vec::new();
+                        let mut media: Vec<&Value> = Vec::new();
                         for item in items {
-                            sum += count_tool_result_item(item, family);
+                            if is_visual_block(item) {
+                                media.push(item);
+                            } else {
+                                remainder.push(item.clone());
+                            }
                         }
+                        let rem_val = Value::Array(remainder);
+                        sum += count_text_tokens(&dumps_python_default(&rem_val, false));
+                        for m in media {
+                            sum += estimate_image_tokens_from_block(m, family);
+                        }
+                    }
+                    other if is_visual_block(other) => {
+                        sum += count_text_tokens("[]");
+                        sum += estimate_image_tokens_from_block(other, family);
                     }
                     other => sum += count_text_tokens(&dumps_python_default(other, false)),
                 }
@@ -137,17 +125,18 @@ pub fn get_token_count(
 
     if let Some(sys) = system {
         match sys {
-            Value::String(s) => {
-                if !s.is_empty() {
-                    total_tokens += 4 + count_text_tokens(s);
-                }
+            Value::String(s) if !s.is_empty() => {
+                total_tokens += count_text_tokens(s) + 4;
             }
-            Value::Array(blocks) => {
+            Value::Array(blocks) if !blocks.is_empty() => {
                 for block in blocks {
-                    if let Some(text) = block.get("text").and_then(Value::as_str) {
-                        total_tokens += 4 + count_text_tokens(text);
+                    if let Some(text) = block.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        total_tokens += count_text_tokens(text);
                     }
                 }
+                total_tokens += 4;
             }
             _ => {}
         }
@@ -204,5 +193,14 @@ mod tests {
         let msgs = vec![json!({"role": "user", "content": "Say hi"})];
         let count = get_token_count(&msgs, Some(&sys), None, ImageTokenFamily::Anthropic);
         assert_eq!(count, 4 + 4 + 4 + 2);
+
+        // Multi-block system adds +4 ONCE for the whole system field, not per block
+        let multi_sys = json!([
+            {"type": "text", "text": "hello"},
+            {"type": "text", "text": "world"},
+            {"type": "text", "text": "foo"}
+        ]);
+        let sys_only = get_token_count(&[], Some(&multi_sys), None, ImageTokenFamily::Anthropic);
+        assert_eq!(sys_only, 1 + 1 + 1 + 4);
     }
 }
