@@ -110,7 +110,11 @@ pub fn resolve_target(
     if !path.is_absolute() {
         path = cwd.join(&path);
     }
-    if path.is_dir() || raw.ends_with('/') || raw.ends_with('\\') || path.extension().is_none() {
+    if path.is_dir()
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+        || path.extension().is_none_or(|e| e.is_empty())
+    {
         return (path, None);
     }
     let parent = path
@@ -179,12 +183,58 @@ fn utc_components_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (year, m, d, hour, min, sec)
 }
 
-fn current_stamp_ymd_hms() -> (String, String) {
+#[cfg(windows)]
+fn local_components_now() -> Option<(i64, u32, u32, u32, u32, u32)> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    Some((
+        i64::from(st.wYear),
+        u32::from(st.wMonth),
+        u32::from(st.wDay),
+        u32::from(st.wHour),
+        u32::from(st.wMinute),
+        u32::from(st.wSecond),
+    ))
+}
+
+#[cfg(unix)]
+fn local_components_now() -> Option<(i64, u32, u32, u32, u32, u32)> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (year, month, day, hour, min, sec) = utc_components_from_unix(secs);
+        .map(|d| d.as_secs() as libc::time_t)
+        .ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if res.is_null() {
+        return None;
+    }
+    Some((
+        i64::from(tm.tm_year) + 1900,
+        u32::try_from(tm.tm_mon + 1).unwrap_or(1),
+        u32::try_from(tm.tm_mday).unwrap_or(1),
+        u32::try_from(tm.tm_hour).unwrap_or(0),
+        u32::try_from(tm.tm_min).unwrap_or(0),
+        u32::try_from(tm.tm_sec).unwrap_or(0),
+    ))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_components_now() -> Option<(i64, u32, u32, u32, u32, u32)> {
+    None
+}
+
+fn current_stamp_ymd_hms() -> (String, String) {
+    let (year, month, day, hour, min, sec) = local_components_now().unwrap_or_else(|| {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        utc_components_from_unix(secs)
+    });
     (
         format!("{year:04}{month:02}{day:02}-{hour:02}{min:02}{sec:02}"),
         format!("{hour:02}:{min:02}:{sec:02}"),
@@ -641,4 +691,18 @@ pub fn format_webfetch_output(
         "content": content,
     });
     text_result(&text_out, false, Some(structured))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_dot_save_to_treated_as_folder() {
+        let cwd = Path::new("/work");
+        let default_dir = Path::new("/out");
+        let (folder, asked) = resolve_target(Some("foo."), default_dir, cwd);
+        assert_eq!(folder, Path::new("/work/foo."));
+        assert_eq!(asked, None);
+    }
 }

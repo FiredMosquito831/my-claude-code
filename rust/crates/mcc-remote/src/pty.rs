@@ -1038,15 +1038,22 @@ mod platform {
         };
         if let Some(pid_val) = pid {
             let sig = match sig_name {
+                "SIGINT" => libc::SIGINT,
                 "SIGKILL" => libc::SIGKILL,
                 "SIGHUP" => libc::SIGHUP,
                 "SIGQUIT" => libc::SIGQUIT,
+                "SIGUSR1" => libc::SIGUSR1,
+                "SIGUSR2" => libc::SIGUSR2,
+                "SIGCONT" => libc::SIGCONT,
+                "SIGSTOP" => libc::SIGSTOP,
                 _ => libc::SIGTERM,
             };
             unsafe {
                 let pgid = libc::getpgid(pid_val as libc::pid_t);
                 if pgid > 0 {
                     libc::killpg(pgid, sig);
+                } else {
+                    libc::kill(pid_val as libc::pid_t, sig);
                 }
             }
         }
@@ -1059,21 +1066,34 @@ mod platform {
             guard.pid
         };
         if let Some(pid_val) = pid {
+            let target_pid = pid_val as libc::pid_t;
             unsafe {
-                let pgid = libc::getpgid(pid_val as libc::pid_t);
+                let pgid = libc::getpgid(target_pid);
                 if pgid > 0 {
                     libc::killpg(pgid, libc::SIGTERM);
                 } else {
-                    libc::kill(pid_val as libc::pid_t, libc::SIGTERM);
+                    libc::kill(target_pid, libc::SIGTERM);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            unsafe {
-                let pgid = libc::getpgid(pid_val as libc::pid_t);
-                if pgid > 0 {
-                    libc::killpg(pgid, libc::SIGKILL);
-                } else {
-                    libc::kill(pid_val as libc::pid_t, libc::SIGKILL);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                let mut status: libc::c_int = 0;
+                let waited = unsafe { libc::waitpid(target_pid, &mut status, libc::WNOHANG) };
+                if waited == target_pid || waited < 0 {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !exited {
+                unsafe {
+                    let pgid = libc::getpgid(target_pid);
+                    if pgid > 0 {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    } else {
+                        libc::kill(target_pid, libc::SIGKILL);
+                    }
                 }
             }
         }

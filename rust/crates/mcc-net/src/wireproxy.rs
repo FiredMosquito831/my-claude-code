@@ -293,9 +293,15 @@ fn clean_name(text: &str) -> String {
 fn name_from_filename(filename: &str) -> String {
     let normalized = filename.replace('\\', "/");
     let mut stem = normalized.rsplit('/').next().unwrap_or("");
-    for suffix in [".conf", ".CONF", ".txt"] {
-        if let Some(stripped) = stem.strip_suffix(suffix) {
-            stem = stripped;
+    loop {
+        let mut changed = false;
+        for suffix in [".conf", ".CONF", ".txt"] {
+            if let Some(stripped) = stem.strip_suffix(suffix) {
+                stem = stripped;
+                changed = true;
+            }
+        }
+        if !changed {
             break;
         }
     }
@@ -978,5 +984,11 @@ Endpoint = 192.0.2.12:51820
         assert!(!job.active());
         job.close();
         assert!(!job.active());
+    }
+
+    #[test]
+    fn name_from_filename_strips_chained_extensions() {
+        assert_eq!(name_from_filename("/tmp/my-tunnel.txt.conf"), "my-tunnel");
+        assert_eq!(name_from_filename("C:\\vpns\\edge.conf.txt"), "edge");
     }
 }

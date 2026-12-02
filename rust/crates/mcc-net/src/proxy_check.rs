@@ -3,17 +3,25 @@
 //! NEVER weakens TLS verification (`danger_accept_invalid_certs` is strictly forbidden).
 //! `TLS_INTERCEPTED` is detected exclusively via standard certificate verification failure.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::io::ErrorKind;
+use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STANDARD;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::proxy_fetch::mask_proxy_label;
@@ -283,15 +291,86 @@ fn is_tunnel_failure_text(chain_lower: &str) -> bool {
         || chain_lower.contains("tunnel")
 }
 
-fn is_timeout_error(err: &reqwest::Error, chain_lower: &str) -> bool {
-    err.is_timeout()
-        || chain_lower.contains("timed out")
-        || chain_lower.contains("deadline has elapsed")
-        || chain_lower.contains("timeout")
+fn env_cert_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(cert_file) = std::env::var("SSL_CERT_FILE") {
+        let trimmed = cert_file.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() && seen.insert(p.clone()) {
+                paths.push(p);
+            }
+        }
+    }
+    if let Ok(cert_dir) = std::env::var("SSL_CERT_DIR") {
+        for dir in std::env::split_paths(&cert_dir) {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut dir_files: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|ent| ent.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+                            matches!(ext.to_ascii_lowercase().as_str(), "pem" | "crt" | "cer")
+                        })
+                })
+                .collect();
+            dir_files.sort();
+            for p in dir_files {
+                if seen.insert(p.clone()) {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn build_tls_connector() -> Result<TlsConnector, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert_path in env_cert_paths() {
+        let Ok(pem_bytes) = std::fs::read(&cert_path) else {
+            continue;
+        };
+        for item in CertificateDer::pem_slice_iter(&pem_bytes).flatten() {
+            let _ = roots.add(item);
+        }
+    }
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+fn destination_host_port(destination: &str) -> Option<(String, u16)> {
+    let parsed = Url::parse(destination.trim()).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let clean = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host)
+        .to_string();
+    if clean.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(HTTPS_DEFAULT_PORT);
+    Some((clean, port))
+}
+
+fn normalise_depth(depth: &str) -> &'static str {
+    if depth.trim().eq_ignore_ascii_case(CHECK_DEPTH_TLS) {
+        CHECK_DEPTH_TLS
+    } else {
+        CHECK_DEPTH_REQUEST
+    }
 }
 
 /// Build a strict-TLS `reqwest::Client` routed through `proxy_url`.
-/// NEVER calls `danger_accept_invalid_certs`. Honours `SSL_CERT_FILE` when set.
+/// NEVER calls `danger_accept_invalid_certs`. Honours `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 fn build_proxied_client(
     proxy_url: &str,
     timeout_secs: f64,
@@ -314,11 +393,8 @@ fn build_proxied_client(
         .timeout(dur)
         .proxy(reqwest::Proxy::all(proxy_url)?);
 
-    if let Ok(cert_file) = std::env::var("SSL_CERT_FILE") {
-        let trimmed = cert_file.trim();
-        if !trimmed.is_empty()
-            && let Ok(pem_bytes) = std::fs::read(trimmed)
-        {
+    for cert_path in env_cert_paths() {
+        if let Ok(pem_bytes) = std::fs::read(&cert_path) {
             if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem_bytes) {
                 for cert in certs {
                     builder = builder.add_root_certificate(cert);
@@ -330,6 +406,176 @@ fn build_proxied_client(
     }
 
     builder.build()
+}
+
+async fn open_http_connect_tunnel(
+    stream: &mut TcpStream,
+    dest_host: &str,
+    dest_port: u16,
+    userinfo: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let target = if dest_host.contains(':') {
+        format!("[{dest_host}]:{dest_port}")
+    } else {
+        format!("{dest_host}:{dest_port}")
+    };
+    let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if let Some((user, pass)) = userinfo {
+        let token = B64_STANDARD.encode(format!("{user}:{pass}").as_bytes());
+        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("failed to write HTTP CONNECT: {e}"))?;
+
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("failed reading HTTP CONNECT reply: {e}"))?;
+        if n == 0 {
+            return Err("proxy closed connection before answering CONNECT".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() >= 16_384 {
+            return Err("HTTP CONNECT reply exceeded 16 KiB".to_string());
+        }
+    }
+    let header_str = String::from_utf8_lossy(&buf);
+    let status_line = header_str.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    match code {
+        Some(200..=299) => Ok(()),
+        Some(other) => Err(format!("HTTP {other} from CONNECT ({status_line})")),
+        None => Err(format!("malformed HTTP CONNECT status line: {status_line}")),
+    }
+}
+
+async fn open_socks5_tunnel(
+    stream: &mut TcpStream,
+    dest_host: &str,
+    dest_port: u16,
+    userinfo: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let greeting: Vec<u8> = if userinfo.is_some() {
+        vec![0x05, 0x02, 0x00, 0x02]
+    } else {
+        vec![0x05, 0x01, 0x00]
+    };
+    stream
+        .write_all(&greeting)
+        .await
+        .map_err(|e| format!("SOCKS5 greeting failed: {e}"))?;
+    let mut choice = [0u8; 2];
+    stream
+        .read_exact(&mut choice)
+        .await
+        .map_err(|e| format!("SOCKS5 greeting reply failed: {e}"))?;
+    if choice[0] != 0x05 {
+        return Err(format!("unexpected SOCKS version {}", choice[0]));
+    }
+    match choice[1] {
+        0x00 => {}
+        0x02 => {
+            let Some((user, pass)) = userinfo else {
+                return Err("SOCKS5 requested auth without credentials".to_string());
+            };
+            let u = user.as_bytes();
+            let p = pass.as_bytes();
+            if u.len() > 255 || p.len() > 255 {
+                return Err("SOCKS5 credentials exceed 255 bytes".to_string());
+            }
+            let mut auth = Vec::with_capacity(3 + u.len() + p.len());
+            auth.push(0x01);
+            auth.push(u.len() as u8);
+            auth.extend_from_slice(u);
+            auth.push(p.len() as u8);
+            auth.extend_from_slice(p);
+            stream
+                .write_all(&auth)
+                .await
+                .map_err(|e| format!("SOCKS5 auth write failed: {e}"))?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .await
+                .map_err(|e| format!("SOCKS5 auth reply failed: {e}"))?;
+            if auth_resp[1] != 0x00 {
+                return Err("SOCKS5 username/password authentication rejected".to_string());
+            }
+        }
+        other => {
+            return Err(format!("SOCKS5 rejected authentication method {other:#x}"));
+        }
+    }
+
+    let mut req = Vec::with_capacity(8 + dest_host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    match dest_host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let hb = dest_host.as_bytes();
+            if hb.len() > 255 {
+                return Err("destination hostname exceeds 255 bytes".to_string());
+            }
+            req.push(0x03);
+            req.push(hb.len() as u8);
+            req.extend_from_slice(hb);
+        }
+    }
+    req.extend_from_slice(&dest_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| format!("SOCKS5 CONNECT write failed: {e}"))?;
+
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| format!("SOCKS5 CONNECT reply failed: {e}"))?;
+    if hdr[0] != 0x05 {
+        return Err(format!("unexpected SOCKS5 reply version {}", hdr[0]));
+    }
+    if hdr[1] != 0x00 {
+        return Err(format!("SOCKS5 CONNECT rejected with code {:#x}", hdr[1]));
+    }
+    let extra_len = match hdr[3] {
+        0x01 => 6,
+        0x04 => 18,
+        0x03 => {
+            let mut len_buf = [0u8; 1];
+            stream
+                .read_exact(&mut len_buf)
+                .await
+                .map_err(|e| format!("SOCKS5 bound domain length read failed: {e}"))?;
+            usize::from(len_buf[0]) + 2
+        }
+        other => return Err(format!("unknown SOCKS5 bound address type {other:#x}")),
+    };
+    let mut discard = vec![0u8; extra_len];
+    stream
+        .read_exact(&mut discard)
+        .await
+        .map_err(|e| format!("SOCKS5 bound address read failed: {e}"))?;
+    Ok(())
 }
 
 async fn fetch_exit_identity(
@@ -381,7 +627,7 @@ async fn fetch_exit_identity(
     parsed
 }
 
-/// Run the check against one proxy address and return its verdict.
+/// Run the check against one proxy address using the default `"request"` depth.
 pub async fn check_proxy(
     proxy_url: &str,
     destination: &str,
@@ -389,7 +635,29 @@ pub async fn check_proxy(
     connect_timeout_secs: Option<f64>,
     exit_ip_url: &str,
 ) -> ProxyCheckRecord {
-    let proven = CHECK_DEPTH_REQUEST.to_string();
+    check_proxy_with_depth(
+        proxy_url,
+        destination,
+        timeout_secs,
+        connect_timeout_secs,
+        exit_ip_url,
+        CHECK_DEPTH_REQUEST,
+    )
+    .await
+}
+
+/// Run the check against one proxy address (`"tls"` or `"request"` depth) and return its verdict.
+pub async fn check_proxy_with_depth(
+    proxy_url: &str,
+    destination: &str,
+    timeout_secs: f64,
+    connect_timeout_secs: Option<f64>,
+    exit_ip_url: &str,
+    depth: &str,
+) -> ProxyCheckRecord {
+    let proven_str = normalise_depth(depth);
+    let tls_only = proven_str == CHECK_DEPTH_TLS;
+    let proven = proven_str.to_string();
     let Some((host, port)) = host_and_port(proxy_url) else {
         return ProxyCheckRecord {
             at: now_iso_utc(),
@@ -415,15 +683,14 @@ pub async fn check_proxy(
 
     let dial_secs = connect_timeout_secs.unwrap_or(timeout_secs).max(0.1);
     let dial_dur = Duration::from_secs_f64(dial_secs);
+    let leg_secs = timeout_secs.max(0.1);
+    let leg_dur = Duration::from_secs_f64(leg_secs);
 
     // Step 1: TCP connect reachability check to proxy host:port
     let dial_start = Instant::now();
     let tcp_res = timeout(dial_dur, TcpStream::connect((host.as_str(), port))).await;
-    let connect_ms = match tcp_res {
-        Ok(Ok(stream)) => {
-            drop(stream);
-            dial_start.elapsed().as_millis() as u64
-        }
+    let (mut tcp_stream, connect_ms) = match tcp_res {
+        Ok(Ok(stream)) => (Some(stream), dial_start.elapsed().as_millis() as u64),
         Err(_) => {
             return ProxyCheckRecord {
                 at: now_iso_utc(),
@@ -481,9 +748,290 @@ pub async fn check_proxy(
         }
     };
 
+    if tls_only {
+        let mut stream = tcp_stream.take().expect("tcp_stream present");
+        let parsed_proxy = Url::parse(proxy_url.trim()).ok();
+        let scheme = parsed_proxy
+            .as_ref()
+            .map(|u| u.scheme().to_ascii_lowercase())
+            .unwrap_or_default();
+        let userinfo = parsed_proxy.as_ref().and_then(|u| {
+            let user = u.username();
+            if user.is_empty() && u.password().is_none() {
+                None
+            } else {
+                Some((user, u.password().unwrap_or("")))
+            }
+        });
+        let Some((dest_host, dest_port)) = destination_host_port(destination) else {
+            return ProxyCheckRecord {
+                at: now_iso_utc(),
+                ok: false,
+                latency_ms: Some(0),
+                tls: TLS_UNKNOWN.to_string(),
+                detail: "not a usable destination URL".to_string(),
+                exit_ip: String::new(),
+                depth: proven,
+                connect_ms: Some(connect_ms),
+                tunnel_ms: None,
+                tls_ms: None,
+                first_byte_ms: None,
+                failure: FAILURE_OTHER.to_string(),
+                tries: None,
+                state: String::new(),
+                exit_country: String::new(),
+                exit_asn: String::new(),
+                exit_warp: String::new(),
+                exit_via: String::new(),
+            };
+        };
+
+        let probe_start = Instant::now();
+        let tunnel_res = match scheme.as_str() {
+            "http" | "https" => {
+                timeout(
+                    leg_dur,
+                    open_http_connect_tunnel(&mut stream, &dest_host, dest_port, userinfo),
+                )
+                .await
+            }
+            "socks5" | "socks5h" => {
+                timeout(
+                    leg_dur,
+                    open_socks5_tunnel(&mut stream, &dest_host, dest_port, userinfo),
+                )
+                .await
+            }
+            other => {
+                return ProxyCheckRecord {
+                    at: now_iso_utc(),
+                    ok: false,
+                    latency_ms: Some(probe_start.elapsed().as_millis() as u64),
+                    tls: TLS_UNKNOWN.to_string(),
+                    detail: format!("MCC does not speak {other} to a proxy"),
+                    exit_ip: String::new(),
+                    depth: proven,
+                    connect_ms: Some(connect_ms),
+                    tunnel_ms: None,
+                    tls_ms: None,
+                    first_byte_ms: None,
+                    failure: FAILURE_OTHER.to_string(),
+                    tries: None,
+                    state: String::new(),
+                    exit_country: String::new(),
+                    exit_asn: String::new(),
+                    exit_warp: String::new(),
+                    exit_via: String::new(),
+                };
+            }
+        };
+        let tunnel_ms = match tunnel_res {
+            Ok(Ok(())) => probe_start.elapsed().as_millis() as u64,
+            Ok(Err(msg)) => {
+                return ProxyCheckRecord {
+                    at: now_iso_utc(),
+                    ok: false,
+                    latency_ms: Some(probe_start.elapsed().as_millis() as u64),
+                    tls: TLS_UNKNOWN.to_string(),
+                    detail: format!("the proxy refused the tunnel: {msg}"),
+                    exit_ip: String::new(),
+                    depth: proven,
+                    connect_ms: Some(connect_ms),
+                    tunnel_ms: None,
+                    tls_ms: None,
+                    first_byte_ms: None,
+                    failure: FAILURE_TUNNEL.to_string(),
+                    tries: None,
+                    state: String::new(),
+                    exit_country: String::new(),
+                    exit_asn: String::new(),
+                    exit_warp: String::new(),
+                    exit_via: String::new(),
+                };
+            }
+            Err(_) => {
+                return ProxyCheckRecord {
+                    at: now_iso_utc(),
+                    ok: false,
+                    latency_ms: Some(probe_start.elapsed().as_millis() as u64),
+                    tls: TLS_UNKNOWN.to_string(),
+                    detail: "the proxy did not answer the tunnel in time".to_string(),
+                    exit_ip: String::new(),
+                    depth: proven,
+                    connect_ms: Some(connect_ms),
+                    tunnel_ms: None,
+                    tls_ms: None,
+                    first_byte_ms: None,
+                    failure: FAILURE_TUNNEL.to_string(),
+                    tries: None,
+                    state: String::new(),
+                    exit_country: String::new(),
+                    exit_asn: String::new(),
+                    exit_warp: String::new(),
+                    exit_via: String::new(),
+                };
+            }
+        };
+
+        let connector = match build_tls_connector() {
+            Ok(c) => c,
+            Err(err) => {
+                return ProxyCheckRecord {
+                    at: now_iso_utc(),
+                    ok: false,
+                    latency_ms: Some(probe_start.elapsed().as_millis() as u64),
+                    tls: TLS_UNKNOWN.to_string(),
+                    detail: format!("could not build TLS connector: {err}"),
+                    exit_ip: String::new(),
+                    depth: proven,
+                    connect_ms: Some(connect_ms),
+                    tunnel_ms: Some(tunnel_ms),
+                    tls_ms: None,
+                    first_byte_ms: None,
+                    failure: FAILURE_OTHER.to_string(),
+                    tries: None,
+                    state: String::new(),
+                    exit_country: String::new(),
+                    exit_asn: String::new(),
+                    exit_warp: String::new(),
+                    exit_via: String::new(),
+                };
+            }
+        };
+        let Ok(server_name) = ServerName::try_from(dest_host.clone()) else {
+            return ProxyCheckRecord {
+                at: now_iso_utc(),
+                ok: false,
+                latency_ms: Some(probe_start.elapsed().as_millis() as u64),
+                tls: TLS_UNKNOWN.to_string(),
+                detail: "not a usable TLS server name".to_string(),
+                exit_ip: String::new(),
+                depth: proven,
+                connect_ms: Some(connect_ms),
+                tunnel_ms: Some(tunnel_ms),
+                tls_ms: None,
+                first_byte_ms: None,
+                failure: FAILURE_OTHER.to_string(),
+                tries: None,
+                state: String::new(),
+                exit_country: String::new(),
+                exit_asn: String::new(),
+                exit_warp: String::new(),
+                exit_via: String::new(),
+            };
+        };
+
+        let tls_start = Instant::now();
+        let tls_res = timeout(leg_dur, connector.connect(server_name, stream)).await;
+        let elapsed = probe_start.elapsed().as_millis() as u64;
+        return match tls_res {
+            Ok(Ok(_tls_stream)) => {
+                let tls_ms = tls_start.elapsed().as_millis() as u64;
+                let trace = is_provider_trace(exit_ip_url);
+                let resolved_exit = exit_check_url(exit_ip_url, destination);
+                let identity = if !resolved_exit.is_empty() && !trace {
+                    fetch_exit_identity(proxy_url, &resolved_exit, leg_secs, false).await
+                } else {
+                    ExitIdentity::default()
+                };
+                ProxyCheckRecord {
+                    at: now_iso_utc(),
+                    ok: true,
+                    latency_ms: Some(elapsed),
+                    tls: TLS_STRICT.to_string(),
+                    detail: String::new(),
+                    exit_ip: identity.ip,
+                    depth: proven,
+                    connect_ms: Some(connect_ms),
+                    tunnel_ms: Some(tunnel_ms),
+                    tls_ms: Some(tls_ms),
+                    first_byte_ms: None,
+                    failure: String::new(),
+                    tries: None,
+                    state: String::new(),
+                    exit_country: identity.country,
+                    exit_asn: identity.asn,
+                    exit_warp: identity.warp,
+                    exit_via: identity.via,
+                }
+            }
+            Err(_) => ProxyCheckRecord {
+                at: now_iso_utc(),
+                ok: false,
+                latency_ms: Some(elapsed),
+                tls: TLS_UNKNOWN.to_string(),
+                detail: "the proxy did not answer in time".to_string(),
+                exit_ip: String::new(),
+                depth: proven,
+                connect_ms: Some(connect_ms),
+                tunnel_ms: Some(tunnel_ms),
+                tls_ms: None,
+                first_byte_ms: None,
+                failure: FAILURE_TLS_TIMEOUT.to_string(),
+                tries: None,
+                state: String::new(),
+                exit_country: String::new(),
+                exit_asn: String::new(),
+                exit_warp: String::new(),
+                exit_via: String::new(),
+            },
+            Ok(Err(err)) => {
+                let chain = collect_error_chain(&err);
+                let chain_lower = chain.to_ascii_lowercase();
+                if is_certificate_failure_text(&chain_lower) {
+                    ProxyCheckRecord {
+                        at: now_iso_utc(),
+                        ok: false,
+                        latency_ms: Some(elapsed),
+                        tls: TLS_INTERCEPTED.to_string(),
+                        detail:
+                            "this proxy breaks certificate validation -- MCC will not route through it"
+                                .to_string(),
+                        exit_ip: String::new(),
+                        depth: proven,
+                        connect_ms: Some(connect_ms),
+                        tunnel_ms: Some(tunnel_ms),
+                        tls_ms: None,
+                        first_byte_ms: None,
+                        failure: String::new(),
+                        tries: None,
+                        state: String::new(),
+                        exit_country: String::new(),
+                        exit_asn: String::new(),
+                        exit_warp: String::new(),
+                        exit_via: String::new(),
+                    }
+                } else {
+                    ProxyCheckRecord {
+                        at: now_iso_utc(),
+                        ok: false,
+                        latency_ms: Some(elapsed),
+                        tls: TLS_UNKNOWN.to_string(),
+                        detail: format!(
+                            "could not reach the destination through this proxy: {chain}"
+                        ),
+                        exit_ip: String::new(),
+                        depth: proven,
+                        connect_ms: Some(connect_ms),
+                        tunnel_ms: Some(tunnel_ms),
+                        tls_ms: None,
+                        first_byte_ms: None,
+                        failure: FAILURE_OTHER.to_string(),
+                        tries: None,
+                        state: String::new(),
+                        exit_country: String::new(),
+                        exit_asn: String::new(),
+                        exit_warp: String::new(),
+                        exit_via: String::new(),
+                    }
+                }
+            }
+        };
+    }
+
+    drop(tcp_stream.take());
+
     // Step 2: Proxied HTTPS strict-TLS probe via reqwest
-    let leg_secs = timeout_secs.max(0.1);
-    let leg_dur = Duration::from_secs_f64(leg_secs);
     let probe_start = Instant::now();
 
     let client = match build_proxied_client(proxy_url, leg_secs, false) {
@@ -558,7 +1106,7 @@ pub async fn check_proxy(
             tunnel_ms: None,
             tls_ms: None,
             first_byte_ms: None,
-            failure: FAILURE_TLS_TIMEOUT.to_string(),
+            failure: FAILURE_OTHER.to_string(),
             tries: None,
             state: String::new(),
             exit_country: String::new(),
@@ -599,11 +1147,6 @@ pub async fn check_proxy(
                     FAILURE_TUNNEL,
                     format!("the proxy refused the tunnel: {chain}"),
                 )
-            } else if is_timeout_error(&err, &chain_lower) {
-                (
-                    FAILURE_TLS_TIMEOUT,
-                    "the proxy did not answer in time".to_string(),
-                )
             } else {
                 (
                     FAILURE_OTHER,
@@ -635,7 +1178,7 @@ pub async fn check_proxy(
     }
 }
 
-/// Check a batch of proxy URLs concurrently using a bounded `tokio::sync::Semaphore`.
+/// Check a batch of proxy URLs concurrently using `"request"` depth.
 pub async fn check_proxies(
     proxy_urls: &[String],
     destination: &str,
@@ -644,10 +1187,33 @@ pub async fn check_proxies(
     max_concurrency: usize,
     exit_ip_url: &str,
 ) -> Vec<ProxyCheckOutcome> {
+    check_proxies_with_depth(
+        proxy_urls,
+        destination,
+        timeout_secs,
+        connect_timeout_secs,
+        max_concurrency,
+        exit_ip_url,
+        CHECK_DEPTH_REQUEST,
+    )
+    .await
+}
+
+/// Check a batch of proxy URLs concurrently with explicit `"tls"` or `"request"` depth.
+pub async fn check_proxies_with_depth(
+    proxy_urls: &[String],
+    destination: &str,
+    timeout_secs: f64,
+    connect_timeout_secs: Option<f64>,
+    max_concurrency: usize,
+    exit_ip_url: &str,
+    depth: &str,
+) -> Vec<ProxyCheckOutcome> {
     let limit = max_concurrency.max(1);
     let semaphore = Arc::new(Semaphore::new(limit));
     let dest = Arc::new(destination.to_string());
     let exit_url = Arc::new(exit_ip_url.to_string());
+    let depth_owned = Arc::new(normalise_depth(depth).to_string());
 
     let mut handles = Vec::with_capacity(proxy_urls.len());
     for (idx, url) in proxy_urls.iter().enumerate() {
@@ -655,10 +1221,12 @@ pub async fn check_proxies(
         let u = url.clone();
         let d = dest.clone();
         let ex = exit_url.clone();
+        let dep = depth_owned.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore closed");
             let label = mask_proxy_label(&u);
-            let record = check_proxy(&u, &d, timeout_secs, connect_timeout_secs, &ex).await;
+            let record =
+                check_proxy_with_depth(&u, &d, timeout_secs, connect_timeout_secs, &ex, &dep).await;
             (
                 idx,
                 ProxyCheckOutcome {
@@ -771,7 +1339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalling_proxy_is_classified_as_tls_timeout() {
+    async fn stalling_proxy_is_classified_as_tls_timeout_at_tls_depth_and_other_at_request_depth() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -781,13 +1349,33 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
-                    let _ = sock.read(&mut buf).await;
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n > 0 && buf[..n].starts_with(b"CONNECT ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                    }
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 });
             }
         });
 
-        let rec = check_proxy(
+        let tls_rec = check_proxy_with_depth(
+            &format!("http://127.0.0.1:{port}"),
+            "https://127.0.0.1:9443",
+            0.35,
+            Some(0.35),
+            "",
+            CHECK_DEPTH_TLS,
+        )
+        .await;
+        assert!(!tls_rec.ok);
+        assert_eq!(tls_rec.depth, CHECK_DEPTH_TLS);
+        assert_eq!(tls_rec.tls, TLS_UNKNOWN);
+        assert_eq!(tls_rec.failure, FAILURE_TLS_TIMEOUT);
+        assert!(tls_rec.tunnel_ms.is_some());
+
+        let req_rec = check_proxy(
             &format!("http://127.0.0.1:{port}"),
             "https://127.0.0.1:9443",
             0.35,
@@ -795,9 +1383,10 @@ mod tests {
             "",
         )
         .await;
-        assert!(!rec.ok);
-        assert_eq!(rec.tls, TLS_UNKNOWN);
-        assert_eq!(rec.failure, FAILURE_TLS_TIMEOUT);
+        assert!(!req_rec.ok);
+        assert_eq!(req_rec.depth, CHECK_DEPTH_REQUEST);
+        assert_eq!(req_rec.tls, TLS_UNKNOWN);
+        assert_eq!(req_rec.failure, FAILURE_OTHER);
 
         server.abort();
     }

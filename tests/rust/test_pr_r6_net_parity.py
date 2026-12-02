@@ -850,6 +850,41 @@ def test_proxy_check_concurrent_parity_against_mock_sockets(
         assert r_ok["exit_country"] == py_ok.exit_country == "NL"
         assert r_ok["exit_warp"] == py_ok.exit_warp == "on"
         assert r_ok["exit_via"] == py_ok.exit_via == "provider"
+
+        # TLS depth parity: completes handshake via CONNECT without sending HEAD or provider trace
+        py_tls_only = asyncio.run(
+            check_proxy(
+                ok_url,
+                dest,
+                timeout=2.0,
+                exit_ip_url="provider",
+                depth="tls",
+            )
+        )
+        _, rs_tls_batch = _run_cli(
+            [
+                "net-check-proxies",
+                "--destination",
+                dest,
+                "--proxy",
+                ok_url,
+                "--timeout",
+                "2.0",
+                "--exit-ip-url",
+                "provider",
+                "--depth",
+                "tls",
+            ],
+            env=trusted_env,
+        )
+        r_tls = rs_tls_batch["results"][0]["record"]
+        assert r_tls["ok"] is py_tls_only.ok is True
+        assert r_tls["depth"] == py_tls_only.depth == "tls"
+        assert r_tls["tls"] == py_tls_only.tls == TLS_STRICT
+        assert r_tls.get("tunnel_ms") is not None
+        assert r_tls.get("tls_ms") is not None
+        assert r_tls.get("first_byte_ms") is None
+        assert r_tls.get("exit_ip", "") == py_tls_only.exit_ip == ""
     finally:
         suite.close()
 

@@ -439,8 +439,13 @@ pub fn gemini_request_to_anthropic(req: &Value, default_model: &str) -> Value {
                             .and_then(Value::as_str)
                             .unwrap_or("image/png");
                         let data = inline.get("data").and_then(Value::as_str).unwrap_or("");
+                        let block_type = if mime.eq_ignore_ascii_case("application/pdf") {
+                            "document"
+                        } else {
+                            "image"
+                        };
                         blocks.push(json!({
-                            "type": "image",
+                            "type": block_type,
                             "source": {"type": "base64", "media_type": mime, "data": data}
                         }));
                     } else if part.get("thought").and_then(Value::as_bool) == Some(true) {
@@ -1036,5 +1041,25 @@ mod tests {
         assert_eq!(msg["content"][0]["thinking"], "reasoning");
         assert_eq!(msg["content"][1]["text"], "Answer");
         assert_eq!(msg["content"][2]["name"], "grep");
+    }
+
+    #[test]
+    fn inline_pdf_maps_to_anthropic_document_block() {
+        let gem_req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "inlineData": {
+                        "mimeType": "application/pdf",
+                        "data": "JVBERi0xLjQ="
+                    }
+                }]
+            }]
+        });
+        let anth = gemini_request_to_anthropic(&gem_req, "gemini-2.5-pro");
+        let block = &anth["messages"][0]["content"][0];
+        assert_eq!(block["type"], "document");
+        assert_eq!(block["source"]["media_type"], "application/pdf");
+        assert_eq!(block["source"]["data"], "JVBERi0xLjQ=");
     }
 }

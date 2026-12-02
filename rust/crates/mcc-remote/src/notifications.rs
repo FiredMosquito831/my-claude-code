@@ -88,8 +88,13 @@ pub fn generate_vapid_keypair_data() -> Result<VapidKeys> {
     })
 }
 
+static VAPID_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Loads persisted P-256 VAPID keys from `path`, or generates and persists atomically with owner-only permissions.
 pub fn load_or_create_vapid_keys(path: &Path) -> Result<VapidKeys> {
+    let _guard = VAPID_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if path.is_file() {
         if let Ok(text) = fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&text) {

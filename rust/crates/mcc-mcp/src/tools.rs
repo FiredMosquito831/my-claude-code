@@ -1279,6 +1279,24 @@ pub fn derive_tools(catalogue: Option<&Value>) -> Vec<MediaTool> {
     derive_tools_with_orders(catalogue, None)
 }
 
+fn non_empty_trimmed(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn first_non_empty_field(maps: &[&Map<String, Value>], keys: &[&str]) -> Option<String> {
+    for map in maps {
+        for key in keys {
+            if let Some(found) = non_empty_trimmed(map.get(*key)) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn derive_tools_with_orders(
     catalogue: Option<&Value>,
     orders: Option<&CatalogueKeyOrders>,
@@ -1336,15 +1354,13 @@ fn derive_tools_with_orders(
             let Some(Value::Object(operations)) = rail.get("operations") else {
                 continue;
             };
-            let raw_jobs = operations
+            if let Some(s) = operations
                 .get(MEDIA_OPERATION_VIDEO_CREATE)
                 .and_then(Value::as_object)
-                .and_then(|v| v.get("jobs_endpoint"))
-                .or_else(|| rail.get("jobs_endpoint"));
-            if let Some(Value::String(s)) = raw_jobs
-                && !s.trim().is_empty()
+                .and_then(|v| non_empty_trimmed(v.get("jobs_endpoint")))
+                .or_else(|| non_empty_trimmed(rail.get("jobs_endpoint")))
             {
-                video_jobs_endpoint = s.trim().to_string();
+                video_jobs_endpoint = s;
             }
 
             let op_keys: Vec<&str> = match orders.and_then(|o| o.rail_ops.get(&rail_idx)) {
@@ -1406,13 +1422,7 @@ fn derive_tools_with_orders(
                 };
                 seen.insert(op_key.to_string());
                 if op_key == MEDIA_OPERATION_SPEECH {
-                    let voices_ep = info
-                        .get("voices_endpoint")
-                        .or_else(|| rail.get("voices_endpoint"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                    let voices_ep = first_non_empty_field(&[info, rail], &["voices_endpoint"]);
                     let speech_clone = tool.clone();
                     tools.push(tool);
                     if let Some(ep) = voices_ep {
@@ -1420,16 +1430,10 @@ fn derive_tools_with_orders(
                     }
                 } else if op_key == MEDIA_OPERATION_VIDEO_CREATE {
                     create_video = Some(tool.clone());
-                    let raw_del = info
-                        .get("delete_endpoint")
-                        .or_else(|| info.get("video_delete"))
-                        .or_else(|| rail.get("delete_endpoint"))
-                        .or_else(|| rail.get("video_delete"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(del_ep) = raw_del {
-                        video_delete_endpoint = del_ep.to_string();
+                    if let Some(del_ep) =
+                        first_non_empty_field(&[info, rail], &["delete_endpoint", "video_delete"])
+                    {
+                        video_delete_endpoint = del_ep;
                     }
                     tools.push(tool);
                 } else {

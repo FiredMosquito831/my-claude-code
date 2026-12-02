@@ -14,9 +14,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::alphabet::STANDARD as STANDARD_ALPHABET;
+use base64::engine::general_purpose::STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use rand::Rng as _;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -159,6 +162,14 @@ pub fn media_file_path(root: &str, sha256: &str, mime: Option<&str>) -> String {
 
 /// Lenient base64 decode matching Python's `base64.b64decode(data, validate=False)`.
 pub fn decode_b64_lenient(raw: &str) -> Option<Vec<u8>> {
+    static LENIENT_ENGINE: LazyLock<GeneralPurpose> = LazyLock::new(|| {
+        GeneralPurpose::new(
+            &STANDARD_ALPHABET,
+            GeneralPurposeConfig::new()
+                .with_decode_allow_trailing_bits(true)
+                .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+        )
+    });
     let filtered: String = raw
         .bytes()
         .filter(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
@@ -173,7 +184,7 @@ pub fn decode_b64_lenient(raw: &str) -> Option<Vec<u8>> {
     } else {
         filtered.len()
     };
-    STANDARD_NO_PAD.decode(&filtered[..usable_len]).ok()
+    LENIENT_ENGINE.decode(&filtered[..usable_len]).ok()
 }
 
 /// Strict base64 decode (ignoring whitespace) matching `base64.b64decode(cleaned, validate=True)`.
@@ -2290,7 +2301,11 @@ pub fn parse_chatgpt_oauth_image_answer(
         return Err("without an image".to_string());
     }
 
-    let effective_created = created.or(response_created).unwrap_or(0);
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let effective_created = created.or(response_created).unwrap_or(now_epoch);
     let mut out = Map::new();
     out.insert("created".to_string(), Value::from(effective_created));
     out.insert("data".to_string(), Value::Array(data_items));
@@ -2476,7 +2491,7 @@ pub fn parse_mistral_ocr_answer(raw: &[u8]) -> Result<OcrMediaAnswer, String> {
         .and_then(Value::as_object)
         .and_then(|u| u.get("pages_processed"))
         .and_then(json_int)
-        .map(|n| n as usize)
+        .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(pages.len());
     let usage = payload
         .get("usage")
@@ -4286,5 +4301,27 @@ mod tests {
         let spec = build_multipart_spec(fields, &uploads, Some("deadbeefboundary"));
         let rendered = render_multipart_body(&spec);
         assert_eq!(spec.content_length, rendered.len());
+    }
+
+    #[test]
+    fn lenient_base64_chatgpt_created_fallback_and_ocr_negative_guard() {
+        // Non-canonical trailing bits ('AQ==' vs 'AR==') still decode like Python validate=False.
+        assert_eq!(decode_b64_lenient("AR=="), Some(vec![1]));
+
+        let b64 = STANDARD.encode(b"\x89PNG\r\n\x1a\n1234");
+        let sse = format!(
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{{\"type\":\"image_generation_call\",\"result\":\"{b64}\"}}]}}}}\n\n"
+        );
+        let ans = parse_chatgpt_oauth_image_answer(sse.as_bytes(), None).unwrap();
+        let created = ans.body_json["created"].as_i64().unwrap_or(0);
+        assert!(created > 1_700_000_000);
+
+        let ocr_body = json!({
+            "pages": [{"markdown": "hello"}],
+            "usage_info": {"pages_processed": -5}
+        })
+        .to_string();
+        let ocr = parse_mistral_ocr_answer(ocr_body.as_bytes()).unwrap();
+        assert_eq!(ocr.pages_processed, Some(1));
     }
 }
