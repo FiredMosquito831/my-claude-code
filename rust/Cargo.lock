@@ -837,6 +837,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "mcc-core",
+ "mcc-media",
  "mcc-net",
  "mcc-route",
  "mcc-sqlite",
@@ -853,6 +854,21 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mcc-media"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "mcc-wire",
+ "rand",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
 ]
 
 [[package]]
