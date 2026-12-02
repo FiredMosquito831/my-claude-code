@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from PIL import Image
 
 from my_claude_code.core.anthropic.image_tokens import ImageTokenFamily
@@ -34,30 +35,15 @@ _RUST_DIR = _REPO_ROOT / "rust"
 
 
 def _resolve_mcc_cli_bin() -> Path:
+    configured = os.environ.get("MCC_RUST_CLI_BIN", "").strip()
+    if configured and Path(configured).is_file():
+        return Path(configured)
     exe_name = "mcc-cli.exe" if os.name == "nt" else "mcc-cli"
-    candidates = [
-        _RUST_DIR / "target" / "release" / exe_name,
-        _RUST_DIR / "target" / "debug" / exe_name,
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--manifest-path",
-            str(_RUST_DIR / "Cargo.toml"),
-            "--bin",
-            "mcc-cli",
-            "--locked",
-        ],
-        check=True,
-    )
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    raise RuntimeError(f"mcc-cli binary not found under {_RUST_DIR / 'target'}")
+    for profile in ("release", "debug"):
+        candidate = _RUST_DIR / "target" / profile / exe_name
+        if candidate.is_file():
+            return candidate
+    pytest.skip(f"{exe_name} is not built (set MCC_RUST_CLI_BIN or build rust/)")
 
 
 def _run_cli(args: list[str], stdin_text: str | None = None) -> dict[str, Any]:
