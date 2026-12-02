@@ -44,3 +44,6 @@ node_modules/
 # The jsdom harness lock: one run at a time against a tree (see
 # tests/api/admin_jsdom_harness.mjs). Released on exit, never committed.
 tests/api/.admin_jsdom.lock
+
+# GUI-free Rust workspace build artifacts (`rust/Cargo.toml`)
+/rust/target/

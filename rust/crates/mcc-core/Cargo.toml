@@ -1,0 +1,10 @@
+[package]
+name = "mcc-core"
+version = "0.1.0"
+description = "GUI-free core constants, runtime isolation config, and shared primitives for My Claude Code"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
