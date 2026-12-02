@@ -32,7 +32,23 @@ set -eu
 # for the mcc-desktop command that this install already provides.
 
 MCC_REPO="FiredMosquito831/my-claude-code"
-MCC_LATEST_RELEASE_URL="https://api.github.com/repos/${MCC_REPO}/releases/latest"
+MCC_DEFAULT_BRANCH="rust-migration"
+MCC_BRANCH="${MCC_RELEASE_BRANCH:-$MCC_DEFAULT_BRANCH}"
+MCC_LATEST_RELEASE_URL="https://api.github.com/repos/${MCC_REPO}/releases?per_page=20"
+MCC_BRANCH_PYPROJECT_URL=""
+MCC_BRANCH_ARCHIVE_URL=""
+
+refresh_release_feed_urls() {
+    if [ "$MCC_BRANCH" = "main" ]; then
+        MCC_LATEST_RELEASE_URL="https://api.github.com/repos/${MCC_REPO}/releases/latest"
+    else
+        MCC_LATEST_RELEASE_URL="https://api.github.com/repos/${MCC_REPO}/releases?per_page=20"
+    fi
+    MCC_BRANCH_PYPROJECT_URL="https://raw.githubusercontent.com/${MCC_REPO}/${MCC_BRANCH}/pyproject.toml"
+    MCC_BRANCH_ARCHIVE_URL="https://github.com/${MCC_REPO}/archive/refs/heads/${MCC_BRANCH}.tar.gz"
+}
+refresh_release_feed_urls
+
 PYTHON_VERSION="3.14.0"
 MIN_UV_VERSION="0.11.0"
 UV_INSTALL_URL="https://astral.sh/uv/install.sh"
@@ -42,6 +58,11 @@ MCC_VERSION=""
 MCC_WHEEL_NAME=""
 MCC_WHEEL_URL=""
 MCC_WHEEL_SHA256=""
+mcc_is_source_archive=0
+mcc_rust_bundle_name=""
+mcc_rust_bundle_url=""
+mcc_rust_bundle_sha256=""
+rust_bin_dir=""
 
 dry_run=0
 requested_version=""
@@ -161,6 +182,7 @@ and left alone. Use --no-restart or --no-start to opt out.
 
 Options:
   --version VALUE          Install this exact release instead of the latest.
+  --branch VALUE           Install from this branch channel (default: rust-migration).
   --voice-nim              Install NVIDIA NIM voice transcription support.
   --voice-local            Install local Whisper voice transcription support.
   --voice-all              Install all voice transcription backends.
@@ -658,6 +680,18 @@ parse_args() {
                 requested_version=${requested_version#v}
                 [ -n "$requested_version" ] || fail "--version requires a value."
                 ;;
+            --branch)
+                shift
+                [ "$#" -gt 0 ] || fail "--branch requires a value."
+                MCC_BRANCH=$1
+                [ -n "$MCC_BRANCH" ] || fail "--branch requires a value."
+                refresh_release_feed_urls
+                ;;
+            --branch=*)
+                MCC_BRANCH=${1#*=}
+                [ -n "$MCC_BRANCH" ] || fail "--branch requires a value."
+                refresh_release_feed_urls
+                ;;
             --dry-run)
                 dry_run=1
                 ;;
@@ -712,7 +746,7 @@ refuse_install_through_sudo() {
         printf 'root-owned copy in %s that %s cannot use or update, and start a root-owned\n' "${HOME:-/root}" "$SUDO_USER"
         printf 'server on port %s in place of %s'"'"'s own. Nothing was installed.\n' "$server_port" "$SUDO_USER"
         printf '\nTo install for %s, run it again as %s, without sudo:\n' "$SUDO_USER" "$SUDO_USER"
-        printf '  curl -fsSL "https://raw.githubusercontent.com/%s/main/scripts/install.sh" | sh\n' "$MCC_REPO"
+        printf '  curl -fsSL "https://raw.githubusercontent.com/%s/%s/scripts/install.sh" | sh\n' "$MCC_REPO" "$MCC_BRANCH"
         printf 'With npm, give npm a folder %s owns and install the package again without sudo:\n' "$SUDO_USER"
         printf '  npm config set prefix ~/.npm-global   (and add ~/.npm-global/bin to PATH)\n'
         printf 'or keep the `mcc` command sudo installed and run `mcc install` as %s.\n' "$SUDO_USER"
@@ -757,10 +791,139 @@ extract_wheel_digest() {
         '
 }
 
+extract_asset_url() {
+    printf '%s\n' "$1" |
+        awk -v target_name="$2" '
+            /"name":[[:space:]]*"/ {
+                name = $0
+                sub(/^.*"name":[[:space:]]*"/, "", name)
+                sub(/".*$/, "", name)
+                in_asset = (name == target_name) ? 1 : 0
+            }
+            in_asset && /"browser_download_url":[[:space:]]*"/ {
+                line = $0
+                sub(/^.*"browser_download_url":[[:space:]]*"/, "", line)
+                sub(/".*$/, "", line)
+                print line
+                exit
+            }
+        '
+}
+
+extract_first_wheel_name() {
+    printf '%s\n' "$1" |
+        awk '
+            /"name":[[:space:]]*"[^"]*\.whl"/ {
+                name = $0
+                sub(/^.*"name":[[:space:]]*"/, "", name)
+                sub(/".*$/, "", name)
+                print name
+                exit
+            }
+        '
+}
+
+extract_asset_digest_by_name() {
+    printf '%s\n' "$1" |
+        awk -v target_name="$2" '
+            /"name":[[:space:]]*"/ {
+                name = $0
+                sub(/^.*"name":[[:space:]]*"/, "", name)
+                sub(/".*$/, "", name)
+                in_asset = (name == target_name) ? 1 : 0
+            }
+            in_asset && /"browser_download_url"/ { in_asset = 0 }
+            in_asset && /"digest":[[:space:]]*"sha256:/ {
+                line = $0
+                sub(/^.*"digest":[[:space:]]*"sha256:/, "", line)
+                sub(/".*$/, "", line)
+                print line
+                exit
+            }
+        '
+}
+
+select_branch_release_json() {
+    # Accept either a single release object ({ ... }) or GitHub's /releases
+    # array ([ { ... }, ... ]) in pure POSIX awk without Python installed.
+    printf '%s\n' "$1" |
+        awk -v branch="$MCC_BRANCH" '
+            BEGIN {
+                raw = ""
+            }
+            {
+                raw = raw $0 "\n"
+            }
+            END {
+                first = raw
+                sub(/^[[:space:]]+/, "", first)
+                if (substr(first, 1, 1) == "{") {
+                    printf "%s", raw
+                    exit 0
+                }
+                depth = 0
+                in_str = 0
+                esc = 0
+                obj_start = 0
+                n = length(raw)
+                for (i = 1; i <= n; i++) {
+                    c = substr(raw, i, 1)
+                    if (in_str) {
+                        if (esc) {
+                            esc = 0
+                        } else if (c == "\\") {
+                            esc = 1
+                        } else if (c == "\"") {
+                            in_str = 0
+                        }
+                        continue
+                    }
+                    if (c == "\"") {
+                        in_str = 1
+                    } else if (c == "{") {
+                        depth++
+                        if (depth == 1) {
+                            obj_start = i
+                        }
+                    } else if (c == "}") {
+                        if (depth == 1 && obj_start > 0) {
+                            obj = substr(raw, obj_start, i - obj_start + 1)
+                            if (obj !~ /"draft"[[:space:]]*:[[:space:]]*true/ && obj ~ /\.whl"/) {
+                                matched = 0
+                                target_pat = "\"target_commitish\"[[:space:]]*:[[:space:]]*\"" branch "\""
+                                if (obj ~ target_pat) {
+                                    matched = 1
+                                } else if (branch == "main" && obj ~ /"prerelease"[[:space:]]*:[[:space:]]*false/) {
+                                    matched = 1
+                                } else if (branch != "main" && obj ~ /"prerelease"[[:space:]]*:[[:space:]]*true/) {
+                                    tag_pat = "\"tag_name\"[[:space:]]*:[[:space:]]*\"[^\"]*-" branch
+                                    if (obj ~ tag_pat || (branch == "rust-migration" && obj ~ /"tag_name"[[:space:]]*:[[:space:]]*"[^"]*-rust/)) {
+                                        matched = 1
+                                    }
+                                }
+                                if (matched) {
+                                    printf "%s\n", obj
+                                    exit 0
+                                }
+                            }
+                            obj_start = 0
+                        }
+                        depth--
+                    }
+                }
+            }
+        '
+}
+
 resolve_release() {
     digest_known=1
+    mcc_is_source_archive=0
+    mcc_rust_bundle_name=""
+    mcc_rust_bundle_url=""
+    mcc_rust_bundle_sha256=""
     if [ -n "$requested_version" ]; then
         MCC_VERSION=$requested_version
+        MCC_TAG_NAME="v${MCC_VERSION}"
         MCC_WHEEL_NAME="my_claude_code-${MCC_VERSION}-py3-none-any.whl"
         # A pinned install stays verified whenever the tag-scoped feed publishes
         # a digest for the wheel. Only an unreachable feed downgrades to an
@@ -769,7 +932,16 @@ resolve_release() {
         tag_feed_url="https://api.github.com/repos/${MCC_REPO}/releases/tags/v${MCC_VERSION}"
         print_command curl -fsSL "$tag_feed_url"
         if release_json=$(curl -fsSL -H "Accept: application/vnd.github+json" "$tag_feed_url" 2>/dev/null); then
-            :
+            found_wheel=$(extract_first_wheel_name "$release_json")
+            if [ -n "$found_wheel" ]; then
+                MCC_WHEEL_NAME=$found_wheel
+                case "$found_wheel" in
+                    my_claude_code-*-py3-none-any.whl)
+                        MCC_VERSION=${found_wheel#my_claude_code-}
+                        MCC_VERSION=${MCC_VERSION%-py3-none-any.whl}
+                        ;;
+                esac
+            fi
         else
             printf 'warning: could not reach the release feed to verify v%s -- proceeding unverified.\n' "$MCC_VERSION" >&2
             digest_known=0
@@ -778,14 +950,45 @@ resolve_release() {
         # Read even during a dry run: it is a GET that changes nothing, and it
         # is the only way to report the version that would actually install.
         print_command curl -fsSL "$MCC_LATEST_RELEASE_URL"
-        release_json=$(curl -fsSL -H "Accept: application/vnd.github+json" "$MCC_LATEST_RELEASE_URL" 2>/dev/null) ||
+        feed_json=$(curl -fsSL -H "Accept: application/vnd.github+json" "$MCC_LATEST_RELEASE_URL" 2>/dev/null) ||
             fail "Could not reach the release feed to find the latest version."
-        MCC_VERSION=$(printf '%s\n' "$release_json" |
+        release_json=$(select_branch_release_json "$feed_json")
+        if [ -z "$release_json" ]; then
+            print_command curl -fsSL "$MCC_BRANCH_PYPROJECT_URL"
+            pyproject_text=$(curl -fsSL "$MCC_BRANCH_PYPROJECT_URL" 2>/dev/null) ||
+                fail "Could not find a release for branch '$MCC_BRANCH' or read its pyproject.toml."
+            MCC_VERSION=$(printf '%s\n' "$pyproject_text" |
+                grep -m1 '^version[[:space:]]*=' |
+                sed -e 's/.*=[[:space:]]*"//' -e 's/".*//')
+            [ -n "$MCC_VERSION" ] ||
+                fail "Could not read version from pyproject.toml on branch '$MCC_BRANCH'."
+            mcc_is_source_archive=1
+            MCC_WHEEL_NAME="my-claude-code-${MCC_BRANCH}.tar.gz"
+            MCC_WHEEL_URL="$MCC_BRANCH_ARCHIVE_URL"
+            MCC_WHEEL_SHA256=""
+            return 0
+        fi
+        MCC_TAG_NAME=$(printf '%s\n' "$release_json" |
             grep -m1 '"tag_name"' |
-            sed -e 's/.*"tag_name"[[:space:]]*:[[:space:]]*"//' -e 's/".*//' -e 's/^v//')
+            sed -e 's/.*"tag_name"[[:space:]]*:[[:space:]]*"//' -e 's/".*//')
+        found_wheel=$(extract_first_wheel_name "$release_json")
+        if [ -n "$found_wheel" ]; then
+            MCC_WHEEL_NAME=$found_wheel
+            case "$found_wheel" in
+                my_claude_code-*-py3-none-any.whl)
+                    MCC_VERSION=${found_wheel#my_claude_code-}
+                    MCC_VERSION=${MCC_VERSION%-py3-none-any.whl}
+                    ;;
+                *)
+                    MCC_VERSION=${MCC_TAG_NAME#v}
+                    ;;
+            esac
+        else
+            MCC_VERSION=${MCC_TAG_NAME#v}
+            MCC_WHEEL_NAME="my_claude_code-${MCC_VERSION}-py3-none-any.whl"
+        fi
         [ -n "$MCC_VERSION" ] ||
             fail "Could not read the latest release version from the release feed."
-        MCC_WHEEL_NAME="my_claude_code-${MCC_VERSION}-py3-none-any.whl"
     fi
 
     if [ "$digest_known" -eq 1 ]; then
@@ -799,16 +1002,38 @@ resolve_release() {
         [ -n "$MCC_WHEEL_SHA256" ] ||
             fail "No digest published for this asset (${MCC_WHEEL_NAME} in release v${MCC_VERSION}); refusing to install."
     fi
-    MCC_WHEEL_URL="https://github.com/${MCC_REPO}/releases/download/v${MCC_VERSION}/${MCC_WHEEL_NAME}"
+    asset_wheel_url=""
+    if [ -n "${release_json:-}" ]; then
+        asset_wheel_url=$(extract_asset_url "$release_json" "$MCC_WHEEL_NAME")
+        if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+            candidate_rust="mcc-rust-linux-x86_64.tar.gz"
+            candidate_rust_url=$(extract_asset_url "$release_json" "$candidate_rust")
+            candidate_rust_sha=$(extract_asset_digest_by_name "$release_json" "$candidate_rust")
+            if [ -n "$candidate_rust_url" ] && [ -n "$candidate_rust_sha" ]; then
+                mcc_rust_bundle_name=$candidate_rust
+                mcc_rust_bundle_url=$candidate_rust_url
+                mcc_rust_bundle_sha256=$candidate_rust_sha
+            fi
+        fi
+    fi
+    if [ -n "$asset_wheel_url" ]; then
+        MCC_WHEEL_URL="$asset_wheel_url"
+    else
+        MCC_WHEEL_URL="https://github.com/${MCC_REPO}/releases/download/v${MCC_VERSION}/${MCC_WHEEL_NAME}"
+    fi
 }
 
 download_verified_release_wheel() {
     if [ "$dry_run" -eq 1 ]; then
-        print_command curl -fsSL "$MCC_WHEEL_URL" -o "<temporary-wheel>"
-        if [ -n "$MCC_WHEEL_SHA256" ]; then
-            printf '+ verify SHA-256 %s for <temporary-wheel>\n' "$MCC_WHEEL_SHA256"
+        if [ "$mcc_is_source_archive" -eq 1 ]; then
+            print_command curl -fsSL "$MCC_WHEEL_URL" -o "<temporary-source.tar.gz>"
         else
-            printf '+ verify the SHA-256 published for this release\n'
+            print_command curl -fsSL "$MCC_WHEEL_URL" -o "<temporary-wheel>"
+            if [ -n "$MCC_WHEEL_SHA256" ]; then
+                printf '+ verify SHA-256 %s for <temporary-wheel>\n' "$MCC_WHEEL_SHA256"
+            else
+                printf '+ verify the SHA-256 published for this release\n'
+            fi
         fi
         release_wheel_path="<verified-release-wheel>"
         return 0
@@ -823,6 +1048,26 @@ download_verified_release_wheel() {
     fi
     [ -s "$release_wheel_path" ] ||
         fail "The downloaded My Claude Code release wheel was empty."
+
+    if [ "$mcc_is_source_archive" -eq 1 ]; then
+        src_extract="$temporary_directory/src"
+        mkdir -p "$src_extract" ||
+            fail "Unable to create directory for branch source archive."
+        tar -xzf "$release_wheel_path" -C "$src_extract" ||
+            fail "Unable to unpack the branch source archive."
+        rm -f "$release_wheel_path"
+        found_pyproject=""
+        for candidate_dir in "$src_extract"/*; do
+            if [ -f "$candidate_dir/pyproject.toml" ]; then
+                found_pyproject=$candidate_dir
+                break
+            fi
+        done
+        [ -n "$found_pyproject" ] ||
+            fail "Branch archive did not contain pyproject.toml."
+        release_wheel_path="$found_pyproject"
+        return 0
+    fi
 
     if [ -z "$MCC_WHEEL_SHA256" ]; then
         # Reachable only when a --version install could not read the tag feed;
@@ -844,6 +1089,52 @@ download_verified_release_wheel() {
     [ "$actual_sha256" = "$MCC_WHEEL_SHA256" ] ||
         fail "My Claude Code release wheel checksum mismatch; refusing to install."
     printf 'Verified My Claude Code v%s release wheel SHA-256.\n' "$MCC_VERSION"
+}
+
+download_verified_rust_bundle() {
+    rust_bin_dir=""
+    [ -n "$mcc_rust_bundle_url" ] || return 0
+    [ -n "$mcc_rust_bundle_sha256" ] || return 0
+    if [ "$dry_run" -eq 1 ]; then
+        print_command curl -fsSL "$mcc_rust_bundle_url" -o "<temporary-rust-bundle>"
+        printf '+ verify SHA-256 %s for <temporary-rust-bundle>\n' "$mcc_rust_bundle_sha256"
+        return 0
+    fi
+    [ -n "$temporary_directory" ] || return 0
+    rust_bundle_path="$temporary_directory/$mcc_rust_bundle_name"
+    rust_extract_dir="$temporary_directory/rust-bin"
+    mkdir -p "$rust_extract_dir" || return 0
+    print_command curl -fsSL "$mcc_rust_bundle_url" -o "$rust_bundle_path"
+    curl -fsSL "$mcc_rust_bundle_url" -o "$rust_bundle_path" ||
+        fail "Could not download My Claude Code Rust binaries."
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_rust_sha=$(sha256sum "$rust_bundle_path")
+    elif command -v shasum >/dev/null 2>&1; then
+        actual_rust_sha=$(shasum -a 256 "$rust_bundle_path")
+    else
+        fail "sha256sum or shasum is required to verify My Claude Code Rust binaries."
+    fi
+    actual_rust_sha=${actual_rust_sha%% *}
+    [ "$actual_rust_sha" = "$mcc_rust_bundle_sha256" ] ||
+        fail "My Claude Code Rust bundle checksum mismatch; refusing to install."
+    tar -xzf "$rust_bundle_path" -C "$rust_extract_dir" ||
+        fail "Unable to unpack My Claude Code Rust binaries."
+    rm -f "$rust_bundle_path"
+    printf 'Verified My Claude Code Rust binaries SHA-256.\n'
+    rust_bin_dir=$rust_extract_dir
+}
+
+install_rust_binaries_into_env() {
+    target_env=$1
+    [ -n "$rust_bin_dir" ] || return 0
+    [ -d "$rust_bin_dir" ] || return 0
+    [ -n "$target_env" ] && [ -d "$target_env/bin" ] || return 0
+    for rust_exe in mcc-cli mcc-proxy; do
+        if [ -f "$rust_bin_dir/$rust_exe" ]; then
+            cp "$rust_bin_dir/$rust_exe" "$target_env/bin/$rust_exe"
+            chmod 755 "$target_env/bin/$rust_exe" 2>/dev/null || true
+        fi
+    done
 }
 
 package_spec() {
@@ -1087,6 +1378,7 @@ resolve_install_plan() {
     # a second download of the same wheel.
     resolve_release
     download_verified_release_wheel
+    download_verified_rust_bundle
     package_url="file://$release_wheel_path"
     install_spec=$(package_spec "$package_url")
 }
@@ -1104,6 +1396,10 @@ install_my_claude_code() {
         run_uv_capturing "$uv_bin" tool install --managed-python --force --refresh-package my-claude-code --python "$PYTHON_VERSION" --torch-backend "$torch_backend" "$install_spec"
     else
         run_uv_capturing "$uv_bin" tool install --managed-python --force --refresh-package my-claude-code --python "$PYTHON_VERSION" "$install_spec"
+    fi
+    direct_tools_root=$(uv_tools_root 2>/dev/null) || direct_tools_root=""
+    if [ -n "$direct_tools_root" ]; then
+        install_rust_binaries_into_env "$direct_tools_root/$PACKAGE_ENV_DIRNAME"
     fi
 }
 
@@ -3853,6 +4149,9 @@ if [ "$dry_run" -ne 1 ]; then
         write_install_progress staging "Building the new version beside the running one."
         printf 'Building My Claude Code %s beside the running one; nothing is replaced until it is proved.\n' "$MCC_VERSION"
         stage_new_environment "$staged_tools_root" || true
+        if [ "$staged_ok" -eq 1 ]; then
+            install_rust_binaries_into_env "$staging_env"
+        fi
         if [ "$staged_ok" -ne 1 ] && [ "$staged_reason" = "disk-full" ]; then
             # A staging directory is one more copy of the same files on the
             # same volume. Do not attempt the in-place install.

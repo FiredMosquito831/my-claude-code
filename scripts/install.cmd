@@ -63,7 +63,7 @@ rem                              change to install.ps1 is proven before it is
 rem                              merged. It wins over --version deliberately:
 rem                              someone who names a ref is testing that ref.
 rem   * neither                -> main, exactly as before
-set "MCC_REF=main"
+set "MCC_REF=rust-migration"
 set "MCC_SCRIPT=%TEMP%\install-mcc.ps1"
 set "MCC_PSARGS="
 
@@ -82,6 +82,7 @@ if /i "%~1"=="--voice-nim" goto arg_voicenim
 if /i "%~1"=="--voice-local" goto arg_voicelocal
 if /i "%~1"=="--voice-all" goto arg_voiceall
 if /i "%~1"=="--version" goto arg_version
+if /i "%~1"=="--branch" goto arg_branch
 if /i "%~1"=="--torch-backend" goto arg_torch
 echo install.cmd: unknown option "%~1"
 echo Run install.cmd --help for the list.
@@ -158,6 +159,14 @@ shift
 shift
 goto parse
 
+:arg_branch
+if "%~2"=="" goto missing_branch
+set "MCC_PSARGS=%MCC_PSARGS% -Branch "%~2""
+set "MCC_REF=%~2"
+shift
+shift
+goto parse
+
 :arg_torch
 if "%~2"=="" goto missing_torch
 set "MCC_PSARGS=%MCC_PSARGS% -TorchBackend "%~2""
@@ -167,6 +176,10 @@ goto parse
 
 :missing_version
 echo install.cmd: --version needs a release, for example: install.cmd --version 6.63.0
+exit /b 2
+
+:missing_branch
+echo install.cmd: --branch needs a branch name, for example: install.cmd --branch rust-migration
 exit /b 2
 
 :missing_torch
@@ -189,14 +202,13 @@ goto downloaded
 
 rem A pin that does not resolve must not be a dead end. A tag can be missing
 rem (a release that does not exist), and a tag old enough can predate
-rem scripts/install.ps1 itself. Say so and fall back to main, which is what
-rem this file did unconditionally before 6.82.0 -- the pin is an improvement on
-rem the default, not a new way to fail.
+rem scripts/install.ps1 itself. Say so and fall back to rust-migration on
+rem this branch rather than main so testing never crosses channels.
 :ref_fallback
-if "%MCC_REF%"=="main" goto download_failed
-echo install.cmd: no installer at %MCC_REF%; falling back to main.
-set "MCC_REF=main"
-set "MCC_RAW=https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/main/scripts/install.ps1"
+if "%MCC_REF%"=="rust-migration" goto download_failed
+echo install.cmd: no installer at %MCC_REF%; falling back to rust-migration.
+set "MCC_REF=rust-migration"
+set "MCC_RAW=https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/rust-migration/scripts/install.ps1"
 curl.exe -fsSL -o "%MCC_SCRIPT%" "%MCC_RAW%"
 if errorlevel 1 goto download_failed
 if not exist "%MCC_SCRIPT%" goto download_failed

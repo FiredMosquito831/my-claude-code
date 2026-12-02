@@ -1139,3 +1139,129 @@ def test_sweep_skips_when_live_update_lock_is_held(monkeypatch, tmp_path) -> Non
     release_updates.sweep_superseded_environments()
     assert not stale_prev.exists()
     assert latest_prev.exists()
+
+
+def test_release_branch_defaults_to_rust_migration_and_honors_env_override(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("MCC_RELEASE_BRANCH", raising=False)
+    assert release_updates.release_branch() == "rust-migration"
+    assert (
+        release_updates._branch_releases_url("rust-migration")
+        == "https://api.github.com/repos/FiredMosquito831/my-claude-code/releases?per_page=20"
+    )
+    assert (
+        release_updates._branch_releases_url("main")
+        == "https://api.github.com/repos/FiredMosquito831/my-claude-code/releases/latest"
+    )
+    monkeypatch.setenv("MCC_RELEASE_BRANCH", "feature-branch")
+    assert release_updates.release_branch() == "feature-branch"
+
+
+@pytest.mark.asyncio
+async def test_fetch_latest_release_selects_rust_migration_prerelease_and_branch_pyproject(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("MCC_RELEASE_BRANCH", raising=False)
+
+    class _FakeResponse:
+        def __init__(self, *, json_data=None, text_data: str = "") -> None:
+            self._json = json_data
+            self.text = text_data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return self._json
+
+    class _FakeClient:
+        def __init__(self, routes: dict[str, _FakeResponse]) -> None:
+            self._routes = routes
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def get(self, url: str, headers=None):
+            return self._routes[url]
+
+    releases_url = "https://api.github.com/repos/FiredMosquito831/my-claude-code/releases?per_page=20"
+    pyproject_url = "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/rust-migration/pyproject.toml"
+
+    main_only = [
+        {
+            "tag_name": "v8.84.1",
+            "target_commitish": "main",
+            "prerelease": False,
+            "draft": False,
+            "assets": [
+                {
+                    "name": "my_claude_code-8.84.1-py3-none-any.whl",
+                    "browser_download_url": "https://example.invalid/main.whl",
+                }
+            ],
+        },
+        {
+            "tag_name": "v8.85.1-rust.1",
+            "target_commitish": "rust-migration",
+            "prerelease": True,
+            "draft": False,
+            "assets": [
+                {
+                    "name": "my_claude_code-8.85.1-py3-none-any.whl",
+                    "browser_download_url": "https://example.invalid/rust.whl",
+                }
+            ],
+        },
+    ]
+
+    # When prerelease matches or leads pyproject.toml, return the prerelease object.
+    routes = {
+        releases_url: _FakeResponse(json_data=main_only),
+        pyproject_url: _FakeResponse(text_data='[project]\nversion = "8.85.1"\n'),
+    }
+    monkeypatch.setattr(
+        release_updates.httpx, "AsyncClient", lambda **_kw: _FakeClient(routes)
+    )
+    payload, error = await release_updates._fetch_latest_release()
+    assert error is None
+    assert payload is not None
+    assert payload["tag_name"] == "v8.85.1-rust.1"
+
+    # When branch pyproject.toml advances ahead of the prerelease, synthesize branch payload.
+    routes[pyproject_url] = _FakeResponse(text_data='[project]\nversion = "8.86.0"\n')
+    payload_head, error_head = await release_updates._fetch_latest_release()
+    assert error_head is None
+    assert payload_head is not None
+    assert payload_head["tag_name"] == "v8.86.0"
+    assert payload_head["_branch_head"] is True
+
+
+def test_upgrade_to_latest_branch_head_uses_branch_env_without_missing_tag(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.delenv("MCC_RELEASE_BRANCH", raising=False)
+    monkeypatch.setattr(release_updates.shutil, "which", lambda _n: "/bin/sh")
+    captured: dict[str, object] = {}
+
+    def _spawn(*, tag, log, no_restart=False):
+        captured["tag"] = tag
+        captured["no_restart"] = no_restart
+        return UpgradeResult(ok=True, message="ok", installed_version=tag)
+
+    monkeypatch.setattr(release_updates, "_spawn_deferred_upgrade", _spawn)
+    monkeypatch.setattr(release_updates, "_spawn_posix_upgrade", _spawn)
+
+    branch_payload = release_updates._branch_synthetic_release(
+        "rust-migration", "8.86.0"
+    )
+    result = upgrade_to_latest(branch_payload)
+    assert result.ok is True
+    assert captured["tag"] == ""
+
+    script = _launcher_script(tmp_path)
+    assert "$env:MCC_RELEASE_BRANCH = 'rust-migration'" in script
+    assert "$env:MCC_INSTALL_REF = 'rust-migration'" in script

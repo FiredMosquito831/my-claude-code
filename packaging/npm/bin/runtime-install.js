@@ -611,7 +611,7 @@ function installDesktopFrom(file, decision, platform, log) {
   return 0;
 }
 
-const REPO_RAW = "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/main/scripts";
+const REPO_RAW = "https://raw.githubusercontent.com/FiredMosquito831/my-claude-code/rust-migration/scripts";
 
 /**
  * The official install script for this platform, with the desktop flag only

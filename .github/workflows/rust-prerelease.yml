@@ -1,0 +1,148 @@
+name: Rust Migration Prerelease
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Prerelease tag targeting rust-migration (e.g. v8.85.0-rust.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-prerelease-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-wheel:
+    name: Build Python wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: rust-migration
+          fetch-depth: 1
+
+      - name: Validate prerelease tag format
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v*-rust*) ;;
+            *)
+              echo "::error::Prerelease tag '$TAG' must start with 'v' and contain '-rust' so main PyPI/npm release pipelines ignore it."
+              exit 1
+              ;;
+          esac
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          version: "0.11.15"
+          enable-cache: false
+
+      - name: Build wheel
+        run: uv build --wheel
+
+      - name: Verify wheel import
+        run: |
+          set -euo pipefail
+          uv run --isolated --no-project --with dist/*.whl \
+            python -c "import my_claude_code; print('import ok')"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prerelease-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-rust:
+    name: Build Rust binaries (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            runner: ubuntu-latest
+            archive: mcc-rust-linux-x86_64.tar.gz
+          - label: windows-x86_64
+            runner: windows-latest
+            archive: mcc-rust-windows-x86_64.zip
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: rust-migration
+          fetch-depth: 1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+
+      - name: Build release binaries
+        working-directory: rust
+        run: cargo build --release --workspace --locked
+
+      - name: Package Rust archive
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          mkdir -p out-rust/bin
+          if [ -f rust/target/release/mcc-cli.exe ]; then
+            cp rust/target/release/mcc-cli.exe rust/target/release/mcc-proxy.exe out-rust/bin/
+            powershell.exe -NoProfile -Command "Compress-Archive -Path 'out-rust/bin/*' -DestinationPath \"out-rust/${ARCHIVE_NAME}\" -Force"
+          else
+            cp rust/target/release/mcc-cli rust/target/release/mcc-proxy out-rust/bin/
+            tar -C out-rust/bin -czf "out-rust/${ARCHIVE_NAME}" mcc-cli mcc-proxy
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prerelease-${{ matrix.label }}
+          path: out-rust/${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish-prerelease:
+    name: Publish GitHub prerelease (rust-migration)
+    needs: [build-wheel, build-rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: release-assets
+
+      - name: Create or update prerelease on rust-migration
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p upload
+          find release-assets -type f -exec cp {} upload/ \;
+          ls -la upload/
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" upload/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" upload/* \
+              --repo "${{ github.repository }}" \
+              --target rust-migration \
+              --prerelease \
+              --latest=false \
+              --title "$TAG (rust-migration)" \
+              --notes "Pre-release test build from the \`rust-migration\` branch. Main \`releases/latest\` is unchanged."
+          fi
