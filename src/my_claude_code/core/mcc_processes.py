@@ -44,7 +44,13 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from loguru import logger
 
-_WINDOWS = platform.system() == "Windows"
+from my_claude_code.core.rust_bridge import (
+    run_rust_cli_json,
+    subprocess_is_monkeypatched,
+)
+
+_INITIAL_WINDOWS = platform.system() == "Windows"
+_WINDOWS = _INITIAL_WINDOWS
 
 #: The console scripts ``pyproject.toml`` maps to ``cli.entrypoints:serve``.
 #: These four, and nothing else, start a server. ``mcc-desktop`` is the shell,
@@ -433,6 +439,48 @@ def _posix_start_time(ticks_after_boot: float) -> float | None:
     return time.time() - uptime + (ticks_after_boot / ticks_per_second)
 
 
+_DEFAULT_SCAN_WINDOWS = _scan_windows
+_DEFAULT_SCAN_POSIX = _scan_posix
+
+
+def _process_facts_from_rust(row: object) -> ProcessFacts | None:
+    if not isinstance(row, dict):
+        return None
+    raw_pid = row.get("pid")
+    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool):
+        return None
+    raw_parent = row.get("parent_pid")
+    parent_pid = (
+        raw_parent
+        if isinstance(raw_parent, int) and not isinstance(raw_parent, bool)
+        else None
+    )
+    raw_started = row.get("started_at")
+    started_at = (
+        float(raw_started)
+        if isinstance(raw_started, (int, float)) and not isinstance(raw_started, bool)
+        else None
+    )
+    raw_tokens = row.get("command_tokens")
+    command_tokens: tuple[str, ...] | None = None
+    if isinstance(raw_tokens, list):
+        str_tokens = [t for t in raw_tokens if isinstance(t, str)]
+        if len(str_tokens) == len(raw_tokens):
+            command_tokens = tuple(str_tokens)
+    image = row.get("image")
+    executable = row.get("executable")
+    command = row.get("command")
+    return ProcessFacts(
+        pid=raw_pid,
+        parent_pid=parent_pid,
+        image=image if isinstance(image, str) else None,
+        executable=executable if isinstance(executable, str) else None,
+        command=command if isinstance(command, str) else None,
+        started_at=started_at,
+        command_tokens=command_tokens,
+    )
+
+
 def scan_processes(*, timeout: float = SCAN_TIMEOUT_SECONDS) -> list[ProcessFacts]:
     """Every process this user can see, in one pass. Never signals anyone.
 
@@ -440,6 +488,24 @@ def scan_processes(*, timeout: float = SCAN_TIMEOUT_SECONDS) -> list[ProcessFact
     pair that :mod:`cli.port_takeover` uses costs about a second each, which is
     fine for the one holder of one port and unaffordable for a sweep.
     """
+
+    scanner_unpatched = (
+        _WINDOWS == _INITIAL_WINDOWS
+        and not subprocess_is_monkeypatched()
+        and (
+            (_WINDOWS and _scan_windows is _DEFAULT_SCAN_WINDOWS)
+            or (not _WINDOWS and _scan_posix is _DEFAULT_SCAN_POSIX)
+        )
+    )
+    if scanner_unpatched:
+        rust_rows = run_rust_cli_json(["scan-processes", "--json"], timeout=timeout)
+        if isinstance(rust_rows, list):
+            parsed = [
+                item
+                for row in rust_rows
+                if (item := _process_facts_from_rust(row)) is not None
+            ]
+            return parsed
 
     if _WINDOWS:
         return _scan_windows(timeout)
@@ -522,6 +588,26 @@ def listening_endpoints(*, timeout: float = 5.0) -> frozenset[tuple[int, int]]:
     deliberately indistinguishable from "nothing is listening": a caller that
     cannot enumerate sockets must not conclude anything about a process.
     """
+
+    if not subprocess_is_monkeypatched():
+        rust_rows = run_rust_cli_json(
+            ["listening-endpoints", "--json"], timeout=timeout
+        )
+        if isinstance(rust_rows, list):
+            endpoints: set[tuple[int, int]] = set()
+            for item in rust_rows:
+                if not isinstance(item, dict):
+                    continue
+                port = item.get("port")
+                pid = item.get("pid")
+                if (
+                    isinstance(port, int)
+                    and not isinstance(port, bool)
+                    and isinstance(pid, int)
+                    and not isinstance(pid, bool)
+                ):
+                    endpoints.add((port, pid))
+            return frozenset(endpoints)
 
     for command in (("ss", "-ltnp"), ("netstat", "-ano")):
         try:
@@ -607,6 +693,13 @@ def _listening_pids_from(output: str) -> frozenset[int]:
 def process_is_alive(pid: int) -> bool:
     """Whether ``pid`` currently exists. Never signals it with anything real."""
 
+    if _WINDOWS == _INITIAL_WINDOWS and not subprocess_is_monkeypatched():
+        rust_data = run_rust_cli_json(
+            ["process-alive", "--pid", str(pid), "--json"], timeout=5.0
+        )
+        if isinstance(rust_data, dict) and isinstance(rust_data.get("alive"), bool):
+            return rust_data["alive"]
+
     if _WINDOWS:
         try:
             completed = subprocess.run(
@@ -632,6 +725,9 @@ def process_is_alive(pid: int) -> bool:
     return True
 
 
+_DEFAULT_PROCESS_IS_ALIVE = process_is_alive
+
+
 def stop_process(pid: int, *, grace: float = TERMINATE_GRACE_SECONDS) -> bool:
     """Stop exactly ``pid``: ask, wait, then force. Returns whether it is gone.
 
@@ -641,6 +737,17 @@ def stop_process(pid: int, *, grace: float = TERMINATE_GRACE_SECONDS) -> bool:
 
     if pid == os.getpid():
         return False
+    if (
+        _WINDOWS == _INITIAL_WINDOWS
+        and not subprocess_is_monkeypatched()
+        and process_is_alive is _DEFAULT_PROCESS_IS_ALIVE
+    ):
+        rust_data = run_rust_cli_json(
+            ["stop-process", "--pid", str(pid), "--grace", str(grace), "--json"],
+            timeout=max(grace, 1.0) + 10.0,
+        )
+        if isinstance(rust_data, dict) and isinstance(rust_data.get("stopped"), bool):
+            return rust_data["stopped"]
     with suppress(OSError, ValueError):
         os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + grace

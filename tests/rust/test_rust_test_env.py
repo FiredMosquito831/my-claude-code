@@ -173,6 +173,7 @@ def test_rust_test_env_dry_run_command_generation(tmp_path: Path) -> None:
     assert "uv venv" in out
     assert "cargo build --release" in out
     assert "--no-port-takeover" in out
+    assert "MCC_RUST_CLI_BIN=" in out
     assert "MCC_SHELL_SEPARATE_INSTANCE=1" in out
     assert "WEBVIEW2_USER_DATA_FOLDER=" in out
     assert not test_root.exists()

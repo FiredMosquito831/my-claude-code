@@ -7,6 +7,12 @@
 use std::collections::HashSet;
 use std::fmt;
 
+pub mod dotenv;
+pub mod lockfile;
+pub mod net;
+pub mod owner_only;
+pub mod process;
+
 /// Crate version reported by Cargo metadata.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 

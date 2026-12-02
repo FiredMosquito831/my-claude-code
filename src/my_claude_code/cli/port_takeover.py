@@ -46,6 +46,10 @@ from my_claude_code.core.mcc_processes import (
     process_is_alive,
     stop_process,
 )
+from my_claude_code.core.rust_bridge import (
+    run_rust_cli_json,
+    subprocess_is_monkeypatched,
+)
 
 from .port_diagnostics import PortOwner, diagnose_port_owner, wait_for_port_free
 
@@ -174,8 +178,31 @@ def _posix_identity(pid: int) -> ProcessIdentity:
     return ProcessIdentity(pid=pid, image=image, command=command)
 
 
+_DEFAULT_WINDOWS_IMAGE = _windows_image
+_DEFAULT_WINDOWS_COMMAND = _windows_command
+_DEFAULT_POSIX_IDENTITY = _posix_identity
+
+
 def identify_process(pid: int, *, timeout: float = 5.0) -> ProcessIdentity:
     """Best-effort image name and command line for ``pid``. Read-only."""
+
+    if (
+        not subprocess_is_monkeypatched()
+        and _windows_image is _DEFAULT_WINDOWS_IMAGE
+        and _windows_command is _DEFAULT_WINDOWS_COMMAND
+        and _posix_identity is _DEFAULT_POSIX_IDENTITY
+    ):
+        rust_data = run_rust_cli_json(
+            ["identify-process", "--pid", str(pid), "--json"], timeout=timeout
+        )
+        if isinstance(rust_data, dict):
+            image_raw = rust_data.get("image")
+            command_raw = rust_data.get("command")
+            return ProcessIdentity(
+                pid=pid,
+                image=image_raw if isinstance(image_raw, str) else None,
+                command=command_raw if isinstance(command_raw, str) else None,
+            )
 
     if platform.system() != "Windows":
         return _posix_identity(pid)

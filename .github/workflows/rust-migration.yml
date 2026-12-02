@@ -66,7 +66,7 @@ jobs:
 
       - name: cargo fmt
         working-directory: rust
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: cargo clippy
         working-directory: rust
@@ -86,8 +86,9 @@ jobs:
           set -euo pipefail
           mkdir -p dist-rust
           cp rust/Cargo.lock dist-rust/Cargo.lock
-          find rust/target/release -maxdepth 1 -type f \( -name '*.rlib' -o -name '*.exe' -o -perm -111 \) -exec cp {} dist-rust/ \;
+          find rust/target/release -maxdepth 1 -type f \( -name '*.rlib' -o -name '*.exe' -o -name 'mcc-cli' -o -perm -111 \) -exec cp {} dist-rust/ \;
           ls -la dist-rust
+          test -f dist-rust/mcc-cli || test -f dist-rust/mcc-cli.exe
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -116,6 +117,12 @@ jobs:
             run: >-
               uv run pytest -v --tb=short
               tests/rust/
+              tests/core/test_mcc_processes.py
+              tests/cli/test_port_diagnostics.py
+              tests/cli/test_port_owner_ladder.py
+              tests/cli/test_port_takeover.py
+              tests/cli/test_port_takeover_backoff.py
+              tests/config/test_proxy_sources_store.py
               tests/contracts/
               --ignore=tests/contracts/test_admin_static_xss.py
     steps:
@@ -134,3 +141,45 @@ jobs:
 
       - name: Run
         run: ${{ matrix.run }}
+
+  rust-parity:
+    name: rust-parity (${{ matrix.os }})
+    needs: [rust-workspace]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: rust-workspace-${{ matrix.os }}
+          path: dist-rust
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          version: "0.11.15"
+          enable-cache: true
+          cache-python: true
+
+      - name: Run Rust-Python parity suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f dist-rust/mcc-cli.exe ]; then
+            export MCC_RUST_CLI_BIN="$PWD/dist-rust/mcc-cli.exe"
+          else
+            chmod +x dist-rust/mcc-cli
+            export MCC_RUST_CLI_BIN="$PWD/dist-rust/mcc-cli"
+          fi
+          uv run pytest -v --tb=short tests/rust/

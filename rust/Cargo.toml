@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mcc-core"]
+members = ["crates/mcc-core", "crates/mcc-cli"]
 
 [workspace.package]
 edition = "2024"
