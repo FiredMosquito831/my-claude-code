@@ -70,6 +70,8 @@ pub struct ServerSnapshot {
     #[serde(default)]
     pub has_inbound_auth_token: bool,
     #[serde(default)]
+    pub inbound_auth_token_sha256: Option<String>,
+    #[serde(default)]
     pub proxy_runner_ports: String,
     #[serde(default)]
     pub remote_port: Option<u16>,
@@ -313,6 +315,17 @@ impl RuntimeSnapshot {
                 "internal_backend_port must be non-zero when set".to_string(),
             ));
         }
+        if let Some(ref digest) = self.server.inbound_auth_token_sha256
+            && (digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Err(SnapshotError::Validation(
+                "server.inbound_auth_token_sha256 must be a 64-char lowercase hex SHA-256 digest"
+                    .to_string(),
+            ));
+        }
 
         let mut seen_providers = HashSet::new();
         for provider in &self.providers {
@@ -527,6 +540,9 @@ mod tests {
                 port: 8083,
                 log_level: "INFO".to_string(),
                 has_inbound_auth_token: true,
+                inbound_auth_token_sha256: Some(
+                    "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".to_string(),
+                ),
                 proxy_runner_ports: "42000-42999".to_string(),
                 remote_port: Some(8183),
             },
@@ -645,6 +661,10 @@ mod tests {
         assert!(!summary_json.contains("secret-header-token-999"));
         assert!(!summary_json.contains("value-secret-abc"));
         assert!(!summary_json.contains("proxypass"));
+        assert!(
+            !summary_json
+                .contains("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+        );
         assert!(summary_json.contains("Authorization"));
         assert!(summary_json.contains("X-Custom-Header"));
         assert_eq!(summary.provider_count, 1);

@@ -1,5 +1,6 @@
 """Versioned atomic runtime snapshot builder and emitter for Rust parity/data-plane."""
 
+import hashlib
 import os
 import threading
 import time
@@ -565,6 +566,13 @@ def build_runtime_snapshot(
         for provider_id, models in sorted(model_map.items())
     }
 
+    inbound_token = str(getattr(settings, "anthropic_auth_token", "") or "").strip()
+    inbound_token_sha256 = (
+        hashlib.sha256(inbound_token.encode("utf-8")).hexdigest()
+        if inbound_token
+        else None
+    )
+
     return {
         "schema_version": RUNTIME_SNAPSHOT_SCHEMA_VERSION,
         "generation_id": max(1, int(generation_id)),
@@ -582,9 +590,8 @@ def build_runtime_snapshot(
             "host": str(settings.host),
             "port": port,
             "log_level": str(settings.log_level),
-            "has_inbound_auth_token": bool(
-                str(getattr(settings, "anthropic_auth_token", "") or "").strip()
-            ),
+            "has_inbound_auth_token": bool(inbound_token),
+            "inbound_auth_token_sha256": inbound_token_sha256,
             "proxy_runner_ports": str(
                 getattr(settings, "proxy_runner_ports", "") or ""
             ),

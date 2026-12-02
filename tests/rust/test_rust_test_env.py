@@ -173,10 +173,55 @@ def test_rust_test_env_dry_run_command_generation(tmp_path: Path) -> None:
     assert "uv venv" in out
     assert "cargo build --release" in out
     assert "--no-port-takeover" in out
+    assert "mcc-proxy" in out
+    assert "--spawn-backend" in out
+    assert "MCC_RUST_DATA_PLANE=1" in out
     assert "MCC_RUST_CLI_BIN=" in out
     assert "MCC_SHELL_SEPARATE_INSTANCE=1" in out
     assert "WEBVIEW2_USER_DATA_FOLDER=" in out
     assert not test_root.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" and shutil.which("pwsh") is None,
+    reason="PowerShell (pwsh) is not installed on this runner",
+)
+def test_rust_test_env_dry_run_python_only_rollback(tmp_path: Path) -> None:
+    shell_exe = shutil.which("pwsh") or shutil.which("powershell")
+    assert shell_exe is not None
+
+    src_dir = tmp_path / "prod-mcc"
+    test_root = tmp_path / "rust-test-root-py"
+    completed = subprocess.run(
+        [
+            shell_exe,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(_SCRIPT_PATH),
+            "-Action",
+            "Start",
+            "-SourceConfigDir",
+            str(src_dir),
+            "-TestRoot",
+            str(test_root),
+            "-Port",
+            "18604",
+            "-RustDataPlane:$false",
+            "-DryRun",
+        ],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    out = completed.stdout
+    assert "MCC_RUST_DATA_PLANE=0" in out
+    assert "mcc-server.exe" in out
+    assert "--spawn-backend" not in out
 
 
 @pytest.mark.skipif(

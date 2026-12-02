@@ -352,10 +352,7 @@ pub fn openai_chat_response_to_anthropic(resp: &Value) -> Value {
             if let Some(text) = msg.get("content").and_then(Value::as_str)
                 && !text.is_empty()
             {
-                let mut parser = ThinkTagParser::default();
-                let mut segs = parser.push(text);
-                segs.extend(parser.flush());
-                for seg in segs {
+                for seg in ThinkTagParser::parse_complete(text) {
                     match seg {
                         ThinkSegment::Thinking(t) => {
                             content_blocks.push(json!({"type": "thinking", "thinking": t}));
