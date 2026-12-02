@@ -4103,6 +4103,11 @@ class RequestLogStore:
                 " ON request_attempts(outcome, ts_epoch, model_ref,"
                 " reasoning_emitted, request_id)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_request_attempts_recent_params_v1"
+                " ON request_attempts(ts_epoch DESC)"
+                " WHERE ts_epoch IS NOT NULL AND params IS NOT NULL"
+            )
 
     @staticmethod
     def _ensure_stats_index(conn: sqlite3.Connection) -> None:

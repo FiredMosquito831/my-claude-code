@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -164,11 +163,7 @@ impl ProcessIdentity {
 
 /// Port-takeover broad identity rule matching `ProcessIdentity.is_mcc`.
 pub fn is_mcc_identity(image: Option<&str>, command: Option<&str>) -> bool {
-    let image_lower = image.unwrap_or("").to_ascii_lowercase();
-    let image_stem = Path::new(&image_lower)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let image_stem = stem(image);
     if MCC_IMAGE_NAMES
         .iter()
         .any(|prefix| image_stem.starts_with(prefix))
@@ -866,6 +861,17 @@ mod win32 {
         }
         let _ = unsafe { TerminateProcess(handle.0, 1) };
         let _ = unsafe { WaitForSingleObject(handle.0, 1000) };
+        if !process_is_alive(pid) {
+            return true;
+        }
+        // Fallback matching core/mcc_processes.py (`taskkill /PID ... /T /F`)
+        {
+            use std::os::windows::process::CommandExt as _;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(0x0800_0000)
+                .output();
+        }
         !process_is_alive(pid)
     }
 

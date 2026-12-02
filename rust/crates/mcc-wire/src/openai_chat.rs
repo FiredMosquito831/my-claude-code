@@ -394,7 +394,7 @@ pub fn openai_chat_response_to_anthropic(resp: &Value) -> Value {
     let has_tool_use = content_blocks
         .iter()
         .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"));
-    let stop_reason = if has_tool_use && finish_reason.is_none() {
+    let stop_reason = if has_tool_use && matches!(finish_reason, None | Some("stop")) {
         "tool_use"
     } else {
         finish_reason_to_stop_reason(finish_reason)
@@ -422,6 +422,7 @@ pub struct ChatCompletionsStreamAssembler {
     next_block_index: usize,
     active_block_kind: Option<&'static str>,
     active_block_index: Option<usize>,
+    open_tool_blocks: Vec<usize>,
     tool_block_by_tc_index: HashMap<usize, usize>,
     finish_reason: Option<String>,
     usage: ChatUsageLedger,
@@ -515,10 +516,13 @@ impl ChatCompletionsStreamAssembler {
                                     ThinkSegment::Text(t) => self.emit_text(&t, &mut out),
                                 }
                             }
-                            self.close_active_block(&mut out);
+                            if self.active_block_kind != Some("tool_use") {
+                                self.close_active_block(&mut out);
+                            }
                             let block_idx = self.next_block_index;
                             self.next_block_index += 1;
                             self.tool_block_by_tc_index.insert(tc_idx, block_idx);
+                            self.open_tool_blocks.push(block_idx);
                             let tid = tc.get("id").and_then(Value::as_str).unwrap_or("toolu_1");
                             let name = tc
                                 .get("function")
@@ -539,7 +543,7 @@ impl ChatCompletionsStreamAssembler {
                                 }),
                             ));
                             self.active_block_kind = Some("tool_use");
-                            self.active_block_index = Some(block_idx);
+                            self.active_block_index = None;
                         }
                         if let Some(args) = tc
                             .get("function")
@@ -602,7 +606,13 @@ impl ChatCompletionsStreamAssembler {
         }
         self.close_active_block(&mut out);
 
-        let stop_reason = finish_reason_to_stop_reason(self.finish_reason.as_deref());
+        let stop_reason = if !self.tool_block_by_tc_index.is_empty()
+            && matches!(self.finish_reason.as_deref(), None | Some("stop"))
+        {
+            "tool_use"
+        } else {
+            finish_reason_to_stop_reason(self.finish_reason.as_deref())
+        };
         out.push(format_anthropic_sse(
             "message_delta",
             &json!({
@@ -623,6 +633,12 @@ impl ChatCompletionsStreamAssembler {
 
     fn close_active_block(&mut self, out: &mut Vec<String>) {
         if let Some(idx) = self.active_block_index.take() {
+            out.push(format_anthropic_sse(
+                "content_block_stop",
+                &json!({"type": "content_block_stop", "index": idx}),
+            ));
+        }
+        for idx in self.open_tool_blocks.drain(..) {
             out.push(format_anthropic_sse(
                 "content_block_stop",
                 &json!({"type": "content_block_stop", "index": idx}),

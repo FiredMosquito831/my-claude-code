@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const PROXY_FORWARDING_HEADERS: [&str; 10] = [
+const PROXY_FORWARDING_HEADERS: [&str; 11] = [
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-host",
@@ -22,6 +22,7 @@ const PROXY_FORWARDING_HEADERS: [&str; 10] = [
     "tailscale-user-name",
     "cf-connecting-ip",
     "cf-ray",
+    "via",
 ];
 
 /// Result of failing inbound proxy authentication.
@@ -62,8 +63,9 @@ impl AuthFailure {
         };
 
         let mut resp = (StatusCode::UNAUTHORIZED, Json(body)).into_response();
-        if let Ok(val) = request_id.parse() {
-            resp.headers_mut().insert("request-id", val);
+        if let Ok(val) = request_id.parse::<axum::http::HeaderValue>() {
+            resp.headers_mut().insert("request-id", val.clone());
+            resp.headers_mut().insert("x-request-id", val);
         }
         if is_openai_http_error_surface(path)
             && let Ok(val) = "Bearer".parse()

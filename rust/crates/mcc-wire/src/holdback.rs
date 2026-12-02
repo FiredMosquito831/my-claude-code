@@ -70,7 +70,7 @@ impl Default for RecoveryHoldbackBuffer {
             EARLY_HOLDBACK_SECONDS,
             EARLY_HOLDBACK_CHARS,
             DEFAULT_MAX_HOLD_BYTES,
-            false,
+            true,
         )
     }
 }
@@ -135,7 +135,7 @@ impl RecoveryHoldbackBuffer {
             self.started_at = Some(now_s);
         }
 
-        let immediate = !is_scaffolding && self.holdback_seconds <= 0.0 && self.holdback_chars == 0;
+        let immediate = self.holdback_seconds <= 0.0 && self.holdback_chars == 0;
         let size_exceeded = self.held_bytes >= self.max_bytes;
         let timer_and_chars_met = self.started_at.is_some_and(|start| {
             (now_s - start) >= self.holdback_seconds && self.visible_chars >= self.holdback_chars

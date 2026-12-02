@@ -27,8 +27,8 @@ use mcc_route::{
 };
 use mcc_sqlite::store::RouteAttemptInput;
 use mcc_wire::anthropic::{
-    ReasoningReplayMode, anthropic_error_payload, anthropic_request_to_openai_chat,
-    anthropic_sse_to_openai_chat_sse,
+    AnthropicToOpenAIChatStream, ReasoningReplayMode, anthropic_error_payload,
+    anthropic_request_to_openai_chat,
 };
 use mcc_wire::gemini::{
     GeminiStreamAssembler, anthropic_request_to_gemini, gemini_response_to_anthropic,
@@ -38,8 +38,8 @@ use mcc_wire::openai_chat::{
     openai_chat_response_to_anthropic,
 };
 use mcc_wire::openai_responses::{
-    ResponsesStreamAssembler, anthropic_request_to_openai_responses,
-    anthropic_sse_to_openai_responses_sse, openai_responses_request_to_anthropic,
+    AnthropicToOpenAIResponsesStream, ResponsesStreamAssembler,
+    anthropic_request_to_openai_responses, openai_responses_request_to_anthropic,
     openai_responses_response_to_anthropic,
 };
 use mcc_wire::sse::{
@@ -1447,6 +1447,8 @@ fn build_upstream_request(p: BuildUpstreamParams<'_>) -> anyhow::Result<BuiltUps
         UpstreamDialect::OpenAiChat => {
             if base.ends_with("/chat/completions") {
                 base.to_string()
+            } else if provider.provider_type == "openai" && !base.ends_with("/v1") {
+                format!("{base}/v1/chat/completions")
             } else {
                 format!("{base}/chat/completions")
             }
@@ -1724,11 +1726,29 @@ impl UpstreamConverter {
     }
 }
 
-fn translate_outbound_sse_frame(door: WireDoor, anthropic_frame: &str) -> String {
-    match door {
-        WireDoor::Messages => anthropic_frame.to_string(),
-        WireDoor::ChatCompletions => anthropic_sse_to_openai_chat_sse(anthropic_frame),
-        WireDoor::Responses => anthropic_sse_to_openai_responses_sse(anthropic_frame),
+enum OutboundSseTranslator {
+    Messages,
+    ChatCompletions(AnthropicToOpenAIChatStream),
+    Responses(AnthropicToOpenAIResponsesStream),
+}
+
+impl OutboundSseTranslator {
+    fn new(door: WireDoor) -> Self {
+        match door {
+            WireDoor::Messages => Self::Messages,
+            WireDoor::ChatCompletions => {
+                Self::ChatCompletions(AnthropicToOpenAIChatStream::default())
+            }
+            WireDoor::Responses => Self::Responses(AnthropicToOpenAIResponsesStream::default()),
+        }
+    }
+
+    fn translate_frame(&mut self, anthropic_frame: &str) -> String {
+        match self {
+            Self::Messages => anthropic_frame.to_string(),
+            Self::ChatCompletions(stream) => stream.push_frame(anthropic_frame),
+            Self::Responses(stream) => stream.push_frame(anthropic_frame),
+        }
     }
 }
 
@@ -1749,6 +1769,7 @@ async fn drive_streaming_attempt(
     let mut line_buf: Vec<u8> = Vec::new();
     let mut sse_parser = IncrementalSseParser::default();
     let mut converter = UpstreamConverter::new(ctx.dialect, &ctx.model_id);
+    let mut outbound = OutboundSseTranslator::new(ctx.door);
     let mut holdback = RecoveryHoldbackBuffer::default();
     let mut ledger = AnthropicStreamLedger::new();
     let mut ttft_ms: Option<f64> = None;
@@ -1801,8 +1822,7 @@ async fn drive_streaming_attempt(
                         }
                         if decision.committed {
                             for f in decision.emit_frames {
-                                pre_commit_outbound_frames
-                                    .push(translate_outbound_sse_frame(ctx.door, &f));
+                                pre_commit_outbound_frames.push(outbound.translate_frame(&f));
                             }
                             break;
                         }
@@ -1849,7 +1869,7 @@ async fn drive_streaming_attempt(
                                 if decision.committed {
                                     for f in decision.emit_frames {
                                         pre_commit_outbound_frames
-                                            .push(translate_outbound_sse_frame(ctx.door, &f));
+                                            .push(outbound.translate_frame(&f));
                                     }
                                 }
                             }
@@ -1866,8 +1886,7 @@ async fn drive_streaming_attempt(
                         let decision = holdback.on_chunk(&frame, unix_now_f64());
                         if decision.committed {
                             for f in decision.emit_frames {
-                                pre_commit_outbound_frames
-                                    .push(translate_outbound_sse_frame(ctx.door, &f));
+                                pre_commit_outbound_frames.push(outbound.translate_frame(&f));
                             }
                         }
                     }
@@ -1879,13 +1898,12 @@ async fn drive_streaming_attempt(
                     let decision = holdback.on_chunk(&frame, unix_now_f64());
                     if decision.committed {
                         for f in decision.emit_frames {
-                            pre_commit_outbound_frames
-                                .push(translate_outbound_sse_frame(ctx.door, &f));
+                            pre_commit_outbound_frames.push(outbound.translate_frame(&f));
                         }
                     }
                 }
                 for frame in holdback.flush_on_eof() {
-                    pre_commit_outbound_frames.push(translate_outbound_sse_frame(ctx.door, &frame));
+                    pre_commit_outbound_frames.push(outbound.translate_frame(&frame));
                 }
                 break;
             }
@@ -1946,9 +1964,7 @@ async fn drive_streaming_attempt(
                                                 ctx.started_at.elapsed().as_secs_f64() * 1000.0,
                                             );
                                         }
-                                        out_batch.push_str(&translate_outbound_sse_frame(
-                                            ctx.door, &frame,
-                                        ));
+                                        out_batch.push_str(&outbound.translate_frame(&frame));
                                     }
                                 }
                                 Err((_, msg)) => {
@@ -1960,8 +1976,7 @@ async fn drive_streaming_attempt(
                                             Some(&ctx.request_id),
                                         ),
                                     );
-                                    out_batch
-                                        .push_str(&translate_outbound_sse_frame(ctx.door, &err_ev));
+                                    out_batch.push_str(&outbound.translate_frame(&err_ev));
                                 }
                             }
                         }
@@ -1987,7 +2002,7 @@ async fn drive_streaming_attempt(
                             for parsed_ev in mcc_wire::parse_sse_events(&frame) {
                                 ledger.feed_event(&parsed_ev);
                             }
-                            tail_batch.push_str(&translate_outbound_sse_frame(ctx.door, &frame));
+                            tail_batch.push_str(&outbound.translate_frame(&frame));
                         }
                     }
                 }
@@ -1999,14 +2014,14 @@ async fn drive_streaming_attempt(
                     for parsed_ev in mcc_wire::parse_sse_events(&frame) {
                         ledger.feed_event(&parsed_ev);
                     }
-                    tail_batch.push_str(&translate_outbound_sse_frame(ctx.door, &frame));
+                    tail_batch.push_str(&outbound.translate_frame(&frame));
                 }
             }
             for frame in converter.finish() {
                 for parsed_ev in mcc_wire::parse_sse_events(&frame) {
                     ledger.feed_event(&parsed_ev);
                 }
-                tail_batch.push_str(&translate_outbound_sse_frame(ctx.door, &frame));
+                tail_batch.push_str(&outbound.translate_frame(&frame));
             }
             if !tail_batch.is_empty() {
                 let _ = tx.send(Ok(Bytes::from(tail_batch))).await;

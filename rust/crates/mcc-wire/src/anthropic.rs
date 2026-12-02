@@ -188,8 +188,15 @@ impl OpenAIToolNameCodec {
             hasher.update(name.as_bytes());
             let digest = hasher.finalize();
             let hex_suffix = format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                digest[0], digest[1], digest[2], digest[3]
+                "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                digest[0],
+                digest[1],
+                digest[2],
+                digest[3],
+                digest[4],
+                digest[5],
+                digest[6],
+                digest[7]
             );
             let keep = self.max_length.saturating_sub(hex_suffix.len() + 1);
             let prefix: String = base.chars().take(keep).collect();
@@ -257,6 +264,17 @@ impl ThinkTagParser {
         let mut out = Vec::new();
         loop {
             let tag = if self.in_think { CLOSE_TAG } else { OPEN_TAG };
+            if !self.in_think
+                && let Some(close_pos) = self.buffer.find(CLOSE_TAG)
+                && self.buffer.find(OPEN_TAG).is_none_or(|op| close_pos < op)
+            {
+                let prefix = self.buffer[..close_pos].to_string();
+                self.buffer.drain(..close_pos + CLOSE_TAG.len());
+                if !prefix.is_empty() {
+                    out.push(ThinkSegment::Text(prefix));
+                }
+                continue;
+            }
             if let Some(pos) = self.buffer.find(tag) {
                 let prefix = self.buffer[..pos].to_string();
                 self.buffer.drain(..pos + tag.len());
@@ -815,10 +833,9 @@ pub fn anthropic_message_to_openai_chat(msg: &Value) -> Value {
         message_obj.insert("content".to_string(), json!(joined_text));
     }
     if !thinking_parts.is_empty() {
-        message_obj.insert(
-            "reasoning_content".to_string(),
-            json!(thinking_parts.join("")),
-        );
+        let joined_thinking = thinking_parts.join("");
+        message_obj.insert("reasoning_content".to_string(), json!(joined_thinking));
+        message_obj.insert("reasoning".to_string(), json!(joined_thinking));
     }
     if !tool_calls.is_empty() {
         message_obj.insert("tool_calls".to_string(), Value::Array(tool_calls));
@@ -867,24 +884,52 @@ pub fn anthropic_message_to_openai_chat(msg: &Value) -> Value {
     })
 }
 
-/// Translate an Anthropic SSE stream into an OpenAI Chat Completions SSE stream.
-pub fn anthropic_sse_to_openai_chat_sse(raw_sse: &str) -> String {
-    let events = parse_sse_events(raw_sse);
-    let mut out = String::new();
-    let mut id = "chatcmpl_stream".to_string();
-    let mut model = String::new();
-    let mut sent_role = false;
-    let mut tool_index: usize = 0;
-    let mut block_to_tool_idx: HashMap<usize, usize> = HashMap::new();
-    let mut input_tokens: u64 = 0;
-    let mut cache_read: u64 = 0;
-    let mut cache_write: u64 = 0;
-    let mut output_tokens: u64 = 0;
-    let mut finish_reason: Option<&'static str> = None;
+/// Stateful cross-frame Anthropic SSE -> OpenAI Chat Completions SSE translator.
+#[derive(Debug, Clone)]
+pub struct AnthropicToOpenAIChatStream {
+    id: String,
+    model: String,
+    sent_role: bool,
+    tool_index: usize,
+    block_to_tool_idx: HashMap<usize, usize>,
+    input_tokens: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output_tokens: u64,
+    finish_reason: Option<&'static str>,
+}
 
-    for ev in &events {
+impl Default for AnthropicToOpenAIChatStream {
+    fn default() -> Self {
+        Self {
+            id: "chatcmpl_stream".to_string(),
+            model: String::new(),
+            sent_role: false,
+            tool_index: 0,
+            block_to_tool_idx: HashMap::new(),
+            input_tokens: 0,
+            cache_read: 0,
+            cache_write: 0,
+            output_tokens: 0,
+            finish_reason: None,
+        }
+    }
+}
+
+impl AnthropicToOpenAIChatStream {
+    /// Translate one raw Anthropic SSE frame (or chunk of complete events) while preserving stream state.
+    pub fn push_frame(&mut self, raw_sse: &str) -> String {
+        let events = parse_sse_events(raw_sse);
+        let mut out = String::new();
+        for ev in &events {
+            self.push_event(ev, &mut out);
+        }
+        out
+    }
+
+    pub fn push_event(&mut self, ev: &SseEvent, out: &mut String) {
         let Some(payload) = ev.data_json() else {
-            continue;
+            return;
         };
         let etype = ev
             .event
@@ -895,32 +940,33 @@ pub fn anthropic_sse_to_openai_chat_sse(raw_sse: &str) -> String {
             "message_start" => {
                 if let Some(m) = payload.get("message") {
                     if let Some(mid) = m.get("id").and_then(Value::as_str) {
-                        id = mid.to_string();
+                        self.id = mid.to_string();
                     }
                     if let Some(mm) = m.get("model").and_then(Value::as_str) {
-                        model = mm.to_string();
+                        self.model = mm.to_string();
                     }
                     if let Some(u) = m.get("usage") {
-                        input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                        cache_read = u
+                        self.input_tokens =
+                            u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        self.cache_read = u
                             .get("cache_read_input_tokens")
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
-                        cache_write = u
+                        self.cache_write = u
                             .get("cache_creation_input_tokens")
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
                     }
                 }
-                if !sent_role {
-                    sent_role = true;
+                if !self.sent_role {
+                    self.sent_role = true;
                     let chunk = json!({
-                        "id": id,
+                        "id": self.id,
                         "object": "chat.completion.chunk",
-                        "model": model,
+                        "model": self.model,
                         "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": Value::Null}]
                     });
-                    push_chat_chunk(&mut out, &chunk);
+                    push_chat_chunk(out, &chunk);
                 }
             }
             "content_block_start" => {
@@ -930,13 +976,13 @@ pub fn anthropic_sse_to_openai_chat_sse(raw_sse: &str) -> String {
                 {
                     let tid = cb.get("id").and_then(Value::as_str).unwrap_or("");
                     let name = cb.get("name").and_then(Value::as_str).unwrap_or("");
-                    let tc_idx = tool_index;
-                    tool_index += 1;
-                    block_to_tool_idx.insert(idx, tc_idx);
+                    let tc_idx = self.tool_index;
+                    self.tool_index += 1;
+                    self.block_to_tool_idx.insert(idx, tc_idx);
                     let chunk = json!({
-                        "id": id,
+                        "id": self.id,
                         "object": "chat.completion.chunk",
-                        "model": model,
+                        "model": self.model,
                         "choices": [{
                             "index": 0,
                             "delta": {
@@ -950,46 +996,46 @@ pub fn anthropic_sse_to_openai_chat_sse(raw_sse: &str) -> String {
                             "finish_reason": Value::Null
                         }]
                     });
-                    push_chat_chunk(&mut out, &chunk);
+                    push_chat_chunk(out, &chunk);
                 }
             }
             "content_block_delta" => {
                 let idx = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let Some(delta) = payload.get("delta") else {
-                    continue;
+                    return;
                 };
                 let dtype = delta.get("type").and_then(Value::as_str).unwrap_or("");
                 match dtype {
                     "text_delta" => {
                         let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
                         let chunk = json!({
-                            "id": id,
+                            "id": self.id,
                             "object": "chat.completion.chunk",
-                            "model": model,
+                            "model": self.model,
                             "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": Value::Null}]
                         });
-                        push_chat_chunk(&mut out, &chunk);
+                        push_chat_chunk(out, &chunk);
                     }
                     "thinking_delta" => {
                         let t = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
                         let chunk = json!({
-                            "id": id,
+                            "id": self.id,
                             "object": "chat.completion.chunk",
-                            "model": model,
+                            "model": self.model,
                             "choices": [{"index": 0, "delta": {"reasoning_content": t}, "finish_reason": Value::Null}]
                         });
-                        push_chat_chunk(&mut out, &chunk);
+                        push_chat_chunk(out, &chunk);
                     }
                     "input_json_delta" => {
                         let partial = delta
                             .get("partial_json")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let tc_idx = block_to_tool_idx.get(&idx).copied().unwrap_or(0);
+                        let tc_idx = self.block_to_tool_idx.get(&idx).copied().unwrap_or(0);
                         let chunk = json!({
-                            "id": id,
+                            "id": self.id,
                             "object": "chat.completion.chunk",
-                            "model": model,
+                            "model": self.model,
                             "choices": [{
                                 "index": 0,
                                 "delta": {
@@ -1001,45 +1047,56 @@ pub fn anthropic_sse_to_openai_chat_sse(raw_sse: &str) -> String {
                                 "finish_reason": Value::Null
                             }]
                         });
-                        push_chat_chunk(&mut out, &chunk);
+                        push_chat_chunk(out, &chunk);
                     }
                     _ => {}
                 }
             }
             "message_delta" => {
                 if let Some(d) = payload.get("delta") {
-                    finish_reason =
+                    self.finish_reason =
                         stop_reason_to_finish_reason(d.get("stop_reason").and_then(Value::as_str));
                 }
                 if let Some(u) = payload.get("usage") {
-                    output_tokens = u
+                    self.output_tokens = u
                         .get("output_tokens")
                         .and_then(Value::as_u64)
-                        .unwrap_or(output_tokens);
+                        .unwrap_or(self.output_tokens);
                 }
             }
             "message_stop" => {
-                let prompt_tok = input_tokens + cache_read + cache_write;
+                let prompt_tok = self.input_tokens + self.cache_read + self.cache_write;
+                let resolved_finish = if !self.block_to_tool_idx.is_empty()
+                    && matches!(self.finish_reason, None | Some("stop"))
+                {
+                    "tool_calls"
+                } else {
+                    self.finish_reason.unwrap_or("stop")
+                };
                 let chunk = json!({
-                    "id": id,
+                    "id": self.id,
                     "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason.unwrap_or("stop")}],
+                    "model": self.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": resolved_finish}],
                     "usage": {
                         "prompt_tokens": prompt_tok,
-                        "completion_tokens": output_tokens,
-                        "total_tokens": prompt_tok + output_tokens,
-                        "prompt_tokens_details": {"cached_tokens": cache_read}
+                        "completion_tokens": self.output_tokens,
+                        "total_tokens": prompt_tok + self.output_tokens,
+                        "prompt_tokens_details": {"cached_tokens": self.cache_read}
                     }
                 });
-                push_chat_chunk(&mut out, &chunk);
+                push_chat_chunk(out, &chunk);
                 out.push_str("data: [DONE]\n\n");
             }
             _ => {}
         }
     }
-    let _ = SseEvent::default();
-    out
+}
+
+/// Translate an Anthropic SSE stream into an OpenAI Chat Completions SSE stream.
+pub fn anthropic_sse_to_openai_chat_sse(raw_sse: &str) -> String {
+    let mut stream = AnthropicToOpenAIChatStream::default();
+    stream.push_frame(raw_sse)
 }
 
 fn push_chat_chunk(out: &mut String, payload: &Value) {
@@ -1103,5 +1160,26 @@ mod tests {
         let parts = msgs[3]["content"].as_array().unwrap();
         assert_eq!(parts[0]["text"], HOISTED_IMAGE_BOUNDARY_TEXT);
         assert_eq!(parts[1]["type"], "image_url");
+    }
+
+    #[test]
+    fn stateful_chat_sse_stream_preserves_id_and_tool_indices() {
+        let mut s = AnthropicToOpenAIChatStream::default();
+        let f1 = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_42\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":5}}}\n\n";
+        let f2 = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"fn_a\"}}\n\n";
+        let f3 = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"fn_b\"}}\n\n";
+        let f4 = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"k\\\":1}\"}}\n\n";
+        let f5 = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n";
+        let f6 = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+        let _ = s.push_frame(f1);
+        let _ = s.push_frame(f2);
+        let _ = s.push_frame(f3);
+        let d4 = s.push_frame(f4);
+        assert!(d4.contains("\"id\":\"msg_42\""));
+        assert!(d4.contains("\"index\":1"));
+        let _ = s.push_frame(f5);
+        let d6 = s.push_frame(f6);
+        assert!(d6.contains("\"finish_reason\":\"tool_calls\""));
     }
 }
