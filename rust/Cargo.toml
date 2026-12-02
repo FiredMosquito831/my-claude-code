@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mcc-core", "crates/mcc-wire", "crates/mcc-route", "crates/mcc-sqlite", "crates/mcc-cli", "crates/mcc-proxy", "crates/mcc-net", "crates/mcc-media", "crates/mcc-remote"]
+members = ["crates/mcc-core", "crates/mcc-wire", "crates/mcc-route", "crates/mcc-sqlite", "crates/mcc-cli", "crates/mcc-proxy", "crates/mcc-net", "crates/mcc-media", "crates/mcc-remote", "crates/mcc-mcp"]
 
 [workspace.package]
 edition = "2024"

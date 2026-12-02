@@ -15,6 +15,7 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 mcc-core = { path = "../mcc-core" }
+mcc-mcp = { path = "../mcc-mcp" }
 mcc-media = { path = "../mcc-media" }
 mcc-net = { path = "../mcc-net" }
 mcc-remote = { path = "../mcc-remote" }

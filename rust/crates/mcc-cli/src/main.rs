@@ -69,6 +69,7 @@ use mcc_wire::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod mcp_cmd;
 mod media_cmd;
 mod remote_cmd;
 
@@ -316,6 +317,9 @@ fn run() -> Result<ExitCode> {
         "remote-pty-run" => remote_cmd::run_remote_pty_run(rest),
         "remote-hub-event" => remote_cmd::run_remote_hub_event(rest),
         "remote-notify-build" => remote_cmd::run_remote_notify_build(rest),
+        "mcp-list-tools" => mcp_cmd::run_mcp_list_tools(rest),
+        "mcp-rpc" => mcp_cmd::run_mcp_rpc(rest),
+        "mcp-format-output" => mcp_cmd::run_mcp_format_output(rest),
         "version" | "--version" | "-V" => {
             let payload = VersionOutput {
                 name: env!("CARGO_PKG_NAME"),
@@ -625,6 +629,9 @@ Subcommands:
   remote-pty-run [--input <PATH|->] [--stdin]
   remote-hub-event [--input <PATH|->] [--stdin]
   remote-notify-build [--input <PATH|->] [--stdin]
+  mcp-list-tools [--kind media|websearch|all] [--catalogue <PATH|->] [--input <PATH|->] [--stdin]
+  mcp-rpc [--kind media|websearch] [--catalogue <PATH|->] [--http-enabled <true|false>] [--http-status] [--input <PATH|->] [--stdin]
+  mcp-format-output [--input <PATH|->] [--stdin]
   version [--json]"
     );
 }

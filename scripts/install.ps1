@@ -1460,7 +1460,7 @@ function Install-MyClaudeCode {
         # keeps executing from the renamed file. So we rename the old tool env
         # AND every launcher shim aside, install fresh into the canonical paths,
         # and let uv write every entrypoint: open windows keep running the old
-        # code, new windows/servers get the new version — exactly like POSIX.
+        # code, new windows/servers get the new version -- exactly like POSIX.
         # If the tool-dir rename is refused (rare hard lock), fall back to the
         # detached-helper deferral.
         try {
@@ -4718,6 +4718,183 @@ function Get-HealthAnswerPid {
     return 0
 }
 
+function Get-MccProcessTable {
+    <#
+        .SYNOPSIS
+        Read the live Windows process table via Win32 Toolhelp32 P/Invoke
+        (zero WMI), returning ProcessId, ParentProcessId, Name,
+        ExecutablePath, and CreationDate per process.
+    #>
+    if (-not ('MccNativeProcessSnapshot' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public sealed class MccNativeProcessEntry
+{
+    public int ProcessId;
+    public int ParentProcessId;
+    public string Name;
+    public string ExecutablePath;
+    public long CreationFileTimeUtc;
+}
+
+public static class MccNativeProcessSnapshot
+{
+    private const uint TH32CS_SNAPPROCESS = 0x00000002;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME lpCreationTime, out FILETIME lpExitTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static MccNativeProcessEntry[] ListProcesses()
+    {
+        IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE || snap == IntPtr.Zero)
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateToolhelp32Snapshot failed");
+        }
+        List<MccNativeProcessEntry> list = new List<MccNativeProcessEntry>();
+        try
+        {
+            PROCESSENTRY32W entry = new PROCESSENTRY32W();
+            entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (!Process32FirstW(snap, ref entry))
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 18)
+                {
+                    return list.ToArray();
+                }
+                throw new Win32Exception(err, "Process32FirstW failed");
+            }
+            do
+            {
+                string exePath = null;
+                long createdFt = 0;
+                if (entry.th32ProcessID != 0)
+                {
+                    IntPtr proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID);
+                    if (proc != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            uint cap = 4096;
+                            StringBuilder sb = new StringBuilder((int)cap);
+                            if (QueryFullProcessImageNameW(proc, 0, sb, ref cap))
+                            {
+                                exePath = sb.ToString();
+                            }
+                            else if (Marshal.GetLastWin32Error() == 122)
+                            {
+                                cap = 32768;
+                                sb = new StringBuilder((int)cap);
+                                if (QueryFullProcessImageNameW(proc, 0, sb, ref cap))
+                                {
+                                    exePath = sb.ToString();
+                                }
+                            }
+                            FILETIME creation;
+                            FILETIME exit;
+                            FILETIME kernel;
+                            FILETIME user;
+                            if (GetProcessTimes(proc, out creation, out exit, out kernel, out user))
+                            {
+                                createdFt = (((long)creation.dwHighDateTime) << 32) | ((long)creation.dwLowDateTime & 0xFFFFFFFFL);
+                            }
+                        }
+                        finally
+                        {
+                            CloseHandle(proc);
+                        }
+                    }
+                }
+                MccNativeProcessEntry row = new MccNativeProcessEntry();
+                row.ProcessId = unchecked((int)entry.th32ProcessID);
+                row.ParentProcessId = unchecked((int)entry.th32ParentProcessID);
+                row.Name = entry.szExeFile ?? string.Empty;
+                row.ExecutablePath = exePath;
+                row.CreationFileTimeUtc = createdFt;
+                list.Add(row);
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            }
+            while (Process32NextW(snap, ref entry));
+        }
+        finally
+        {
+            CloseHandle(snap);
+        }
+        return list.ToArray();
+    }
+}
+'@ -ErrorAction Stop
+    }
+    $entries = [MccNativeProcessSnapshot]::ListProcesses()
+    foreach ($entry in $entries) {
+        $creationDate = $null
+        if ($entry.CreationFileTimeUtc -gt 0) {
+            try { $creationDate = [datetime]::FromFileTime($entry.CreationFileTimeUtc) } catch { $creationDate = $null }
+        }
+        [pscustomobject]@{
+            ProcessId       = $entry.ProcessId
+            ParentProcessId = $entry.ParentProcessId
+            Name            = $entry.Name
+            ExecutablePath  = $entry.ExecutablePath
+            CreationDate    = $creationDate
+        }
+    }
+}
+
 function Test-AnswerIsFromStartedServer {
     <#
         .SYNOPSIS
@@ -4742,16 +4919,12 @@ function Test-AnswerIsFromStartedServer {
     if ($AnswerPid -eq $StartedPid) { return 0 }
     $processes = $null
     try {
-        $processes = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+        $processes = @(Get-MccProcessTable)
     }
     catch {
-        try {
-            $processes = @(Get-WmiObject -Class Win32_Process -ErrorAction Stop)
-        }
-        catch {
-            return 2
-        }
+        return 2
     }
+    if ($processes.Count -eq 0) { return 2 }
     $parents = @{}
     foreach ($process in $processes) {
         try { $parents[[int] $process.ProcessId] = [int] $process.ParentProcessId } catch { }
@@ -5056,13 +5229,7 @@ function Get-StartedProcessTree {
     try { $startedPid = [int] $Child.Id } catch { $startedPid = 0 }
     if ($startedPid -le 0) { return }
     $startTime = Get-StartedProcessStartTime -Child $Child
-    $processes = $null
-    try {
-        $processes = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
-    }
-    catch {
-        $processes = @(Get-WmiObject -Class Win32_Process -ErrorAction Stop)
-    }
+    $processes = @(Get-MccProcessTable)
     $byId = @{}
     $children = @{}
     foreach ($process in $processes) {
@@ -6298,7 +6465,8 @@ function Get-McmHolders {
     $toolRootPrefix = ""
     if ($ToolRoot) { $toolRootPrefix = $ToolRoot.TrimEnd('\', '/') + '\' }
 
-    $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $processes = @()
+    try { $processes = @(Get-MccProcessTable) } catch { $processes = @() }
     foreach ($process in $processes) {
         $exe = $process.ExecutablePath
         if (-not $exe) { continue }
