@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string] $Version = "",
     [switch] $VoiceNim,
     [switch] $VoiceLocal,
