@@ -79,16 +79,47 @@ pub fn fact_ttl_seconds(fact_kind: &str) -> f64 {
     }
 }
 
+fn strip_echoed_json_keys(value: &mut serde_json::Value, depth: usize) {
+    if depth >= 4 {
+        return;
+    }
+    const ECHO_KEYS: [&str; 8] = [
+        "input", "body", "request", "payload", "data", "ctx", "value", "received",
+    ];
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|k, _| !ECHO_KEYS.contains(&k.to_ascii_lowercase().as_str()));
+            for v in map.values_mut() {
+                strip_echoed_json_keys(v, depth + 1);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip_echoed_json_keys(item, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Prune echoed request text from upstream complaint messages (`providers/recovery/complaint.py`).
 pub fn prune_echoed_request(complaint: &str, echoed_fragments: &[String]) -> String {
-    let mut bounded = if complaint.len() > MAX_RAW_CHARS {
-        let mut end = MAX_RAW_CHARS;
-        while !complaint.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        complaint[..end].to_string()
+    let source = if complaint.trim_start().starts_with('{')
+        && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(complaint)
+    {
+        strip_echoed_json_keys(&mut parsed, 0);
+        parsed.to_string()
     } else {
         complaint.to_string()
+    };
+    let mut bounded = if source.len() > MAX_RAW_CHARS {
+        let mut end = MAX_RAW_CHARS;
+        while !source.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        source[..end].to_string()
+    } else {
+        source
     };
     for frag in echoed_fragments {
         let trimmed = frag.trim();

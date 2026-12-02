@@ -283,7 +283,9 @@ pub fn estimate_image_tokens(base64_data: Option<&str>, family: ImageTokenFamily
 /// Estimate image tokens from an Anthropic-style image content block (`source.type == "base64"`).
 pub fn estimate_image_tokens_from_block(block: &Value, family: ImageTokenFamily) -> u64 {
     let source = block.get("source");
-    let data = source.and_then(|s| s.get("data")).and_then(Value::as_str);
+    let data = source
+        .and_then(|s| s.get("data").or_else(|| s.get("base64")))
+        .and_then(Value::as_str);
     estimate_image_tokens(data, family)
 }
 

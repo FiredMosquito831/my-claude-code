@@ -125,6 +125,50 @@ impl LazyRouteChain {
     }
 }
 
+fn rail_lookup_keys(tier: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let trimmed = tier.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "default" || trimmed == "model" {
+        keys.push("default".to_string());
+        keys.push("model".to_string());
+        return keys;
+    }
+    keys.push(trimmed.clone());
+    if let Some(stripped) = trimmed.strip_prefix("model_") {
+        if !stripped.is_empty() {
+            keys.push(stripped.to_string());
+        }
+    } else {
+        keys.push(format!("model_{trimmed}"));
+    }
+    keys
+}
+
+fn lookup_rail_list<'a>(
+    map: &'a std::collections::BTreeMap<String, Vec<String>>,
+    tier: &str,
+) -> Option<&'a Vec<String>> {
+    for key in rail_lookup_keys(tier) {
+        if let Some(list) = map.get(&key)
+            && list.iter().any(|s| !s.trim().is_empty())
+        {
+            return Some(list);
+        }
+    }
+    None
+}
+
+fn lookup_override<'a>(overrides: &'a HashMap<String, String>, tier: &str) -> Option<&'a String> {
+    for key in rail_lookup_keys(tier) {
+        if let Some(val) = overrides.get(&key)
+            && !val.trim().is_empty()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 /// Resolve an ordered `RoutePlan` from a `RuntimeSnapshot` respecting `paused_rails` and `model_overrides`.
 pub fn resolve_route_plan(snapshot: &RuntimeSnapshot, req: &RouteRequest) -> RoutePlan {
     let requested_key = normalize_tier_key(&req.tier_or_model);
@@ -132,17 +176,11 @@ pub fn resolve_route_plan(snapshot: &RuntimeSnapshot, req: &RouteRequest) -> Rou
     let mut inherited_default = false;
 
     let mut raw_refs: Vec<String> = Vec::new();
-    if let Some(override_ref) = req.model_overrides.get(&requested_key)
-        && !override_ref.trim().is_empty()
-    {
+    if let Some(override_ref) = lookup_override(&req.model_overrides, &requested_key) {
         raw_refs.push(override_ref.trim().to_string());
     }
 
-    let rail_refs = snapshot
-        .routes
-        .rails
-        .get(&requested_key)
-        .filter(|list| list.iter().any(|s| !s.trim().is_empty()));
+    let rail_refs = lookup_rail_list(&snapshot.routes.rails, &requested_key);
 
     if let Some(list) = rail_refs {
         for r in list {
@@ -172,12 +210,7 @@ pub fn resolve_route_plan(snapshot: &RuntimeSnapshot, req: &RouteRequest) -> Rou
             inherited_default = true;
         }
         resolved_key = "default".to_string();
-        if let Some(def_list) = snapshot
-            .routes
-            .rails
-            .get("default")
-            .filter(|list| list.iter().any(|s| !s.trim().is_empty()))
-        {
+        if let Some(def_list) = lookup_rail_list(&snapshot.routes.rails, "default") {
             for r in def_list {
                 let t = r.trim();
                 if !t.is_empty() {
@@ -199,12 +232,12 @@ pub fn resolve_route_plan(snapshot: &RuntimeSnapshot, req: &RouteRequest) -> Rou
     }
 
     let mut paused_set: HashSet<&str> = HashSet::new();
-    for tier_key in [
-        requested_key.as_str(),
-        resolved_key.as_str(),
-        "default",
-        "*",
-    ] {
+    let mut pause_keys = rail_lookup_keys(&requested_key);
+    pause_keys.extend(rail_lookup_keys(&resolved_key));
+    pause_keys.push("default".to_string());
+    pause_keys.push("model".to_string());
+    pause_keys.push("*".to_string());
+    for tier_key in &pause_keys {
         if let Some(list) = snapshot.routes.paused_rails.get(tier_key) {
             for entry in list {
                 paused_set.insert(entry.as_str());
@@ -353,5 +386,36 @@ mod tests {
         assert_eq!(plan.candidates.len(), 2);
         assert_eq!(plan.active_candidates.len(), 1);
         assert_eq!(plan.active_candidates[0].model_ref, "openai/gpt-5");
+
+        // Also resolve Python `RuntimeSnapshot` keys (`model`, `model_opus`, `paused_rails["model_opus"]`).
+        let mut py_snap = snap;
+        py_snap.routes.rails.clear();
+        py_snap.routes.rails.insert(
+            "model".to_string(),
+            vec!["anthropic/claude-opus-5".to_string()],
+        );
+        py_snap.routes.rails.insert(
+            "model_opus".to_string(),
+            vec![
+                "anthropic/claude-opus-5".to_string(),
+                "openai/gpt-5".to_string(),
+            ],
+        );
+        py_snap.routes.paused_rails.clear();
+        py_snap.routes.paused_rails.insert(
+            "model_opus".to_string(),
+            vec!["anthropic/claude-opus-5".to_string()],
+        );
+        let py_plan = resolve_route_plan(
+            &py_snap,
+            &RouteRequest {
+                tier_or_model: "mcc/good".to_string(),
+                model_overrides: HashMap::new(),
+            },
+        );
+        assert!(!py_plan.inherited_default);
+        assert_eq!(py_plan.candidates.len(), 2);
+        assert_eq!(py_plan.active_candidates.len(), 1);
+        assert_eq!(py_plan.active_candidates[0].model_ref, "openai/gpt-5");
     }
 }

@@ -1002,6 +1002,11 @@ pub fn init_log_schema(conn: &Connection) -> Result<()> {
         [],
     )
     .context("create idx_request_attempts_ts_v1")?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_request_attempts_recent_params_v1 ON request_attempts(ts_epoch DESC) WHERE ts_epoch IS NOT NULL AND params IS NOT NULL",
+        [],
+    )
+    .context("create idx_request_attempts_recent_params_v1")?;
 
     relax_bodies_sha_constraint(conn)?;
     ensure_bodies_indexes(conn)?;

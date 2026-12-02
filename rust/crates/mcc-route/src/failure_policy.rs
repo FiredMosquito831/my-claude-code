@@ -71,26 +71,35 @@ pub fn region_pattern() -> &'static Regex {
     })
 }
 
-pub fn is_quota_error(status: Option<u16>, message: &str) -> bool {
-    if status == Some(402) {
-        return true;
-    }
+fn has_quota_phrase(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    const QUOTA_PHRASES: [&str; 12] = [
+    const QUOTA_PHRASES: [&str; 17] = [
         "insufficient_quota",
         "exceeded your current quota",
         "credit balance is too low",
         "credits exhausted",
         "out of credits",
         "insufficient credits",
+        "purchase more credits",
         "insufficient balance",
+        "not enough balance",
+        "not_enough_balance",
         "billing hard limit",
         "payment required",
         "quota_exceeded",
+        "quota exceeded",
+        "creditserror",
         "plan and billing",
         "exhausted your capacity",
     ];
     QUOTA_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+pub fn is_quota_error(status: Option<u16>, message: &str) -> bool {
+    if status == Some(402) {
+        return true;
+    }
+    matches!(status, Some(400 | 403)) && has_quota_phrase(message)
 }
 
 pub fn is_free_tier_error(message: &str) -> bool {
@@ -119,12 +128,9 @@ pub fn is_context_length_error(message: &str) -> bool {
     CTX_PHRASES.iter().any(|p| lower.contains(p))
 }
 
-pub fn is_model_not_supported_error(status: Option<u16>, message: &str) -> bool {
-    if status == Some(404) {
-        return true;
-    }
+pub fn is_model_not_supported_error(_status: Option<u16>, message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    const MODEL_PHRASES: [&str; 8] = [
+    const MODEL_PHRASES: [&str; 9] = [
         "model_not_found",
         "model not found",
         "does not exist or you do not have access",
@@ -132,6 +138,7 @@ pub fn is_model_not_supported_error(status: Option<u16>, message: &str) -> bool 
         "unknown model",
         "no such model",
         "model is not supported",
+        "not available",
         "unsupported model",
     ];
     MODEL_PHRASES.iter().any(|p| lower.contains(p))
@@ -173,14 +180,17 @@ pub fn classify_provider_failure(
     headers: &[(String, String)],
 ) -> ExecutionFailure {
     let retry_after = retry_after_from_headers(headers).or_else(|| retry_after_from_body(message));
-    let quota_billing = is_quota_error(status, message);
+    let quota_error = is_quota_error(status, message);
+    // A bare 402 without a recognisable billing phrase rotates and falls back
+    // without benching the credential slot (`failure_policy.py::quota_failure`).
+    let quota_billing = has_quota_phrase(message) && matches!(status, Some(400 | 402 | 403));
     let region_refusal = status == Some(403) && region_pattern().is_match(message);
     let lower = message.to_ascii_lowercase();
 
     let model_not_supported = is_model_not_supported_error(status, message);
 
-    let (kind, is_model_withheld, retryable) = if quota_billing {
-        (FailureKind::Quota, false, true)
+    let (kind, is_model_withheld, retryable) = if quota_error {
+        (FailureKind::Quota, false, false)
     } else if is_free_tier_error(message) {
         (FailureKind::FreeTier, false, false)
     } else if matches!(status, Some(401 | 403)) || is_authentication_error(status, message) {
@@ -259,5 +269,13 @@ mod tests {
         let ctx = classify_provider_failure(Some(400), "maximum context length exceeded", &[]);
         assert_eq!(ctx.kind, FailureKind::ContextLength);
         assert!(!ctx.retryable);
+
+        let bare_402 = classify_provider_failure(Some(402), "Payment failed temporarily", &[]);
+        assert_eq!(bare_402.kind, FailureKind::Quota);
+        assert!(!bare_402.is_quota_billing_signal);
+
+        let generic_404 = classify_provider_failure(Some(404), "endpoint route not found", &[]);
+        assert_eq!(generic_404.kind, FailureKind::Upstream);
+        assert!(!generic_404.is_model_withheld);
     }
 }

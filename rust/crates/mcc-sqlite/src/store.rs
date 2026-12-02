@@ -7,7 +7,9 @@ use std::thread::{self, JoinHandle};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rusqlite::{Connection, OpenFlags, ToSql, params_from_iter, types::ValueRef};
+use rusqlite::{
+    Connection, OpenFlags, ToSql, TransactionBehavior, params_from_iter, types::ValueRef,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -368,6 +370,10 @@ pub struct QueryFilter {
     pub status: Option<String>,
     pub endpoint: Option<String>,
     pub harness: Option<String>,
+    pub key: Option<String>,
+    pub local: Option<String>,
+    pub session: Option<String>,
+    pub folder: Option<String>,
     pub since: Option<f64>,
     pub until: Option<f64>,
     pub limit: usize,
@@ -604,6 +610,11 @@ impl RequestLogStore {
                 store.compression_level = compression_level;
                 store.text_max_chars = text_max_chars;
 
+                let Ok(mut conn) = store.open_conn() else {
+                    return;
+                };
+                let dicts = load_active_dicts(&conn).unwrap_or((None, None, None));
+
                 let mut pending: Vec<RequestRecord> = Vec::new();
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
@@ -618,19 +629,22 @@ impl RequestLogStore {
                                         }
                                     }
                                     WriterCmd::Flush(ack) => {
-                                        let res = store.insert_batch(&pending).map(|_| ());
+                                        let res = store
+                                            .insert_batch_with_conn(&mut conn, &dicts, &pending)
+                                            .map(|_| ());
                                         pending.clear();
                                         let _ = ack.send(res);
                                     }
                                     WriterCmd::Shutdown => {
-                                        let _ = store.insert_batch(&pending);
+                                        let _ = store
+                                            .insert_batch_with_conn(&mut conn, &dicts, &pending);
                                         pending.clear();
                                         return;
                                     }
                                 }
                             }
                             if !pending.is_empty() {
-                                let _ = store.insert_batch(&pending);
+                                let _ = store.insert_batch_with_conn(&mut conn, &dicts, &pending);
                                 pending.clear();
                             }
                         }
@@ -638,7 +652,9 @@ impl RequestLogStore {
                             let res = if pending.is_empty() {
                                 Ok(())
                             } else {
-                                let out = store.insert_batch(&pending).map(|_| ());
+                                let out = store
+                                    .insert_batch_with_conn(&mut conn, &dicts, &pending)
+                                    .map(|_| ());
                                 pending.clear();
                                 out
                             };
@@ -646,7 +662,7 @@ impl RequestLogStore {
                         }
                         WriterCmd::Shutdown => {
                             if !pending.is_empty() {
-                                let _ = store.insert_batch(&pending);
+                                let _ = store.insert_batch_with_conn(&mut conn, &dicts, &pending);
                                 pending.clear();
                             }
                             return;
@@ -792,8 +808,25 @@ impl RequestLogStore {
         }
 
         let mut conn = self.open_conn()?;
-        let (prompt_dict, rest_dict, wire_dict) = load_active_dicts(&conn)?;
-        let tx = conn.transaction()?;
+        let dicts = load_active_dicts(&conn)?;
+        self.insert_batch_with_conn(&mut conn, &dicts, batch)
+    }
+
+    fn insert_batch_with_conn(
+        &self,
+        conn: &mut Connection,
+        dicts: &ActiveDictTuple,
+        batch: &[RequestRecord],
+    ) -> Result<usize> {
+        if self.read_only {
+            bail!("cannot insert into read-only RequestLogStore");
+        }
+        if batch.is_empty() {
+            return Ok(0);
+        }
+
+        let (prompt_dict, rest_dict, wire_dict) = dicts;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing_ids = existing_request_ids(&tx, batch)?;
         let fresh: Vec<&RequestRecord> = batch
@@ -1252,7 +1285,7 @@ impl RequestLogStore {
             bail!("cannot prune read-only store");
         }
         let mut conn = self.open_conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed_ids: Vec<String> = {
             let mut stmt = tx.prepare("SELECT id FROM requests WHERE ts_epoch < ?1")?;
             let rows = stmt.query_map([cutoff_ts_epoch], |r| r.get::<_, String>(0))?;
@@ -1282,7 +1315,7 @@ impl RequestLogStore {
             bail!("cannot prune read-only store");
         }
         let mut conn = self.open_conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM requests WHERE id IN (SELECT id FROM requests ORDER BY ts_epoch DESC LIMIT -1 OFFSET ?1)",
@@ -2257,18 +2290,22 @@ fn store_bodies(
     }
 
     if !blobs_to_store.is_empty() {
+        let mut existing_shas: HashSet<String> = HashSet::new();
+        let all_shas: Vec<String> = blobs_to_store.keys().cloned().collect();
+        for chunk in all_shas.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("SELECT sha FROM body_blobs WHERE sha IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
+            for row in rows {
+                existing_shas.insert(row?);
+            }
+        }
         let mut insert_blob = conn.prepare(
             "INSERT OR IGNORE INTO body_blobs (sha, dict_id, payload) VALUES (?1, ?2, ?3)",
         )?;
         for (sha, (raw, dict)) in blobs_to_store {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM body_blobs WHERE sha = ?1)",
-                    [&sha],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if exists {
+            if existing_shas.contains(&sha) {
                 continue;
             }
             let (dict_id, dict_bytes) = match dict {
@@ -2841,6 +2878,25 @@ fn build_where_clause(filter: &QueryFilter) -> (String, Vec<rusqlite::types::Val
     if let Some(h) = filter.harness.as_deref().filter(|s| !s.is_empty()) {
         clauses.push("harness = ?");
         args.push(rusqlite::types::Value::Text(h.to_string()));
+    }
+    if let Some(k) = filter.key.as_deref().filter(|s| !s.is_empty()) {
+        clauses.push("key_label = ?");
+        args.push(rusqlite::types::Value::Text(k.to_string()));
+    }
+    if let Some(loc) = filter.local.as_deref().filter(|s| !s.is_empty()) {
+        match loc.trim().to_ascii_lowercase().as_str() {
+            "hide" => clauses.push("COALESCE(is_local, 0) = 0"),
+            "only" => clauses.push("COALESCE(is_local, 0) = 1"),
+            _ => {}
+        }
+    }
+    if let Some(sess) = filter.session.as_deref().filter(|s| !s.is_empty()) {
+        clauses.push("session_id = ?");
+        args.push(rusqlite::types::Value::Text(sess.to_string()));
+    }
+    if let Some(dir) = filter.folder.as_deref().filter(|s| !s.is_empty()) {
+        clauses.push("project_dir = ?");
+        args.push(rusqlite::types::Value::Text(dir.to_string()));
     }
     if let Some(since) = filter.since {
         clauses.push("ts_epoch >= ?");

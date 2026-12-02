@@ -303,7 +303,12 @@ mod win32 {
     pub fn lookup_port_owner(port: u16) -> PortOwnerLookup {
         match listening_endpoints() {
             Ok(endpoints) => {
-                if let Some(ep) = endpoints.into_iter().find(|item| item.port == port) {
+                // Prefer non-zero PIDs when system PID 0 shares dual-stack rows on the port.
+                if let Some(ep) = endpoints
+                    .iter()
+                    .find(|item| item.port == port && item.pid != 0)
+                    .or_else(|| endpoints.iter().find(|item| item.port == port))
+                {
                     let (name, command) = process_name_and_command(ep.pid);
                     PortOwnerLookup {
                         owner: Some(PortOwner {

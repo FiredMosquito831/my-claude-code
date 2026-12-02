@@ -42,7 +42,7 @@ impl TelemetryRecorder {
         if let Some(parent) = target.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match RequestLogStore::open(target) {
+        match RequestLogStore::open_with_options(target, true, true) {
             Ok(opened) => {
                 let arc = Arc::new(opened);
                 let mut guard = self.store.lock().expect("telemetry store lock");

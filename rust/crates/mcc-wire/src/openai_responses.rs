@@ -7,7 +7,7 @@ use crate::anthropic::{
     HOISTED_IMAGE_BOUNDARY_TEXT, OPENAI_TOOL_NAME_MAX_LENGTH, OpenAIToolNameCodec,
     extract_system_text, extract_tool_result_text_and_images,
 };
-use crate::sse::{format_anthropic_sse, parse_sse_events};
+use crate::sse::{SseEvent, format_anthropic_sse, parse_sse_events};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -1168,21 +1168,50 @@ pub fn openai_responses_sse_to_anthropic_sse(raw_sse: &str) -> String {
     frames.concat()
 }
 
-/// Convert an Anthropic SSE stream into an OpenAI Responses API SSE stream.
-pub fn anthropic_sse_to_openai_responses_sse(raw_sse: &str) -> String {
-    let events = parse_sse_events(raw_sse);
-    let mut out = String::new();
-    let mut response_id = "resp_stream".to_string();
-    let mut model = String::new();
-    let mut input_tokens: u64 = 0;
-    let mut cache_read: u64 = 0;
-    let mut output_tokens: u64 = 0;
-    let mut block_kinds: HashMap<usize, String> = HashMap::new();
-    let mut output_items: Vec<Value> = Vec::new();
+/// Stateful cross-frame Anthropic SSE -> OpenAI Responses API SSE translator.
+#[derive(Debug, Clone)]
+pub struct AnthropicToOpenAIResponsesStream {
+    response_id: String,
+    model: String,
+    input_tokens: u64,
+    cache_read: u64,
+    output_tokens: u64,
+    block_kinds: HashMap<usize, String>,
+    block_text: HashMap<usize, String>,
+    block_tool: HashMap<usize, (String, String)>,
+    output_items: Vec<Value>,
+}
 
-    for ev in &events {
+impl Default for AnthropicToOpenAIResponsesStream {
+    fn default() -> Self {
+        Self {
+            response_id: "resp_stream".to_string(),
+            model: String::new(),
+            input_tokens: 0,
+            cache_read: 0,
+            output_tokens: 0,
+            block_kinds: HashMap::new(),
+            block_text: HashMap::new(),
+            block_tool: HashMap::new(),
+            output_items: Vec::new(),
+        }
+    }
+}
+
+impl AnthropicToOpenAIResponsesStream {
+    /// Translate one raw Anthropic SSE frame (or chunk of events) while preserving stream state.
+    pub fn push_frame(&mut self, raw_sse: &str) -> String {
+        let events = parse_sse_events(raw_sse);
+        let mut out = String::new();
+        for ev in &events {
+            self.push_event(ev, &mut out);
+        }
+        out
+    }
+
+    pub fn push_event(&mut self, ev: &SseEvent, out: &mut String) {
         let Some(payload) = ev.data_json() else {
-            continue;
+            return;
         };
         let etype = ev
             .event
@@ -1193,25 +1222,42 @@ pub fn anthropic_sse_to_openai_responses_sse(raw_sse: &str) -> String {
             "message_start" => {
                 if let Some(m) = payload.get("message") {
                     if let Some(id) = m.get("id").and_then(Value::as_str) {
-                        response_id = id.to_string();
+                        self.response_id = id.to_string();
                     }
                     if let Some(mm) = m.get("model").and_then(Value::as_str) {
-                        model = mm.to_string();
+                        self.model = mm.to_string();
                     }
                     if let Some(u) = m.get("usage") {
-                        input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                        cache_read = u
+                        self.input_tokens =
+                            u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        self.cache_read = u
                             .get("cache_read_input_tokens")
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
                     }
                 }
+                let created_resp = json!({
+                    "id": self.response_id,
+                    "object": "response",
+                    "model": self.model,
+                    "status": "in_progress"
+                });
                 push_resp_event(
-                    &mut out,
+                    out,
                     "response.created",
+                    &json!({"type": "response.created", "response": created_resp}),
+                );
+                push_resp_event(
+                    out,
+                    "response.in_progress",
                     &json!({
-                        "type": "response.created",
-                        "response": {"id": response_id, "object": "response", "model": model, "status": "in_progress"}
+                        "type": "response.in_progress",
+                        "response": {
+                            "id": self.response_id,
+                            "object": "response",
+                            "model": self.model,
+                            "status": "in_progress"
+                        }
                     }),
                 );
             }
@@ -1219,27 +1265,54 @@ pub fn anthropic_sse_to_openai_responses_sse(raw_sse: &str) -> String {
                 let idx = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(cb) = payload.get("content_block") {
                     let btype = cb.get("type").and_then(Value::as_str).unwrap_or("");
-                    block_kinds.insert(idx, btype.to_string());
+                    self.block_kinds.insert(idx, btype.to_string());
+                    self.block_text.insert(idx, String::new());
                     let item = match btype {
                         "thinking" => {
                             json!({"id": format!("item_{idx}"), "type": "reasoning", "summary": []})
                         }
-                        "tool_use" => json!({
-                            "id": format!("item_{idx}"),
-                            "type": "function_call",
-                            "call_id": cb.get("id").and_then(Value::as_str).unwrap_or("call_1"),
-                            "name": cb.get("name").and_then(Value::as_str).unwrap_or(""),
-                            "arguments": ""
-                        }),
+                        "tool_use" => {
+                            let call_id = cb
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("call_1")
+                                .to_string();
+                            let name = cb
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            self.block_tool.insert(idx, (call_id.clone(), name.clone()));
+                            json!({
+                                "id": format!("item_{idx}"),
+                                "type": "function_call",
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": ""
+                            })
+                        }
                         _ => {
                             json!({"id": format!("item_{idx}"), "type": "message", "role": "assistant", "content": []})
                         }
                     };
                     push_resp_event(
-                        &mut out,
+                        out,
                         "response.output_item.added",
                         &json!({"type": "response.output_item.added", "output_index": idx, "item": item}),
                     );
+                    if !matches!(btype, "thinking" | "tool_use") {
+                        push_resp_event(
+                            out,
+                            "response.content_part.added",
+                            &json!({
+                                "type": "response.content_part.added",
+                                "item_id": format!("item_{idx}"),
+                                "output_index": idx,
+                                "content_index": 0,
+                                "part": {"type": "output_text", "text": "", "annotations": []}
+                            }),
+                        );
+                    }
                 }
             }
             "content_block_delta" => {
@@ -1249,16 +1322,18 @@ pub fn anthropic_sse_to_openai_responses_sse(raw_sse: &str) -> String {
                     match delta.get("type").and_then(Value::as_str).unwrap_or("") {
                         "text_delta" => {
                             let t = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                            self.block_text.entry(idx).or_default().push_str(t);
                             push_resp_event(
-                                &mut out,
+                                out,
                                 "response.output_text.delta",
-                                &json!({"type": "response.output_text.delta", "item_id": item_id, "output_index": idx, "delta": t}),
+                                &json!({"type": "response.output_text.delta", "item_id": item_id, "output_index": idx, "content_index": 0, "delta": t}),
                             );
                         }
                         "thinking_delta" => {
                             let t = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
+                            self.block_text.entry(idx).or_default().push_str(t);
                             push_resp_event(
-                                &mut out,
+                                out,
                                 "response.reasoning_summary_text.delta",
                                 &json!({"type": "response.reasoning_summary_text.delta", "item_id": item_id, "output_index": idx, "delta": t}),
                             );
@@ -1268,8 +1343,9 @@ pub fn anthropic_sse_to_openai_responses_sse(raw_sse: &str) -> String {
                                 .get("partial_json")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
+                            self.block_text.entry(idx).or_default().push_str(p);
                             push_resp_event(
-                                &mut out,
+                                out,
                                 "response.function_call_arguments.delta",
                                 &json!({"type": "response.function_call_arguments.delta", "item_id": item_id, "output_index": idx, "delta": p}),
                             );
@@ -1280,56 +1356,128 @@ pub fn anthropic_sse_to_openai_responses_sse(raw_sse: &str) -> String {
             }
             "content_block_stop" => {
                 let idx = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let kind = block_kinds.get(&idx).map(String::as_str).unwrap_or("text");
-                let itype = match kind {
-                    "thinking" => "reasoning",
-                    "tool_use" => "function_call",
-                    _ => "message",
+                let item_id = format!("item_{idx}");
+                let kind = self
+                    .block_kinds
+                    .get(&idx)
+                    .map(String::as_str)
+                    .unwrap_or("text");
+                let text = self.block_text.get(&idx).cloned().unwrap_or_default();
+                let item = match kind {
+                    "thinking" => json!({
+                        "id": item_id,
+                        "type": "reasoning",
+                        "summary": if text.is_empty() { json!([]) } else { json!([{"type": "summary_text", "text": text}]) },
+                        "status": "completed"
+                    }),
+                    "tool_use" => {
+                        let (call_id, name) = self
+                            .block_tool
+                            .get(&idx)
+                            .cloned()
+                            .unwrap_or_else(|| ("call_1".to_string(), String::new()));
+                        push_resp_event(
+                            out,
+                            "response.function_call_arguments.done",
+                            &json!({
+                                "type": "response.function_call_arguments.done",
+                                "item_id": item_id,
+                                "output_index": idx,
+                                "arguments": text
+                            }),
+                        );
+                        json!({
+                            "id": item_id,
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": text,
+                            "status": "completed"
+                        })
+                    }
+                    _ => {
+                        push_resp_event(
+                            out,
+                            "response.output_text.done",
+                            &json!({
+                                "type": "response.output_text.done",
+                                "item_id": item_id,
+                                "output_index": idx,
+                                "content_index": 0,
+                                "text": text
+                            }),
+                        );
+                        let part = json!({"type": "output_text", "text": text, "annotations": []});
+                        push_resp_event(
+                            out,
+                            "response.content_part.done",
+                            &json!({
+                                "type": "response.content_part.done",
+                                "item_id": item_id,
+                                "output_index": idx,
+                                "content_index": 0,
+                                "part": part
+                            }),
+                        );
+                        json!({
+                            "id": item_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [part],
+                            "status": "completed"
+                        })
+                    }
                 };
-                let item =
-                    json!({"id": format!("item_{idx}"), "type": itype, "status": "completed"});
-                output_items.push(item.clone());
+                self.output_items.push(item.clone());
                 push_resp_event(
-                    &mut out,
+                    out,
                     "response.output_item.done",
                     &json!({"type": "response.output_item.done", "output_index": idx, "item": item}),
                 );
             }
             "message_delta" => {
                 if let Some(u) = payload.get("usage") {
-                    output_tokens = u
+                    self.output_tokens = u
                         .get("output_tokens")
                         .and_then(Value::as_u64)
-                        .unwrap_or(output_tokens);
+                        .unwrap_or(self.output_tokens);
                 }
             }
             "message_stop" => {
-                let total_in = input_tokens + cache_read;
+                let total_in = self.input_tokens + self.cache_read;
                 push_resp_event(
-                    &mut out,
+                    out,
                     "response.completed",
                     &json!({
                         "type": "response.completed",
                         "response": {
-                            "id": response_id,
+                            "id": self.response_id,
                             "object": "response",
-                            "model": model,
+                            "model": self.model,
                             "status": "completed",
-                            "output": output_items,
+                            "output": self.output_items,
                             "usage": {
                                 "input_tokens": total_in,
-                                "input_tokens_details": {"cached_tokens": cache_read},
-                                "output_tokens": output_tokens,
-                                "total_tokens": total_in + output_tokens
+                                "input_tokens_details": {"cached_tokens": self.cache_read},
+                                "output_tokens": self.output_tokens,
+                                "total_tokens": total_in + self.output_tokens
                             }
                         }
                     }),
                 );
             }
+            "error" => {
+                push_resp_event(out, "error", &payload);
+            }
             _ => {}
         }
     }
-    out
+}
+
+/// Convert an Anthropic SSE stream into an OpenAI Responses API SSE stream.
+pub fn anthropic_sse_to_openai_responses_sse(raw_sse: &str) -> String {
+    let mut stream = AnthropicToOpenAIResponsesStream::default();
+    stream.push_frame(raw_sse)
 }
 
 fn push_resp_event(out: &mut String, event_type: &str, payload: &Value) {

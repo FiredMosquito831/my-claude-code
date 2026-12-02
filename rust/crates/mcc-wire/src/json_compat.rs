@@ -11,29 +11,58 @@ use std::collections::BTreeMap;
 /// Serialize a `serde_json::Value` using Python's default `(", ", ": ")` separators.
 pub fn dumps_python_default(value: &Value, sort_keys: bool) -> String {
     let mut out = String::new();
-    write_value(value, &mut out, sort_keys);
+    write_value(value, &mut out, sort_keys, false);
     out
 }
 
-fn write_value(value: &Value, out: &mut String, sort_keys: bool) {
+/// Serialize a `serde_json::Value` matching `json.dumps(..., ensure_ascii=True)`.
+pub fn dumps_python_ascii(value: &Value, sort_keys: bool) -> String {
+    let mut out = String::new();
+    write_value(value, &mut out, sort_keys, true);
+    out
+}
+
+fn push_json_str(s: &str, out: &mut String, ensure_ascii: bool) {
+    if !ensure_ascii || s.is_ascii() {
+        if let Ok(encoded) = serde_json::to_string(s) {
+            out.push_str(&encoded);
+        } else {
+            out.push_str("\"\"");
+        }
+        return;
+    }
+    out.push('"');
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            let mut single = [0u8; 4];
+            let sub = ch.encode_utf8(&mut single);
+            if let Ok(enc) = serde_json::to_string(sub) {
+                out.push_str(&enc[1..enc.len() - 1]);
+            }
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn write_value(value: &Value, out: &mut String, sort_keys: bool, ensure_ascii: bool) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            if let Ok(encoded) = serde_json::to_string(s) {
-                out.push_str(&encoded);
-            } else {
-                out.push_str("\"\"");
-            }
-        }
+        Value::String(s) => push_json_str(s, out, ensure_ascii),
         Value::Array(items) => {
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                write_value(item, out, sort_keys);
+                write_value(item, out, sort_keys, ensure_ascii);
             }
             out.push(']');
         }
@@ -45,22 +74,18 @@ fn write_value(value: &Value, out: &mut String, sort_keys: bool) {
                     if idx > 0 {
                         out.push_str(", ");
                     }
-                    if let Ok(encoded_key) = serde_json::to_string(k) {
-                        out.push_str(&encoded_key);
-                    }
+                    push_json_str(k, out, ensure_ascii);
                     out.push_str(": ");
-                    write_value(v, out, sort_keys);
+                    write_value(v, out, sort_keys, ensure_ascii);
                 }
             } else {
                 for (idx, (k, v)) in map.iter().enumerate() {
                     if idx > 0 {
                         out.push_str(", ");
                     }
-                    if let Ok(encoded_key) = serde_json::to_string(k) {
-                        out.push_str(&encoded_key);
-                    }
+                    push_json_str(k, out, ensure_ascii);
                     out.push_str(": ");
-                    write_value(v, out, sort_keys);
+                    write_value(v, out, sort_keys, ensure_ascii);
                 }
             }
             out.push('}');

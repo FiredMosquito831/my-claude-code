@@ -204,6 +204,33 @@ fn parse_bool_setting(raw: &str, default: bool) -> bool {
     }
 }
 
+fn append_harness_header(
+    existing: Option<&str>,
+    header_name: &str,
+    harness_id: &str,
+    sep: &str,
+) -> String {
+    let line = format!("{header_name}: {harness_id}");
+    let raw = existing.unwrap_or("").trim();
+    if raw.is_empty() {
+        return line;
+    }
+    let already = raw
+        .split(['\n', '\r', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|entry| {
+            entry
+                .split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(header_name))
+        });
+    if already {
+        raw.to_string()
+    } else {
+        format!("{raw}{sep}{line}")
+    }
+}
+
 /// Resolves `.env` + process environment for launching `agent` (`mcc-cli launch-env`).
 pub fn resolve_launch_env(
     agent: &str,
@@ -274,7 +301,12 @@ pub fn resolve_launch_env(
             }
             set.insert(
                 "ANTHROPIC_CUSTOM_HEADERS".to_string(),
-                format!("{HARNESS_HEADER}: claude"),
+                append_harness_header(
+                    get_setting("ANTHROPIC_CUSTOM_HEADERS").as_deref(),
+                    HARNESS_HEADER,
+                    "claude",
+                    "\n",
+                ),
             );
         }
         "claude-old" | "claude_legacy" => {
@@ -296,7 +328,12 @@ pub fn resolve_launch_env(
             set.insert("DISABLE_TELEMETRY".to_string(), "1".to_string());
             set.insert(
                 "ANTHROPIC_CUSTOM_HEADERS".to_string(),
-                format!("{HARNESS_HEADER}: claude"),
+                append_harness_header(
+                    get_setting("ANTHROPIC_CUSTOM_HEADERS").as_deref(),
+                    HARNESS_HEADER,
+                    "claude",
+                    "\n",
+                ),
             );
         }
         "codex" => {
@@ -319,8 +356,30 @@ pub fn resolve_launch_env(
             set.insert("MCC_PI_API_KEY".to_string(), auth_token.clone());
         }
         "gemini" => {
+            for key in [
+                "GEMINI_API_KEY",
+                "GOOGLE_GEMINI_BASE_URL",
+                "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+                "GEMINI_MODEL",
+                "GOOGLE_API_KEY",
+                "GOOGLE_GENAI_USE_GCA",
+                "GOOGLE_GENAI_USE_VERTEXAI",
+                "GOOGLE_GENAI_API_VERSION",
+                "GOOGLE_VERTEX_BASE_URL",
+            ] {
+                unset.push(key.to_string());
+            }
             set.insert("GOOGLE_GEMINI_BASE_URL".to_string(), proxy_root_url.clone());
             set.insert("GEMINI_API_KEY".to_string(), auth_token.clone());
+            set.insert(
+                "GEMINI_CLI_CUSTOM_HEADERS".to_string(),
+                append_harness_header(
+                    get_setting("GEMINI_CLI_CUSTOM_HEADERS").as_deref(),
+                    HARNESS_HEADER,
+                    "gemini",
+                    ", ",
+                ),
+            );
         }
         _ => {
             set.insert("MCC_PROXY_URL".to_string(), proxy_root_url.clone());

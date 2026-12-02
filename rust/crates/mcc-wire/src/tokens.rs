@@ -2,7 +2,7 @@
 //! and `core/anthropic/tokens.py`.
 
 use crate::image_tokens::{ImageTokenFamily, estimate_image_tokens_from_block};
-use crate::json_compat::dumps_python_default;
+use crate::json_compat::dumps_python_ascii;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -55,7 +55,7 @@ fn is_visual_block(val: &Value) -> bool {
 
 fn count_content_block(block: &Value, family: ImageTokenFamily) -> u64 {
     let Some(map) = block.as_object() else {
-        return count_text_tokens(&dumps_python_default(block, false));
+        return count_text_tokens(&dumps_python_ascii(block, false));
     };
     let block_type = map.get("type").and_then(Value::as_str).unwrap_or("");
     match block_type {
@@ -70,12 +70,12 @@ fn count_content_block(block: &Value, family: ImageTokenFamily) -> u64 {
             let id = map.get("id").and_then(Value::as_str).unwrap_or("");
             let input_json = map
                 .get("input")
-                .map(|v| dumps_python_default(v, false))
+                .map(|v| dumps_python_ascii(v, false))
                 .unwrap_or_else(|| "{}".to_string());
             15 + count_text_tokens(name) + count_text_tokens(&input_json) + count_text_tokens(id)
         }
         "server_tool_use" | "web_search_tool_result" | "web_fetch_tool_result" => {
-            12 + count_text_tokens(&dumps_python_default(block, false))
+            12 + count_text_tokens(&dumps_python_ascii(block, false))
         }
         "tool_result" => {
             let mut sum = 8;
@@ -96,7 +96,7 @@ fn count_content_block(block: &Value, family: ImageTokenFamily) -> u64 {
                             }
                         }
                         let rem_val = Value::Array(remainder);
-                        sum += count_text_tokens(&dumps_python_default(&rem_val, false));
+                        sum += count_text_tokens(&dumps_python_ascii(&rem_val, false));
                         for m in media {
                             sum += estimate_image_tokens_from_block(m, family);
                         }
@@ -105,12 +105,12 @@ fn count_content_block(block: &Value, family: ImageTokenFamily) -> u64 {
                         sum += count_text_tokens("[]");
                         sum += estimate_image_tokens_from_block(other, family);
                     }
-                    other => sum += count_text_tokens(&dumps_python_default(other, false)),
+                    other => sum += count_text_tokens(&dumps_python_ascii(other, false)),
                 }
             }
             sum
         }
-        _ => count_text_tokens(&dumps_python_default(block, false)),
+        _ => count_text_tokens(&dumps_python_ascii(block, false)),
     }
 }
 
@@ -167,7 +167,7 @@ pub fn get_token_count(
                 .unwrap_or("");
             let schema_json = tool
                 .get("input_schema")
-                .map(|s| dumps_python_default(s, false))
+                .map(|s| dumps_python_ascii(s, false))
                 .unwrap_or_else(|| "{}".to_string());
             let tool_str = format!("{name}{desc}{schema_json}");
             total_tokens += count_text_tokens(&tool_str);
