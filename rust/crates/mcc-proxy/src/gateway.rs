@@ -356,9 +356,9 @@ fn build_snapshot_models_list(snapshot: Option<&RuntimeSnapshot>) -> Value {
             push_model_variants(&mut models, &mut seen, &model_ref);
         }
 
-        // 2. Cached provider models
+        // 2. Cached provider models (connected & enabled providers only, matching Python)
         for provider in &snap.providers {
-            if !provider.enabled {
+            if !provider.enabled || !provider.connected {
                 continue;
             }
             for model in &provider.models {
@@ -552,12 +552,27 @@ fn is_chatgpt_oauth_provider(provider: &ProviderSnapshot) -> bool {
         || provider.base_url.contains("chatgpt.com/backend-api")
 }
 
-fn requires_python_delegation(provider: &ProviderSnapshot, now_s: f64) -> bool {
+fn requires_python_delegation(provider: &ProviderSnapshot, now_s: f64, has_backend: bool) -> bool {
     let ptype = provider.provider_type.to_ascii_lowercase();
+    let pid = provider.provider_id.to_ascii_lowercase();
     if matches!(
         ptype.as_str(),
         "antigravity_oauth" | "vertex" | "azure_openai" | "bedrock"
     ) {
+        return true;
+    }
+    if has_backend
+        && (matches!(
+            ptype.as_str(),
+            "anthropic_oauth" | "chatgpt_oauth" | "commandcode" | "kimi_coding"
+        ) || matches!(
+            pid.as_str(),
+            "anthropic_oauth" | "chatgpt_oauth" | "commandcode" | "kimi_coding"
+        ) || provider
+            .credentials
+            .iter()
+            .any(|c| c.enabled && c.kind == "oauth"))
+    {
         return true;
     }
     // If all enabled credentials are OAuth with expired tokens + refresh_token, Python handles PKCE/lockfile refresh.
@@ -803,10 +818,13 @@ async fn handle_model_door(
     }
 
     let now_s = now_unix_seconds();
-    if let Some(first) = plan.active_candidates.first()
-        && let Some(first_provider) = live.providers_by_id.get(&first.provider_id)
-        && requires_python_delegation(first_provider, now_s)
-        && state.backend_url.is_some()
+    let has_backend = state.backend_url.is_some();
+    if has_backend
+        && plan.active_candidates.iter().any(|cand| {
+            live.providers_by_id
+                .get(&cand.provider_id)
+                .is_some_and(|p| requires_python_delegation(p, now_s, true))
+        })
     {
         return forward_raw_post_to_backend(
             &state,
@@ -868,7 +886,7 @@ async fn handle_model_door(
         let Some(provider) = live.providers_by_id.get(&candidate.provider_id) else {
             continue;
         };
-        if requires_python_delegation(provider, now_unix_seconds()) {
+        if requires_python_delegation(provider, now_unix_seconds(), has_backend) {
             continue;
         }
         let dialect = detect_upstream_dialect(provider);
