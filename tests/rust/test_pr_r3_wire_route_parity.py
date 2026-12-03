@@ -110,10 +110,9 @@ def test_golden_wire_fixtures_parity_with_mcc_cli() -> None:
         stdin_text=json.dumps(anth_req),
     )
     py_chat_msgs = fixtures["translations"]["anthropic_to_openai_messages"]
-    # Rust full request includes leading system message + trailing tool-turn close (" ")
+    # Rust full request includes leading system message, then matches Python core messages directly
     assert rust_chat_req["messages"][0]["role"] == "system"
-    assert rust_chat_req["messages"][-1] == {"role": "user", "content": " "}
-    core_msgs = rust_chat_req["messages"][1:-1]
+    core_msgs = rust_chat_req["messages"][1:]
     assert len(core_msgs) == len(py_chat_msgs)
     assert [m["role"] for m in core_msgs] == [m["role"] for m in py_chat_msgs]
     assert core_msgs[1]["reasoning_content"] == py_chat_msgs[1]["reasoning_content"]
@@ -791,3 +790,585 @@ def test_recovery_classifier_and_failure_policy_parity() -> None:
     assert adaptive_out["action"] == "fallback_manual_thinking_budget"
     assert adaptive_out["facts"][0]["fact_kind"] == "effort_value_rejected"
     assert adaptive_out["facts"][0]["value"] == "thinking.type=adaptive"
+
+
+def _run_cli_raw(
+    args: list[str], stdin_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    cli = _resolve_mcc_cli_bin()
+    return subprocess.run(
+        [str(cli), *args],
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_tool_name_codec_chat_and_responses_parity() -> None:
+    from my_claude_code.core.anthropic.openai_tool_names import OpenAIToolNameCodec
+
+    long_tool = "mcp__playwright__browser_take_very_detailed_screenshot_" + "x" * 35
+    py_codec = OpenAIToolNameCodec.from_names([long_tool], max_length=64)
+    wire_name = py_codec.encode(long_tool)
+    assert len(wire_name) <= 64
+    assert wire_name != long_tool
+    assert py_codec.decode(wire_name) == long_tool
+
+    # OpenAI Chat non-streaming response + SSE decoding
+    chat_resp = {
+        "id": "chatcmpl_alias",
+        "model": "gpt-5",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": wire_name, "arguments": '{"a":1}'},
+                        }
+                    ],
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    rust_chat_resp = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "openai_chat",
+            "--to",
+            "anthropic",
+            "--kind",
+            "response",
+            "--tool-names-json",
+            json.dumps([long_tool]),
+            "--stdin",
+        ],
+        stdin_text=json.dumps(chat_resp),
+    )
+    assert rust_chat_resp["content"][0]["name"] == long_tool
+
+    chat_sse = (
+        f'data: {{"id":"c1","model":"gpt-5","choices":[{{"index":0,"delta":{{"role":"assistant","tool_calls":[{{"index":0,"id":"call_2","type":"function","function":{{"name":"{wire_name}","arguments":"{{\\"b\\":2}}"}}}}]}}}}]}}\n\n'
+        'data: {"id":"c1","model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":8,"completion_tokens":4}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    rust_chat_sse = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "openai_chat",
+            "--to",
+            "anthropic",
+            "--kind",
+            "sse",
+            "--tool-names-json",
+            json.dumps([long_tool]),
+            "--stdin",
+        ],
+        stdin_text=chat_sse,
+    )
+    assert rust_chat_sse["message"]["content"][0]["name"] == long_tool
+
+    # OpenAI Responses non-streaming response + SSE decoding
+    resp_json = {
+        "id": "resp_alias",
+        "model": "gpt-5",
+        "status": "completed",
+        "output": [
+            {
+                "type": "function_call",
+                "call_id": "fc_1",
+                "name": wire_name,
+                "arguments": '{"k":1}',
+            },
+            {
+                "type": "custom_tool_call",
+                "call_id": "ct_1",
+                "name": "apply_patch",
+                "input": "*** Begin Patch",
+            },
+        ],
+        "usage": {"input_tokens": 12, "output_tokens": 6},
+    }
+    rust_resp = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "openai_responses",
+            "--to",
+            "anthropic",
+            "--kind",
+            "response",
+            "--tool-names-json",
+            json.dumps([long_tool]),
+            "--stdin",
+        ],
+        stdin_text=json.dumps(resp_json),
+    )
+    assert rust_resp["content"][0]["name"] == long_tool
+    assert rust_resp["content"][1]["name"] == "apply_patch"
+    assert rust_resp["content"][1]["input"] == {"input": "*** Begin Patch"}
+
+    resp_sse = (
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","model":"gpt-5"}}\n\n'
+        f'event: response.output_item.added\ndata: {{"type":"response.output_item.added","item":{{"id":"fc_a","type":"function_call","call_id":"c_a","name":"{wire_name}"}}}}\n\n'
+        'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"{\\"x\\":9}"}\n\n'
+        f'event: response.output_item.done\ndata: {{"type":"response.output_item.done","item":{{"id":"fc_a","type":"function_call","call_id":"c_a","name":"{wire_name}","arguments":"{{\\"x\\":9}}"}}}}\n\n'
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}\n\n'
+    )
+    rust_resp_sse = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "openai_responses",
+            "--to",
+            "anthropic",
+            "--kind",
+            "sse",
+            "--tool-names-json",
+            json.dumps([long_tool]),
+            "--stdin",
+        ],
+        stdin_text=resp_sse,
+    )
+    assert rust_resp_sse["message"]["content"][0]["name"] == long_tool
+    assert rust_resp_sse["message"]["content"][0]["input"] == {"x": 9}
+
+
+def test_anthropic_to_openai_chat_parity_fixes() -> None:
+    from my_claude_code.core.anthropic.conversion import (
+        AnthropicToOpenAIConverter,
+        ReasoningReplayMode,
+    )
+
+    anth_req = {
+        "model": "gpt-5",
+        "max_tokens": 512,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "first\nthought"},
+                    {"type": "tool_use", "id": "tu_1", "name": "ls", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "a.py"},
+                    {"type": "text", "text": "Continue"},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "tu_2", "name": "pwd", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_2", "content": "/repo"},
+                ],
+            },
+        ],
+    }
+    py_msgs = AnthropicToOpenAIConverter.convert_messages(
+        MessagesRequest.model_validate(anth_req).messages,
+        reasoning_replay=ReasoningReplayMode.THINK_TAGS,
+    )
+    rust_chat = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "anthropic",
+            "--to",
+            "openai_chat",
+            "--kind",
+            "request",
+            "--reasoning-replay",
+            "think_tags",
+            "--stdin",
+        ],
+        stdin_text=json.dumps(anth_req),
+    )
+    rust_msgs = rust_chat["messages"]
+    assert len(rust_msgs) == len(py_msgs)
+    assert [m["role"] for m in rust_msgs] == [m["role"] for m in py_msgs]
+    assert rust_msgs[0]["content"] == py_msgs[0]["content"]
+    assert rust_msgs[0]["content"] == "<think>\nfirst\nthought\n</think>"
+    assert rust_msgs[2] == py_msgs[2] == {"role": "assistant", "content": " "}
+    assert rust_msgs[4]["content"] == py_msgs[4]["content"] == ""
+
+
+def test_openai_chat_and_responses_inbound_parity() -> None:
+    from my_claude_code.core.openai_chat_completions.input import (
+        convert_request_to_anthropic_payload as convert_chat_request_to_anthropic,
+    )
+    from my_claude_code.core.openai_chat_completions.models import (
+        OpenAIChatCompletionRequest,
+    )
+    from my_claude_code.core.openai_responses.input import (
+        convert_request_to_anthropic_payload,
+    )
+    from my_claude_code.core.openai_responses.models import OpenAIResponsesRequest
+
+    # 1. OpenAI Chat n != 1 returns 400 matching Python
+    bad_n_proc = _run_cli_raw(
+        [
+            "wire-translate",
+            "--from",
+            "openai_chat",
+            "--to",
+            "anthropic",
+            "--kind",
+            "request",
+            "--strict",
+            "--stdin",
+        ],
+        stdin_text=json.dumps(
+            {
+                "model": "gpt-5",
+                "n": 2,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        ),
+    )
+    assert bad_n_proc.returncode == 2
+    err_payload = json.loads(bad_n_proc.stdout)
+    assert err_payload["error"]["param"] == "n"
+
+    # 2. OpenAI Chat rich fields parity
+    chat_req = {
+        "model": "gpt-5",
+        "n": 1,
+        "parallel_tool_calls": False,
+        "service_tier": "priority",
+        "prompt_cache_key": "pc_1",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "summary",
+                "strict": True,
+                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+            },
+        },
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "get_x", "parameters": {"type": "object"}},
+            }
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect"},
+                    {
+                        "type": "file",
+                        "file": {
+                            "filename": "spec.pdf",
+                            "file_data": "data:application/pdf;base64,JVBERi0=",
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+    py_chat = convert_chat_request_to_anthropic(
+        OpenAIChatCompletionRequest.model_validate(chat_req)
+    )
+    rust_chat = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "openai_chat",
+            "--to",
+            "anthropic",
+            "--kind",
+            "request",
+            "--strict",
+            "--stdin",
+        ],
+        stdin_text=json.dumps(chat_req),
+    )
+    assert rust_chat["structured_output_spec"] == py_chat["structured_output_spec"]
+    assert rust_chat["output_config"] == py_chat["output_config"]
+    assert rust_chat["tool_choice"] == py_chat["tool_choice"]
+    assert rust_chat["chat_envelope"] == py_chat["chat_envelope"]
+    assert rust_chat["messages"] == py_chat["messages"]
+
+    # 3. OpenAI Responses rich items parity
+    resp_req = {
+        "model": "gpt-5",
+        "parallel_tool_calls": False,
+        "input": [
+            {
+                "type": "local_shell_call",
+                "call_id": "sh_1",
+                "action": {"type": "exec", "command": ["ls"]},
+            },
+            {
+                "type": "local_shell_call_output",
+                "call_id": "sh_1",
+                "output": "Cargo.toml",
+            },
+            {
+                "type": "custom_tool_call",
+                "call_id": "ct_1",
+                "name": "apply_patch",
+                "input": "*** Begin Patch",
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "ct_1",
+                "output": "ok",
+            },
+            {
+                "type": "web_search_call",
+                "action": {"type": "search", "query": "mcp"},
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Done?"}],
+            },
+        ],
+        "tools": [
+            {"type": "custom", "name": "apply_patch", "format": {"type": "text"}},
+            {
+                "type": "namespace",
+                "name": "fs",
+                "tools": [{"type": "function", "name": "read"}],
+            },
+        ],
+    }
+    py_resp = convert_request_to_anthropic_payload(
+        OpenAIResponsesRequest.model_validate(resp_req)
+    )
+    rust_resp = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "openai_responses",
+            "--to",
+            "anthropic",
+            "--kind",
+            "request",
+            "--strict",
+            "--stdin",
+        ],
+        stdin_text=json.dumps(resp_req),
+    )
+    assert rust_resp["messages"] == py_resp["messages"]
+    assert rust_resp["tools"] == py_resp["tools"]
+    assert rust_resp["tool_choice"] == py_resp["tool_choice"]
+
+
+def test_gemini_thought_signatures_unicode_tokens_and_prompt_cache_parity(
+    tmp_path: Path,
+) -> None:
+    # 1. Native Gemini thoughtSignature + fileData preservation
+    gem_req = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "fileData": {
+                            "mimeType": "application/pdf",
+                            "fileUri": "https://example.com/a.pdf",
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {"id": "fc_1", "name": "ls", "args": {}},
+                        "thoughtSignature": "sig_gem_1",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "fc_1",
+                            "name": "ls",
+                            "response": {"result": "ok"},
+                        }
+                    }
+                ],
+            },
+        ]
+    }
+    anth_from_gem = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "gemini",
+            "--to",
+            "anthropic",
+            "--kind",
+            "request",
+            "--stdin",
+        ],
+        stdin_text=json.dumps(gem_req),
+    )
+    assert anth_from_gem["messages"][0]["content"][0]["type"] == "document"
+    assert (
+        anth_from_gem["messages"][1]["content"][0]["extra_content"]["google"][
+            "thought_signature"
+        ]
+        == "sig_gem_1"
+    )
+    back_gem = _run_cli(
+        [
+            "wire-translate",
+            "--from",
+            "anthropic",
+            "--to",
+            "gemini",
+            "--kind",
+            "request",
+            "--stdin",
+        ],
+        stdin_text=json.dumps(anth_from_gem),
+    )
+    assert back_gem["contents"][1]["parts"][0]["thoughtSignature"] == "sig_gem_1"
+
+    # 2. count_tokens parity on unicode server_tool_use + image_token_family="openai"
+    count_payload = {
+        "model": "claude-sonnet-5",
+        "max_tokens": 128,
+        "image_token_family": "openai_tile",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "server_tool_use",
+                        "id": "srv_1",
+                        "name": "web_search",
+                        "input": {"query": "café 日本語 🚀"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": _make_png_b64(1000, 1000),
+                        },
+                    }
+                ],
+            },
+        ],
+    }
+    py_count = get_token_count(
+        MessagesRequest.model_validate(count_payload).messages,
+        image_token_family="openai_tile",
+    )
+    rust_count = _run_cli(
+        ["count-tokens", "--stdin"], stdin_text=json.dumps(count_payload)
+    )
+    assert rust_count["input_tokens"] == py_count
+
+    # 3. Prompt caching parity: provider_override_ttl, gateway Messages doors, Responses/Gemini
+    snapshot = {
+        "schema_version": 1,
+        "generation_id": 1,
+        "emitted_at_unix_ms": 1_700_000_000_000,
+        "trigger": "test",
+        "config_dir": str(tmp_path),
+        "port": 8082,
+        "server": {"host": "127.0.0.1", "port": 8082},
+        "routes": {
+            "default_model": "commandcode/claude-sonnet-5",
+            "rails": {
+                "default": ["commandcode/claude-sonnet-5"],
+                "haiku": ["azure_openai/gpt-5"],
+                "opus": ["gemini/gemini-2.5-pro"],
+            },
+            "paused_rails": {},
+            "model_fallbacks": {},
+        },
+        "providers": [
+            {
+                "provider_id": "commandcode",
+                "enabled": True,
+                "connected": True,
+                "credentials": [{"slot_index": 0, "kind": "api_key"}],
+            },
+            {
+                "provider_id": "azure_openai",
+                "enabled": True,
+                "connected": True,
+                "credentials": [{"slot_index": 0, "kind": "api_key"}],
+            },
+            {
+                "provider_id": "gemini",
+                "enabled": True,
+                "connected": True,
+                "credentials": [{"slot_index": 0, "kind": "api_key"}],
+            },
+        ],
+    }
+    snap_file = tmp_path / "snap_pc.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    # Gateway Messages door ignores global_ttl/tier_ttl, honors provider_override_ttl
+    gw_global_only = _run_cli(
+        ["route-plan", "--snapshot", str(snap_file), "--tier", "default", "--stdin"],
+        stdin_text=json.dumps({"wire_protocol": "anthropic", "global_ttl": "60"}),
+    )
+    assert gw_global_only["prompt_cache"] is None
+
+    gw_provider_override = _run_cli(
+        ["route-plan", "--snapshot", str(snap_file), "--tier", "default", "--stdin"],
+        stdin_text=json.dumps(
+            {
+                "wire_protocol": "anthropic",
+                "provider_override_ttl": "15",
+                "global_ttl": "5",
+            }
+        ),
+    )
+    assert (
+        gw_provider_override["prompt_cache"]["family"]["family_id"]
+        == "anthropic_messages_gateway"
+    )
+    assert gw_provider_override["prompt_cache"]["sent"]["wire"] == "1h"
+
+    # Responses surface on azure_openai resolves openai_retention ("24h")
+    resp_azure = _run_cli(
+        ["route-plan", "--snapshot", str(snap_file), "--tier", "haiku", "--stdin"],
+        stdin_text=json.dumps(
+            {"wire_protocol": "openai_responses", "provider_override_ttl": "30"}
+        ),
+    )
+    assert resp_azure["prompt_cache"]["family"]["family_id"] == "openai_retention"
+    assert resp_azure["prompt_cache"]["sent"]["wire"] == "24h"
+
+    # Gemini surface resolves automatic (no lifetime sent)
+    gem_pc = _run_cli(
+        ["route-plan", "--snapshot", str(snap_file), "--tier", "opus", "--stdin"],
+        stdin_text=json.dumps({"wire_protocol": "gemini", "global_ttl": "60"}),
+    )
+    assert gem_pc["prompt_cache"]["family"]["family_id"] == "automatic"
+    assert gem_pc["prompt_cache"]["sent"] is None

@@ -26,7 +26,7 @@ pub struct ImageDimensions {
 pub enum ImageTokenFamily {
     #[default]
     Anthropic,
-    #[serde(rename = "openai_tile")]
+    #[serde(rename = "openai_tile", alias = "openai")]
     OpenAITile,
     #[serde(rename = "openai_patch")]
     OpenAIPatch,

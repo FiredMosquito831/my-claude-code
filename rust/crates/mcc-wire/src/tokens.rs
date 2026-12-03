@@ -2,7 +2,7 @@
 //! and `core/anthropic/tokens.py`.
 
 use crate::image_tokens::{ImageTokenFamily, estimate_image_tokens_from_block};
-use crate::json_compat::dumps_python_ascii;
+use crate::json_compat::{dumps_python_ascii, dumps_python_default};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -42,7 +42,7 @@ pub struct TokenCountRequest {
     pub system: Option<Value>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
-    #[serde(default)]
+    #[serde(default, alias = "image_token_family")]
     pub image_family: ImageTokenFamily,
 }
 
@@ -75,7 +75,7 @@ fn count_content_block(block: &Value, family: ImageTokenFamily) -> u64 {
             15 + count_text_tokens(name) + count_text_tokens(&input_json) + count_text_tokens(id)
         }
         "server_tool_use" | "web_search_tool_result" | "web_fetch_tool_result" => {
-            12 + count_text_tokens(&dumps_python_ascii(block, false))
+            12 + count_text_tokens(&dumps_python_default(block, false))
         }
         "tool_result" => {
             let mut sum = 8;
@@ -177,6 +177,19 @@ pub fn get_token_count(
     total_tokens.max(1)
 }
 
+/// Count tokens for an Anthropic-shaped request using an optional string `image_token_family`.
+pub fn get_token_count_with_family_name(
+    messages: &[Value],
+    system: Option<&Value>,
+    tools: Option<&[Value]>,
+    image_token_family: Option<&str>,
+) -> u64 {
+    let family = image_token_family
+        .map(ImageTokenFamily::from_str_lossy)
+        .unwrap_or(ImageTokenFamily::Anthropic);
+    get_token_count(messages, system, tools, family)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +215,22 @@ mod tests {
         ]);
         let sys_only = get_token_count(&[], Some(&multi_sys), None, ImageTokenFamily::Anthropic);
         assert_eq!(sys_only, 1 + 1 + 1 + 4);
+
+        // server_tool_use preserves UTF-8 (ensure_ascii=False parity) and string family alias works
+        let unicode_srv = vec![json!({
+            "role": "assistant",
+            "content": [{"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {"query": "café 日本語"}}]
+        })];
+        let c1 = get_token_count_with_family_name(&unicode_srv, None, None, Some("openai"));
+        let parsed: TokenCountRequest = serde_json::from_value(json!({
+            "messages": unicode_srv,
+            "image_token_family": "openai"
+        }))
+        .unwrap();
+        assert_eq!(parsed.image_family, ImageTokenFamily::OpenAITile);
+        assert_eq!(
+            c1,
+            get_token_count(&parsed.messages, None, None, parsed.image_family)
+        );
     }
 }
