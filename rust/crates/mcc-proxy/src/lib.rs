@@ -77,6 +77,16 @@ impl ChildBackendGuard {
         backend_port: u16,
         snapshot_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::spawn_with_proxy_port(exe, args, backend_port, None, snapshot_path)
+    }
+
+    pub fn spawn_with_proxy_port(
+        exe: &Path,
+        args: &[String],
+        backend_port: u16,
+        proxy_port: Option<u16>,
+        snapshot_path: Option<&Path>,
+    ) -> Result<Self> {
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .env("PORT", backend_port.to_string())
@@ -84,6 +94,9 @@ impl ChildBackendGuard {
             .env("MCC_INTERNAL_BACKEND_PORT", backend_port.to_string())
             .env(mcc_core::RUST_DATA_PLANE_ENV, "1")
             .stdin(Stdio::null());
+        if let Some(pp) = proxy_port {
+            cmd.env("MCC_PROXY_PORT", pp.to_string());
+        }
         if let Some(snap_path) = snapshot_path {
             cmd.env("MCC_RUNTIME_SNAPSHOT_PATH", snap_path);
         }
@@ -355,6 +368,7 @@ pub async fn run_proxy_server(mut config: ProxyConfig) -> Result<()> {
         .await
         .with_context(|| format!("binding mcc-proxy listener on {bind_addr}"))?;
 
+    let local_port = listener.local_addr()?.port();
     let mut child_guard: Option<ChildBackendGuard> = None;
     if let Some(ref exe) = config.spawn_backend {
         let backend_port = match config.backend_port {
@@ -362,10 +376,11 @@ pub async fn run_proxy_server(mut config: ProxyConfig) -> Result<()> {
             None => pick_free_loopback_port()?,
         };
         config.backend_url = Some(format!("http://127.0.0.1:{backend_port}"));
-        let guard = ChildBackendGuard::spawn(
+        let guard = ChildBackendGuard::spawn_with_proxy_port(
             exe,
             &config.spawn_backend_args,
             backend_port,
+            Some(local_port),
             config.snapshot_path.as_deref(),
         )?;
         child_guard = Some(guard);

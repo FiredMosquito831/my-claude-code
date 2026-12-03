@@ -212,6 +212,15 @@ fn build_snapshot(
                 headers: BTreeMap::new(),
                 effective_surfaces: vec!["chat".to_string()],
                 proxy_chain: Vec::new(),
+                credential_rotation_policy: String::new(),
+                rate_limit: None,
+                rate_window: None,
+                max_concurrency: None,
+                retry_attempts: None,
+                cache_affinity: None,
+                marketplace: None,
+                preferred_surface: None,
+                provider_override_ttl: None,
                 credentials: vec![
                     CredentialSlotSnapshot {
                         slot_index: 0,
@@ -251,6 +260,15 @@ fn build_snapshot(
                 headers: BTreeMap::new(),
                 effective_surfaces: vec!["responses".to_string()],
                 proxy_chain: Vec::new(),
+                credential_rotation_policy: String::new(),
+                rate_limit: None,
+                rate_window: None,
+                max_concurrency: None,
+                retry_attempts: None,
+                cache_affinity: None,
+                marketplace: None,
+                preferred_surface: None,
+                provider_override_ttl: None,
                 credentials: vec![CredentialSlotSnapshot {
                     slot_index: 0,
                     kind: "oauth".to_string(),
@@ -271,6 +289,7 @@ fn build_snapshot(
         settings: Default::default(),
         models_metadata: BTreeMap::new(),
         harness_tiers: serde_json::Value::Null,
+        marketplace_profiles: serde_json::Value::Null,
     }
 }
 

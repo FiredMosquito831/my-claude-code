@@ -1157,6 +1157,7 @@ mod tests {
             supported_parameters: None,
             default_parameters: None,
             declared_surfaces: Vec::new(),
+            ..ModelMetaSnapshot::default()
         }
     }
 

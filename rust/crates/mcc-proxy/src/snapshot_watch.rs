@@ -20,6 +20,7 @@ pub struct ProviderRuntimePools {
     pub creds: CredentialRotationState,
     pub proxies: Option<ProxyRotationState>,
     credential_count: usize,
+    credential_strategy: RotationStrategy,
     proxy_urls: Vec<String>,
     proxy_strategy: RotationStrategy,
     direct_fallback: bool,
@@ -28,10 +29,23 @@ pub struct ProviderRuntimePools {
 impl ProviderRuntimePools {
     pub fn from_snapshot(provider: &ProviderSnapshot, snapshot: &RuntimeSnapshot) -> Self {
         let credential_count = provider.credentials.len();
+        let raw_policy = if !provider.credential_rotation_policy.trim().is_empty() {
+            provider.credential_rotation_policy.as_str()
+        } else if !snapshot
+            .settings
+            .credential_rotation_policy
+            .trim()
+            .is_empty()
+        {
+            snapshot.settings.credential_rotation_policy.as_str()
+        } else {
+            "failover"
+        };
+        let credential_strategy = RotationStrategy::from_str_lossy(raw_policy);
         let creds = CredentialRotationState::new(
             &provider.provider_id,
             credential_count,
-            RotationStrategy::Failover,
+            credential_strategy,
         );
 
         let (proxies, proxy_urls, proxy_strategy, direct_fallback) =
@@ -41,6 +55,7 @@ impl ProviderRuntimePools {
             creds,
             proxies,
             credential_count,
+            credential_strategy,
             proxy_urls,
             proxy_strategy,
             direct_fallback,
@@ -242,11 +257,19 @@ impl OverrideParams {
     }
 }
 
+/// Normalize a provider id, model ref, or harness id into its lookup form
+/// matching `config/model_overrides.py::normalize_override_key`.
+pub fn normalize_override_key(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
 /// Provider + model parameter override lookup table.
 #[derive(Debug, Clone, Default)]
 pub struct ModelOverridesIndex {
     pub provider_entries: HashMap<String, OverrideParams>,
     pub model_entries: HashMap<String, OverrideParams>,
+    pub harness_surfaces: HashMap<String, HashMap<String, String>>,
+    pub harness_protocols: HashMap<String, String>,
 }
 
 impl ModelOverridesIndex {
@@ -254,23 +277,74 @@ impl ModelOverridesIndex {
         let mut idx = Self::default();
         if let Some(Value::Object(providers_map)) = snapshot.model_overrides.get("providers") {
             for (k, v) in providers_map {
-                idx.provider_entries
-                    .insert(k.clone(), OverrideParams::from_value(v));
+                let key = normalize_override_key(k);
+                if !key.is_empty() {
+                    idx.provider_entries
+                        .insert(key, OverrideParams::from_value(v));
+                }
             }
         }
         if let Some(Value::Object(models_map)) = snapshot.model_overrides.get("models") {
             for (k, v) in models_map {
-                idx.model_entries
-                    .insert(k.clone(), OverrideParams::from_value(v));
+                let key = normalize_override_key(k);
+                if !key.is_empty() {
+                    idx.model_entries.insert(key, OverrideParams::from_value(v));
+                }
+            }
+        }
+        if let Some(Value::Object(surfaces_map)) = snapshot.model_overrides.get("harness_surfaces")
+        {
+            for (raw_harness, raw_providers) in surfaces_map {
+                let harness_id = normalize_override_key(raw_harness);
+                if harness_id.is_empty() {
+                    continue;
+                }
+                let Some(providers_obj) = raw_providers.as_object() else {
+                    continue;
+                };
+                let mut per_provider = HashMap::new();
+                for (raw_provider, raw_surface) in providers_obj {
+                    let provider_id = normalize_override_key(raw_provider);
+                    let Some(surface) = raw_surface.as_str() else {
+                        continue;
+                    };
+                    let cleaned = normalize_override_key(surface);
+                    if !provider_id.is_empty() && !cleaned.is_empty() {
+                        per_provider.insert(provider_id, cleaned);
+                    }
+                }
+                if !per_provider.is_empty() {
+                    idx.harness_surfaces.insert(harness_id, per_provider);
+                }
+            }
+        }
+        if let Some(Value::Object(protocols_map)) =
+            snapshot.model_overrides.get("harness_protocols")
+        {
+            for (raw_harness, raw_protocol) in protocols_map {
+                let harness_id = normalize_override_key(raw_harness);
+                let Some(protocol) = raw_protocol.as_str() else {
+                    continue;
+                };
+                let cleaned = normalize_override_key(protocol);
+                if !harness_id.is_empty() && !cleaned.is_empty() {
+                    idx.harness_protocols.insert(harness_id, cleaned);
+                }
             }
         }
         for (k, v) in &snapshot.model_overrides {
-            if k == "providers" || k == "models" {
+            if matches!(
+                k.as_str(),
+                "providers" | "models" | "harness_surfaces" | "harness_protocols"
+            ) {
                 continue;
             }
-            idx.model_entries
-                .entry(k.clone())
-                .or_insert_with(|| OverrideParams::from_value(v));
+            let key = normalize_override_key(k);
+            if !key.is_empty() {
+                idx.model_entries
+                    .entry(key)
+                    .or_insert_with(|| OverrideParams::from_value(v));
+            }
         }
         idx
     }
@@ -278,13 +352,39 @@ impl ModelOverridesIndex {
     pub fn resolve(&self, provider_id: &str, model_ref: &str) -> OverrideParams {
         let mut merged = self
             .provider_entries
-            .get(provider_id)
+            .get(&normalize_override_key(provider_id))
             .cloned()
             .unwrap_or_default();
-        if let Some(m) = self.model_entries.get(model_ref) {
+        if let Some(m) = self.model_entries.get(&normalize_override_key(model_ref)) {
             merged.overlay_from(m);
         }
         merged
+    }
+
+    pub fn harness_surfaces_for(&self, harness_id: &str) -> Option<&HashMap<String, String>> {
+        let key = normalize_override_key(harness_id);
+        if key.is_empty() {
+            return None;
+        }
+        self.harness_surfaces.get(&key)
+    }
+
+    pub fn harness_surface(&self, harness_id: &str, provider_id: &str) -> Option<&str> {
+        let provider_key = normalize_override_key(provider_id);
+        if provider_key.is_empty() {
+            return None;
+        }
+        self.harness_surfaces_for(harness_id)?
+            .get(&provider_key)
+            .map(String::as_str)
+    }
+
+    pub fn harness_protocol(&self, harness_id: &str) -> Option<&str> {
+        let key = normalize_override_key(harness_id);
+        if key.is_empty() {
+            return None;
+        }
+        self.harness_protocols.get(&key).map(String::as_str)
     }
 }
 
@@ -398,23 +498,33 @@ impl LiveSnapshotState {
 fn extract_model_overrides(snapshot: &RuntimeSnapshot) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for (k, v) in &snapshot.model_overrides {
+        if matches!(
+            k.as_str(),
+            "providers" | "models" | "harness_surfaces" | "harness_protocols"
+        ) {
+            continue;
+        }
         if let Some(s) = v.as_str()
             && !s.trim().is_empty()
         {
-            out.insert(k.clone(), s.trim().to_string());
+            out.insert(normalize_override_key(k), s.trim().to_string());
         }
     }
     if let Some(Value::Object(models_map)) = snapshot.model_overrides.get("models") {
         for (k, v) in models_map {
+            let key = normalize_override_key(k);
+            if key.is_empty() {
+                continue;
+            }
             if let Some(s) = v.as_str()
                 && !s.trim().is_empty()
             {
-                out.insert(k.clone(), s.trim().to_string());
+                out.insert(key, s.trim().to_string());
             } else if let Some(obj) = v.as_object()
                 && let Some(target) = obj.get("target").and_then(Value::as_str)
                 && !target.trim().is_empty()
             {
-                out.insert(k.clone(), target.trim().to_string());
+                out.insert(key, target.trim().to_string());
             }
         }
     }
@@ -477,6 +587,7 @@ impl SharedSnapshot {
                 let fresh = ProviderRuntimePools::from_snapshot(provider, &snapshot);
                 if let Some(existing) = pools_guard.get(&provider.provider_id)
                     && existing.credential_count == fresh.credential_count
+                    && existing.credential_strategy == fresh.credential_strategy
                     && existing.proxy_urls == fresh.proxy_urls
                     && existing.proxy_strategy == fresh.proxy_strategy
                     && existing.direct_fallback == fresh.direct_fallback
@@ -546,4 +657,181 @@ pub fn spawn_snapshot_watcher(
             }
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mcc_core::snapshot::{
+        CatalogueSnapshot, CredentialSlotSnapshot, RUNTIME_SNAPSHOT_SCHEMA_VERSION, RouteSnapshot,
+        ServerSnapshot,
+    };
+    use std::collections::BTreeMap;
+
+    fn test_cred(slot_index: usize) -> CredentialSlotSnapshot {
+        CredentialSlotSnapshot {
+            slot_index,
+            kind: "api_key".to_string(),
+            label: format!("slot-{slot_index}"),
+            source: "test".to_string(),
+            enabled: true,
+            account_id: None,
+            expires_at_unix_s: None,
+            secret: Some(format!("sk-test-{slot_index}")),
+            refresh_token: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn test_snapshot(
+        provider_policy: &str,
+        settings_policy: &str,
+        model_overrides: BTreeMap<String, Value>,
+    ) -> RuntimeSnapshot {
+        let mut snap = RuntimeSnapshot {
+            schema_version: RUNTIME_SNAPSHOT_SCHEMA_VERSION,
+            generation_id: 1,
+            emitted_at_unix_ms: 1000,
+            trigger: "test".to_string(),
+            config_dir: "/tmp".to_string(),
+            port: 8082,
+            internal_backend_port: None,
+            rust_data_plane_enabled: false,
+            server: ServerSnapshot {
+                host: "127.0.0.1".to_string(),
+                port: 8082,
+                log_level: "INFO".to_string(),
+                has_inbound_auth_token: false,
+                inbound_auth_token_sha256: None,
+                proxy_runner_ports: String::new(),
+                remote_port: None,
+            },
+            routes: RouteSnapshot::default(),
+            providers: vec![ProviderSnapshot {
+                provider_id: "openai".to_string(),
+                display_name: "OpenAI".to_string(),
+                provider_type: "openai".to_string(),
+                custom: false,
+                base_url: "https://api.openai.com/v1".to_string(),
+                enabled: true,
+                connected: true,
+                models: vec!["gpt-5".to_string()],
+                headers: BTreeMap::new(),
+                effective_surfaces: vec!["responses".to_string()],
+                proxy_chain: Vec::new(),
+                credential_rotation_policy: provider_policy.to_string(),
+                rate_limit: None,
+                rate_window: None,
+                max_concurrency: None,
+                retry_attempts: None,
+                cache_affinity: None,
+                marketplace: None,
+                preferred_surface: None,
+                provider_override_ttl: None,
+                credentials: vec![test_cred(0), test_cred(1)],
+            }],
+            model_overrides,
+            proxy_chains: BTreeMap::new(),
+            catalogue: CatalogueSnapshot::default(),
+            settings: Default::default(),
+            models_metadata: BTreeMap::new(),
+            harness_tiers: Value::Null,
+            marketplace_profiles: Value::Null,
+        };
+        snap.settings.credential_rotation_policy = settings_policy.to_string();
+        snap
+    }
+
+    #[test]
+    fn provider_pools_respect_credential_rotation_policy_and_rebuild_on_change() {
+        let rr_snap = test_snapshot("round_robin", "failover", BTreeMap::new());
+        let pools = ProviderRuntimePools::from_snapshot(&rr_snap.providers[0], &rr_snap);
+        assert_eq!(pools.credential_strategy, RotationStrategy::RoundRobin);
+
+        // Fallback to settings policy when provider field is empty (legacy snapshot compat)
+        let fallback_snap = test_snapshot("", "least_used", BTreeMap::new());
+        let fallback_pools =
+            ProviderRuntimePools::from_snapshot(&fallback_snap.providers[0], &fallback_snap);
+        assert_eq!(
+            fallback_pools.credential_strategy,
+            RotationStrategy::LeastUsed
+        );
+
+        // SharedSnapshot rebuilds pools when credential_rotation_policy changes
+        let shared = SharedSnapshot::new(None);
+        shared.apply_snapshot(rr_snap).expect("apply round_robin");
+        {
+            let guard = shared.pools().lock().expect("pools lock");
+            assert_eq!(
+                guard["openai"].credential_strategy,
+                RotationStrategy::RoundRobin
+            );
+        }
+
+        let mut failover_snap = test_snapshot("single", "failover", BTreeMap::new());
+        failover_snap.generation_id = 2;
+        shared.apply_snapshot(failover_snap).expect("apply single");
+        {
+            let guard = shared.pools().lock().expect("pools lock");
+            assert_eq!(
+                guard["openai"].credential_strategy,
+                RotationStrategy::Single
+            );
+        }
+    }
+
+    #[test]
+    fn model_overrides_index_normalizes_keys_and_separates_harness_maps() {
+        let mut model_overrides = BTreeMap::new();
+        model_overrides.insert(
+            "providers".to_string(),
+            serde_json::json!({
+                "OpenAI": {
+                    "preferred_surface": "responses",
+                    "max_output_tokens": 8192
+                }
+            }),
+        );
+        model_overrides.insert(
+            "models".to_string(),
+            serde_json::json!({
+                "openai/gpt-5": {
+                    "target": "openai/gpt-5-codex",
+                    "prompt_cache_ttl": "24h"
+                }
+            }),
+        );
+        model_overrides.insert(
+            "harness_surfaces".to_string(),
+            serde_json::json!({
+                "OpenCode": {
+                    "ChatGPT_OAuth": "Responses"
+                }
+            }),
+        );
+        model_overrides.insert(
+            "harness_protocols".to_string(),
+            serde_json::json!({
+                "Codex": "OpenAI_Responses"
+            }),
+        );
+
+        let snap = test_snapshot("failover", "failover", model_overrides);
+        let idx = ModelOverridesIndex::from_snapshot(&snap);
+
+        assert!(!idx.model_entries.contains_key("harness_surfaces"));
+        assert!(!idx.model_entries.contains_key("harness_protocols"));
+
+        let resolved = idx.resolve("OPENAI", "  OpenAI/GPT-5  ");
+        assert_eq!(resolved.preferred_surface.as_deref(), Some("responses"));
+        assert_eq!(resolved.max_output_tokens, Some(8192));
+        assert_eq!(resolved.target.as_deref(), Some("openai/gpt-5-codex"));
+        assert_eq!(resolved.prompt_cache_ttl.as_deref(), Some("24h"));
+
+        assert_eq!(
+            idx.harness_surface("opencode", "chatgpt_oauth"),
+            Some("responses")
+        );
+        assert_eq!(idx.harness_protocol("CODEX"), Some("openai_responses"));
+    }
 }

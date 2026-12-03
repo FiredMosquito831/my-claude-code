@@ -367,3 +367,248 @@ def test_runtime_snapshot_includes_settings_metadata_headers_and_harness_tiers(
 
     validated = _run_snapshot_validate(bin_path, snap_path)
     assert validated["summary"]["generation_id"] == 5
+
+
+def test_runtime_snapshot_routes_preserve_duplicates_and_key_model_fallbacks_by_ref(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(port=8083).model_copy(
+        update={
+            "model": "",
+            "model_fallbacks": "openai/gpt-5, openai/gpt-4o",
+            "model_opus": "anthropic/claude-opus-4",
+            "model_opus_fallbacks": (
+                "anthropic/claude-opus-4, openai/gpt-5, openai/gpt-5, anthropic/claude-opus-4"
+            ),
+            "model_vision": None,
+            "model_vision_fallbacks": "openai/gpt-4o",
+        }
+    )
+    snap = build_runtime_snapshot(settings, config_dir=tmp_path)
+    routes = snap["routes"]
+
+    # Primary unset on `model` and `model_vision` must NOT activate standalone fallback rails
+    assert "model" not in routes["rails"]
+    assert "model_vision" not in routes["rails"]
+
+    # Retry-twice duplicates preserved in rails["model_opus"]
+    assert routes["rails"]["model_opus"] == [
+        "anthropic/claude-opus-4",
+        "anthropic/claude-opus-4",
+        "openai/gpt-5",
+        "openai/gpt-5",
+        "anthropic/claude-opus-4",
+    ]
+
+    # model_fallbacks keyed by "provider/model" primary ref, NOT bare rail names
+    assert "model_opus" not in routes["model_fallbacks"]
+    assert routes["model_fallbacks"]["anthropic/claude-opus-4"] == [
+        "anthropic/claude-opus-4",
+        "openai/gpt-5",
+        "openai/gpt-5",
+        "anthropic/claude-opus-4",
+    ]
+
+
+def test_runtime_snapshot_models_metadata_exports_kind_surfaces_speed_tiers_and_1h_write(
+    tmp_path: Path,
+) -> None:
+    from my_claude_code.application.catalogue_model import CatalogueModel
+
+    record = CatalogueModel(
+        gateway_id="anthropic/opencode/glm-4.7-free",
+        provider_model_ref="opencode/glm-4.7-free",
+        display_name="GLM-4.7 Free",
+        is_primary_route=True,
+        force_no_thinking=False,
+        additional_speed_tiers=("fast", "priority"),
+        service_tiers=((("name", "fast"), ("multiplier", 2.0)),),
+        default_service_tier="standard",
+    )
+
+    def _row_lookup(provider_id: str, model_id: str) -> dict[str, object] | None:
+        if (provider_id, model_id) == ("opencode", "glm-4.7-free"):
+            return {"pricing": {"input_cache_write_1h": "0.0000075"}}
+        return None
+
+    snap = build_runtime_snapshot(
+        Settings(port=8083),
+        config_dir=tmp_path,
+        catalogue_records=(record,),
+        model_kinds={
+            "opencode/glm-4.7-free": "chat",
+            "openai/gpt-image-1": "image",
+        },
+        published_row_lookup=_row_lookup,
+    )
+    meta = snap["models_metadata"]
+    chat_entry = meta["opencode/glm-4.7-free"]
+    assert chat_entry["kind"] == "chat"
+    assert chat_entry["is_primary_route"] is True
+    assert chat_entry["force_no_thinking"] is False
+    assert chat_entry["additional_speed_tiers"] == ["fast", "priority"]
+    assert chat_entry["service_tiers"] == [{"name": "fast", "multiplier": 2.0}]
+    assert chat_entry["default_service_tier"] == "standard"
+    assert chat_entry["cache_write_1h_price"] == pytest.approx(7.5)
+    assert len(chat_entry["declared_surfaces"]) >= 1
+
+    image_entry = meta["openai/gpt-image-1"]
+    assert image_entry["kind"] == "image"
+
+
+def test_runtime_snapshot_exports_parity_settings_and_provider_policies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from my_claude_code.config import marketplace_profiles, model_overrides
+
+    overrides_path = tmp_path / "model_overrides.json"
+    overrides_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {
+                    "openai": {
+                        "preferred_surface": "responses",
+                        "prompt_cache_ttl": 60,
+                    }
+                },
+                "models": {},
+                "harness_surfaces": {"OpenCode": {"ChatGPT_OAuth": "responses"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(model_overrides, "model_overrides_path", lambda: overrides_path)
+
+    mp_path = tmp_path / "marketplace_profiles.json"
+    mp_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "profiles": {"tight": {"kind": "max_price", "max_input_usd": 0.5}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        marketplace_profiles, "marketplace_profiles_path", lambda: mp_path
+    )
+    monkeypatch.setenv("CHATGPT_OAUTH_ACCESS_TOKEN_ROTATION", "round_robin")
+    monkeypatch.setenv("CHATGPT_OAUTH_WEBSEARCH_LOCATION_COUNTRY", "DE")
+
+    settings = Settings(port=8083).model_copy(
+        update={
+            "model_vision": "openai/gpt-4o",
+            "model_vision_fallbacks": "anthropic/claude-sonnet-4",
+            "fallback_retry_first": "rotate",
+            "fallback_reasoning_answer_timeout": 12.5,
+            "fallback_cooldown_step_over_floor": 7.5,
+            "rate_limit_routes_around_model": True,
+            "reasoning_answer_floor_max": 8192,
+            "provider_rate_limit": 120,
+            "provider_rate_window": 5,
+            "provider_max_concurrency": 40,
+            "provider_retry_attempts": 4,
+        }
+    )
+    snap_path = tmp_path / "runtime_snapshot.json"
+    out_path = emit_runtime_snapshot(
+        settings,
+        config_dir=tmp_path,
+        snapshot_path=snap_path,
+    )
+    assert out_path == snap_path
+    loaded = json.loads(snap_path.read_text(encoding="utf-8"))
+
+    exported_settings = loaded["settings"]
+    assert exported_settings["model_vision"] == "openai/gpt-4o"
+    assert exported_settings["model_vision_fallbacks"] == "anthropic/claude-sonnet-4"
+    assert exported_settings["fallback_retry_first"] == "rotate"
+    assert exported_settings["fallback_reasoning_answer_timeout"] == 12.5
+    assert exported_settings["reasoning_answer_floor_max"] == 8192
+    assert exported_settings["web_search_country"] == "DE"
+    assert exported_settings["cooldown_policy"]["step_over_floor"] == 7.5
+    assert exported_settings["cooldown_policy"]["routes_around_model"] is True
+
+    openai_prov = next(p for p in loaded["providers"] if p["provider_id"] == "openai")
+    assert openai_prov["credential_rotation_policy"] == "round_robin"
+    assert openai_prov["preferred_surface"] == "responses"
+    assert openai_prov["provider_override_ttl"] == 60
+    assert openai_prov["rate_limit"] == 120
+    assert openai_prov["rate_window"] == 5
+    assert openai_prov["max_concurrency"] == 40
+    assert openai_prov["retry_attempts"] == 4
+
+    assert loaded["marketplace_profiles"]["profiles"]["tight"]["max_input_usd"] == 0.5
+
+    bin_path = _resolve_mcc_cli_bin()
+    validated = _run_snapshot_validate(bin_path, snap_path)
+    assert validated["summary"]["generation_id"] == 1
+
+
+def test_emit_runtime_snapshot_pushes_to_internal_endpoint_and_ignores_connection_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socket
+    import threading
+
+    received: list[bytes] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            if self.path == "/_internal/snapshot":
+                received.append(body)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("MCC_PROXY_PORT", str(port))
+        snap_path = tmp_path / "runtime_snapshot.json"
+        out = emit_runtime_snapshot(
+            Settings(port=8083),
+            generation_id=9,
+            trigger="push_test",
+            config_dir=tmp_path,
+            snapshot_path=snap_path,
+        )
+        assert out == snap_path
+        assert len(received) == 1
+        pushed = json.loads(received[0].decode("utf-8"))
+        assert pushed["generation_id"] == 9
+        assert pushed["trigger"] == "push_test"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    # Unused closed port must not fail or hang emit_runtime_snapshot
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    monkeypatch.setenv("MCC_PROXY_PORT", str(closed_port))
+    snap_path_2 = tmp_path / "runtime_snapshot_2.json"
+    out_2 = emit_runtime_snapshot(
+        Settings(port=8083),
+        generation_id=10,
+        trigger="closed_port_test",
+        config_dir=tmp_path,
+        snapshot_path=snap_path_2,
+    )
+    assert out_2 == snap_path_2
+    assert snap_path_2.is_file()

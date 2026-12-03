@@ -51,6 +51,7 @@ pub use recovery::{
 };
 pub use rotating::{AttemptSelection, RotatingAttemptPlanner};
 pub use routing::{
-    LazyRouteChain, RouteCandidate, RoutePlan, RouteRequest, parse_model_ref_chain,
-    parse_model_ref_list, resolve_route_plan,
+    DecodedGatewayModelId, LazyRouteChain, ParsedTierRef, RouteCandidate, RoutePlan, RouteRequest,
+    decode_gateway_model_id, normalize_tier_key, parse_model_ref_chain, parse_model_ref_list,
+    parse_tier_ref, resolve_route_plan, resolve_route_plan_with_harness,
 };
