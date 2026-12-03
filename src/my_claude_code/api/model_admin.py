@@ -31,9 +31,6 @@ from typing import Any
 
 from my_claude_code.api.marketplace_admin import marketplace_profile_update_problem
 from my_claude_code.api.request_pricing import write_1h_price_statements
-from my_claude_code.application.catalogues.commandcode import (
-    PROVIDER_ID as COMMANDCODE_PROVIDER_ID,
-)
 from my_claude_code.application.litellm_model_map import (
     LITELLM_SOURCE,
     LITELLM_SOURCE_LABEL,
@@ -151,6 +148,7 @@ from my_claude_code.config.prompt_cache_lifetimes import (
     PromptCacheLifetimeFamily,
     chat_prompt_cache_family_id,
 )
+from my_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from my_claude_code.config.provider_registry import get_provider_registry
 from my_claude_code.config.reasoning import ReasoningPreference
 from my_claude_code.config.settings import Settings
@@ -175,6 +173,9 @@ from my_claude_code.core.wire_capture import redact_wire_value
 
 def _default_uses_anthropic_messages(_model_id: str) -> bool:
     return False
+
+
+COMMANDCODE_PROVIDER_ID = PROVIDER_CATALOG["commandcode"].provider_id
 
 
 def _default_cached_http_endpoints(_provider_id: str, _model_id: str) -> Sequence[str]:
