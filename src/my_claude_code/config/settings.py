@@ -112,6 +112,9 @@ from .constants import (
     MEDIA_PARAM_RECOVERY_MODES,
     MEDIA_UPLOAD_MAX_MB_DEFAULT,
     MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT,
+    MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT,
+    MISTRAL_VIBE_METADATA_POLICY_DEFAULT,
+    MISTRAL_VIBE_REGION_DEFAULT,
     MODEL_DISCOVERY_REFRESH_SECONDS_DEFAULT,
     MODEL_METADATA_OPENROUTER_LIVE_DEFAULT,
     MODEL_PROBE_NEW_MODELS_DEFAULT,
@@ -634,6 +637,31 @@ class Settings(BaseSettings):
     mistral_vibe_api_key: str = Field(default="", validation_alias="MISTRAL_VIBE_KEY")
     mistral_vibe_base_url: str = Field(
         default="", validation_alias="MISTRAL_VIBE_BASE_URL"
+    )
+    # Which client ``mistral_vibe`` claims to be (8.85.0): ``off`` (default),
+    # ``vibe`` or ``mcc``. Hot: read per request by
+    # ``providers/openai_chat/vibe_identity.py``.
+    mistral_vibe_client_identity: str = Field(
+        default=MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT,
+        validation_alias="MISTRAL_VIBE_CLIENT_IDENTITY",
+    )
+    # The Vibe release the claim names. Empty -- the default -- reads the
+    # latest published release from the package index at most once a day and
+    # falls back to ``MISTRAL_VIBE_CLIENT_VERSION_FALLBACK``.
+    mistral_vibe_client_version: str = Field(
+        default="", validation_alias="MISTRAL_VIBE_CLIENT_VERSION"
+    )
+    # What happens to a client's own body ``metadata`` while the claim is on:
+    # ``merge`` (default), ``block`` or ``replace``.
+    mistral_vibe_metadata_policy: str = Field(
+        default=MISTRAL_VIBE_METADATA_POLICY_DEFAULT,
+        validation_alias="MISTRAL_VIBE_METADATA_POLICY",
+    )
+    # Which Mistral host the Vibe card dials when no Base URL is set:
+    # ``auto`` (default), ``global``, ``eu`` or ``us``.
+    mistral_vibe_region: str = Field(
+        default=MISTRAL_VIBE_REGION_DEFAULT,
+        validation_alias="MISTRAL_VIBE_REGION",
     )
     mistral_prompt_cache_affinity: bool = Field(
         default=MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT,
@@ -4121,6 +4149,55 @@ def configured_mistral_prompt_cache_affinity() -> bool:
             "mistral_prompt_cache_affinity",
             MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT,
         )
+    )
+
+
+def configured_mistral_vibe_client_identity() -> str:
+    """Which client identity ``mistral_vibe`` presents, normalised (8.85.0).
+
+    Read per request, in the settings layer, for the reason
+    :func:`configured_opencode_client_identity` states: ``profiles.py`` is a
+    module-level literal and a value baked in at import could not follow a
+    dashboard save. ``off`` is the default, so an install that never touches
+    the card sends exactly the bytes 8.84.1 sent.
+    """
+    settings = get_settings()
+    return str(
+        getattr(
+            settings,
+            "mistral_vibe_client_identity",
+            MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT,
+        )
+        or MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT
+    )
+
+
+def configured_mistral_vibe_client_version() -> str:
+    """The Vibe release the operator pinned, or ``""`` for auto (8.85.0).
+
+    Empty is the default and means "the latest published release"; the provider
+    layer owns that read, because it is the layer allowed to touch the network
+    and the config directory.
+    """
+    settings = get_settings()
+    return str(getattr(settings, "mistral_vibe_client_version", "") or "")
+
+
+def configured_mistral_vibe_metadata_policy() -> str:
+    """What happens to a client's own body ``metadata``, normalised (8.85.0).
+
+    ``merge`` -- the default -- keeps the client's keys and lets the Vibe claim
+    win a conflict. Read per request; the value only means anything while the
+    identity above is not ``off``.
+    """
+    settings = get_settings()
+    return str(
+        getattr(
+            settings,
+            "mistral_vibe_metadata_policy",
+            MISTRAL_VIBE_METADATA_POLICY_DEFAULT,
+        )
+        or MISTRAL_VIBE_METADATA_POLICY_DEFAULT
     )
 
 

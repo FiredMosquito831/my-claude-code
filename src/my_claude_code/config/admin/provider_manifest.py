@@ -8,6 +8,9 @@ from my_claude_code.config.constants import (
     ANTIGRAVITY_CLIENT_PROFILE_DEFAULT,
     MARKETPLACE_PUBLIC_MARKET_DEFAULT,
     MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT,
+    MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT,
+    MISTRAL_VIBE_METADATA_POLICY_DEFAULT,
+    MISTRAL_VIBE_REGION_DEFAULT,
     OPENCODE_CLIENT_AI_SDK_VERSION_DEFAULT,
     OPENCODE_CLIENT_IDENTITY_DEFAULT,
     OPENCODE_CLIENT_RUNTIME_DEFAULT,
@@ -531,6 +534,7 @@ def provider_field_specs() -> tuple[dict[str, Any], ...]:
         *_credential_field_specs(),
         *_rotation_field_specs(),
         *_mistral_cache_affinity_field_specs(),
+        *_mistral_vibe_identity_field_specs(),
         *_opencode_identity_field_specs(),
         *_chatgpt_oauth_login_field_specs(),
         *_chatgpt_oauth_account_field_specs(),
@@ -563,6 +567,113 @@ def _mistral_cache_affinity_field_specs() -> tuple[dict[str, Any], ...]:
                 "root-session digest in prompt_cache_key and x-affinity to "
                 "improve cache pod routing for multi-turn chats and Claude Code "
                 "subagents. Applies on the next request without restarting."
+            ),
+        },
+    )
+
+
+def _mistral_vibe_identity_field_specs() -> tuple[dict[str, Any], ...]:
+    """The opt-in Vibe client claim, on the Mistral Vibe card only.
+
+    On the Vibe card because the claim belongs to that credential: the Studio
+    card's bytes are untouched by it (IV.24), and a control shared by both
+    cards would suggest otherwise. Every description here names what is sent
+    and says plainly that the routing rule is Mistral's own and unpublished --
+    the one thing no offline proof can settle.
+    """
+    return (
+        {
+            "key": "MISTRAL_VIBE_CLIENT_IDENTITY",
+            "label": "Vibe Client Identity",
+            "section_id": "providers",
+            "provider": "mistral_vibe",
+            "settings_attr": "mistral_vibe_client_identity",
+            "field_type": "select",
+            "default": MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT,
+            "options": (
+                ConfigOptionSpec("off", "Send nothing extra (default)"),
+                ConfigOptionSpec("vibe", "Identify as the Vibe CLI"),
+                ConfigOptionSpec("mcc", "Identify truthfully as My Claude Code"),
+            ),
+            "description": (
+                "What Mistral Vibe chat requests carry about the calling client. "
+                "off -- the default -- adds nothing at all: the request is exactly "
+                "the one earlier releases sent. vibe sends the Vibe CLI's "
+                "user-agent (mistral-client-python/Mistral-Vibe/<release>), an "
+                "x-affinity header carrying a conversation-stable session id, and "
+                "a body metadata block whose call_source is vibe_code, which is "
+                "what the Vibe CLI sends on every completion. mcc sends "
+                "my-claude-code and this release instead, with call_source mcc: "
+                "the same request shape, no false claim about which program is "
+                "running. Whether Mistral routes or bills on any of it is "
+                "Mistral's unpublished rule -- MCC follows the observed wire and "
+                "assumes nothing. Applies on the next request without restarting."
+            ),
+        },
+        {
+            "key": "MISTRAL_VIBE_CLIENT_VERSION",
+            "label": "Vibe Client Version",
+            "section_id": "providers",
+            "provider": "mistral_vibe",
+            "settings_attr": "mistral_vibe_client_version",
+            "default": "",
+            "advanced": True,
+            "description": (
+                "Which Vibe release the claim names, in the user-agent and in "
+                "every version field of the metadata block. Empty -- the default "
+                "-- reads the latest published mistral-vibe release from PyPI at "
+                "most once every 24 hours and falls back to the release this "
+                "version of MCC was written against (3.2.1). Nothing is fetched "
+                "unless Vibe Client Identity is vibe: off claims no release and "
+                "mcc claims this build's own."
+            ),
+        },
+        {
+            "key": "MISTRAL_VIBE_METADATA_POLICY",
+            "label": "Client Metadata Policy",
+            "section_id": "providers",
+            "provider": "mistral_vibe",
+            "settings_attr": "mistral_vibe_metadata_policy",
+            "field_type": "select",
+            "default": MISTRAL_VIBE_METADATA_POLICY_DEFAULT,
+            "options": (
+                ConfigOptionSpec("merge", "Merge with the claim winning (default)"),
+                ConfigOptionSpec("block", "Drop the client's metadata"),
+                ConfigOptionSpec("replace", "Let the client's metadata win"),
+            ),
+            "description": (
+                "What happens to a metadata object your own client sends in the "
+                "request body while Vibe Client Identity is on. merge -- the "
+                "default -- keeps the client's keys and lets the claim's keys win "
+                "a conflict, so a client cannot erase call_source and drop the "
+                "request back onto the raw API allowance mid-conversation. block "
+                "sends only the claim. replace sends the client's object alone "
+                "when it sent one. Ignored while the identity is off."
+            ),
+        },
+        {
+            "key": "MISTRAL_VIBE_REGION",
+            "label": "Mistral Vibe Region",
+            "section_id": "providers",
+            "provider": "mistral_vibe",
+            "settings_attr": "mistral_vibe_region",
+            "field_type": "select",
+            "default": MISTRAL_VIBE_REGION_DEFAULT,
+            "options": (
+                ConfigOptionSpec("auto", "Follow the default host (default)"),
+                ConfigOptionSpec("global", f"Global ({MISTRAL_DEFAULT_BASE})"),
+                ConfigOptionSpec("eu", f"EU ({MISTRAL_EU_BASE})"),
+                ConfigOptionSpec("us", f"US ({MISTRAL_US_BASE})"),
+            ),
+            "description": (
+                "Which Mistral host Vibe requests go to when the Base URL above "
+                "is empty. auto -- the default -- and global are the global host "
+                f"({MISTRAL_DEFAULT_BASE}). EU and US are Mistral's official "
+                f"regional endpoints ({MISTRAL_EU_BASE}, {MISTRAL_US_BASE}); "
+                "upstream bills those at 1.1x and MCC's cost estimates do not "
+                "apply the multiplier. A Base URL you type always wins over this. "
+                "The region changes where the request goes and nothing about the "
+                "identity: the same headers and metadata are sent to every host."
             ),
         },
     )

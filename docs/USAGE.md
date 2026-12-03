@@ -3268,6 +3268,63 @@ proved on `/responses` by a probe) use `POST {base_url}/responses` and keep
 `MISTRAL_PROMPT_CACHE_AFFINITY` (`prompt_cache_key` + `x-affinity`) and
 per-provider learned surface memory isolated between Studio and Vibe.
 
+**Vibe client identity (8.85.0, opt-in, on the Mistral Vibe card).** Mistral's
+own Vibe CLI identifies itself on every model call: its user-agent is
+`mistral-client-python/Mistral-Vibe/<release>`, it sends an `x-affinity` header
+carrying the conversation's root-session id, and every Chat Completions body
+carries a `metadata` block whose `call_source` is the literal `vibe_code`.
+`MISTRAL_VIBE_CLIENT_IDENTITY` decides whether MCC says any of that:
+
+- `off` — the default — sends nothing extra. The request is byte for byte the
+  one 8.84.1 sent, which is why the setting ships off (IV.7).
+- `vibe` sends the three things above: the Vibe user-agent, `x-affinity` (a
+  conversation-stable UUID, the same across retries and restarts), and the
+  metadata block with `call_source: "vibe_code"`, `host_kind: "local"`, the
+  claimed release in every version field, `session_id` equal to `x-affinity`,
+  `call_type: "main_call"`, a per-call `message_id`, and this machine's real
+  `os`/`arch`/`os_version`. The client's `parent_session_id` and
+  `terminal_emulator` are **not** sent: MCC never forks a Vibe session and has
+  no terminal to name.
+- `mcc` keeps the same request shape — same `x-affinity`, same metadata
+  structure — and says `my-claude-code/<this version>` and `call_source: "mcc"`
+  instead, so nothing it sends is a false statement about which program is
+  calling. It is the truthful variant of the same claim, for an operator who
+  wants the request shaped like an automation client without pretending to be
+  one.
+
+**What is assumed, and what is known.** The routing rule is Mistral's, it lives
+in a closed gateway, and no live probe was run before this shipped: the
+evidence that `call_source` is what decides the billing path is one operator's
+field test (present → the Vibe quota answered; absent → the raw API allowance
+answered 402). MCC follows the wire the client was observed to send and assumes
+nothing about what the host does with it. If the claim makes no difference on
+your account, nothing is broken — turn it back off.
+
+**The claimed release moves on its own.** `MISTRAL_VIBE_CLIENT_VERSION` empty —
+the default — names the latest published `mistral-vibe` release, read from PyPI
+at most once every 24 hours, cached in `cache/mistral-vibe-version.json`, with
+one background read at a time and never on a request's path: a request uses the
+last answer, and the pinned fallback until the first answer lands. Set the
+variable to pin a release; nothing is fetched while the identity is off. The
+`session_id` the metadata carries is the same value as `x-affinity` on that
+request, so a host that keys on either sees one conversation.
+
+**`metadata` a client sends.** MCC's Chat Completions conversion already lets a
+client's own `metadata` through (it is a body field, not an MCC feature).
+`MISTRAL_VIBE_METADATA_POLICY` decides what happens to it while the claim is
+on: `merge` (default) keeps the client's keys and lets the claim win a
+conflict, so a client cannot erase `call_source` mid-conversation; `block`
+drops the client's block and sends only the claim; `replace` sends the client's
+block alone when it sent one.
+
+**`MISTRAL_VIBE_REGION`.** `auto` (default) and `global` dial the global host,
+`eu` and `us` dial Mistral's official regional endpoints (which upstream bills
+at 1.1x). A `MISTRAL_VIBE_BASE_URL` you set always wins over the region, and
+the region changes only the address: the identity headers and metadata are
+identical on every host. The Responses door is untouched by all of this — the
+Vibe CLI only calls `/v1/chat/completions`, which is the only door that carries
+the claim.
+
 <a id="reading-a-failed-refresh-models"></a>
 
 ### Reading a failed Refresh models

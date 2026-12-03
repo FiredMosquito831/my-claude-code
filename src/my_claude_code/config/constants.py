@@ -144,6 +144,47 @@ CHATGPT_OAUTH_SERVICE_TIER_ALIASES: dict[str, str] = {"fast": "priority"}
 # hot-toggleable without restart.
 MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT = False
 
+# Which client identity built-in ``mistral_vibe`` presents to Mistral (8.85.0).
+#
+# ``off`` is the default, so every outbound byte for ``mistral`` and
+# ``mistral_vibe`` stays exactly what 8.84.1 sent until an operator opts in
+# (IV.7; the 2026-12-04 decisions block, decision 1). ``vibe`` claims the Vibe
+# CLI -- the user-agent and the ``metadata.call_source`` the user's own field
+# test associates with the Vibe pool -- and is what an operator who turns the
+# claim on gets first. ``mcc`` keeps the same request shape and the same
+# ``x-affinity`` but names this program and this version, so nothing it sends
+# is a false statement about which program is calling.
+#
+# The words live here because ``config`` is a LEAF: ``config/settings.py`` needs
+# the default and may import nothing first-party, and the provider layer that
+# reads the value imports both.
+MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT = "off"
+MISTRAL_VIBE_CLIENT_IDENTITY_MODES: tuple[str, ...] = ("off", "vibe", "mcc")
+
+# The Vibe release named when the operator pins none and the package index has
+# not answered yet: the release the investigation read on 2026-12-03
+# (``github.com/mistralai/mistral-vibe`` tag ``v3.2.1``). An invented version
+# would be both a false claim and a fingerprint of its own, so the fallback is
+# a release that exists and is overridable.
+MISTRAL_VIBE_CLIENT_VERSION_FALLBACK = "3.2.1"
+
+# What happens to a client's own Chat Completions ``metadata`` while the Vibe
+# claim is on (8.85.0). ``merge`` -- the default -- keeps the client's keys and
+# lets the claim win on a conflict, so a client cannot erase ``call_source``
+# and drop the request back onto the raw API allowance mid-conversation.
+# ``block`` drops the client's block; ``replace`` lets it win whole.
+MISTRAL_VIBE_METADATA_POLICY_DEFAULT = "merge"
+MISTRAL_VIBE_METADATA_POLICIES: tuple[str, ...] = ("merge", "block", "replace")
+
+# Which Mistral host the built-in ``mistral_vibe`` card dials when its Base URL
+# is empty (8.85.0). ``auto`` and ``global`` are the global host; the regional
+# hosts are the ones Mistral publishes, unchanged from 8.31.0, and the mapping
+# from a region name to a host is declared on the provider descriptor
+# (``MISTRAL_VIBE_REGIONAL_BASES``). An explicit ``MISTRAL_VIBE_BASE_URL``
+# always wins: an endpoint an operator typed is a statement about where their
+# account is, and no default may overrule it.
+MISTRAL_VIBE_REGION_DEFAULT = "auto"
+
 # Non-secret marker stored in Settings when FCC owns a renewable Claude
 # subscription OAuth credential (imported from Claude Code, or from signing in
 # directly). See docs/ANTHROPIC-SUBSCRIPTION.md.

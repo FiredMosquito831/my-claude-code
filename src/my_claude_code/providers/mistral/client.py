@@ -16,6 +16,7 @@ from my_claude_code.core.reasoning import (
 from my_claude_code.providers.base import ProviderConfig
 from my_claude_code.providers.openai_chat import (
     MISTRAL_CHAT_PROFILE,
+    MISTRAL_VIBE_CHAT_PROFILE,
     NamedEffortReasoning,
     OpenAIChatProvider,
     apply_cache_affinity_body,
@@ -35,8 +36,13 @@ from .reasoning import (
 )
 
 _PROFILE = MISTRAL_CHAT_PROFILE
-_REQUEST_POLICY = _PROFILE.request_policy
-_CACHE_AFFINITY = _PROFILE.cache_affinity
+
+#: The profile each id carries. ``mistral_vibe`` gets its own object, which is
+#: ``MISTRAL_CHAT_PROFILE`` plus the opt-in Vibe client claim; Studio keeps the
+#: object it has always had, so its bytes are its bytes. Kept here rather than
+#: branched on inside the shared builder: which profile a provider wears is a
+#: property of the provider, and the shared seam reads the declaration.
+_PROFILES_BY_ID = {"mistral_vibe": MISTRAL_VIBE_CHAT_PROFILE}
 
 _MISTRAL_EFFORTS = tuple((effort, effort.value) for effort in ReasoningEffort)
 
@@ -87,7 +93,7 @@ class MistralProvider(OpenAIChatProvider):
     ):
         super().__init__(
             config,
-            profile=_PROFILE,
+            profile=_PROFILES_BY_ID.get(provider_id, _PROFILE),
             rate_limiter=rate_limiter,
             provider_id=provider_id,
         )
@@ -106,7 +112,7 @@ class MistralProvider(OpenAIChatProvider):
         body = build_openai_chat_request_body(
             request,
             reasoning=reasoning,
-            policy=_REQUEST_POLICY,
+            policy=self._profile.request_policy,
             postprocessors=(strip_top_p_on_greedy_temperature,),
             provider_id=self._provider_id,
             accepts_documents=model_accepts_pdf_for_provider(
@@ -127,9 +133,17 @@ class MistralProvider(OpenAIChatProvider):
         apply_cache_affinity_body(
             body,
             request,
-            _PROFILE.cache_affinity,
-            unsupported_body_keys=_REQUEST_POLICY.unsupported_body_keys,
+            self._profile.cache_affinity,
+            unsupported_body_keys=self._profile.request_policy.unsupported_body_keys,
         )
+        # Last, so the claim is attached to the body the ladder will actually
+        # send, and only when this profile declares a body half of one -- the
+        # Vibe card's opt-in attribution block. Off -- the shipped default --
+        # the declaration produces nothing and both ids stay byte-identical
+        # (8.85.0).
+        claim = self._profile.client_identity
+        if claim is not None and claim.body_claim is not None:
+            claim.body_claim(body)
         return body
 
     def _get_retry_request_body(self, error: Exception, body: dict) -> dict | None:

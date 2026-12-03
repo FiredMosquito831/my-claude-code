@@ -59,6 +59,7 @@ from .reasoning import (
 )
 from .reasoning_details import assistant_reasoning_details
 from .request_policy import OpenAIChatPostprocessor, OpenAIChatRequestPolicy
+from .vibe_identity import MISTRAL_VIBE_CLIENT_IDENTITY
 
 _ALL_EFFORTS = tuple((effort, effort.value) for effort in ReasoningEffort)
 _LOW_MEDIUM_HIGH = (
@@ -240,6 +241,19 @@ class OpenAIChatProfile:
     # request declares one here; nothing in the construction path names a
     # provider or a model, which is the whole point of it being a field.
     client_identity: ClientIdentity | None = None
+    # Which of this profile's wire surfaces carry the declared ``client_identity``
+    # above. ``None`` -- every profile but Mistral Vibe's -- means every surface,
+    # which is what the OpenCode declarations have always done and what this
+    # field must not change for them. A host whose claim belongs to one door
+    # states that door here; the doors it does not name get no header and no
+    # default, so a claim is never stretched onto a surface it was not measured
+    # on (Mistral Vibe: the Vibe CLI only ever calls Chat Completions).
+    #
+    # A field on the profile rather than a check on the provider id, exactly as
+    # ``response_surfaces`` above is: "this claim belongs to this door" is a
+    # property of the declaration, and nothing in the construction path names a
+    # provider.
+    client_identity_surfaces: frozenset[ResponseSurface] | None = None
     # Which wire surfaces this host serves, in the order they should be tried.
     # Empty -- every profile but the two OpenCode ones -- means one surface,
     # Chat Completions, and no surface resolution happens at all: that provider
@@ -1356,6 +1370,21 @@ MISTRAL_CHAT_PROFILE = OpenAIChatProfile(
     ),
 )
 
+# ``mistral_vibe``'s profile: ``MISTRAL_CHAT_PROFILE`` exactly, plus the
+# opt-in client claim the Vibe CLI makes about itself (8.85.0). Every other
+# field is inherited by construction rather than copied, so the two ids cannot
+# drift the day the shared Mistral profile changes, and Studio's own profile
+# object is untouched -- its bytes are the bytes it always sent.
+#
+# The claim is scoped to Chat Completions on purpose: the Vibe CLI only ever
+# calls ``/v1/chat/completions``, and decision 6 of the 2026-12-04 investigation
+# keeps the Responses door out of this PR entirely.
+MISTRAL_VIBE_CHAT_PROFILE = replace(
+    MISTRAL_CHAT_PROFILE,
+    client_identity=MISTRAL_VIBE_CLIENT_IDENTITY,
+    client_identity_surfaces=frozenset({ResponseSurface.CHAT_COMPLETIONS}),
+)
+
 _COMMANDCODE_EFFORTS = (
     # Command Code publishes no effort vocabulary of its own: every model row
     # in /v1/models carries a null ``supported_parameters``. The vocabulary
@@ -1408,7 +1437,7 @@ COMMANDCODE_CHAT_PROFILE = OpenAIChatProfile(
 SPECIAL_SURFACE_PROFILES: dict[str, OpenAIChatProfile] = {
     "commandcode": COMMANDCODE_CHAT_PROFILE,
     "mistral": MISTRAL_CHAT_PROFILE,
-    "mistral_vibe": MISTRAL_CHAT_PROFILE,
+    "mistral_vibe": MISTRAL_VIBE_CHAT_PROFILE,
 }
 
 

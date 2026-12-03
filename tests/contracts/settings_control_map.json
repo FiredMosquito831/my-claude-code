@@ -1188,6 +1188,14 @@
       "control": "field-MISTRAL_VIBE_BASE_URL",
       "page": "providers"
     },
+    "MISTRAL_VIBE_CLIENT_IDENTITY": {
+      "control": "field-MISTRAL_VIBE_CLIENT_IDENTITY",
+      "page": "providers"
+    },
+    "MISTRAL_VIBE_CLIENT_VERSION": {
+      "control": "field-MISTRAL_VIBE_CLIENT_VERSION",
+      "page": "providers"
+    },
     "MISTRAL_VIBE_KEY": {
       "control": "field-MISTRAL_VIBE_KEY",
       "page": "providers"
@@ -1196,8 +1204,16 @@
       "control": "field-MISTRAL_VIBE_KEY_ROTATION",
       "page": "providers"
     },
+    "MISTRAL_VIBE_METADATA_POLICY": {
+      "control": "field-MISTRAL_VIBE_METADATA_POLICY",
+      "page": "providers"
+    },
     "MISTRAL_VIBE_PROXY": {
       "control": "field-MISTRAL_VIBE_PROXY",
+      "page": "providers"
+    },
+    "MISTRAL_VIBE_REGION": {
+      "control": "field-MISTRAL_VIBE_REGION",
       "page": "providers"
     },
     "MODEL": {

@@ -241,6 +241,30 @@ class ClientIdentity:
     #: key. Not a conversation -- a name for "no conversation" -- and stated as
     #: such rather than left to look like one.
     context_free_key: str = "mcc:no-conversation"
+    #: How one conversation's id is minted. ``None`` -- every identity but
+    #: Mistral Vibe's -- mints the OpenCode-shaped ``ses_<clock><tail>`` id
+    #: through :func:`derived_session_id`. A host whose own client mints a
+    #: different shape declares its own factory here, so the shape is a
+    #: property of the declaration rather than a branch in this file.
+    session_factory: Callable[[str], str] | None = None
+    #: The body half of the same claim, when a host reads one there. ``None``
+    #: -- every identity but Mistral Vibe's -- adds no body field, which is
+    #: what every release before 8.85.0 sent. The callable receives the body
+    #: the provider built and attaches whatever this program puts in it; it is
+    #: called only by a door that declares it, so a header claim is never
+    #: stretched onto a body it was not measured on.
+    body_claim: Callable[[dict[str, Any]], None] | None = None
+    #: Whether this identity is presented at all, read per request. ``None``
+    #: -- every identity but Mistral Vibe's -- is always on, which is what
+    #: every release before it sent. A host whose claim is an operator's
+    #: opt-in reads the operator's answer here, so the answer can follow a
+    #: dashboard save on the very next request instead of waiting for a
+    #: provider rebuild; a disabled identity sends no header and no default.
+    enabled: Callable[[], bool] | None = None
+
+    def is_enabled(self) -> bool:
+        """Whether the operator wants this identity presented right now."""
+        return True if self.enabled is None else bool(self.enabled())
 
     def _ordered(self, values: Mapping[str, str]) -> dict[str, str]:
         """Return ``values`` in this identity's declared header order."""
@@ -265,6 +289,8 @@ class ClientIdentity:
         ``inbound_sessions`` are conversation ids the inbound client itself
         sent, in preference order; see :meth:`passthrough_session`.
         """
+        if not self.is_enabled():
+            return {}
         values = dict(self.constant())
         values.update(
             self.request_headers(conversation_key, inbound_sessions=inbound_sessions)
@@ -286,9 +312,12 @@ class ClientIdentity:
         self, conversation_key: str, *, inbound_sessions: Sequence[str | None] = ()
     ) -> dict[str, str]:
         """The half that varies, for one conversation and one call."""
+        if not self.is_enabled():
+            return {}
         values: dict[str, str] = {}
         if self.session_header is not None:
-            session = self.passthrough_session(inbound_sessions) or derived_session_id(
+            mint = self.session_factory or derived_session_id
+            session = self.passthrough_session(inbound_sessions) or mint(
                 conversation_key or self.context_free_key
             )
             values[self.session_header] = session
