@@ -1374,3 +1374,84 @@ async fn gateway_recovery_rungs_and_learned_facts_v2() {
     store.close();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn internal_snapshot_accepts_large_payload_and_watcher_recovers_missing_startup_file() {
+    let dir = temp_dir("large-snapshot-watch");
+    let snap_path = dir.join("runtime_snapshot.json");
+    let token = "large-snap-tok";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gateway = spawn_gateway_on_listener(
+        listener,
+        ProxyConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            snapshot_path: Some(snap_path.clone()),
+            ..ProxyConfig::default()
+        },
+    )
+    .unwrap();
+    let base = format!("http://{}", gateway.local_addr);
+    let client = UpstreamClientPool::new().client_for_proxy(None).unwrap();
+
+    // Write initial valid snapshot after gateway started (startup had no file)
+    let mut snap = build_snapshot(
+        port,
+        &dir,
+        std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
+        token,
+    );
+    write_owner_only(&snap_path, &snap).unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let wrong_tok = client
+        .get(format!("{base}/v1/models"))
+        .header("authorization", "Bearer wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_tok.status(), 401);
+    let watched = client
+        .get(format!("{base}/v1/models"))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(watched.status(), 200);
+
+    // Push a >2.5 MiB snapshot payload over `/_internal/snapshot` (regression for 2 MiB default limit -> 413)
+    snap.generation_id = 42;
+    for i in 0..8500 {
+        snap.models_metadata.insert(
+            format!("anthropic/mock_large/model-{i:04}"),
+            ModelMetaSnapshot {
+                kind: "chat".to_string(),
+                display_name: Some(format!(
+                    "Large Model {i} with padding metadata description for size"
+                )),
+                context_length: Some(128_000),
+                max_output_tokens: Some(8_192),
+                ..ModelMetaSnapshot::default()
+            },
+        );
+    }
+    let body = serde_json::to_vec(&snap).unwrap();
+    assert!(
+        body.len() > 2_500_000,
+        "expected >2.5MB snapshot body, got {}",
+        body.len()
+    );
+    let push_resp = client
+        .post(format!("{base}/_internal/snapshot"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(push_resp.status(), 200);
+    let push_json = read_json(push_resp).await;
+    assert_eq!(push_json["generation_id"], 42);
+
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

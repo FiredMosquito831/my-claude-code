@@ -664,6 +664,7 @@ pub struct SharedSnapshot {
     pools: Arc<Mutex<HashMap<String, ProviderRuntimePools>>>,
     learned_facts: LearnedFactsStore,
     snapshot_path: Option<PathBuf>,
+    last_file_stamp: Arc<Mutex<Option<FileStamp>>>,
 }
 
 impl SharedSnapshot {
@@ -673,7 +674,12 @@ impl SharedSnapshot {
             pools: Arc::new(Mutex::new(HashMap::new())),
             learned_facts: LearnedFactsStore::new(),
             snapshot_path,
+            last_file_stamp: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn last_file_stamp(&self) -> Option<FileStamp> {
+        *self.last_file_stamp.lock().expect("snapshot stamp lock")
     }
 
     pub fn learned_facts(&self) -> &LearnedFactsStore {
@@ -733,9 +739,12 @@ impl SharedSnapshot {
 
     /// Read and apply snapshot from `path` if present.
     pub fn load_from_path(&self, path: &Path) -> Result<u64> {
+        let stamp = read_file_stamp(path);
         let snapshot = RuntimeSnapshot::read_from_file(path)
             .with_context(|| format!("reading runtime snapshot {}", path.display()))?;
-        self.apply_snapshot(snapshot)
+        let generation = self.apply_snapshot(snapshot)?;
+        *self.last_file_stamp.lock().expect("snapshot stamp lock") = stamp;
+        Ok(generation)
     }
 }
 
@@ -759,7 +768,11 @@ pub fn spawn_snapshot_watcher(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let path = shared.snapshot_path()?.to_path_buf();
-    let mut last_stamp = read_file_stamp(&path);
+    let mut last_stamp = if shared.current().snapshot.is_some() {
+        shared.last_file_stamp()
+    } else {
+        None
+    };
 
     Some(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
@@ -769,10 +782,10 @@ pub fn spawn_snapshot_watcher(
                 _ = interval.tick() => {
                     let current_stamp = read_file_stamp(&path);
                     if current_stamp.is_some()
-                        && current_stamp != last_stamp
+                        && (current_stamp != last_stamp || shared.current().snapshot.is_none())
                         && shared.load_from_path(&path).is_ok()
                     {
-                        last_stamp = current_stamp;
+                        last_stamp = shared.last_file_stamp().or(current_stamp);
                     }
                 }
                 changed = shutdown_rx.changed() => {

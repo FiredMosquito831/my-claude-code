@@ -1359,7 +1359,7 @@ def _resolve_snapshot_push_port(settings: Settings) -> int | None:
 def _push_runtime_snapshot_best_effort(raw_bytes: bytes, port: int) -> None:
     conn: http.client.HTTPConnection | None = None
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.15)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
         conn.request(
             "POST",
             "/_internal/snapshot",
