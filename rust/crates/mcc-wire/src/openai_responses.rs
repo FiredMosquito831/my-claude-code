@@ -416,6 +416,16 @@ impl ResponsesOutputLedger {
 /// Convert an Anthropic Messages request into an OpenAI Responses API request body.
 pub fn anthropic_request_to_openai_responses(req: &Value, target_model: Option<&str>) -> Value {
     let mut codec = OpenAIToolNameCodec::new(OPENAI_TOOL_NAME_MAX_LENGTH);
+    anthropic_request_to_openai_responses_with_codec(req, target_model, &mut codec)
+}
+
+/// Convert an Anthropic Messages request into an OpenAI Responses API request body,
+/// recording aliased tool names in caller-provided `codec`.
+pub fn anthropic_request_to_openai_responses_with_codec(
+    req: &Value,
+    target_model: Option<&str>,
+    codec: &mut OpenAIToolNameCodec,
+) -> Value {
     let mut input_items: Vec<Value> = Vec::new();
     let mut active_tool_ids: HashSet<String> = HashSet::new();
 
@@ -426,7 +436,7 @@ pub fn anthropic_request_to_openai_responses(req: &Value, target_model: Option<&
             if role == "assistant" {
                 convert_assistant_to_responses_items(
                     content,
-                    &mut codec,
+                    codec,
                     &mut active_tool_ids,
                     &mut input_items,
                 );

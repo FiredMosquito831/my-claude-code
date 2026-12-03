@@ -1,6 +1,6 @@
 //! Live `RuntimeSnapshot` state, disk mtime/size watcher, and `/_internal/snapshot` hot swap.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -42,11 +42,28 @@ impl ProviderRuntimePools {
             "failover"
         };
         let credential_strategy = RotationStrategy::from_str_lossy(raw_policy);
-        let creds = CredentialRotationState::new(
+        let mut creds = CredentialRotationState::new(
             &provider.provider_id,
             credential_count,
             credential_strategy,
         );
+        let cp = &snapshot.settings.cooldown_policy;
+        if cp.seconds > 0.0 {
+            creds.engine.tuning.rate_limit_seconds = cp.seconds;
+        }
+        if cp.max_seconds > 0.0 {
+            creds.engine.tuning.rate_limit_max_seconds = cp.max_seconds;
+        }
+        if cp.lockout_tiers.len() >= 3 {
+            creds.engine.tuning.lockout_tiers = [
+                cp.lockout_tiers[0] as f64,
+                cp.lockout_tiers[1] as f64,
+                cp.lockout_tiers[2] as f64,
+            ];
+        }
+        if let Some(&first_esc) = cp.model_bench_escalation.first() {
+            creds.engine.tuning.model_bench_escalation = first_esc as usize;
+        }
 
         let (proxies, proxy_urls, proxy_strategy, direct_fallback) =
             build_proxy_pool(provider, snapshot);
@@ -100,13 +117,27 @@ fn build_proxy_pool(
         }
         if !candidates.is_empty() {
             let strategy = RotationStrategy::from_str_lossy(&chain.rotation);
-            let pool = ProxyRotationState::new(
+            let mut pool = ProxyRotationState::new(
                 &provider.provider_id,
                 candidates,
                 strategy,
                 chain.direct_fallback,
                 3,
             );
+            let cp = &snapshot.settings.cooldown_policy;
+            if cp.proxy_cooldown_seconds > 0.0 {
+                pool.engine.tuning.rate_limit_seconds = cp.proxy_cooldown_seconds;
+            }
+            if cp.proxy_cooldown_max_seconds > 0.0 {
+                pool.engine.tuning.rate_limit_max_seconds = cp.proxy_cooldown_max_seconds;
+            }
+            if cp.proxy_reachability_tiers.len() >= 3 {
+                pool.engine.tuning.lockout_tiers = [
+                    cp.proxy_reachability_tiers[0] as f64,
+                    cp.proxy_reachability_tiers[1] as f64,
+                    cp.proxy_reachability_tiers[2] as f64,
+                ];
+            }
             return (Some(pool), urls, strategy, chain.direct_fallback);
         }
     }
@@ -171,6 +202,14 @@ pub struct OverrideParams {
     pub prompt_cache_ttl: Option<String>,
     pub marketplace_profile: Option<String>,
     pub body_parameters: Map<String, Value>,
+    pub cleared_body_parameters: HashSet<String>,
+    pub clear_response_surface: bool,
+    pub clear_preferred_surface: bool,
+    pub clear_reasoning_preference: bool,
+    pub clear_max_output_tokens: bool,
+    pub clear_context_length: bool,
+    pub clear_prompt_cache_ttl: bool,
+    pub clear_marketplace_profile: bool,
 }
 
 impl OverrideParams {
@@ -195,32 +234,86 @@ impl OverrideParams {
             .get("parameters")
             .and_then(Value::as_object)
             .unwrap_or(obj);
-        if let Some(s) = source.get("response_surface").and_then(Value::as_str) {
-            out.response_surface = Some(s.trim().to_ascii_lowercase());
+        match source.get("response_surface") {
+            Some(Value::Null) => out.clear_response_surface = true,
+            Some(v) => {
+                if let Some(s) = v.as_str() {
+                    out.response_surface = Some(s.trim().to_ascii_lowercase());
+                }
+            }
+            None => {}
         }
-        if let Some(s) = source.get("preferred_surface").and_then(Value::as_str) {
-            out.preferred_surface = Some(s.trim().to_ascii_lowercase());
+        match source.get("preferred_surface") {
+            Some(Value::Null) => out.clear_preferred_surface = true,
+            Some(v) => {
+                if let Some(s) = v.as_str() {
+                    out.preferred_surface = Some(s.trim().to_ascii_lowercase());
+                }
+            }
+            None => {}
         }
-        if let Some(s) = source.get("reasoning_preference").and_then(Value::as_str) {
-            out.reasoning_preference = Some(s.trim().to_ascii_lowercase());
+        match source.get("reasoning_preference") {
+            Some(Value::Null) => out.clear_reasoning_preference = true,
+            Some(v) => {
+                if let Some(s) = v.as_str() {
+                    out.reasoning_preference = Some(s.trim().to_ascii_lowercase());
+                }
+            }
+            None => {}
         }
-        if let Some(n) = source.get("max_output_tokens").and_then(Value::as_u64) {
-            out.max_output_tokens = Some(n);
+        match source.get("max_output_tokens") {
+            Some(Value::Null) => out.clear_max_output_tokens = true,
+            Some(v) => {
+                if let Some(n) = v.as_u64() {
+                    out.max_output_tokens = Some(n);
+                }
+            }
+            None => {}
         }
-        if let Some(n) = source.get("context_length").and_then(Value::as_u64) {
-            out.context_length = Some(n);
+        match source.get("context_length") {
+            Some(Value::Null) => out.clear_context_length = true,
+            Some(v) => {
+                if let Some(n) = v.as_u64() {
+                    out.context_length = Some(n);
+                }
+            }
+            None => {}
         }
-        if let Some(s) = source.get("prompt_cache_ttl").and_then(Value::as_str) {
-            out.prompt_cache_ttl = Some(s.trim().to_string());
+        match source.get("prompt_cache_ttl") {
+            Some(Value::Null) => {
+                out.clear_prompt_cache_ttl = true;
+                out.prompt_cache_ttl = Some("null".to_string());
+            }
+            Some(v) => {
+                if let Some(s) = v.as_str() {
+                    out.prompt_cache_ttl = Some(s.trim().to_string());
+                } else if let Some(n) = v.as_u64() {
+                    out.prompt_cache_ttl = Some(n.to_string());
+                }
+            }
+            None => {}
         }
-        if let Some(s) = source.get("marketplace_profile").and_then(Value::as_str) {
-            out.marketplace_profile = Some(s.trim().to_string());
+        match source.get("marketplace_profile") {
+            Some(Value::Null) => {
+                out.clear_marketplace_profile = true;
+                out.marketplace_profile = Some("null".to_string());
+            }
+            Some(v) => {
+                if let Some(s) = v.as_str() {
+                    out.marketplace_profile = Some(s.trim().to_string());
+                }
+            }
+            None => {}
         }
         for key in BODY_OVERRIDE_KEYS {
-            if let Some(val) = source.get(key)
-                && !val.is_null()
-            {
-                out.body_parameters.insert(key.to_string(), val.clone());
+            if let Some(val) = source.get(key) {
+                if val.is_null() {
+                    out.cleared_body_parameters.insert(key.to_string());
+                    out.body_parameters.remove(key);
+                } else {
+                    out.cleared_body_parameters.remove(key);
+                    out.body_parameters.insert(key.to_string(), val.clone());
+                }
             }
         }
         out
@@ -230,28 +323,61 @@ impl OverrideParams {
         if other.target.is_some() {
             self.target = other.target.clone();
         }
-        if other.response_surface.is_some() {
+        if other.clear_response_surface {
+            self.response_surface = None;
+            self.clear_response_surface = true;
+        } else if other.response_surface.is_some() {
             self.response_surface = other.response_surface.clone();
+            self.clear_response_surface = false;
         }
-        if other.preferred_surface.is_some() {
+        if other.clear_preferred_surface {
+            self.preferred_surface = None;
+            self.clear_preferred_surface = true;
+        } else if other.preferred_surface.is_some() {
             self.preferred_surface = other.preferred_surface.clone();
+            self.clear_preferred_surface = false;
         }
-        if other.reasoning_preference.is_some() {
+        if other.clear_reasoning_preference {
+            self.reasoning_preference = None;
+            self.clear_reasoning_preference = true;
+        } else if other.reasoning_preference.is_some() {
             self.reasoning_preference = other.reasoning_preference.clone();
+            self.clear_reasoning_preference = false;
         }
-        if other.max_output_tokens.is_some() {
+        if other.clear_max_output_tokens {
+            self.max_output_tokens = None;
+            self.clear_max_output_tokens = true;
+        } else if other.max_output_tokens.is_some() {
             self.max_output_tokens = other.max_output_tokens;
+            self.clear_max_output_tokens = false;
         }
-        if other.context_length.is_some() {
+        if other.clear_context_length {
+            self.context_length = None;
+            self.clear_context_length = true;
+        } else if other.context_length.is_some() {
             self.context_length = other.context_length;
+            self.clear_context_length = false;
         }
-        if other.prompt_cache_ttl.is_some() {
+        if other.clear_prompt_cache_ttl {
+            self.prompt_cache_ttl = Some("null".to_string());
+            self.clear_prompt_cache_ttl = true;
+        } else if other.prompt_cache_ttl.is_some() {
             self.prompt_cache_ttl = other.prompt_cache_ttl.clone();
+            self.clear_prompt_cache_ttl = false;
         }
-        if other.marketplace_profile.is_some() {
+        if other.clear_marketplace_profile {
+            self.marketplace_profile = Some("null".to_string());
+            self.clear_marketplace_profile = true;
+        } else if other.marketplace_profile.is_some() {
             self.marketplace_profile = other.marketplace_profile.clone();
+            self.clear_marketplace_profile = false;
+        }
+        for k in &other.cleared_body_parameters {
+            self.body_parameters.remove(k);
+            self.cleared_body_parameters.insert(k.clone());
         }
         for (k, v) in &other.body_parameters {
+            self.cleared_body_parameters.remove(k);
             self.body_parameters.insert(k.clone(), v.clone());
         }
     }
@@ -728,6 +854,7 @@ mod tests {
                 marketplace: None,
                 preferred_surface: None,
                 provider_override_ttl: None,
+                image_token_family: None,
                 credentials: vec![test_cred(0), test_cred(1)],
             }],
             model_overrides,

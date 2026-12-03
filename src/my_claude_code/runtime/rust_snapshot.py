@@ -1069,6 +1069,8 @@ def _static_provider_snapshot(
         "marketplace": _provider_marketplace_id(provider_id),
         "preferred_surface": preferred_surface,
         "provider_override_ttl": provider_override_ttl,
+        "image_token_family": getattr(descriptor, "image_token_family", None)
+        or "unknown",
         "credentials": credentials,
     }
 
@@ -1129,6 +1131,7 @@ def _custom_provider_snapshot(
         "marketplace": _provider_marketplace_id(entry.provider_id),
         "preferred_surface": preferred_surface,
         "provider_override_ttl": provider_override_ttl,
+        "image_token_family": "unknown",
         "credentials": credentials,
     }
 

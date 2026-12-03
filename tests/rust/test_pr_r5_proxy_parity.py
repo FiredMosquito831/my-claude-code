@@ -643,6 +643,26 @@ def test_mcc_proxy_end_to_end_gateway_failover_corrupt_gzip_ws_and_reload(
         )
         assert st_push == 200
         assert json.loads(body_push)["generation_id"] == 3
+
+        # Wait for TelemetryRecorder SQLite commit BEFORE TerminateProcess on Windows
+        deadline = time.monotonic() + 3.0
+        committed_rows: list[dict] = []
+        committed_total = 0
+        while time.monotonic() < deadline:
+            if db_path.exists():
+                store = RequestLogStore(db_path)
+                try:
+                    rows, total = store.list_requests(limit=20)
+                    statuses = {row["status"] for row in rows}
+                    if total >= 2 and "success" in statuses and "error" in statuses:
+                        committed_rows = rows
+                        committed_total = total
+                        break
+                finally:
+                    store.close()
+            time.sleep(0.05)
+        assert committed_total >= 2
+        assert len(committed_rows) >= 2
     finally:
         proc.terminate()
         try:
@@ -1008,10 +1028,16 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
             proc.kill()
         upstream_srv.shutdown()
 
-    # Verify cost_usd & cost_source persisted in requests.db
+    # Verify cost_usd & cost_source persisted in requests.db + request_stats_detail rollup
     assert len(cost_rows) == 1
     cost_usd, cost_source = cost_rows[0]
     assert cost_source == SOURCE_MODELS_DEV
     assert cost_source in ALL_COST_SOURCES
     # 12 input @ $1/M + 3 output @ $2/M = 0.000018 USD
     assert cost_usd == pytest.approx((12 * 1.0 + 3 * 2.0) / 1_000_000.0)
+    with sqlite3.connect(db_path) as conn:
+        detail_rows = conn.execute(
+            "SELECT kind, a, b, count, requests FROM request_stats_detail WHERE provider = 'custom_mock'"
+        ).fetchall()
+    assert detail_rows, "expected request_stats_detail rows for recovered attempt"
+    assert any(row[0] == "fallback" and row[3] >= 1 for row in detail_rows)
