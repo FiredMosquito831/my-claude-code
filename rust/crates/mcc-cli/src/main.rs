@@ -34,9 +34,8 @@ use mcc_net::wireproxy::{
 use mcc_route::{
     OutputTokenLimits, PromptCacheLifetimeChoice, ReasoningControl, ReasoningDialect,
     ReasoningEffort, RecoveryContext, RouteRequest, adapt_reasoning_policy,
-    chat_prompt_cache_family_for, choose_prompt_cache_lifetime, classify_recovery_complaint,
-    prompt_cache_family_for, prompt_cache_gateway_family, resolve_max_output_tokens,
-    resolve_prompt_cache_ask, resolve_route_plan,
+    choose_prompt_cache_lifetime, classify_recovery_complaint, prompt_cache_family_for_surface,
+    resolve_max_output_tokens, resolve_prompt_cache_ask, resolve_route_plan,
 };
 use mcc_sqlite::export::{ExportFormat, ExportScope, export_from_store};
 use mcc_sqlite::search::{
@@ -46,7 +45,8 @@ use mcc_sqlite::search::{
 use mcc_sqlite::store::{DictKind, QueryFilter, RequestLogStore, RequestRecord};
 use mcc_sqlite::zstd_codec::pack_input_blob;
 use mcc_wire::anthropic::{
-    ReasoningReplayMode, anthropic_message_to_openai_chat, anthropic_request_to_openai_chat,
+    OPENAI_TOOL_NAME_MAX_LENGTH, OpenAIToolNameCodec, ReasoningReplayMode,
+    anthropic_message_to_openai_chat, anthropic_request_to_openai_chat,
     anthropic_sse_to_openai_chat_sse,
 };
 use mcc_wire::gemini::{
@@ -54,13 +54,14 @@ use mcc_wire::gemini::{
     gemini_request_to_anthropic, gemini_response_to_anthropic, gemini_sse_to_anthropic_sse,
 };
 use mcc_wire::openai_chat::{
-    openai_chat_request_to_anthropic, openai_chat_response_to_anthropic,
-    openai_chat_sse_to_anthropic_sse,
+    openai_chat_request_to_anthropic, openai_chat_response_to_anthropic_with_codec,
+    openai_chat_sse_to_anthropic_sse_with_codec, try_openai_chat_request_to_anthropic,
 };
 use mcc_wire::openai_responses::{
-    anthropic_message_to_openai_responses, anthropic_request_to_openai_responses,
-    anthropic_sse_to_openai_responses_sse, openai_responses_request_to_anthropic,
-    openai_responses_response_to_anthropic, openai_responses_sse_to_anthropic_sse,
+    anthropic_message_to_openai_responses_with_tools, anthropic_request_to_openai_responses,
+    anthropic_sse_to_openai_responses_sse_with_tools, openai_responses_request_to_anthropic,
+    openai_responses_response_to_anthropic_with_codec,
+    openai_responses_sse_to_anthropic_sse_with_codec, try_openai_responses_request_to_anthropic,
 };
 use mcc_wire::{
     ImageTokenFamily, TokenCountRequest, count_text_tokens, estimate_text_tokens, get_token_count,
@@ -687,14 +688,59 @@ fn run_wire_translate(args: &[String]) -> Result<ExitCode> {
         .map(|s| ReasoningReplayMode::from_str_lossy(&s))
         .unwrap_or(ReasoningReplayMode::Disabled);
     let target_model = optional_value(args, "--model");
+    let strict = has_flag(args, "--strict");
+    let tool_codec: Option<OpenAIToolNameCodec> = optional_value(args, "--tool-names-json")
+        .map(|raw_names| {
+            let names: Vec<String> =
+                serde_json::from_str(&raw_names).context("parse --tool-names-json")?;
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            Ok::<OpenAIToolNameCodec, anyhow::Error>(OpenAIToolNameCodec::from_names(
+                refs,
+                OPENAI_TOOL_NAME_MAX_LENGTH,
+            ))
+        })
+        .transpose()?;
+    let responses_tools: Option<Vec<Value>> = optional_value(args, "--tools-json")
+        .map(|raw_tools| serde_json::from_str(&raw_tools).context("parse --tools-json"))
+        .transpose()?;
 
     match kind.as_str() {
         "request" => {
             let input: Value = serde_json::from_str(&raw).context("parse input request JSON")?;
             let canonical = match from.as_str() {
                 "anthropic" => input,
-                "openai_chat" => openai_chat_request_to_anthropic(&input),
-                "openai_responses" => openai_responses_request_to_anthropic(&input),
+                "openai_chat" => {
+                    if strict {
+                        match try_openai_chat_request_to_anthropic(&input) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string(&err.to_openai_error_payload())?
+                                );
+                                return Ok(ExitCode::from(2));
+                            }
+                        }
+                    } else {
+                        openai_chat_request_to_anthropic(&input)
+                    }
+                }
+                "openai_responses" => {
+                    if strict {
+                        match try_openai_responses_request_to_anthropic(&input) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string(&err.to_openai_error_payload())?
+                                );
+                                return Ok(ExitCode::from(2));
+                            }
+                        }
+                    } else {
+                        openai_responses_request_to_anthropic(&input)
+                    }
+                }
                 "gemini" => gemini_request_to_anthropic(
                     &input,
                     target_model.as_deref().unwrap_or("gemini-2.5-pro"),
@@ -718,8 +764,12 @@ fn run_wire_translate(args: &[String]) -> Result<ExitCode> {
             let input: Value = serde_json::from_str(&raw).context("parse input response JSON")?;
             let canonical = match from.as_str() {
                 "anthropic" => input,
-                "openai_chat" => openai_chat_response_to_anthropic(&input),
-                "openai_responses" => openai_responses_response_to_anthropic(&input),
+                "openai_chat" => {
+                    openai_chat_response_to_anthropic_with_codec(&input, tool_codec.as_ref())
+                }
+                "openai_responses" => {
+                    openai_responses_response_to_anthropic_with_codec(&input, tool_codec.as_ref())
+                }
                 "gemini" => gemini_response_to_anthropic(
                     &input,
                     target_model.as_deref().unwrap_or("gemini-2.5-pro"),
@@ -729,7 +779,10 @@ fn run_wire_translate(args: &[String]) -> Result<ExitCode> {
             let translated = match to.as_str() {
                 "anthropic" => canonical,
                 "openai_chat" => anthropic_message_to_openai_chat(&canonical),
-                "openai_responses" => anthropic_message_to_openai_responses(&canonical),
+                "openai_responses" => anthropic_message_to_openai_responses_with_tools(
+                    &canonical,
+                    responses_tools.as_deref(),
+                ),
                 "gemini" => anthropic_message_to_gemini(&canonical),
                 other => bail!("unsupported --to protocol '{other}'"),
             };
@@ -738,15 +791,21 @@ fn run_wire_translate(args: &[String]) -> Result<ExitCode> {
         "sse" => {
             let anth_sse = match from.as_str() {
                 "anthropic" => raw,
-                "openai_chat" => openai_chat_sse_to_anthropic_sse(&raw),
-                "openai_responses" => openai_responses_sse_to_anthropic_sse(&raw),
+                "openai_chat" => {
+                    openai_chat_sse_to_anthropic_sse_with_codec(&raw, tool_codec.clone())
+                }
+                "openai_responses" => {
+                    openai_responses_sse_to_anthropic_sse_with_codec(&raw, tool_codec.clone())
+                }
                 "gemini" => gemini_sse_to_anthropic_sse(&raw),
                 other => bail!("unsupported --from protocol '{other}'"),
             };
             let target_sse = match to.as_str() {
                 "anthropic" => anth_sse.clone(),
                 "openai_chat" => anthropic_sse_to_openai_chat_sse(&anth_sse),
-                "openai_responses" => anthropic_sse_to_openai_responses_sse(&anth_sse),
+                "openai_responses" => {
+                    anthropic_sse_to_openai_responses_sse_with_tools(&anth_sse, responses_tools)
+                }
                 "gemini" => anthropic_sse_to_gemini_sse(&anth_sse),
                 other => bail!("unsupported --to protocol '{other}'"),
             };
@@ -849,13 +908,10 @@ fn run_route_plan(args: &[String]) -> Result<ExitCode> {
 
     let prompt_cache: Option<PromptCacheLifetimeChoice> =
         if let Some(primary) = plan.active_candidates.first() {
-            let family = match extra.wire_protocol.as_deref() {
-                Some("anthropic") => prompt_cache_family_for(&primary.provider_id)
-                    .or_else(|| Some(prompt_cache_gateway_family())),
-                _ => chat_prompt_cache_family_for(&primary.provider_id, &primary.model_id)
-                    .or_else(|| prompt_cache_family_for(&primary.provider_id)),
-            };
-            if let Some(fam) = family {
+            let surface = extra.wire_protocol.as_deref().unwrap_or("openai_chat");
+            if let Some(fam) =
+                prompt_cache_family_for_surface(surface, &primary.provider_id, &primary.model_id)
+            {
                 resolve_prompt_cache_ask(
                     extra.model_override_ttl.as_deref(),
                     extra.provider_override_ttl.as_deref(),
