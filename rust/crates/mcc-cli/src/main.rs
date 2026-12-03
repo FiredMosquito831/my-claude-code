@@ -35,7 +35,7 @@ use mcc_route::{
     OutputTokenLimits, PromptCacheLifetimeChoice, ReasoningControl, ReasoningDialect,
     ReasoningEffort, RecoveryContext, RouteRequest, adapt_reasoning_policy,
     choose_prompt_cache_lifetime, classify_recovery_complaint, prompt_cache_family_for_surface,
-    resolve_max_output_tokens, resolve_prompt_cache_ask, resolve_route_plan,
+    resolve_max_output_tokens, resolve_prompt_cache_ask, resolve_route_plan_with_harness,
 };
 use mcc_sqlite::export::{ExportFormat, ExportScope, export_from_store};
 use mcc_sqlite::search::{
@@ -640,6 +640,8 @@ Subcommands:
 #[derive(Deserialize, Default)]
 struct RoutePlanStdin {
     #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
     model_overrides: HashMap<String, String>,
     #[serde(default)]
     requested_max_tokens: Option<u64>,
@@ -884,12 +886,14 @@ fn run_route_plan(args: &[String]) -> Result<ExitCode> {
         RoutePlanStdin::default()
     };
 
-    let plan = resolve_route_plan(
+    let harness = optional_value(args, "--harness").or_else(|| extra.harness.clone());
+    let plan = resolve_route_plan_with_harness(
         &snapshot,
         &RouteRequest {
             tier_or_model: tier,
             model_overrides: extra.model_overrides,
         },
+        harness.as_deref(),
     );
 
     let limits = extra.limits.unwrap_or_default();

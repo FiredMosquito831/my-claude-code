@@ -182,6 +182,24 @@ pub struct ProviderSnapshot {
     pub proxy_chain: Vec<String>,
     #[serde(default)]
     pub credentials: Vec<CredentialSlotSnapshot>,
+    #[serde(default)]
+    pub credential_rotation_policy: String,
+    #[serde(default)]
+    pub rate_limit: Option<u32>,
+    #[serde(default)]
+    pub rate_window: Option<u32>,
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub retry_attempts: Option<u32>,
+    #[serde(default)]
+    pub cache_affinity: Option<String>,
+    #[serde(default)]
+    pub marketplace: Option<String>,
+    #[serde(default)]
+    pub preferred_surface: Option<String>,
+    #[serde(default)]
+    pub provider_override_ttl: Option<u64>,
 }
 
 /// Non-secret reasoning capabilities for one model in `RuntimeSnapshot`.
@@ -229,19 +247,35 @@ pub struct ModelMetaSnapshot {
     #[serde(default)]
     pub cache_write_price: Option<f64>,
     #[serde(default)]
+    pub cache_write_1h_price: Option<f64>,
+    #[serde(default)]
     pub supported_parameters: Option<Vec<String>>,
     #[serde(default)]
     pub default_parameters: Option<Vec<(String, serde_json::Value)>>,
     #[serde(default)]
     pub declared_surfaces: Vec<String>,
+    #[serde(default)]
+    pub additional_speed_tiers: Vec<String>,
+    #[serde(default)]
+    pub service_tiers: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub default_service_tier: Option<String>,
+    #[serde(default)]
+    pub is_primary_route: bool,
+    #[serde(default)]
+    pub force_no_thinking: bool,
 }
 
 fn default_connect_timeout() -> f64 {
-    10.0
+    60.0
 }
 
 fn default_read_timeout() -> f64 {
-    120.0
+    300.0
+}
+
+fn default_write_timeout() -> f64 {
+    60.0
 }
 
 fn default_keepalive_mode() -> String {
@@ -268,6 +302,55 @@ fn default_reasoning_pref() -> String {
     "inherit".to_string()
 }
 
+fn default_reasoning_policy() -> String {
+    "client".to_string()
+}
+
+fn default_fallback_retry_first() -> String {
+    "skip".to_string()
+}
+
+fn default_credential_rotation_policy() -> String {
+    "failover".to_string()
+}
+
+fn default_tool_result_image_delivery() -> String {
+    "auto".to_string()
+}
+
+/// Rate-limit cooldown and credential/proxy lockout policy captured in `SettingsSnapshot`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CooldownPolicySnapshot {
+    pub mode: String,
+    pub seconds: f64,
+    pub max_seconds: f64,
+    pub routes_around_model: bool,
+    pub lockout_tiers: Vec<u64>,
+    pub model_bench_escalation: Vec<u64>,
+    pub step_over_floor: f64,
+    pub proxy_cooldown_seconds: f64,
+    pub proxy_cooldown_max_seconds: f64,
+    pub proxy_reachability_tiers: Vec<u64>,
+}
+
+impl Default for CooldownPolicySnapshot {
+    fn default() -> Self {
+        Self {
+            mode: "provider".to_string(),
+            seconds: 60.0,
+            max_seconds: 3600.0,
+            routes_around_model: false,
+            lockout_tiers: vec![60, 300, 1800],
+            model_bench_escalation: Vec::new(),
+            step_over_floor: 5.0,
+            proxy_cooldown_seconds: 300.0,
+            proxy_cooldown_max_seconds: 3600.0,
+            proxy_reachability_tiers: vec![60, 300, 3600],
+        }
+    }
+}
+
 /// Non-secret runtime settings needed by the native Rust proxy gateway.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -276,10 +359,22 @@ pub struct SettingsSnapshot {
     pub connect_timeout: f64,
     #[serde(default = "default_read_timeout")]
     pub read_timeout: f64,
+    #[serde(default = "default_write_timeout")]
+    pub write_timeout: f64,
     pub fallback_first_token_timeout: f64,
     pub fallback_total_timeout: f64,
     pub fallback_stall_timeout: f64,
+    pub fallback_reasoning_answer_timeout: f64,
     pub fallback_attempt_share_floor: f64,
+    #[serde(default = "default_true")]
+    pub fallback_on_reasoning_only: bool,
+    #[serde(default = "default_fallback_retry_first")]
+    pub fallback_retry_first: String,
+    pub fallback_cooldown_step_over_floor: f64,
+    #[serde(default = "default_true")]
+    pub fallback_end_cleanly_after_commit: bool,
+    #[serde(default = "default_true")]
+    pub fallback_resume_after_commit: bool,
     pub fallback_skip_kinds: Vec<String>,
     pub fallback_bench_enabled: bool,
     pub fallback_eject_after_failures: u32,
@@ -288,6 +383,13 @@ pub struct SettingsSnapshot {
     pub fallback_eject_window: u32,
     pub fallback_eject_failure_rate: f64,
     pub fallback_eject_min_samples: u32,
+    pub provider_retry_attempts: u32,
+    pub provider_retry_backoff_base_seconds: f64,
+    pub provider_retry_backoff_max_seconds: f64,
+    pub provider_retry_backoff_jitter_seconds: f64,
+    pub provider_rate_limit: u32,
+    pub provider_rate_window: u32,
+    pub provider_max_concurrency: u32,
     pub stream_early_retry_attempts: u32,
     pub stream_midstream_recovery_attempts: u32,
     pub stream_commit_holdback_seconds: f64,
@@ -300,8 +402,14 @@ pub struct SettingsSnapshot {
     pub rate_limit_cooldown_seconds: f64,
     pub rate_limit_cooldown_max_seconds: f64,
     pub rate_limit_cooldown_mode: String,
+    pub rate_limit_routes_around_model: bool,
     pub credential_lockout_tiers: Vec<u64>,
     pub credential_model_bench_escalation: Vec<u64>,
+    #[serde(default = "default_credential_rotation_policy")]
+    pub credential_rotation_policy: String,
+    pub cooldown_policy: CooldownPolicySnapshot,
+    #[serde(default = "default_reasoning_policy")]
+    pub reasoning_policy: String,
     pub reasoning_adaptive: String,
     #[serde(default = "default_reasoning_pref")]
     pub reasoning_mythos: String,
@@ -314,6 +422,7 @@ pub struct SettingsSnapshot {
     #[serde(default = "default_reasoning_pref")]
     pub reasoning_haiku: String,
     pub reasoning_effort_budget_ratios: Vec<f64>,
+    pub reasoning_answer_floor_max: u64,
     pub max_output_tokens_unknown_default: Option<u64>,
     pub max_output_tokens_floor: Option<u64>,
     pub max_output_tokens_ceiling: Option<u64>,
@@ -339,6 +448,9 @@ pub struct SettingsSnapshot {
     pub chat_structured_reasoning: bool,
     pub mistral_prompt_cache_affinity: bool,
     #[serde(default = "default_true")]
+    pub chatgpt_oauth_session_affinity: bool,
+    pub chatgpt_oauth_service_tier: Option<String>,
+    #[serde(default = "default_true")]
     pub enable_title_generation_skip: bool,
     #[serde(default = "default_true")]
     pub enable_suggestion_mode_skip: bool,
@@ -352,8 +464,15 @@ pub struct SettingsSnapshot {
     pub tool_result_trim_keep_head_chars: usize,
     pub tool_result_trim_keep_tail_chars: usize,
     pub tool_result_trim_protect_recent_results: usize,
+    pub model_vision: Option<String>,
+    pub model_vision_fallbacks: Option<String>,
     #[serde(default = "default_vision_adapter_mode")]
     pub vision_adapter_mode: String,
+    #[serde(default = "default_tool_result_image_delivery")]
+    pub tool_result_image_delivery: String,
+    pub image_max_long_edge: u32,
+    pub image_jpeg_quality: u32,
+    pub describe_concurrency: u32,
     #[serde(default = "default_image_detail")]
     pub image_detail: String,
     pub model_visibility_allow: String,
@@ -373,6 +492,11 @@ pub struct SettingsSnapshot {
     pub request_log_compress_bodies: bool,
     #[serde(default = "default_true")]
     pub enable_web_server_tools: bool,
+    #[serde(default = "default_true")]
+    pub marketplace_public_market: bool,
+    #[serde(default = "default_true")]
+    pub web_search_enabled: bool,
+    pub web_search_country: Option<String>,
 }
 
 impl Default for SettingsSnapshot {
@@ -380,10 +504,17 @@ impl Default for SettingsSnapshot {
         Self {
             connect_timeout: default_connect_timeout(),
             read_timeout: default_read_timeout(),
+            write_timeout: default_write_timeout(),
             fallback_first_token_timeout: 0.0,
             fallback_total_timeout: 0.0,
             fallback_stall_timeout: 0.0,
-            fallback_attempt_share_floor: 0.0,
+            fallback_reasoning_answer_timeout: 0.0,
+            fallback_attempt_share_floor: 3600.0,
+            fallback_on_reasoning_only: true,
+            fallback_retry_first: default_fallback_retry_first(),
+            fallback_cooldown_step_over_floor: 5.0,
+            fallback_end_cleanly_after_commit: true,
+            fallback_resume_after_commit: true,
             fallback_skip_kinds: vec!["invalid_request".to_string()],
             fallback_bench_enabled: false,
             fallback_eject_after_failures: 3,
@@ -392,6 +523,13 @@ impl Default for SettingsSnapshot {
             fallback_eject_window: 20,
             fallback_eject_failure_rate: 0.5,
             fallback_eject_min_samples: 5,
+            provider_retry_attempts: 2,
+            provider_retry_backoff_base_seconds: 2.0,
+            provider_retry_backoff_max_seconds: 5.0,
+            provider_retry_backoff_jitter_seconds: 0.5,
+            provider_rate_limit: 300,
+            provider_rate_window: 2,
+            provider_max_concurrency: 300,
             stream_early_retry_attempts: 1,
             stream_midstream_recovery_attempts: 1,
             stream_commit_holdback_seconds: 0.0,
@@ -403,8 +541,12 @@ impl Default for SettingsSnapshot {
             rate_limit_cooldown_seconds: 60.0,
             rate_limit_cooldown_max_seconds: 3600.0,
             rate_limit_cooldown_mode: "provider".to_string(),
+            rate_limit_routes_around_model: false,
             credential_lockout_tiers: vec![60, 300, 1800],
             credential_model_bench_escalation: Vec::new(),
+            credential_rotation_policy: default_credential_rotation_policy(),
+            cooldown_policy: CooldownPolicySnapshot::default(),
+            reasoning_policy: default_reasoning_policy(),
             reasoning_adaptive: "auto".to_string(),
             reasoning_mythos: default_reasoning_pref(),
             reasoning_fable: default_reasoning_pref(),
@@ -412,6 +554,7 @@ impl Default for SettingsSnapshot {
             reasoning_sonnet: default_reasoning_pref(),
             reasoning_haiku: default_reasoning_pref(),
             reasoning_effort_budget_ratios: Vec::new(),
+            reasoning_answer_floor_max: 16_384,
             max_output_tokens_unknown_default: None,
             max_output_tokens_floor: None,
             max_output_tokens_ceiling: None,
@@ -429,6 +572,8 @@ impl Default for SettingsSnapshot {
             responses_plaintext_replay: false,
             chat_structured_reasoning: false,
             mistral_prompt_cache_affinity: false,
+            chatgpt_oauth_session_affinity: true,
+            chatgpt_oauth_service_tier: None,
             enable_title_generation_skip: true,
             enable_suggestion_mode_skip: true,
             enable_probe_auto_response: true,
@@ -440,7 +585,13 @@ impl Default for SettingsSnapshot {
             tool_result_trim_keep_head_chars: 4_000,
             tool_result_trim_keep_tail_chars: 4_000,
             tool_result_trim_protect_recent_results: 2,
+            model_vision: None,
+            model_vision_fallbacks: None,
             vision_adapter_mode: default_vision_adapter_mode(),
+            tool_result_image_delivery: default_tool_result_image_delivery(),
+            image_max_long_edge: 1568,
+            image_jpeg_quality: 0,
+            describe_concurrency: 3,
             image_detail: default_image_detail(),
             model_visibility_allow: String::new(),
             model_visibility_deny: String::new(),
@@ -452,6 +603,9 @@ impl Default for SettingsSnapshot {
             request_inflight_enabled: true,
             request_log_compress_bodies: true,
             enable_web_server_tools: true,
+            marketplace_public_market: true,
+            web_search_enabled: true,
+            web_search_country: None,
         }
     }
 }
@@ -486,6 +640,8 @@ pub struct RuntimeSnapshot {
     pub models_metadata: BTreeMap<String, ModelMetaSnapshot>,
     #[serde(default)]
     pub harness_tiers: serde_json::Value,
+    #[serde(default)]
+    pub marketplace_profiles: serde_json::Value,
 }
 
 /// Secret-safe summary of one credential slot.
@@ -854,6 +1010,15 @@ mod tests {
                     refresh_token: Some("rt-super-secret-refresh-token".to_string()),
                     metadata,
                 }],
+                credential_rotation_policy: "round_robin".to_string(),
+                rate_limit: Some(300),
+                rate_window: Some(2),
+                max_concurrency: Some(300),
+                retry_attempts: Some(2),
+                cache_affinity: None,
+                marketplace: None,
+                preferred_surface: Some("responses".to_string()),
+                provider_override_ttl: Some(60),
             }],
             model_overrides: BTreeMap::new(),
             proxy_chains,
@@ -867,6 +1032,7 @@ mod tests {
             settings: SettingsSnapshot::default(),
             models_metadata: BTreeMap::new(),
             harness_tiers: serde_json::Value::Null,
+            marketplace_profiles: serde_json::Value::Null,
         }
     }
 
@@ -970,5 +1136,49 @@ mod tests {
         assert_eq!(loaded, snap);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deserializes_minimal_legacy_snapshot_with_serde_defaults() {
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "generation_id": 42,
+            "emitted_at_unix_ms": 1_760_000_000_000_i64,
+            "trigger": "legacy",
+            "config_dir": "/tmp/mcc",
+            "port": 8082,
+            "server": {
+                "host": "127.0.0.1",
+                "port": 8082,
+                "log_level": "INFO"
+            },
+            "providers": [
+                {
+                    "provider_id": "openai",
+                    "display_name": "OpenAI",
+                    "provider_type": "openai",
+                    "base_url": "https://api.openai.com/v1"
+                }
+            ],
+            "models_metadata": {
+                "openai/gpt-5": {
+                    "kind": "chat"
+                }
+            }
+        });
+        let parsed: RuntimeSnapshot =
+            from_json_str(&legacy_json.to_string()).expect("legacy json parses");
+        parsed.validate().expect("legacy snapshot validates");
+        assert_eq!(parsed.settings.credential_rotation_policy, "failover");
+        assert_eq!(parsed.settings.cooldown_policy.seconds, 60.0);
+        assert_eq!(parsed.settings.cooldown_policy.step_over_floor, 5.0);
+        assert_eq!(parsed.settings.connect_timeout, 60.0);
+        assert_eq!(parsed.providers[0].credential_rotation_policy, "");
+        assert_eq!(parsed.providers[0].preferred_surface, None);
+        assert!(!parsed.models_metadata["openai/gpt-5"].force_no_thinking);
+        assert_eq!(
+            parsed.models_metadata["openai/gpt-5"].cache_write_1h_price,
+            None
+        );
     }
 }

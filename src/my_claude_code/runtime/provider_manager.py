@@ -298,6 +298,7 @@ class ProviderRuntimeManager:
         else:
             target_dir = config_dir
         catalogue_records = None
+        model_kinds: dict[str, str] = {}
         with contextlib.suppress(Exception):
             from my_claude_code.application.catalogue_model import (
                 build_catalogue_models,
@@ -305,8 +306,14 @@ class ProviderRuntimeManager:
             from my_claude_code.application.catalogue_snapshot import (
                 read_catalogue_snapshot,
             )
+            from my_claude_code.application.model_kinds import (
+                CHAT_KIND,
+                media_rail_placements,
+                resolve_model_kind,
+            )
             from my_claude_code.config.harness_tiers import current_harness_tiers
 
+            tiers = current_harness_tiers()
             snap = read_catalogue_snapshot(self)
             if snap is not None:
                 catalogue_records = snap.records
@@ -314,8 +321,33 @@ class ProviderRuntimeManager:
                 catalogue_records = build_catalogue_models(
                     self._current.settings,
                     self,
-                    harness_tiers=current_harness_tiers(),
+                    harness_tiers=tiers,
                 )
+            modalities = self.model_modalities_lookup()
+            kind_words = self.model_kind_words_lookup()
+            live = self.openrouter_live_catalogue()
+            litellm = self.litellm_model_catalogue()
+            type_lookup = self.models_dev_type_lookup()
+            placements = media_rail_placements(self._current.settings, tiers)
+            cached_map = self._model_cache.cached_model_ids()
+            for provider_id, models in cached_map.items():
+                for model_id in models:
+                    ref = f"{provider_id}/{model_id}"
+                    resolved_kind = resolve_model_kind(
+                        ref,
+                        modalities=modalities,
+                        placements=placements,
+                        kind_words=kind_words,
+                        live=live,
+                        litellm=litellm,
+                        models_dev_type=type_lookup,
+                    )
+                    if resolved_kind.kinds is None or CHAT_KIND in resolved_kind.kinds:
+                        model_kinds[ref] = CHAT_KIND
+                    elif resolved_kind.kinds:
+                        model_kinds[ref] = sorted(resolved_kind.kinds)[0]
+                    else:
+                        model_kinds[ref] = "non_chat"
         return emit_runtime_snapshot(
             self._current.settings,
             generation_id=self._current.generation_id,
@@ -327,6 +359,8 @@ class ProviderRuntimeManager:
             catalogue_from_store=self._catalogue_from_store,
             connected_provider_ids=self._connected_provider_ids(),
             catalogue_records=catalogue_records,
+            model_kinds=model_kinds or None,
+            published_row_lookup=self.model_published_row,
         )
 
     @property

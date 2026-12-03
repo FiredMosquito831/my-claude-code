@@ -1372,3 +1372,147 @@ def test_gemini_thought_signatures_unicode_tokens_and_prompt_cache_parity(
     )
     assert gem_pc["prompt_cache"]["family"]["family_id"] == "automatic"
     assert gem_pc["prompt_cache"]["sent"] is None
+
+
+def test_route_plan_parity_gateway_prefix_tier_collision_harness_tiers_and_duplicates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from my_claude_code.application.routing import ModelRouter
+    from my_claude_code.config import harness_tiers as harness_tiers_module
+    from my_claude_code.config.harness_tiers import HarnessTierOverride, HarnessTiers
+    from my_claude_code.config.settings import Settings
+    from my_claude_code.runtime.rust_snapshot import emit_runtime_snapshot
+
+    ht_doc = HarnessTiers(
+        harnesses={
+            "opencode": {
+                "good": HarnessTierOverride(
+                    model=None,
+                    fallbacks=("openai/gpt-5",),
+                    paused=(),
+                ),
+                "medium": HarnessTierOverride(
+                    model="anthropic/claude-sonnet-4",
+                    fallbacks=("openai/gpt-5-mini",),
+                    paused=(),
+                ),
+            }
+        }
+    )
+    ht_path = tmp_path / "harness_tiers.json"
+    ht_path.write_text(json.dumps(ht_doc.as_document()), encoding="utf-8")
+    monkeypatch.setattr(harness_tiers_module, "harness_tiers_path", lambda: ht_path)
+
+    settings = Settings(port=8083).model_copy(
+        update={
+            "model": "anthropic/claude-opus-4",
+            "model_fallbacks": "openai/gpt-5",
+            "model_opus": "open_router/anthropic/claude-opus-4.5",
+            "model_opus_fallbacks": "openai/gpt-5, openai/gpt-5, anthropic/claude-opus-4",
+            "model_sonnet": "anthropic/claude-sonnet-4",
+            "model_sonnet_paused": "anthropic/claude-sonnet-4",
+        }
+    )
+    snap_path = tmp_path / "runtime_snapshot.json"
+    emit_runtime_snapshot(
+        settings,
+        config_dir=tmp_path,
+        snapshot_path=snap_path,
+        connected_provider_ids=("anthropic", "open_router", "openai"),
+    )
+
+    py_router = ModelRouter(settings, harness_tiers=lambda: ht_doc)
+
+    def _rust_active_refs(
+        tier_or_model: str, *, harness: str | None = None
+    ) -> list[str]:
+        args = [
+            "route-plan",
+            "--snapshot",
+            str(snap_path),
+            "--tier",
+            tier_or_model,
+        ]
+        if harness is not None:
+            args.extend(["--harness", harness])
+        out = _run_cli(args)
+        return [c["model_ref"] for c in out["plan"]["active_candidates"]]
+
+    def _py_refs(tier_or_model: str, *, harness: str | None = None) -> list[str]:
+        return [
+            r.provider_model_ref
+            for r in py_router.resolve_chain(tier_or_model, harness=harness)
+        ]
+
+    def _rust_provider_models(
+        tier_or_model: str, *, harness: str | None = None
+    ) -> list[tuple[str, str]]:
+        args = [
+            "route-plan",
+            "--snapshot",
+            str(snap_path),
+            "--tier",
+            tier_or_model,
+        ]
+        if harness is not None:
+            args.extend(["--harness", harness])
+        out = _run_cli(args)
+        return [
+            (c["provider_id"], c["model_id"]) for c in out["plan"]["active_candidates"]
+        ]
+
+    def _py_provider_models(
+        tier_or_model: str, *, harness: str | None = None
+    ) -> list[tuple[str, str]]:
+        return [
+            (r.provider_id, r.provider_model)
+            for r in py_router.resolve_chain(tier_or_model, harness=harness)
+        ]
+
+    # 1. Gateway prefix stripping (`anthropic/openai/gpt-5` -> `openai/gpt-5`) vs native `anthropic/...`
+    assert _rust_active_refs("anthropic/openai/gpt-5") == ["openai/gpt-5"]
+    assert _rust_active_refs("anthropic/claude-sonnet-4") == [
+        "anthropic/claude-sonnet-4"
+    ]
+
+    # 2. Direct provider/model containing tier words ("opus") is NEVER captured by tier rails or model_fallbacks
+    for ref in (
+        "open_router/anthropic/claude-opus-4.5",
+        "anthropic/open_router/anthropic/claude-opus-4.5",
+    ):
+        assert (
+            _rust_provider_models(ref)
+            == _py_provider_models(ref)
+            == [("open_router", "anthropic/claude-opus-4.5")]
+        )
+
+    # 3. Duplicate entries in tier chain preserved for retry-twice parity
+    assert (
+        _rust_active_refs("mcc/good")
+        == _py_refs("mcc/good")
+        == [
+            "open_router/anthropic/claude-opus-4.5",
+            "openai/gpt-5",
+            "openai/gpt-5",
+            "anthropic/claude-opus-4",
+        ]
+    )
+
+    # 4. Harness tiers: middle-state global primary + harness fallbacks (`mcc/good` with `--harness opencode` matches Python, and Rust also accepts `mcc/opencode/good`)
+    assert (
+        _rust_active_refs("mcc/good", harness="opencode")
+        == _py_refs("mcc/good", harness="opencode")
+        == _rust_active_refs("mcc/opencode/good")
+        == [
+            "open_router/anthropic/claude-opus-4.5",
+            "openai/gpt-5",
+        ]
+    )
+
+    # 5. Harness context (`--harness opencode`) with `mcc/medium` isolates from global pause
+    assert (
+        _rust_active_refs("mcc/medium", harness="opencode")
+        == _py_refs("mcc/medium", harness="opencode")
+        == ["anthropic/claude-sonnet-4", "openai/gpt-5-mini"]
+    )
