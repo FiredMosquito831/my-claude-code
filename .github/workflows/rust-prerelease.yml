@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Prerelease tag targeting rust-migration (e.g. v8.85.0-rust.1)"
+        description: "Prerelease tag targeting rust-migration (e.g. v8.86.0-rust.1)"
         required: true
         type: string
 
