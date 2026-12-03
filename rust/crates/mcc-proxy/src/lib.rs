@@ -6,6 +6,7 @@ pub mod health;
 pub mod learned_facts;
 pub mod optimizations;
 pub mod proxy_fallback;
+pub mod runtime_policy;
 pub mod snapshot_watch;
 pub mod telemetry;
 pub mod upstream;

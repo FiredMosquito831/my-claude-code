@@ -200,6 +200,8 @@ pub struct ProviderSnapshot {
     pub preferred_surface: Option<String>,
     #[serde(default)]
     pub provider_override_ttl: Option<u64>,
+    #[serde(default)]
+    pub image_token_family: Option<String>,
 }
 
 /// Non-secret reasoning capabilities for one model in `RuntimeSnapshot`.
@@ -1019,6 +1021,7 @@ mod tests {
                 marketplace: None,
                 preferred_surface: Some("responses".to_string()),
                 provider_override_ttl: Some(60),
+                image_token_family: Some("openai_patch".to_string()),
             }],
             model_overrides: BTreeMap::new(),
             proxy_chains,

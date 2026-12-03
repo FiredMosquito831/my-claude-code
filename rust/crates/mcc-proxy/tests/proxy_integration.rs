@@ -14,8 +14,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use mcc_core::snapshot::{
-    CatalogueSnapshot, CredentialSlotSnapshot, ProviderSnapshot, RUNTIME_SNAPSHOT_SCHEMA_VERSION,
-    RouteSnapshot, RuntimeSnapshot, ServerSnapshot, write_owner_only,
+    CatalogueSnapshot, CredentialSlotSnapshot, ModelMetaSnapshot, ModelReasoningMetaSnapshot,
+    ProviderSnapshot, RUNTIME_SNAPSHOT_SCHEMA_VERSION, RouteSnapshot, RuntimeSnapshot,
+    ServerSnapshot, write_owner_only,
 };
 use mcc_proxy::auth::sha256_hex_lowercase;
 use mcc_proxy::upstream::{CHATGPT_OAUTH_ZSTD_THRESHOLD_BYTES, UpstreamClientPool};
@@ -221,6 +222,7 @@ fn build_snapshot(
                 marketplace: None,
                 preferred_surface: None,
                 provider_override_ttl: None,
+                image_token_family: None,
                 credentials: vec![
                     CredentialSlotSnapshot {
                         slot_index: 0,
@@ -269,6 +271,7 @@ fn build_snapshot(
                 marketplace: None,
                 preferred_surface: None,
                 provider_override_ttl: None,
+                image_token_family: None,
                 credentials: vec![CredentialSlotSnapshot {
                     slot_index: 0,
                     kind: "oauth".to_string(),
@@ -530,5 +533,844 @@ async fn gateway_handles_auth_failover_zstd_corrupt_gzip_static_and_sqlite() {
 
     let free_port = pick_free_loopback_port().unwrap();
     assert!(free_port > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_models_list_parity_and_kind_filtering() {
+    let dir = temp_dir("models-parity");
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let snap_path = dir.join("runtime_snapshot.json");
+    let db_path = dir.join("requests.db");
+    let token = "models-token";
+
+    let mut snap = build_snapshot(proxy_port, &dir, "127.0.0.1:9".parse().unwrap(), token);
+    snap.settings.harness_tier_aliases = true;
+    snap.routes.rails.insert(
+        "model_good".to_string(),
+        vec!["mock_openai/gpt-5".to_string()],
+    );
+    snap.harness_tiers = json!({
+        "harnesses": {
+            "codex": {
+                "good": { "model": "mock_openai/gpt-5" }
+            }
+        }
+    });
+    if let Some(p) = snap
+        .providers
+        .iter_mut()
+        .find(|p| p.provider_id == "mock_openai")
+    {
+        p.models = vec![
+            "gpt-5".to_string(),
+            "unlisted-chat".to_string(),
+            "dall-e-3".to_string(),
+        ];
+    }
+    snap.models_metadata.insert(
+        "anthropic/mock_openai/gpt-5".to_string(),
+        ModelMetaSnapshot {
+            kind: "chat".to_string(),
+            context_length: Some(128_000),
+            max_output_tokens: Some(16_384),
+            ..ModelMetaSnapshot::default()
+        },
+    );
+    snap.models_metadata.insert(
+        "anthropic/mock_openai/dall-e-3".to_string(),
+        ModelMetaSnapshot {
+            kind: "image".to_string(),
+            ..ModelMetaSnapshot::default()
+        },
+    );
+    write_owner_only(&snap_path, &snap).unwrap();
+
+    let gateway = spawn_gateway_on_listener(
+        proxy_listener,
+        ProxyConfig {
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+            snapshot_path: Some(snap_path),
+            db_path: Some(db_path),
+            ..ProxyConfig::default()
+        },
+    )
+    .unwrap();
+
+    let base = format!("http://{}", gateway.local_addr);
+    let client = UpstreamClientPool::new().client_for_proxy(None).unwrap();
+    let resp = client
+        .get(format!("{base}/v1/models"))
+        .header("x-api-key", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = read_json(resp).await;
+    let data = body["data"].as_array().unwrap();
+
+    let find_model = |id: &str| data.iter().find(|m| m["id"] == id);
+    // Tier aliases with `(p)` parens and inherited metadata
+    let mcc_good = find_model("mcc/good").expect("mcc/good present");
+    assert_eq!(mcc_good["display_name"], "Good (mock_openai/gpt-5)");
+    assert_eq!(mcc_good["metadata"]["context_length"], 128_000);
+    assert!(find_model("anthropic/mcc/good").is_some());
+    let codex_good = find_model("anthropic/mcc/codex/good").expect("codex tier alias");
+    assert_eq!(codex_good["display_name"], "Good (codex)");
+
+    // SUPPORTED_CLAUDE_MODELS always have null metadata
+    let claude_sonnet = find_model("claude-sonnet-4-20250514").expect("supported claude model");
+    assert!(claude_sonnet["metadata"].is_null());
+
+    // gateway_model_id fallback emits unlisted chat models even without metadata
+    assert!(find_model("anthropic/mock_openai/unlisted-chat").is_some());
+
+    // Non-chat `meta.kind` entries are filtered out
+    assert!(find_model("anthropic/mock_openai/dall-e-3").is_none());
+
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_anthropic_prefix_routing_and_tier_word_collision() {
+    let dir = temp_dir("prefix-collision");
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = captured.clone();
+    let upstream_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Bytes| {
+            let cap = cap_clone.clone();
+            async move {
+                let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                cap.lock().unwrap().push(v.clone());
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "chat-col-1",
+                        "object": "chat.completion",
+                        "model": v["model"],
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let snap_path = dir.join("runtime_snapshot.json");
+    let token = "prefix-token";
+
+    let mut snap = build_snapshot(proxy_port, &dir, upstream_addr, token);
+    snap.settings.reasoning_opus = "high".to_string();
+    snap.routes.rails.insert(
+        "opus".to_string(),
+        vec!["mock_openai/opus-rail-model".to_string()],
+    );
+    snap.models_metadata.insert(
+        "mock_openai/gpt-opus-1".to_string(),
+        ModelMetaSnapshot {
+            kind: "chat".to_string(),
+            reasoning: Some(ModelReasoningMetaSnapshot {
+                can_reason: Some(true),
+                supports_effort_control: Some(true),
+                supported_efforts: Some(vec!["low".to_string(), "high".to_string()]),
+                ..ModelReasoningMetaSnapshot::default()
+            }),
+            ..ModelMetaSnapshot::default()
+        },
+    );
+    snap.models_metadata.insert(
+        "mock_openai/opus-rail-model".to_string(),
+        ModelMetaSnapshot {
+            kind: "chat".to_string(),
+            reasoning: Some(ModelReasoningMetaSnapshot {
+                can_reason: Some(true),
+                supports_effort_control: Some(true),
+                supported_efforts: Some(vec!["low".to_string(), "high".to_string()]),
+                ..ModelReasoningMetaSnapshot::default()
+            }),
+            ..ModelMetaSnapshot::default()
+        },
+    );
+    write_owner_only(&snap_path, &snap).unwrap();
+
+    let gateway = spawn_gateway_on_listener(
+        proxy_listener,
+        ProxyConfig {
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+            snapshot_path: Some(snap_path),
+            ..ProxyConfig::default()
+        },
+    )
+    .unwrap();
+    let base = format!("http://{}", gateway.local_addr);
+    let client = UpstreamClientPool::new().client_for_proxy(None).unwrap();
+
+    // 1. Direct `anthropic/<provider>/<model>` whose model name contains "opus" must NOT collide with opus tier
+    let r1 = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", token)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "anthropic/mock_openai/gpt-opus-1",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // 2. `anthropic/claude-opus-4-20250514` when `anthropic` provider is absent routes to `opus` tier rail + gets `reasoning_opus = high`
+    let r2 = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", token)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "anthropic/claude-opus-4-20250514",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    {
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["model"], "gpt-opus-1");
+        assert!(calls[0].get("reasoning_effort").is_none());
+        assert_eq!(calls[1]["model"], "opus-rail-model");
+        assert_eq!(calls[1]["reasoning_effort"], "high");
+    }
+
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_openai_doors_validation_tool_codec_trim_params_and_responses_url() {
+    let dir = temp_dir("doors-codec-trim");
+    #[derive(Default)]
+    struct StateLog {
+        chat_bodies: Vec<(HeaderMap, Value)>,
+        responses_bodies: Vec<Value>,
+    }
+    let ulog = Arc::new(Mutex::new(StateLog::default()));
+    let u1 = ulog.clone();
+    let u2 = ulog.clone();
+
+    let upstream_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let u = u1.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let is_stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                    let tool_name = v["tools"][0]["function"]["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    u.lock().unwrap().chat_bodies.push((headers, v.clone()));
+                    if is_stream {
+                        let sse = format!(
+                            "data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{{\"name\":\"{tool_name}\",\"arguments\":\"{{\\\"x\\\":1}}\"}}}}]}},\"finish_reason\":null}}]}}\n\n\
+                             data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":4}}}}\n\n\
+                             data: [DONE]\n\n"
+                        );
+                        return (
+                            StatusCode::OK,
+                            [(
+                                axum::http::header::CONTENT_TYPE,
+                                HeaderValue::from_static("text/event-stream"),
+                            )],
+                            sse,
+                        )
+                            .into_response();
+                    }
+                    let msg = if tool_name.is_empty() {
+                        json!({"role": "assistant", "content": "Trimmed OK"})
+                    } else {
+                        json!({
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": "tc_1",
+                                "type": "function",
+                                "function": {"name": tool_name, "arguments": "{\"x\":1}"}
+                            }]
+                        })
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "chat-1",
+                            "object": "chat.completion",
+                            "model": "gpt-5",
+                            "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(move |body: Bytes| {
+                let u = u2.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    u.lock().unwrap().responses_bodies.push(v);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "resp-root-1",
+                            "model": "o3",
+                            "status": "completed",
+                            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Responses Root OK"}]}],
+                            "usage": {"input_tokens": 6, "output_tokens": 3}
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let snap_path = dir.join("runtime_snapshot.json");
+    let token = "doors-token";
+
+    let mut snap = build_snapshot(proxy_port, &dir, upstream_addr, token);
+    snap.settings.enable_tool_result_trimming = true;
+    snap.settings.tool_result_trim_read = "on".to_string();
+    snap.settings.tool_result_trim_threshold_chars = 100;
+    snap.settings.tool_result_trim_keep_head_chars = 15;
+    snap.settings.tool_result_trim_keep_tail_chars = 15;
+    snap.settings.tool_result_trim_protect_recent_results = 0;
+
+    if let Some(p) = snap
+        .providers
+        .iter_mut()
+        .find(|p| p.provider_id == "mock_openai")
+    {
+        p.cache_affinity = Some("both".to_string());
+    }
+    snap.providers.push(ProviderSnapshot {
+        provider_id: "openai_root".to_string(),
+        display_name: "OpenAI Root".to_string(),
+        provider_type: "openai".to_string(),
+        custom: true,
+        // Root URL without `/v1` must resolve to `/v1/responses`
+        base_url: format!("http://{upstream_addr}"),
+        enabled: true,
+        connected: true,
+        models: vec!["o3".to_string()],
+        headers: BTreeMap::new(),
+        effective_surfaces: vec!["responses".to_string()],
+        proxy_chain: Vec::new(),
+        credential_rotation_policy: String::new(),
+        rate_limit: None,
+        rate_window: None,
+        max_concurrency: None,
+        retry_attempts: None,
+        cache_affinity: None,
+        marketplace: None,
+        preferred_surface: None,
+        provider_override_ttl: None,
+        image_token_family: None,
+        credentials: vec![CredentialSlotSnapshot {
+            slot_index: 0,
+            kind: "api_key".to_string(),
+            label: "sk-o3".to_string(),
+            source: "test".to_string(),
+            enabled: true,
+            account_id: None,
+            expires_at_unix_s: None,
+            secret: Some("sk-o3-secret".to_string()),
+            refresh_token: None,
+            metadata: BTreeMap::new(),
+        }],
+    });
+    snap.models_metadata.insert(
+        "mock_openai/gpt-5".to_string(),
+        ModelMetaSnapshot {
+            kind: "chat".to_string(),
+            supported_parameters: Some(vec![
+                "temperature".to_string(),
+                "max_tokens".to_string(),
+                "prompt_cache_key".to_string(),
+            ]),
+            default_parameters: Some(vec![("temperature".to_string(), json!(0.25))]),
+            ..ModelMetaSnapshot::default()
+        },
+    );
+    write_owner_only(&snap_path, &snap).unwrap();
+
+    let gateway = spawn_gateway_on_listener(
+        proxy_listener,
+        ProxyConfig {
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+            snapshot_path: Some(snap_path),
+            ..ProxyConfig::default()
+        },
+    )
+    .unwrap();
+    let base = format!("http://{}", gateway.local_addr);
+    let client = UpstreamClientPool::new().client_for_proxy(None).unwrap();
+
+    // 1. `n != 1` returns 400 on `/v1/chat/completions`
+    let bad_n = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "mock_openai/gpt-5",
+                "n": 2,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_n.status(), 400);
+
+    // 2. Same-dialect `/v1/chat/completions` trim MUST NOT bypass with stale `raw_door_body`,
+    //    AND applies `default_parameters` (`temperature: 0.25`), `supported_parameters` filtering (`top_k` removed), and `x-affinity`!
+    let long_tool_out = (1..=20)
+        .map(|i| format!("{i:04}\t{}", "z".repeat(20)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trim_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "mock_openai/gpt-5",
+                "top_k": 40,
+                "messages": [
+                    {"role": "assistant", "tool_calls": [{"id": "tu_1", "type": "function", "function": {"name": "Read", "arguments": "{\"file_path\":\"a.txt\"}"}}]},
+                    {"role": "tool", "tool_call_id": "tu_1", "content": long_tool_out},
+                    {"role": "user", "content": "summarize"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trim_resp.status(), 200);
+
+    // 3. Long (>64 char) tool name codec decode roundtrip (non-stream + stream) on `/v1/chat/completions`
+    let long_tool_name =
+        "mcp__server__very_long_namespace_and_operation_name_exceeding_sixty_four_chars";
+    assert!(long_tool_name.len() > 64);
+    let codec_sync = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "mock_openai/gpt-5",
+                "messages": [{"role": "user", "content": "call tool"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": long_tool_name, "parameters": {"type": "object", "properties": {}}}
+                }]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(codec_sync.status(), 200);
+    let codec_sync_json = read_json(codec_sync).await;
+    assert_eq!(
+        codec_sync_json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        long_tool_name
+    );
+
+    let codec_sse = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "mock_openai/gpt-5",
+                "stream": true,
+                "messages": [{"role": "user", "content": "call tool stream"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": long_tool_name, "parameters": {"type": "object", "properties": {}}}
+                }]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(codec_sse.status(), 200);
+    let sse_text = codec_sse.text().await.unwrap();
+    assert!(
+        sse_text.contains(long_tool_name),
+        "expected decoded long tool name in SSE: {sse_text}"
+    );
+
+    // 4. OpenAiResponses `/v1` root URL routing
+    let resp_root = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", token)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "openai_root/o3",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "hello responses"}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_root.status(), 200);
+    let resp_root_json = read_json(resp_root).await;
+    assert_eq!(resp_root_json["content"][0]["text"], "Responses Root OK");
+
+    {
+        let guard = ulog.lock().unwrap();
+        let (hdrs0, body0) = &guard.chat_bodies[0];
+        assert!(hdrs0.contains_key("x-affinity"));
+        assert!(body0.get("prompt_cache_key").is_some());
+        assert_eq!(body0["temperature"], 0.25);
+        assert!(body0.get("top_k").is_none());
+        let body0_str = serde_json::to_string(body0).unwrap();
+        assert!(body0_str.contains("TRIMMED THIS TOOL RESULT"));
+
+        let (_, body1) = &guard.chat_bodies[1];
+        let sent_name = body1["tools"][0]["function"]["name"].as_str().unwrap();
+        assert!(sent_name.len() <= 64);
+        assert_ne!(sent_name, long_tool_name);
+
+        assert_eq!(guard.responses_bodies.len(), 1);
+    }
+
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_recovery_rungs_and_learned_facts_v2() {
+    let dir = temp_dir("recovery-rungs");
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = captured.clone();
+
+    let upstream_app = Router::new().route(
+        "/v1/messages",
+        post(move |body: Bytes| {
+            let cap = cap_clone.clone();
+            async move {
+                let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                cap.lock().unwrap().push(v.clone());
+
+                if v.get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|t| t.get("strict").is_some()))
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "tools[0].strict is not supported by this endpoint"
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+
+                if v.get("thinking")
+                    .and_then(|t| t.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("adaptive")
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "thinking.type: 'adaptive' is not supported for this model"
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+
+                if v.get("output_config")
+                    .and_then(|oc| oc.get("effort"))
+                    .is_some()
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "output_config.effort is not supported"
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+
+                if v.get("output_config")
+                    .and_then(|oc| oc.get("format"))
+                    .is_some()
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "output_config.format structured output is not supported"
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "msg_rec_ok",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": v["model"],
+                        "content": [{"type": "text", "text": "Recovered All Rungs"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 100, "output_tokens": 50}
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let snap_path = dir.join("runtime_snapshot.json");
+    let db_path = dir.join("requests.db");
+    let token = "recovery-token";
+
+    let mut snap = build_snapshot(proxy_port, &dir, upstream_addr, token);
+    snap.providers.push(ProviderSnapshot {
+        provider_id: "anth_mock".to_string(),
+        display_name: "Anthropic Mock".to_string(),
+        provider_type: "anthropic".to_string(),
+        custom: true,
+        base_url: format!("http://{upstream_addr}/v1"),
+        enabled: true,
+        connected: true,
+        models: vec!["claude-test".to_string()],
+        headers: BTreeMap::new(),
+        effective_surfaces: vec!["messages".to_string()],
+        proxy_chain: Vec::new(),
+        credential_rotation_policy: String::new(),
+        rate_limit: None,
+        rate_window: None,
+        max_concurrency: None,
+        retry_attempts: None,
+        cache_affinity: None,
+        marketplace: None,
+        preferred_surface: None,
+        provider_override_ttl: None,
+        image_token_family: None,
+        credentials: vec![CredentialSlotSnapshot {
+            slot_index: 0,
+            kind: "api_key".to_string(),
+            label: "sk-anth".to_string(),
+            source: "test".to_string(),
+            enabled: true,
+            account_id: None,
+            expires_at_unix_s: None,
+            secret: Some("sk-anth-1".to_string()),
+            refresh_token: None,
+            metadata: BTreeMap::new(),
+        }],
+    });
+    snap.models_metadata.insert(
+        "anth_mock/claude-test".to_string(),
+        ModelMetaSnapshot {
+            kind: "chat".to_string(),
+            input_price: Some(3.0),
+            output_price: Some(15.0),
+            ..ModelMetaSnapshot::default()
+        },
+    );
+    write_owner_only(&snap_path, &snap).unwrap();
+
+    let gateway = spawn_gateway_on_listener(
+        proxy_listener,
+        ProxyConfig {
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+            snapshot_path: Some(snap_path),
+            db_path: Some(db_path.clone()),
+            ..ProxyConfig::default()
+        },
+    )
+    .unwrap();
+    let base = format!("http://{}", gateway.local_addr);
+    let client = UpstreamClientPool::new().client_for_proxy(None).unwrap();
+
+    // 1. Trigger `tools[].strict` -> `thinking.type = adaptive` -> `output_config.format` prompt fallback
+    let r1 = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", token)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "anth_mock/claude-test",
+                "max_tokens": 4096,
+                "thinking": {"type": "adaptive"},
+                "output_config": {
+                    "format": {
+                        "type": "json_schema",
+                        "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                    }
+                },
+                "tools": [{"name": "ping", "strict": true, "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "run"}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let r1_json = read_json(r1).await;
+    assert_eq!(r1_json["content"][0]["text"], "Recovered All Rungs");
+
+    // Verify adaptive downgraded to manual budget_tokens + structured output injected into system
+    let calls_count_after_r1 = {
+        let calls = captured.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last["thinking"]["type"], "enabled");
+        assert_eq!(last["thinking"]["budget_tokens"], 1024);
+        assert!(last["tools"][0].get("strict").is_none());
+        assert!(last.get("output_config").is_none());
+        let sys_text = last["system"].as_str().unwrap_or("");
+        assert!(sys_text.contains("JSON"));
+        calls.len()
+    };
+
+    // 2. Trigger `output_config.effort` rejection while preserving manual `thinking`!
+    let r2 = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", token)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "anth_mock/claude-test",
+                "max_tokens": 4096,
+                "thinking": {"type": "enabled", "budget_tokens": 2048},
+                "output_config": {"effort": "high"},
+                "messages": [{"role": "user", "content": "effort test"}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    // 3. Subsequent request with `thinking` + `output_config.effort` should immediately strip `output_config.effort`
+    //    via learned_facts v2 WITHOUT stripping `thinking`, succeeding in a single attempt!
+    let count_before_r3 = captured.lock().unwrap().len();
+    assert!(count_before_r3 > calls_count_after_r1);
+    let r3 = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", token)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "anth_mock/claude-test",
+                "max_tokens": 4096,
+                "thinking": {"type": "enabled", "budget_tokens": 2048},
+                "output_config": {"effort": "high"},
+                "messages": [{"role": "user", "content": "learned test"}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 200);
+    {
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), count_before_r3 + 1);
+        let r3_body = calls.last().unwrap();
+        assert_eq!(r3_body["thinking"]["type"], "enabled");
+        assert!(r3_body.get("output_config").is_none());
+    }
+
+    let facts_raw = std::fs::read_to_string(dir.join("learned_facts.json")).unwrap();
+    let facts_doc: Value = serde_json::from_str(&facts_raw).unwrap();
+    assert_eq!(facts_doc["version"], 2);
+    let kinds: Vec<&str> = facts_doc["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["fact_kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"effort_value_rejected"));
+    assert!(kinds.contains(&"structured_output_unsupported"));
+    assert!(kinds.contains(&"reasoning_field_rejected"));
+
+    gateway.shutdown().await;
+
+    // Verify 1e6x cost persisted properly: (100 * 3.0 + 50 * 15.0) / 1e6 = 0.00105 USD per request
+    let store = RequestLogStore::open_read_only(&db_path).unwrap();
+    let rows = store.list_requests(&QueryFilter::default()).unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        let cost = row.cost_usd.expect("cost_usd recorded");
+        assert!((cost - 0.00105).abs() < 1e-9);
+    }
+    store.close();
     let _ = std::fs::remove_dir_all(&dir);
 }

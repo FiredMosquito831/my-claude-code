@@ -529,7 +529,12 @@ pub fn resolve_route_plan_with_harness(
         if let Some(ov) = req
             .model_overrides
             .get(&direct_ref)
+            .or_else(|| req.model_overrides.get(&direct_ref.to_ascii_lowercase()))
             .or_else(|| req.model_overrides.get(req.tier_or_model.trim()))
+            .or_else(|| {
+                req.model_overrides
+                    .get(&req.tier_or_model.trim().to_ascii_lowercase())
+            })
             .filter(|v| !v.trim().is_empty())
         {
             raw_refs.push(ov.trim().to_string());
@@ -659,6 +664,7 @@ mod tests {
             marketplace: None,
             preferred_surface: None,
             provider_override_ttl: None,
+            image_token_family: None,
             credentials: Vec::new(),
         }
     }
