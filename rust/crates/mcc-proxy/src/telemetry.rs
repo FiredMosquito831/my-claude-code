@@ -10,13 +10,43 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use axum::http::HeaderMap;
 use mcc_core::snapshot::{ModelMetaSnapshot, SettingsSnapshot};
 use mcc_sqlite::search::{BlobUnits, RequestSearchStore, extract_search_units, search_index_path};
-use mcc_sqlite::store::{RequestLogStore, RequestRecord, RouteAttemptInput, format_utc_iso};
+use mcc_sqlite::store::{
+    CapturedImageInput, RequestLogStore, RequestRecord, RouteAttemptInput, format_utc_iso,
+};
 use mcc_sqlite::zstd_codec::{pack_input_blob, pack_rest_blob};
+use mcc_wire::image_tokens::decode_base64_and_dimensions;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 const SEARCH_QUEUE_CAPACITY: usize = 2048;
 const TEXT_CAP_CHARS: usize = 524_288;
+const MAX_MEDIA_NESTING: usize = 4;
+
+/// Divisor converting USD-per-million-token catalogue rates into USD per single token.
+pub const TOKENS_PER_MILLION: f64 = 1_000_000.0;
+
+/// Valid `cost_source` values matching `src/my_claude_code/application/cost.py::ALL_COST_SOURCES`.
+pub const COST_SOURCE_PROVIDER: &str = "provider";
+pub const COST_SOURCE_MODELS_DEV: &str = "models_dev";
+pub const COST_SOURCE_LITELLM: &str = "litellm";
+pub const COST_SOURCE_CROSS_PROVIDER: &str = "cross_provider";
+pub const COST_SOURCE_MODELS_DEV_BACKFILL: &str = "models_dev_backfill";
+pub const COST_SOURCE_LITELLM_BACKFILL: &str = "litellm_backfill";
+pub const COST_SOURCE_CROSS_PROVIDER_BACKFILL: &str = "cross_provider_backfill";
+pub const COST_SOURCE_UNPRICED: &str = "unpriced";
+pub const COST_SOURCE_UNPRICED_1H_WRITE: &str = "unpriced_1h_write";
+
+pub const ALL_COST_SOURCES: [&str; 9] = [
+    COST_SOURCE_PROVIDER,
+    COST_SOURCE_MODELS_DEV,
+    COST_SOURCE_LITELLM,
+    COST_SOURCE_CROSS_PROVIDER,
+    COST_SOURCE_MODELS_DEV_BACKFILL,
+    COST_SOURCE_LITELLM_BACKFILL,
+    COST_SOURCE_CROSS_PROVIDER_BACKFILL,
+    COST_SOURCE_UNPRICED,
+    COST_SOURCE_UNPRICED_1H_WRITE,
+];
 
 /// Lazily initialized handle to `mcc_sqlite::RequestLogStore` + `RequestSearchStore`.
 #[derive(Clone)]
@@ -91,6 +121,7 @@ impl TelemetryRecorder {
                     match job {
                         SearchJob::Blobs(blobs) => {
                             let _ = store.add_blobs(&blobs);
+                            let _ = store.train_dictionary_if_due();
                         }
                         SearchJob::Flush(done) => {
                             let _ = done.send(());
@@ -126,6 +157,22 @@ impl TelemetryRecorder {
             && let Some(tx) = self.search_tx.lock().expect("search tx lock").as_ref()
         {
             let _ = tx.try_send(SearchJob::Blobs(search_blobs));
+        }
+    }
+
+    pub fn store(&self) -> Option<Arc<RequestLogStore>> {
+        self.store.lock().expect("telemetry store lock").clone()
+    }
+
+    pub fn flush(&self) {
+        if let Some(tx) = self.search_tx.lock().expect("search tx lock").as_ref() {
+            let (done_tx, done_rx) = mpsc::channel();
+            if tx.send(SearchJob::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+        if let Some(s) = self.store() {
+            let _ = s.flush();
         }
     }
 
@@ -341,14 +388,18 @@ pub fn now_unix_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn sha256_text_hex(text: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write as _;
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+pub fn sha256_text_hex(text: &str) -> String {
+    sha256_bytes_hex(text.as_bytes())
 }
 
 pub struct ClientRequestMeta {
@@ -513,37 +564,170 @@ pub fn extract_request_params_json(body: &Value) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-pub fn count_request_images(canonical_anthropic: &Value) -> i64 {
+fn parse_data_url_image(url: &str) -> Option<(Option<String>, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(";base64,")?;
+    let mime = meta.trim();
+    let media_type = (!mime.is_empty()).then(|| mime.to_ascii_lowercase());
+    Some((media_type, data))
+}
+
+fn capture_image_block(kind: &str, block: &Value) -> CapturedImageInput {
+    if let Some(source) = block.get("source").and_then(Value::as_object) {
+        let media_type = source
+            .get("media_type")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(data) = source
+            .get("data")
+            .or_else(|| source.get("base64"))
+            .and_then(Value::as_str)
+        {
+            if let Some((raw, dims)) = decode_base64_and_dimensions(data) {
+                return CapturedImageInput {
+                    sha256: sha256_bytes_hex(&raw),
+                    kind: kind.to_string(),
+                    media_type,
+                    source_bytes: Some(raw.len() as i64),
+                    width: dims.map(|d| i64::from(d.width)),
+                    height: dims.map(|d| i64::from(d.height)),
+                    ..CapturedImageInput::default()
+                };
+            }
+            return CapturedImageInput {
+                sha256: sha256_text_hex(data),
+                kind: kind.to_string(),
+                media_type,
+                ..CapturedImageInput::default()
+            };
+        }
+        if let Some(url) = source.get("url").and_then(Value::as_str) {
+            if let Some((parsed_mime, data)) = parse_data_url_image(url)
+                && let Some((raw, dims)) = decode_base64_and_dimensions(data)
+            {
+                return CapturedImageInput {
+                    sha256: sha256_bytes_hex(&raw),
+                    kind: kind.to_string(),
+                    media_type: media_type.or(parsed_mime),
+                    source_bytes: Some(raw.len() as i64),
+                    width: dims.map(|d| i64::from(d.width)),
+                    height: dims.map(|d| i64::from(d.height)),
+                    ..CapturedImageInput::default()
+                };
+            }
+            return CapturedImageInput {
+                sha256: sha256_text_hex(url),
+                kind: kind.to_string(),
+                media_type,
+                ..CapturedImageInput::default()
+            };
+        }
+        return CapturedImageInput {
+            sha256: sha256_text_hex(""),
+            kind: kind.to_string(),
+            media_type,
+            ..CapturedImageInput::default()
+        };
+    }
+
+    let url = block
+        .get("image_url")
+        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+        .or_else(|| block.get("url").and_then(Value::as_str))
+        .unwrap_or("");
+    if let Some((parsed_mime, data)) = parse_data_url_image(url)
+        && let Some((raw, dims)) = decode_base64_and_dimensions(data)
+    {
+        return CapturedImageInput {
+            sha256: sha256_bytes_hex(&raw),
+            kind: kind.to_string(),
+            media_type: parsed_mime,
+            source_bytes: Some(raw.len() as i64),
+            width: dims.map(|d| i64::from(d.width)),
+            height: dims.map(|d| i64::from(d.height)),
+            ..CapturedImageInput::default()
+        };
+    }
+    CapturedImageInput {
+        sha256: sha256_text_hex(url),
+        kind: kind.to_string(),
+        ..CapturedImageInput::default()
+    }
+}
+
+fn collect_visual_blocks(block: &Value, depth: usize, out: &mut Vec<CapturedImageInput>) {
+    if depth > MAX_MEDIA_NESTING {
+        return;
+    }
+    let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
+    if matches!(ty, "image" | "document" | "image_url" | "input_image") {
+        out.push(capture_image_block(ty, block));
+    } else if ty == "tool_result"
+        && let Some(content) = block.get("content")
+    {
+        if let Some(nested) = content.as_array() {
+            for inner in nested {
+                collect_visual_blocks(inner, depth + 1, out);
+            }
+        } else if content.is_object() {
+            collect_visual_blocks(content, depth + 1, out);
+        }
+    }
+}
+
+/// Extract `CapturedImageInput` records from a canonical Anthropic request payload.
+pub fn extract_captured_images(canonical_anthropic: &Value) -> Vec<CapturedImageInput> {
     let Some(msgs) = canonical_anthropic
         .get("messages")
         .and_then(Value::as_array)
     else {
-        return 0;
+        return Vec::new();
     };
-    let mut count = 0i64;
+    let mut out = Vec::new();
     for msg in msgs {
         let Some(arr) = msg.get("content").and_then(Value::as_array) else {
             continue;
         };
         for block in arr {
-            let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
-            if ty == "image" || ty == "image_url" || ty == "input_image" {
-                count += 1;
-            } else if ty == "tool_result"
-                && let Some(nested) = block.get("content").and_then(Value::as_array)
-            {
-                for inner in nested {
-                    let inner_ty = inner.get("type").and_then(Value::as_str).unwrap_or("");
-                    if inner_ty == "image" || inner_ty == "image_url" {
-                        count += 1;
-                    }
-                }
-            }
+            collect_visual_blocks(block, 0, &mut out);
         }
     }
-    count
+    out
 }
 
+pub fn count_request_images(canonical_anthropic: &Value) -> i64 {
+    extract_captured_images(canonical_anthropic).len() as i64
+}
+
+/// Extract Anthropic `usage.cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`.
+pub fn extract_cache_write_split(usage: &Value) -> (Option<i64>, Option<i64>) {
+    let Some(split) = usage.get("cache_creation").and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let five_min = split
+        .get("ephemeral_5m_input_tokens")
+        .and_then(Value::as_i64);
+    let one_hour = split
+        .get("ephemeral_1h_input_tokens")
+        .and_then(Value::as_i64);
+    (five_min, one_hour)
+}
+
+/// Token counts and optional reported / 1-hour write rate inputs for cost calculation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CostUsageInput {
+    pub reported_usd: Option<f64>,
+    pub tokens_in: Option<i64>,
+    pub tokens_out: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub cache_write_1h_tokens: Option<i64>,
+    pub cache_write_1h_price_per_million: Option<f64>,
+}
+
+/// Compute request cost in USD and its valid `cost_source` label (`cost.py::ALL_COST_SOURCES`).
+///
+/// `ModelMetaSnapshot.*_price` stores USD per **million** tokens (matching `CatalogueModel`).
 pub fn compute_cost_usd(
     meta: Option<&ModelMetaSnapshot>,
     tokens_in: Option<i64>,
@@ -551,24 +735,74 @@ pub fn compute_cost_usd(
     cache_read_tokens: Option<i64>,
     cache_write_tokens: Option<i64>,
 ) -> (Option<f64>, Option<String>) {
+    compute_cost_usd_with_split(
+        meta,
+        CostUsageInput {
+            tokens_in,
+            tokens_out,
+            cache_read_tokens,
+            cache_write_tokens,
+            ..CostUsageInput::default()
+        },
+    )
+}
+
+/// Compute cost with optional upstream-reported USD and 1-hour cache-write split.
+pub fn compute_cost_usd_with_split(
+    meta: Option<&ModelMetaSnapshot>,
+    input: CostUsageInput,
+) -> (Option<f64>, Option<String>) {
+    if let Some(usd) = input.reported_usd {
+        return (Some(usd), Some(COST_SOURCE_PROVIDER.to_string()));
+    }
     let Some(m) = meta else {
         return (None, None);
     };
-    let (Some(in_p), Some(out_p)) = (m.input_price, m.output_price) else {
-        return (None, None);
-    };
-    let t_in = tokens_in.unwrap_or(0).max(0) as f64;
-    let t_out = tokens_out.unwrap_or(0).max(0) as f64;
-    let t_cr = cache_read_tokens.unwrap_or(0).max(0) as f64;
-    let t_cw = cache_write_tokens.unwrap_or(0).max(0) as f64;
-    if t_in == 0.0 && t_out == 0.0 && t_cr == 0.0 && t_cw == 0.0 {
+    let t_in = input.tokens_in.unwrap_or(0).max(0);
+    let t_out = input.tokens_out.unwrap_or(0).max(0);
+    let t_cr = input.cache_read_tokens.unwrap_or(0).max(0);
+    let t_cw = input.cache_write_tokens.unwrap_or(0).max(0);
+    if t_in == 0 && t_out == 0 && t_cr == 0 && t_cw == 0 {
         return (None, None);
     }
+    // `RateCard.covers`: every non-zero token counter must have a stated rate.
+    if (t_in > 0 && m.input_price.is_none())
+        || (t_out > 0 && m.output_price.is_none())
+        || (t_cr > 0 && m.cache_read_price.is_none())
+        || (t_cw > 0 && m.cache_write_price.is_none())
+    {
+        return (None, None);
+    }
+
+    let one_hour = match input.cache_write_1h_tokens {
+        Some(v) if v > 0 && t_cw > 0 => v.min(t_cw),
+        _ => 0,
+    };
+    let in_p = m.input_price.unwrap_or(0.0);
+    let out_p = m.output_price.unwrap_or(0.0);
     let cr_p = m.cache_read_price.unwrap_or(0.0);
     let cw_p = m.cache_write_price.unwrap_or(0.0);
-    // Prices stored in CatalogueModel are per-token (or per-million if > 0.01? In CatalogueModel input_price is USD per token).
-    let total = t_in * in_p + t_out * out_p + t_cr * cr_p + t_cw * cw_p;
-    (Some(total), Some("catalogue_snapshot".to_string()))
+
+    if one_hour > 0 {
+        let Some(rate_1h) = input.cache_write_1h_price_per_million else {
+            return (None, Some(COST_SOURCE_UNPRICED_1H_WRITE.to_string()));
+        };
+        let five_min = t_cw - one_hour;
+        let total = ((t_in as f64) * in_p
+            + (t_out as f64) * out_p
+            + (t_cr as f64) * cr_p
+            + (five_min as f64) * cw_p
+            + (one_hour as f64) * rate_1h)
+            / TOKENS_PER_MILLION;
+        return (Some(total), Some(COST_SOURCE_MODELS_DEV.to_string()));
+    }
+
+    let total = ((t_in as f64) * in_p
+        + (t_out as f64) * out_p
+        + (t_cr as f64) * cr_p
+        + (t_cw as f64) * cw_p)
+        / TOKENS_PER_MILLION;
+    (Some(total), Some(COST_SOURCE_MODELS_DEV.to_string()))
 }
 
 pub fn extract_input_text_summary(body: &Value) -> String {
@@ -689,9 +923,15 @@ pub struct TelemetryRecordParams {
     pub tokens_out: Option<i64>,
     pub est_tokens_in: Option<i64>,
     pub input_image_count: Option<i64>,
+    pub image_delivery: Option<String>,
+    pub images: Vec<CapturedImageInput>,
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
+    pub cache_write_5m_tokens: Option<i64>,
+    pub cache_write_1h_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
     pub ttft_ms: Option<f64>,
+    pub ttft_winner_ms: Option<f64>,
     pub duration_ms: f64,
     pub status: String,
     pub error_kind: Option<String>,
@@ -742,9 +982,15 @@ impl Default for TelemetryRecordParams {
             tokens_out: None,
             est_tokens_in: None,
             input_image_count: None,
+            image_delivery: None,
+            images: Vec::new(),
             cache_read_tokens: None,
             cache_write_tokens: None,
+            cache_write_5m_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: None,
             ttft_ms: None,
+            ttft_winner_ms: None,
             duration_ms: 0.0,
             status: String::new(),
             error_kind: None,
@@ -804,6 +1050,10 @@ pub fn build_request_record(p: TelemetryRecordParams) -> RequestRecord {
         (None, None, None, None)
     };
 
+    let input_image_count = p
+        .input_image_count
+        .or_else(|| (!p.images.is_empty()).then_some(p.images.len() as i64));
+
     RequestRecord {
         id: p.request_id,
         ts_epoch,
@@ -834,11 +1084,16 @@ pub fn build_request_record(p: TelemetryRecordParams) -> RequestRecord {
         tokens_in: p.tokens_in,
         tokens_out: p.tokens_out,
         est_tokens_in: p.est_tokens_in,
-        input_image_count: p.input_image_count,
+        input_image_count,
+        image_delivery: p.image_delivery,
+        images: p.images,
         cache_read_tokens: p.cache_read_tokens,
         cache_write_tokens: p.cache_write_tokens,
+        cache_write_5m_tokens: p.cache_write_5m_tokens,
+        cache_write_1h_tokens: p.cache_write_1h_tokens,
+        reasoning_tokens: p.reasoning_tokens,
         ttft_ms: p.ttft_ms,
-        ttft_winner_ms: p.ttft_ms,
+        ttft_winner_ms: p.ttft_winner_ms.or(p.ttft_ms),
         duration_ms: Some(p.duration_ms),
         status: p.status,
         error_kind: p.error_kind,
@@ -880,4 +1135,176 @@ fn deduplicate_tools(tools: Vec<Value>) -> Vec<Value> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meta() -> ModelMetaSnapshot {
+        ModelMetaSnapshot {
+            kind: "chat".to_string(),
+            display_name: Some("Claude Sonnet".to_string()),
+            context_length: Some(200_000),
+            max_output_tokens: Some(8192),
+            supports_vision: Some(true),
+            supports_tool_calls: Some(true),
+            reasoning: None,
+            input_price: Some(3.0),
+            output_price: Some(15.0),
+            cache_read_price: Some(0.3),
+            cache_write_price: Some(3.75),
+            supported_parameters: None,
+            default_parameters: None,
+            declared_surfaces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compute_cost_divides_per_million_and_emits_valid_cost_source() {
+        let meta = sample_meta();
+        let (cost, src) = compute_cost_usd(
+            Some(&meta),
+            Some(1_000_000),
+            Some(200_000),
+            Some(500_000),
+            Some(100_000),
+        );
+        // 3.0 + 3.0 + 0.15 + 0.375 = 6.525 USD (not 6_525_000 USD!)
+        let usd = cost.expect("cost present");
+        assert!((usd - 6.525).abs() < 1e-9, "unexpected cost: {usd}");
+        let source = src.expect("source present");
+        assert_eq!(source, COST_SOURCE_MODELS_DEV);
+        assert!(ALL_COST_SOURCES.contains(&source.as_str()));
+    }
+
+    #[test]
+    fn compute_cost_respects_covers_free_models_and_1h_write_split() {
+        let mut partial = sample_meta();
+        partial.cache_read_price = None;
+        // Missing cache_read_price when cache_read_tokens > 0 must yield (None, None)
+        assert_eq!(
+            compute_cost_usd(Some(&partial), Some(1000), Some(500), Some(100), None),
+            (None, None)
+        );
+        // Without cache_read_tokens, it still prices cleanly
+        let (usd, src) = compute_cost_usd(Some(&partial), Some(1000), Some(500), Some(0), None);
+        assert!((usd.unwrap() - (0.003 + 0.0075)).abs() < 1e-9);
+        assert_eq!(src.as_deref(), Some(COST_SOURCE_MODELS_DEV));
+
+        // 1h write without 1h rate -> (None, Some("unpriced_1h_write"))
+        let meta = sample_meta();
+        let (usd_1h, src_1h) = compute_cost_usd_with_split(
+            Some(&meta),
+            CostUsageInput {
+                tokens_in: Some(1_000),
+                tokens_out: Some(500),
+                cache_write_tokens: Some(200),
+                cache_write_1h_tokens: Some(150),
+                ..CostUsageInput::default()
+            },
+        );
+        assert_eq!(usd_1h, None);
+        assert_eq!(src_1h.as_deref(), Some(COST_SOURCE_UNPRICED_1H_WRITE));
+
+        // 1h write WITH 1h rate -> prices 50 at 5m rate (3.75/M) and 150 at 1h rate (6.0/M)
+        let (usd_1h_ok, src_1h_ok) = compute_cost_usd_with_split(
+            Some(&meta),
+            CostUsageInput {
+                tokens_in: Some(1_000_000),
+                tokens_out: Some(0),
+                cache_write_tokens: Some(200_000),
+                cache_write_1h_tokens: Some(150_000),
+                cache_write_1h_price_per_million: Some(6.0),
+                ..CostUsageInput::default()
+            },
+        );
+        let expected = 3.0 + (50_000.0 * 3.75 + 150_000.0 * 6.0) / 1_000_000.0;
+        assert!((usd_1h_ok.unwrap() - expected).abs() < 1e-9);
+        assert_eq!(src_1h_ok.as_deref(), Some(COST_SOURCE_MODELS_DEV));
+
+        // Reported cost takes precedence as "provider"
+        let (rep_usd, rep_src) = compute_cost_usd_with_split(
+            Some(&meta),
+            CostUsageInput {
+                reported_usd: Some(0.042),
+                tokens_in: Some(100),
+                ..CostUsageInput::default()
+            },
+        );
+        assert_eq!(rep_usd, Some(0.042));
+        assert_eq!(rep_src.as_deref(), Some(COST_SOURCE_PROVIDER));
+    }
+
+    #[test]
+    fn extracts_cache_write_split_images_and_diversion_fields() {
+        let usage = json!({
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "cache_creation_input_tokens": 300,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 100,
+                "ephemeral_1h_input_tokens": 200
+            }
+        });
+        assert_eq!(extract_cache_write_split(&usage), (Some(100), Some(200)));
+
+        // Minimal 1x1 PNG base64
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.extend_from_slice(&32u32.to_be_bytes());
+        use mcc_wire::image_tokens::decode_base64_and_dimensions;
+        let encoded = {
+            // Simple base64 encoder test via known literal or roundtrip check
+            let literal = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAgCAYAAAA=";
+            assert!(decode_base64_and_dimensions(literal).is_some());
+            literal
+        };
+
+        let body = json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encoded}},
+                        {"type": "tool_result", "tool_use_id": "t1", "content": [
+                            {"type": "image_url", "image_url": {"url": "https://example.invalid/pic.png"}}
+                        ]}
+                    ]
+                }
+            ]
+        });
+        let imgs = extract_captured_images(&body);
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0].kind, "image");
+        assert_eq!(imgs[0].media_type.as_deref(), Some("image/png"));
+        assert_eq!(imgs[0].width, Some(16));
+        assert_eq!(imgs[0].height, Some(32));
+        assert_eq!(imgs[1].kind, "image_url");
+        assert_eq!(imgs[1].sha256.len(), 64);
+
+        let rec = build_request_record(TelemetryRecordParams {
+            request_id: "req-1".to_string(),
+            endpoint: "/v1/messages".to_string(),
+            protocol: "anthropic".to_string(),
+            route_diverted_from: Some("deepseek/deepseek-chat".to_string()),
+            route_diversion: Some("vision_unavailable".to_string()),
+            cache_write_5m_tokens: Some(100),
+            cache_write_1h_tokens: Some(200),
+            images: imgs,
+            ..TelemetryRecordParams::default()
+        });
+        assert_eq!(
+            rec.route_diverted_from.as_deref(),
+            Some("deepseek/deepseek-chat")
+        );
+        assert_eq!(rec.route_diversion.as_deref(), Some("vision_unavailable"));
+        assert_eq!(rec.cache_write_5m_tokens, Some(100));
+        assert_eq!(rec.cache_write_1h_tokens, Some(200));
+        assert_eq!(rec.input_image_count, Some(2));
+        assert_eq!(rec.images.len(), 2);
+    }
 }

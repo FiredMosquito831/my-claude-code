@@ -266,15 +266,27 @@ fn tokens_for_dimensions(dims: ImageDimensions, family: ImageTokenFamily) -> u64
     }
 }
 
+/// Decode base64 image payload and its pixel dimensions (if readable).
+pub fn decode_base64_and_dimensions(data: &str) -> Option<(Vec<u8>, Option<ImageDimensions>)> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let decoded = STANDARD.decode(clean.as_bytes()).ok()?;
+    let dims = decode_image_dimensions(&decoded);
+    Some((decoded, dims))
+}
+
 /// Estimate image tokens from base64 data (and optional raw payload length for unreadable fallback).
 pub fn estimate_image_tokens(base64_data: Option<&str>, family: ImageTokenFamily) -> u64 {
     let Some(data) = base64_data.map(str::trim).filter(|s| !s.is_empty()) else {
         return IMAGE_TOKEN_FLOOR;
     };
-    let clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if let Ok(decoded) = STANDARD.decode(clean.as_bytes())
-        && let Some(dims) = decode_image_dimensions(&decoded)
-    {
+    if let Some((_, Some(dims))) = decode_base64_and_dimensions(data) {
         return tokens_for_dimensions(dims, family);
     }
     ((data.len() as u64) / 3000).max(IMAGE_TOKEN_FLOOR)

@@ -35,9 +35,13 @@ pub use reasoning_gating::{
     adapt_reasoning_policy, reconcile_reasoning_budget, resolve_max_output_tokens,
 };
 pub use recovery::{
-    ALLOWED_FACT_KINDS, ClassificationOutcome, INFERRED_FACT_TTL_SECONDS, RecoveryActionPlan,
-    RecoveryContext, RecoveryFact, STATED_FACT_TTL_SECONDS, WITHHELD_FACT_TTL_SECONDS,
-    classify_recovery_complaint, fact_ttl_seconds, prune_echoed_request,
+    ALLOWED_FACT_KINDS, ALLOWED_FACT_SOURCES, ClassificationOutcome, FactTtlOverrides,
+    INFERRED_FACT_TTL_SECONDS, LEARNED_FACTS_DOCUMENT_VERSION, PROVIDER_WIDE_MODEL_ID,
+    RecoveryActionPlan, RecoveryContext, RecoveryFact, STATED_FACT_TTL_SECONDS,
+    WITHHELD_FACT_TTL_SECONDS, apply_anthropic_structured_output_fallback,
+    apply_chat_structured_output_fallback, apply_manual_thinking_fallback,
+    classify_recovery_complaint, fact_ttl_seconds, fact_ttl_seconds_with_overrides,
+    prune_echoed_request, render_response_format_instruction, superseded_kinds,
 };
 pub use rotating::{AttemptSelection, RotatingAttemptPlanner};
 pub use routing::{

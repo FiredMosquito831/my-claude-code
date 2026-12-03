@@ -13,10 +13,22 @@ pub const BODY_DICT_SIZE: usize = 110 * 1024;
 pub const WIRE_DICT_SIZE: usize = 64 * 1024;
 pub const BODY_DICT_MIN_SAMPLES: usize = 256;
 pub const BODY_DICT_TRAINING_SAMPLES: usize = 1_024;
+pub const DICT_REFRESH_AGE_SECONDS: f64 = 14.0 * 86_400.0;
+pub const DICT_REFRESH_MIN_SAMPLES: usize = 1_024;
+pub const DICT_REFRESH_CHECK_INSERTS: usize = 100;
+pub const CHUNKS_STEP_BLOBS: usize = 200;
 
 pub const DICT_KIND_PROMPT: &str = "prompt";
 pub const DICT_KIND_REST: &str = "rest";
 pub const DICT_KIND_WIRE: &str = "wire";
+
+pub const UNKNOWN_PROVIDER_KEY: &str = "(unknown)";
+pub const DETAIL_ERROR: &str = "error";
+pub const DETAIL_FALLBACK: &str = "fallback";
+pub const DETAIL_DIVERTED: &str = "diverted";
+pub const DETAIL_UPSTREAM: &str = "upstream";
+pub const ROLLUP_BACKFILL_META_KEY: &str = "rollup_backfilled_at_v2";
+pub const TOTALS_BACKFILL_META_KEY: &str = "totals_backfilled_at";
 
 pub const WIRE_ENVELOPE_V1: u8 = 1;
 pub const CHUNKED_DICT_ID: i64 = -1;
@@ -33,6 +45,7 @@ pub const CHUNK_MAX_BYTES: usize = 64 * 1024;
 pub const FLAG_TESTED: i64 = 1;
 pub const CHUNK_LEVEL: i32 = 3;
 pub const CHUNK_DICT_SIZE: usize = 110 * 1024;
+pub const CHUNK_DICT_MIN_SAMPLES: usize = 4_096;
 pub const CHUNK_DIGEST_BYTES: usize = 16;
 
 pub const LATENCY_BUCKETS: usize = 64;
@@ -1013,6 +1026,31 @@ pub fn init_log_schema(conn: &Connection) -> Result<()> {
     ensure_stats_index(conn)?;
     for stmt in PARTIAL_INDEXES {
         let _ = conn.execute(stmt, []);
+    }
+
+    // A fresh database written live by Rust populates rollup/totals on every batch;
+    // recording Python's completion markers prevents Python's `RequestLogStore` from
+    // re-scanning `requests` and double-counting those rows.
+    let requests_empty: bool = conn
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM requests LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if requests_empty {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let now_str = format!("{now_s:.6}");
+        for key in [ROLLUP_BACKFILL_META_KEY, TOTALS_BACKFILL_META_KEY] {
+            conn.execute(
+                "INSERT OR IGNORE INTO request_log_meta (key, value) VALUES (?1, ?2)",
+                [key, now_str.as_str()],
+            )
+            .context("record initial backfill marker")?;
+        }
     }
 
     Ok(())

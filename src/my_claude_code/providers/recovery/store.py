@@ -98,6 +98,7 @@ class LearnedFactStore:
         # Owned by the event loop: every write below runs on it, and a worker
         # thread is only ever handed an immutable snapshot of it.
         self._facts: dict[tuple[str, str, str, str], LearnedFact] = {}
+        self._file_stamp: tuple[int, int] | None = None
         self._dirty = False
         self._flush_task: asyncio.Task[None] | None = None
         #: The write a debounced flush handed to a worker and is still waiting
@@ -127,24 +128,57 @@ class LearnedFactStore:
         exactly what 6.51.0 did on every restart.
         """
 
+        self._load_from_disk(replace=False)
+
+    def sync_if_changed(self) -> bool:
+        """Reload ``learned_facts.json`` if another process (e.g. ``mcc-proxy``) updated it."""
+
+        path = self._path
+        if path is None or self._dirty or self._write_in_flight is not None:
+            return False
+        stamp = _read_file_stamp(path)
+        if stamp == self._file_stamp:
+            return False
+        if stamp is None:
+            self._file_stamp = None
+            if self._facts:
+                self._facts.clear()
+                self._resync_memories()
+                return True
+            return False
+        return self._load_from_disk(replace=True)
+
+    def _load_from_disk(self, *, replace: bool) -> bool:
         path = self._path
         if path is None:
-            return
+            return False
         try:
+            st = path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return
+            return False
         except OSError as exc:
             logger.warning("LEARNED FACTS: cannot read {}: {}", path, exc)
-            return
+            return False
+        self._file_stamp = stamp
         if not raw.strip():
-            return
+            return False
         try:
             document = json.loads(raw)
         except json.JSONDecodeError as exc:
             logger.warning("LEARNED FACTS: cannot parse {}: {}", path, exc)
-            return
+            return False
+        if (
+            replace
+            and isinstance(document, Mapping)
+            and isinstance(document.get(FACTS_KEY), list)
+        ):
+            self._facts.clear()
         self.load_document(document)
+        if replace:
+            self._resync_memories()
+        return True
 
     def load_document(self, document: object) -> None:
         """Adopt a parsed document, dropping every row it cannot use."""
@@ -237,20 +271,26 @@ class LearnedFactStore:
     def all_facts(self) -> tuple[LearnedFact, ...]:
         """Every stored fact, stale ones included."""
 
+        self.sync_if_changed()
         return tuple(self._facts.values())
+
+    def _facts_for_provider_raw(self, provider_id: str) -> tuple[LearnedFact, ...]:
+        return tuple(
+            fact for fact in self._facts.values() if fact.provider_id == provider_id
+        )
 
     def facts_for_provider(self, provider_id: str) -> tuple[LearnedFact, ...]:
         """Every fact about one provider, stale ones included."""
 
-        return tuple(
-            fact for fact in self._facts.values() if fact.provider_id == provider_id
-        )
+        self.sync_if_changed()
+        return self._facts_for_provider_raw(provider_id)
 
     def facts_for_model(
         self, provider_id: str, model_id: str
     ) -> tuple[LearnedFact, ...]:
         """Every fact about one model, stale ones included."""
 
+        self.sync_if_changed()
         return tuple(
             fact
             for fact in self._facts.values()
@@ -300,6 +340,7 @@ class LearnedFactStore:
                 fact_kind,
             )
             return None
+        self.sync_if_changed()
         now_iso = utc_now_iso()
         excerpt = bounded_evidence(evidence)
         key = (provider_id, model_id, fact_kind, detail)
@@ -332,6 +373,7 @@ class LearnedFactStore:
         page can still say what MCC used to believe.
         """
 
+        self.sync_if_changed()
         retired = 0
         for key, fact in list(self._facts.items()):
             if fact.provider_id != provider_id or fact.model_id != model_id:
@@ -358,6 +400,7 @@ class LearnedFactStore:
         forgets every row of the kind, exactly as before it existed.
         """
 
+        self.sync_if_changed()
         removed = [
             key
             for key, fact in self._facts.items()
@@ -383,6 +426,7 @@ class LearnedFactStore:
     def forget_provider(self, provider_id: str) -> int:
         """Forget everything learned about one provider."""
 
+        self.sync_if_changed()
         removed = [
             key for key, fact in self._facts.items() if fact.provider_id == provider_id
         ]
@@ -401,6 +445,7 @@ class LearnedFactStore:
     def forget_all(self) -> int:
         """Forget every learned fact this process holds."""
 
+        self.sync_if_changed()
         count = len(self._facts)
         self._facts.clear()
         if count:
@@ -494,6 +539,8 @@ class LearnedFactStore:
             return
         if write.result() is None:
             self._dirty = True
+        elif not self._dirty and self._path is not None:
+            self._file_stamp = _read_file_stamp(self._path)
 
     def flush(self) -> bool:
         """Write the document now, if anything changed. Never raises.
@@ -510,6 +557,8 @@ class LearnedFactStore:
         if written is None:
             self._dirty = True
             return False
+        if not self._dirty:
+            self._file_stamp = _read_file_stamp(snapshot[0])
         return written
 
     def _evict_if_over_capacity(self) -> None:
@@ -543,6 +592,7 @@ class LearnedFactStore:
         rebuilt an HTTP client.
         """
 
+        self.sync_if_changed()
         memory = self._memories.get(provider_id)
         if memory is None:
             memory = RecoveryMemory()
@@ -566,6 +616,7 @@ class LearnedFactStore:
     def models_validators(self, provider_id: str) -> dict[str, str]:
         """The conditional-GET validators last seen on this provider's /models."""
 
+        self.sync_if_changed()
         fact = self._facts.get(
             (provider_id, PROVIDER_WIDE_MODEL_ID, FACT_MODELS_ETAG, "")
         )
@@ -579,7 +630,7 @@ class LearnedFactStore:
 
     def _populate_memory(self, provider_id: str, memory: RecoveryMemory) -> None:
         now = datetime.now(UTC)
-        for fact in self.facts_for_provider(provider_id):
+        for fact in self._facts_for_provider_raw(provider_id):
             if fact.is_stale(now):
                 continue
             if fact.fact_kind == FACT_OUTPUT_CAP and isinstance(fact.value, int):
@@ -704,6 +755,14 @@ def _document_of(facts: tuple[LearnedFact, ...]) -> dict[str, Any]:
         ),
     )
     return {VERSION_KEY: DOCUMENT_VERSION, FACTS_KEY: rows}
+
+
+def _read_file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def _persist_facts(path: Path, facts: tuple[LearnedFact, ...]) -> bool | None:

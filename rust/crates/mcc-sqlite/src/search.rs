@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::schema::{
-    CHUNK_DIGEST_BYTES, CHUNK_DIVISOR, CHUNK_LEVEL, CHUNK_MAX_BYTES, CHUNK_MIN_BYTES, FLAG_TESTED,
-    SEARCH_INDEX_SCHEMA_VERSION, configure_ro_connection, init_search_schema,
-    search_schema_version,
+    CHUNK_DICT_MIN_SAMPLES, CHUNK_DICT_SIZE, CHUNK_DIGEST_BYTES, CHUNK_DIVISOR, CHUNK_LEVEL,
+    CHUNK_MAX_BYTES, CHUNK_MIN_BYTES, FLAG_TESTED, SEARCH_INDEX_SCHEMA_VERSION,
+    configure_ro_connection, init_search_schema, search_schema_version,
 };
-use crate::zstd_codec::{compress_zstd, decompress_zstd, sha256_bytes};
+use crate::zstd_codec::{compress_zstd, decompress_zstd, sha256_bytes, train_dictionary};
 
 type Blake2b128 = Blake2b<U16>;
 
@@ -427,6 +427,65 @@ impl RequestSearchStore {
             active = id;
         }
         Ok((active, dicts))
+    }
+
+    /// Train the chunk dictionary once enough chunks exist (`CHUNK_DICT_MIN_SAMPLES`).
+    pub fn train_dictionary_if_due(&mut self) -> Result<bool> {
+        self.train_dictionary_with_min_samples(CHUNK_DICT_MIN_SAMPLES)
+    }
+
+    /// Train the chunk dictionary once at least `min_samples` chunks exist and none is active yet.
+    pub fn train_dictionary_with_min_samples(&mut self, min_samples: usize) -> Result<bool> {
+        let (active_dict_id, dicts) = self.load_dicts()?;
+        if active_dict_id > 0 {
+            return Ok(false);
+        }
+        let min_needed = min_samples.max(1);
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
+        if (count as usize) < min_needed {
+            return Ok(false);
+        }
+        let step = ((count as usize) / min_needed).max(1) as i64;
+        let limit = (min_needed * 2) as i64;
+        let mut samples_owned: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT dict_id, data FROM chunks WHERE id % ?1 = 0 LIMIT ?2")?;
+            let mut rows = stmt.query(rusqlite::params![step, limit])?;
+            while let Some(row) = rows.next()? {
+                let dict_id: i64 = row.get(0)?;
+                let data: Vec<u8> = row.get(1)?;
+                let dict = if dict_id > 0 {
+                    dicts.get(&dict_id).map(Vec::as_slice)
+                } else {
+                    None
+                };
+                if let Ok(plain) = decompress_zstd(&data, dict)
+                    && !plain.is_empty()
+                {
+                    samples_owned.push(plain);
+                }
+            }
+        }
+        if samples_owned.is_empty() {
+            return Ok(false);
+        }
+        let sample_refs: Vec<&[u8]> = samples_owned.iter().map(Vec::as_slice).collect();
+        let Ok(content) = train_dictionary(&sample_refs, CHUNK_DICT_SIZE) else {
+            return Ok(false);
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        self.conn.execute(
+            "INSERT INTO chunk_dicts (created_at, content) VALUES (?1, ?2)",
+            rusqlite::params![now, content],
+        )?;
+        Ok(true)
     }
 
     /// Index unseen blobs into `blobs`, `chunks`, `grams`, `units`, and `links`.
@@ -889,6 +948,47 @@ mod tests {
             texts.concat(),
             b"Inspect ProxyPool rotation in Rust crate mcc-sqlite"
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_dictionary_trains_only_above_threshold() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcc-sqlite-search-dict-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("requests.db");
+        let mut store = RequestSearchStore::open_for_log(&db_path).expect("open search store");
+
+        let mut units = Vec::new();
+        for i in 0..16 {
+            let text = format!(
+                "Chunk dictionary training text item #{i} with enough repeated words to train zstd. "
+            )
+            .repeat(6);
+            let raw = serde_json::json!({"i": text}).to_string();
+            units.push(extract_search_units(raw.as_bytes()).expect("units"));
+        }
+        store.add_blobs(&units).expect("add blobs");
+
+        // Below 4096 chunks -> train_dictionary_if_due returns false
+        assert!(!store.train_dictionary_if_due().expect("if_due"));
+        // With threshold 12 -> trains once, then subsequent calls return false
+        assert!(
+            store
+                .train_dictionary_with_min_samples(12)
+                .expect("train with 12")
+        );
+        assert!(
+            !store
+                .train_dictionary_with_min_samples(12)
+                .expect("already trained")
+        );
+        assert_eq!(store.stats().expect("stats").chunk_dicts, 1);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
