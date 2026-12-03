@@ -850,8 +850,8 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
             "supports_vision": True,
             "supports_tool_calls": True,
             "reasoning": {"can_reason": True, "supported_efforts": ["low", "high"]},
-            "input_price": 0.000001,
-            "output_price": 0.000002,
+            "input_price": 1.0,
+            "output_price": 2.0,
             "supported_parameters": ["max_tokens", "temperature"],
             "default_parameters": [],
             "declared_surfaces": [],
@@ -864,8 +864,8 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
             "supports_vision": True,
             "supports_tool_calls": True,
             "reasoning": {"can_reason": True, "supported_efforts": ["low", "high"]},
-            "input_price": 0.000001,
-            "output_price": 0.000002,
+            "input_price": 1.0,
+            "output_price": 2.0,
             "supported_parameters": ["max_tokens", "temperature"],
             "default_parameters": [],
             "declared_surfaces": [],
@@ -880,6 +880,11 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
         db_path=db_path,
     )
     base = f"http://127.0.0.1:{proxy_port}"
+    import sqlite3
+
+    from my_claude_code.application.cost import ALL_COST_SOURCES, SOURCE_MODELS_DEV
+
+    cost_rows: list[tuple[Any, Any]] = []
     try:
         # 1. /v1/models returns populated metadata
         st_m, _, body_m = _http_request(
@@ -960,10 +965,21 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
         facts_file = config_dir / "learned_facts.json"
         assert facts_file.is_file()
         facts_doc = json.loads(facts_file.read_text(encoding="utf-8"))
-        assert any(
-            f["fact_kind"] == "output_cap" and f["value"] == 256
+        assert facts_doc["version"] == 2
+        cap_facts = [
+            f
             for f in facts_doc["facts"]
-        )
+            if f["fact_kind"] == "output_cap" and f["value"] == 256
+        ]
+        assert len(cap_facts) == 1
+        assert "learned_at" in cap_facts[0]
+        assert cap_facts[0]["hits"] == 1
+
+        from my_claude_code.providers.recovery.store import LearnedFactStore
+
+        py_facts = LearnedFactStore(flush_debounce_seconds=0.0)
+        py_facts.enable_persistence(facts_file)
+        assert py_facts.memory_for("custom_mock").cap_for("gpt-5") == 256
 
         # 4. /admin/api/requests/in-flight responds cleanly
         st_inf, _, body_inf = _http_request(f"{base}/admin/api/requests/in-flight")
@@ -971,6 +987,19 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
         inf_json = json.loads(body_inf)
         assert inf_json["enabled"] is True
         assert inf_json["total"] == 0
+
+        # Wait for the background SQLite writer thread to flush before terminating mcc-proxy
+        # (Windows Popen.terminate is a hard kill and does not run graceful shutdown).
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if db_path.is_file():
+                with sqlite3.connect(db_path) as conn:
+                    cost_rows = conn.execute(
+                        "SELECT cost_usd, cost_source FROM requests WHERE status = 'success' AND provider = 'custom_mock'"
+                    ).fetchall()
+                if cost_rows:
+                    break
+            time.sleep(0.05)
     finally:
         proc.terminate()
         try:
@@ -978,3 +1007,11 @@ def test_mcc_proxy_optimizations_metadata_recovery_learned_facts_and_inflight(
         except subprocess.TimeoutExpired:
             proc.kill()
         upstream_srv.shutdown()
+
+    # Verify cost_usd & cost_source persisted in requests.db
+    assert len(cost_rows) == 1
+    cost_usd, cost_source = cost_rows[0]
+    assert cost_source == SOURCE_MODELS_DEV
+    assert cost_source in ALL_COST_SOURCES
+    # 12 input @ $1/M + 3 output @ $2/M = 0.000018 USD
+    assert cost_usd == pytest.approx((12 * 1.0 + 3 * 2.0) / 1_000_000.0)

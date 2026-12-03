@@ -14,18 +14,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::schema::{
-    ATTEMPT_INSERT_COLUMNS, BODY_COMPRESSION_LEVEL, BODY_DICT_SIZE, CHUNKED_DICT_ID,
-    DICT_KIND_PROMPT, DICT_KIND_REST, DICT_KIND_WIRE, HOUR_SECONDS, LATENCY_BUCKETS,
-    LATENCY_CEILING_MS, LATENCY_FLOOR_MS, MAX_ERROR_CHARS, MAX_TEXT_CHARS, REQUEST_INSERT_COLUMNS,
-    ROLLUP_COUNTERS, ROLLUP_DIMENSIONS, TOTALS_COUNTERS, WIRE_DICT_SIZE, configure_ro_connection,
-    configure_rw_connection, init_log_schema,
+    ATTEMPT_INSERT_COLUMNS, BODY_COMPRESSION_LEVEL, BODY_DICT_MIN_SAMPLES, BODY_DICT_SIZE,
+    BODY_DICT_TRAINING_SAMPLES, CHUNKED_DICT_ID, CHUNKS_STEP_BLOBS, DETAIL_DIVERTED, DETAIL_ERROR,
+    DETAIL_FALLBACK, DETAIL_UPSTREAM, DICT_KIND_PROMPT, DICT_KIND_REST, DICT_KIND_WIRE,
+    DICT_REFRESH_AGE_SECONDS, DICT_REFRESH_CHECK_INSERTS, DICT_REFRESH_MIN_SAMPLES, HOUR_SECONDS,
+    LATENCY_BUCKETS, LATENCY_CEILING_MS, LATENCY_FLOOR_MS, MAX_ERROR_CHARS, MAX_TEXT_CHARS,
+    REQUEST_INSERT_COLUMNS, ROLLUP_COUNTERS, ROLLUP_DIMENSIONS, TOTALS_COUNTERS,
+    UNKNOWN_PROVIDER_KEY, WIRE_DICT_SIZE, configure_ro_connection, configure_rw_connection,
+    init_log_schema,
 };
 use crate::search::{RequestSearchStore, search_index_path};
 use crate::zstd_codec::{
     BodyFields, WireBodyStored, canonical_tool_definition, chunk_check, compress_zstd,
-    decode_chunk_envelope, decompress_zstd, encode_wire_body, merge_body_fields, pack_input_blob,
-    pack_rest_blob, parse_wire_envelope, sha256_bytes, sha256_hex, train_dictionary, unpack_bodies,
-    value_digest,
+    decode_chunk_envelope, decompress_zstd, encode_chunk_envelope, encode_wire_body,
+    merge_body_fields, pack_input_blob, pack_rest_blob, parse_wire_envelope, sha256_bytes,
+    sha256_hex, train_dictionary, unpack_bodies, value_digest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,7 +616,34 @@ impl RequestLogStore {
                 let Ok(mut conn) = store.open_conn() else {
                     return;
                 };
-                let dicts = load_active_dicts(&conn).unwrap_or((None, None, None));
+                let mut dicts = load_active_dicts(&conn).unwrap_or((None, None, None));
+                let mut inserts_since_refresh = 0usize;
+
+                let mut flush_pending = |pending: &mut Vec<RequestRecord>,
+                                         dicts: &mut ActiveDictTuple,
+                                         inserts: &mut usize|
+                 -> Result<()> {
+                    if pending.is_empty() {
+                        return Ok(());
+                    }
+                    let count = store.insert_batch_with_conn(&mut conn, dicts, pending)?;
+                    pending.clear();
+                    *inserts += count;
+                    if *inserts >= DICT_REFRESH_CHECK_INSERTS {
+                        *inserts = 0;
+                        if store.compress_bodies {
+                            if store
+                                .maybe_refresh_dictionaries_with_conn(&conn)
+                                .is_ok_and(|trained| !trained.is_empty())
+                            {
+                                *dicts = load_active_dicts(&conn).unwrap_or_else(|_| dicts.clone());
+                            }
+                            let _ = store
+                                .convert_prompt_blobs_to_chunks_with_conn(&conn, CHUNKS_STEP_BLOBS);
+                        }
+                    }
+                    Ok(())
+                };
 
                 let mut pending: Vec<RequestRecord> = Vec::new();
                 while let Ok(cmd) = rx.recv() {
@@ -629,42 +659,34 @@ impl RequestLogStore {
                                         }
                                     }
                                     WriterCmd::Flush(ack) => {
-                                        let res = store
-                                            .insert_batch_with_conn(&mut conn, &dicts, &pending)
-                                            .map(|_| ());
-                                        pending.clear();
+                                        let res = flush_pending(
+                                            &mut pending,
+                                            &mut dicts,
+                                            &mut inserts_since_refresh,
+                                        );
                                         let _ = ack.send(res);
                                     }
                                     WriterCmd::Shutdown => {
-                                        let _ = store
-                                            .insert_batch_with_conn(&mut conn, &dicts, &pending);
-                                        pending.clear();
+                                        let _ = flush_pending(
+                                            &mut pending,
+                                            &mut dicts,
+                                            &mut inserts_since_refresh,
+                                        );
                                         return;
                                     }
                                 }
                             }
-                            if !pending.is_empty() {
-                                let _ = store.insert_batch_with_conn(&mut conn, &dicts, &pending);
-                                pending.clear();
-                            }
+                            let _ =
+                                flush_pending(&mut pending, &mut dicts, &mut inserts_since_refresh);
                         }
                         WriterCmd::Flush(ack) => {
-                            let res = if pending.is_empty() {
-                                Ok(())
-                            } else {
-                                let out = store
-                                    .insert_batch_with_conn(&mut conn, &dicts, &pending)
-                                    .map(|_| ());
-                                pending.clear();
-                                out
-                            };
+                            let res =
+                                flush_pending(&mut pending, &mut dicts, &mut inserts_since_refresh);
                             let _ = ack.send(res);
                         }
                         WriterCmd::Shutdown => {
-                            if !pending.is_empty() {
-                                let _ = store.insert_batch_with_conn(&mut conn, &dicts, &pending);
-                                pending.clear();
-                            }
+                            let _ =
+                                flush_pending(&mut pending, &mut dicts, &mut inserts_since_refresh);
                             return;
                         }
                     }
@@ -975,54 +997,7 @@ impl RequestLogStore {
             bail!("cannot train dictionary in read-only store");
         }
         let conn = self.open_conn()?;
-        let limit = max_samples.max(1) as i64;
-        let samples_owned: Vec<Vec<u8>> = match kind {
-            DictKind::Wire => {
-                let mut stmt = conn.prepare(
-                    "SELECT wire_body FROM request_attempts WHERE wire_body IS NOT NULL ORDER BY rowid DESC LIMIT ?1",
-                )?;
-                let mut rows = stmt.query([limit])?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let val = row.get_ref(0)?;
-                    if let Some(text) = self.decode_wire_value(&conn, val)? {
-                        out.push(text.into_bytes());
-                    }
-                }
-                out
-            }
-            DictKind::Prompt | DictKind::Rest => {
-                let col = if kind == DictKind::Prompt {
-                    "rb.input_sha"
-                } else {
-                    "rb.sha"
-                };
-                let sql = format!(
-                    "SELECT DISTINCT b.dict_id, b.payload FROM request_bodies rb \
-                     JOIN body_blobs b ON b.sha = {col} \
-                     WHERE {col} IS NOT NULL LIMIT ?1"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let mut rows = stmt.query([limit])?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let dict_id: Option<i64> = row.get(0)?;
-                    let payload: Vec<u8> = row.get(1)?;
-                    if dict_id == Some(CHUNKED_DICT_ID) {
-                        if let Ok(text) = self.decode_chunked_prompt_bytes(&payload)
-                            && let Some(packed) =
-                                pack_input_blob(Some(&String::from_utf8_lossy(&text)))
-                        {
-                            out.push(packed);
-                        }
-                    } else if let Ok(raw) = self.decompress_body_payload(&conn, &payload, dict_id) {
-                        out.push(raw);
-                    }
-                }
-                out
-            }
-        };
-
+        let samples_owned = self.collect_dict_samples(&conn, kind, max_samples, None)?;
         if samples_owned.is_empty() {
             return Ok(None);
         }
@@ -1033,8 +1008,239 @@ impl RequestLogStore {
             BODY_DICT_SIZE
         };
         let content = train_dictionary(&sample_refs, dict_size)?;
-        let now = now_epoch_f64();
+        let id = self.insert_trained_dict(&conn, kind, content)?;
+        Ok(Some(id))
+    }
 
+    /// Check all dictionary kinds against Python's sample-count & age thresholds and train if due.
+    pub fn maybe_refresh_dictionaries(&self) -> Result<Vec<(DictKind, i64)>> {
+        if self.read_only || !self.compress_bodies {
+            return Ok(Vec::new());
+        }
+        let conn = self.open_conn()?;
+        self.maybe_refresh_dictionaries_with_conn(&conn)
+    }
+
+    fn maybe_refresh_dictionaries_with_conn(
+        &self,
+        conn: &Connection,
+    ) -> Result<Vec<(DictKind, i64)>> {
+        if self.read_only || !self.compress_bodies {
+            return Ok(Vec::new());
+        }
+        let now = now_epoch_f64();
+        let since = now - DICT_REFRESH_AGE_SECONDS;
+        let mut trained = Vec::new();
+        for kind in [DictKind::Prompt, DictKind::Rest, DictKind::Wire] {
+            let active_created = active_dict_created_at(conn, kind);
+            let min_samples = match active_created {
+                None => BODY_DICT_MIN_SAMPLES,
+                Some(ts) if ts < since => DICT_REFRESH_MIN_SAMPLES,
+                Some(_) => continue,
+            };
+            let samples_owned =
+                self.collect_dict_samples(conn, kind, BODY_DICT_TRAINING_SAMPLES, Some(since))?;
+            if samples_owned.len() < min_samples {
+                continue;
+            }
+            let sample_refs: Vec<&[u8]> = samples_owned.iter().map(Vec::as_slice).collect();
+            let dict_size = if kind == DictKind::Wire {
+                WIRE_DICT_SIZE
+            } else {
+                BODY_DICT_SIZE
+            };
+            if let Ok(content) = train_dictionary(&sample_refs, dict_size) {
+                let id = self.insert_trained_dict(conn, kind, content)?;
+                trained.push((kind, id));
+            }
+        }
+        Ok(trained)
+    }
+
+    /// Convert prompt blobs already indexed in `requests-search.db` into `CHUNKED_DICT_ID` envelopes
+    /// when the chunk envelope is smaller than the stored Zstd payload.
+    pub fn convert_prompt_blobs_to_chunks(&self, max_blobs: usize) -> Result<usize> {
+        if self.read_only || !self.compress_bodies {
+            return Ok(0);
+        }
+        let conn = self.open_conn()?;
+        self.convert_prompt_blobs_to_chunks_with_conn(&conn, max_blobs)
+    }
+
+    fn convert_prompt_blobs_to_chunks_with_conn(
+        &self,
+        conn: &Connection,
+        max_blobs: usize,
+    ) -> Result<usize> {
+        if self.read_only || !self.compress_bodies || !self.search_db_path.is_file() {
+            return Ok(0);
+        }
+        let Ok(search) = RequestSearchStore::open_read_only(&self.search_db_path) else {
+            return Ok(0);
+        };
+        let limit = max_blobs.max(1) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT b.sha, b.dict_id, b.payload FROM request_bodies rb \
+             JOIN body_blobs b ON b.sha = rb.input_sha \
+             WHERE rb.input_sha IS NOT NULL AND (b.dict_id IS NULL OR b.dict_id != ?1) \
+             LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![CHUNKED_DICT_ID, limit])?;
+        let mut candidates: Vec<(String, Option<i64>, Vec<u8>)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            candidates.push((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+        drop(rows);
+        drop(stmt);
+
+        let mut converted = 0usize;
+        for (sha_hex, dict_id, payload) in candidates {
+            let Some(sha_bytes) = decode_sha256_hex(&sha_hex) else {
+                continue;
+            };
+            let Ok(Some(chunk_ids)) = search.unit_chunk_ids(&sha_bytes, 0) else {
+                continue;
+            };
+            if chunk_ids.is_empty() {
+                continue;
+            }
+            let Ok(raw) = self.decompress_body_payload(conn, &payload, dict_id) else {
+                continue;
+            };
+            let fields = unpack_bodies(&raw);
+            let Some(prompt_text) = fields.input_text else {
+                continue;
+            };
+            let ids_u64: Vec<u64> = chunk_ids.iter().map(|&id| u64::from(id)).collect();
+            let envelope = encode_chunk_envelope(&ids_u64, prompt_text.as_bytes());
+            if envelope.len() >= payload.len() {
+                continue;
+            }
+            // Verify chunks reassemble identically to `prompt_text` and match `sha_bytes`.
+            let Ok(chunks) = search.read_chunks(&ids_u64) else {
+                continue;
+            };
+            let reassembled = chunks.concat();
+            if reassembled != prompt_text.as_bytes() {
+                continue;
+            }
+            let Some(repacked) = pack_input_blob(Some(&prompt_text)) else {
+                continue;
+            };
+            if sha256_bytes(&repacked) != sha_bytes {
+                continue;
+            }
+            let written = conn.execute(
+                "UPDATE body_blobs SET dict_id = ?1, payload = ?2 \
+                 WHERE sha = ?3 AND dict_id IS ?4",
+                rusqlite::params![CHUNKED_DICT_ID, envelope, sha_hex, dict_id],
+            )?;
+            if written == 1 {
+                converted += 1;
+            }
+        }
+        Ok(converted)
+    }
+
+    fn collect_dict_samples(
+        &self,
+        conn: &Connection,
+        kind: DictKind,
+        max_samples: usize,
+        since: Option<f64>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let limit = max_samples.max(1) as i64;
+        match kind {
+            DictKind::Wire => {
+                let mut out = Vec::new();
+                if let Some(since_ts) = since {
+                    let mut stmt = conn.prepare(
+                        "SELECT wire_body FROM request_attempts \
+                         WHERE wire_body IS NOT NULL AND ts_epoch >= ?1 \
+                         ORDER BY rowid DESC LIMIT ?2",
+                    )?;
+                    let mut rows = stmt.query(rusqlite::params![since_ts, limit])?;
+                    while let Some(row) = rows.next()? {
+                        let val = row.get_ref(0)?;
+                        if let Some(text) = self.decode_wire_value(conn, val)? {
+                            out.push(text.into_bytes());
+                        }
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT wire_body FROM request_attempts WHERE wire_body IS NOT NULL ORDER BY rowid DESC LIMIT ?1",
+                    )?;
+                    let mut rows = stmt.query([limit])?;
+                    while let Some(row) = rows.next()? {
+                        let val = row.get_ref(0)?;
+                        if let Some(text) = self.decode_wire_value(conn, val)? {
+                            out.push(text.into_bytes());
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            DictKind::Prompt | DictKind::Rest => {
+                let col = if kind == DictKind::Prompt {
+                    "rb.input_sha"
+                } else {
+                    "rb.sha"
+                };
+                let mut out = Vec::new();
+                if let Some(since_ts) = since {
+                    let sql = format!(
+                        "SELECT DISTINCT b.dict_id, b.payload FROM requests r \
+                         JOIN request_bodies rb ON rb.request_id = r.id \
+                         JOIN body_blobs b ON b.sha = {col} \
+                         WHERE r.ts_epoch >= ?1 AND {col} IS NOT NULL LIMIT ?2"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut rows = stmt.query(rusqlite::params![since_ts, limit])?;
+                    while let Some(row) = rows.next()? {
+                        self.push_body_sample(conn, row.get(0)?, row.get(1)?, &mut out);
+                    }
+                } else {
+                    let sql = format!(
+                        "SELECT DISTINCT b.dict_id, b.payload FROM request_bodies rb \
+                         JOIN body_blobs b ON b.sha = {col} \
+                         WHERE {col} IS NOT NULL LIMIT ?1"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut rows = stmt.query([limit])?;
+                    while let Some(row) = rows.next()? {
+                        self.push_body_sample(conn, row.get(0)?, row.get(1)?, &mut out);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn push_body_sample(
+        &self,
+        conn: &Connection,
+        dict_id: Option<i64>,
+        payload: Vec<u8>,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        if dict_id == Some(CHUNKED_DICT_ID) {
+            if let Ok(text) = self.decode_chunked_prompt_bytes(&payload)
+                && let Some(packed) = pack_input_blob(Some(&String::from_utf8_lossy(&text)))
+            {
+                out.push(packed);
+            }
+        } else if let Ok(raw) = self.decompress_body_payload(conn, &payload, dict_id) {
+            out.push(raw);
+        }
+    }
+
+    fn insert_trained_dict(
+        &self,
+        conn: &Connection,
+        kind: DictKind,
+        content: Vec<u8>,
+    ) -> Result<i64> {
+        let now = now_epoch_f64();
         match kind {
             DictKind::Wire => {
                 conn.execute(
@@ -1046,7 +1252,7 @@ impl RequestLogStore {
                     .lock()
                     .expect("wire_dicts lock")
                     .insert(id, content);
-                Ok(Some(id))
+                Ok(id)
             }
             DictKind::Prompt | DictKind::Rest => {
                 conn.execute(
@@ -1058,7 +1264,7 @@ impl RequestLogStore {
                     .lock()
                     .expect("body_dicts lock")
                     .insert(id, content);
-                Ok(Some(id))
+                Ok(id)
             }
         }
     }
@@ -1988,6 +2194,46 @@ type ActiveDictTuple = (
     Option<(i64, Vec<u8>)>,
 );
 
+fn active_dict_created_at(conn: &Connection, kind: DictKind) -> Option<f64> {
+    match kind {
+        DictKind::Wire => conn
+            .query_row(
+                "SELECT created_at FROM wire_dictionaries ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok(),
+        DictKind::Prompt | DictKind::Rest => conn
+            .query_row(
+                "SELECT created_at FROM body_dictionaries WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+                [kind.as_str()],
+                |r| r.get(0),
+            )
+            .ok()
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT created_at FROM body_dictionaries WHERE kind IS NULL ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+            }),
+    }
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let pair = std::str::from_utf8(&bytes[i * 2..i * 2 + 2]).ok()?;
+        out[i] = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
 fn load_active_dicts(conn: &Connection) -> Result<ActiveDictTuple> {
     let legacy: Option<(i64, Vec<u8>)> = conn
         .query_row(
@@ -2723,9 +2969,17 @@ fn accumulate_rollup(conn: &Connection, fresh: &[&RequestRecord]) -> Result<()> 
         "INSERT INTO request_stats_latency ({dims_cols}, bucket, count) VALUES ({latency_placeholders}) \
          ON CONFLICT({dims_cols}, bucket) DO UPDATE SET count = count + excluded.count"
     );
+    let detail_placeholders = vec!["?"; ROLLUP_DIMENSIONS.len() + 6].join(", ");
+    let detail_sql = format!(
+        "INSERT INTO request_stats_detail ({dims_cols}, kind, a, b, c, count, requests) \
+         VALUES ({detail_placeholders}) \
+         ON CONFLICT({dims_cols}, kind, a, b, c) DO UPDATE SET \
+         count = count + excluded.count, requests = requests + excluded.requests"
+    );
 
     let mut rollup_stmt = conn.prepare(&rollup_sql)?;
     let mut latency_stmt = conn.prepare(&latency_sql)?;
+    let mut detail_stmt = conn.prepare(&detail_sql)?;
 
     for rec in fresh {
         let hour_epoch = (rec.ts_epoch / HOUR_SECONDS as f64).floor() as i64 * HOUR_SECONDS;
@@ -2800,6 +3054,71 @@ fn accumulate_rollup(conn: &Connection, fresh: &[&RequestRecord]) -> Result<()> 
             latency_stmt.execute(rusqlite::params![
                 key.0, key.1, key.2, key.3, key.4, key.5, key.6, key.7, key.8, key.9, bucket, 1i64
             ])?;
+        }
+
+        let mut upsert_detail = |kind: &str, a: &str, b: &str, c: &str, count: i64| -> Result<()> {
+            detail_stmt.execute(rusqlite::params![
+                key.0, key.1, key.2, key.3, key.4, key.5, key.6, key.7, key.8, key.9, kind, a, b,
+                c, count, 1i64
+            ])?;
+            Ok(())
+        };
+
+        if rec.status == "error"
+            && let Some(msg) = rec.error_message.as_deref()
+        {
+            let capped = cap_text(msg, MAX_ERROR_CHARS);
+            upsert_detail(DETAIL_ERROR, &capped, "", "", 1)?;
+        }
+
+        let prov = rec.provider.as_deref().unwrap_or(UNKNOWN_PROVIDER_KEY);
+        let model = rec
+            .resolved_model
+            .as_deref()
+            .unwrap_or(UNKNOWN_PROVIDER_KEY);
+        let served_by = format!("{prov}/{model}");
+
+        if rec.route_attempt.unwrap_or(0) > 0
+            && let Some(primary) = rec.route_primary_model.as_deref()
+        {
+            upsert_detail(DETAIL_FALLBACK, primary, &served_by, "", 1)?;
+        }
+
+        if let (Some(div_from), Some(div_reason)) = (
+            rec.route_diverted_from.as_deref(),
+            rec.route_diversion.as_deref(),
+        ) {
+            upsert_detail(DETAIL_DIVERTED, div_from, div_reason, &served_by, 1)?;
+        }
+
+        let mut upstream_counts: BTreeMap<String, i64> = BTreeMap::new();
+        for att in &rec.attempts {
+            if att.ladder_tries.unwrap_or(0) <= 1 {
+                continue;
+            }
+            if let Some(tries) = att
+                .params
+                .as_ref()
+                .and_then(|p| p.get("ladder"))
+                .and_then(|l| l.get("tries"))
+                .and_then(Value::as_array)
+            {
+                for entry in tries {
+                    if let Some(status_val) = entry.get("status")
+                        && !status_val.is_null()
+                    {
+                        let status_str = match status_val {
+                            Value::String(s) => s.clone(),
+                            Value::Number(n) => n.to_string(),
+                            other => other.to_string(),
+                        };
+                        *upstream_counts.entry(status_str).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for (status_str, count) in upstream_counts {
+            upsert_detail(DETAIL_UPSTREAM, &status_str, "", "", count)?;
         }
     }
     Ok(())
@@ -3217,6 +3536,223 @@ mod tests {
 
         let row = store.get_request("c1").expect("get").expect("found");
         assert_eq!(row.input_text.as_deref(), Some(prompt));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accumulate_rollup_writes_request_stats_detail_parity() {
+        let dir =
+            std::env::temp_dir().join(format!("mcc-sqlite-detail-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("requests.db");
+        let store = RequestLogStore::open(&db_path).expect("open store");
+
+        let long_err = "E".repeat(MAX_ERROR_CHARS + 200);
+        let batch = vec![
+            RequestRecord {
+                id: "err-1".to_string(),
+                ts_epoch: 1_760_000_010.0,
+                status: "error".to_string(),
+                error_message: Some(long_err),
+                ..RequestRecord::default()
+            },
+            RequestRecord {
+                id: "fb-div-up-1".to_string(),
+                ts_epoch: 1_760_000_020.0,
+                status: "success".to_string(),
+                provider: Some("openrouter".to_string()),
+                resolved_model: Some("claude-sonnet".to_string()),
+                route_attempt: Some(1),
+                route_primary_model: Some("anthropic/claude-opus".to_string()),
+                route_diverted_from: Some("deepseek/deepseek-chat".to_string()),
+                route_diversion: Some("vision_unavailable".to_string()),
+                attempts: vec![RouteAttemptInput {
+                    attempt: 1,
+                    outcome: "succeeded".to_string(),
+                    ladder_tries: Some(3),
+                    params: Some(serde_json::json!({
+                        "ladder": {
+                            "tries": [
+                                {"status": 429},
+                                {"status": 429},
+                                {"status": 200}
+                            ]
+                        }
+                    })),
+                    ..RouteAttemptInput::default()
+                }],
+                ..RequestRecord::default()
+            },
+            RequestRecord {
+                id: "fb-unknown-1".to_string(),
+                ts_epoch: 1_760_000_030.0,
+                status: "success".to_string(),
+                provider: None,
+                resolved_model: None,
+                route_attempt: Some(2),
+                route_primary_model: Some("openai/gpt-5".to_string()),
+                ..RequestRecord::default()
+            },
+        ];
+
+        store.insert_batch(&batch).expect("insert batch");
+
+        let conn = Connection::open(&db_path).expect("open conn");
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, a, b, c, SUM(count), SUM(requests) \
+                 FROM request_stats_detail \
+                 GROUP BY kind, a, b, c \
+                 ORDER BY kind, a, b, c",
+            )
+            .expect("prepare");
+        let rows: Vec<(String, String, String, String, i64, i64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect();
+
+        assert!(rows.contains(&(
+            DETAIL_DIVERTED.to_string(),
+            "deepseek/deepseek-chat".to_string(),
+            "vision_unavailable".to_string(),
+            "openrouter/claude-sonnet".to_string(),
+            1,
+            1,
+        )));
+        assert!(rows.contains(&(
+            DETAIL_ERROR.to_string(),
+            "E".repeat(MAX_ERROR_CHARS),
+            String::new(),
+            String::new(),
+            1,
+            1,
+        )));
+        assert!(rows.contains(&(
+            DETAIL_FALLBACK.to_string(),
+            "anthropic/claude-opus".to_string(),
+            "openrouter/claude-sonnet".to_string(),
+            String::new(),
+            1,
+            1,
+        )));
+        assert!(rows.contains(&(
+            DETAIL_FALLBACK.to_string(),
+            "openai/gpt-5".to_string(),
+            "(unknown)/(unknown)".to_string(),
+            String::new(),
+            1,
+            1,
+        )));
+        assert!(rows.contains(&(
+            DETAIL_UPSTREAM.to_string(),
+            "429".to_string(),
+            String::new(),
+            String::new(),
+            2,
+            1,
+        )));
+        assert!(rows.contains(&(
+            DETAIL_UPSTREAM.to_string(),
+            "200".to_string(),
+            String::new(),
+            String::new(),
+            1,
+            1,
+        )));
+
+        drop(stmt);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maybe_refresh_dictionaries_thresholds_and_chunk_conversion() {
+        use crate::search::extract_search_units;
+
+        let dir =
+            std::env::temp_dir().join(format!("mcc-sqlite-refresh-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("requests.db");
+
+        let store = RequestLogStore::open(&db_path).expect("open store");
+        let now = now_epoch_f64();
+
+        // Fewer than BODY_DICT_MIN_SAMPLES (256) -> no auto dictionary trained
+        let small_batch: Vec<RequestRecord> = (0..10)
+            .map(|i| RequestRecord {
+                id: format!("small-{i}"),
+                ts_epoch: now - (i as f64),
+                input_text: Some(format!("Prompt sample #{i} ").repeat(20)),
+                output_text: Some(format!("Reply sample #{i} ").repeat(10)),
+                ..RequestRecord::default()
+            })
+            .collect();
+        store.insert_batch(&small_batch).expect("insert small");
+        let trained_none = store
+            .maybe_refresh_dictionaries()
+            .expect("refresh check small");
+        assert!(trained_none.is_empty());
+
+        // Large prompt indexed in search db -> converts to CHUNKED_DICT_ID when envelope is smaller
+        let big_prompt = (0..200)
+            .map(|i| format!("Line {i:04}: repeated prompt payload line for chunking parity.\n"))
+            .collect::<String>();
+        let big_rec = RequestRecord {
+            id: "big-chunk-1".to_string(),
+            ts_epoch: now,
+            input_text: Some(big_prompt.clone()),
+            ..RequestRecord::default()
+        };
+        store.insert_batch(&[big_rec]).expect("insert big");
+        let packed = pack_input_blob(Some(&big_prompt)).expect("pack");
+        let unit = extract_search_units(&packed).expect("units");
+        let mut search = RequestSearchStore::open_for_log(&db_path).expect("search open");
+        search.add_blobs(&[unit]).expect("add blobs");
+        drop(search);
+
+        let converted = store
+            .convert_prompt_blobs_to_chunks(50)
+            .expect("convert chunks");
+        assert_eq!(converted, 1);
+        let row = store
+            .get_request("big-chunk-1")
+            .expect("get")
+            .expect("present");
+        assert_eq!(row.input_text.as_deref(), Some(big_prompt.as_str()));
+
+        // Seed 260 distinct prompts -> meets BODY_DICT_MIN_SAMPLES (256)
+        let large_batch: Vec<RequestRecord> = (0..BODY_DICT_MIN_SAMPLES + 4)
+            .map(|i| RequestRecord {
+                id: format!("large-{i}"),
+                ts_epoch: now - (i as f64),
+                input_text: Some(format!("Dictionary training prompt #{i} for zstd ").repeat(6)),
+                output_text: Some(format!("Dictionary training output #{i} for zstd ").repeat(6)),
+                ..RequestRecord::default()
+            })
+            .collect();
+        store.insert_batch(&large_batch).expect("insert large");
+        let trained = store
+            .maybe_refresh_dictionaries()
+            .expect("refresh check large");
+        assert!(trained.iter().any(|(k, _)| *k == DictKind::Prompt));
+        assert!(trained.iter().any(|(k, _)| *k == DictKind::Rest));
+
+        // Second immediate call is NOT due (newly created < 14 days ago)
+        let trained_again = store.maybe_refresh_dictionaries().expect("not due yet");
+        assert!(trained_again.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

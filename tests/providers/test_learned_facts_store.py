@@ -331,3 +331,40 @@ def test_a_store_with_no_path_writes_nothing(tmp_path, monkeypatch) -> None:
 
     assert store.path is None
     assert store.flush() is False
+
+
+def test_sync_if_changed_observes_external_writes_without_restart(tmp_path) -> None:
+    """Facts written externally (e.g. by Rust mcc-proxy) reach Python live."""
+
+    store = _store(tmp_path)
+    memory = store.memory_for("custom_x")
+    assert memory.cap_for("m") is None
+
+    path = tmp_path / "learned_facts.json"
+    doc = {
+        "version": DOCUMENT_VERSION,
+        "facts": [
+            {
+                "provider_id": "custom_x",
+                "model_id": "m",
+                "fact_kind": FACT_OUTPUT_CAP,
+                "value": 2048,
+                "learned_at": utc_now_iso(),
+                "last_confirmed_at": utc_now_iso(),
+                "source": SOURCE_REJECTION,
+                "evidence": "max_tokens must be <= 2048",
+                "hits": 1,
+            }
+        ],
+    }
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+    # Reading via store automatically detects mtime+size change and resyncs memory
+    assert len(store.all_facts()) == 1
+    assert memory.cap_for("m") == 2048
+
+    # Pending dirty writes are NOT clobbered by external disk reads
+    dirty_store = LearnedFactStore(path=path, flush_debounce_seconds=30.0)
+    dirty_store.load()
+    dirty_store.record("custom_x", "pending_m", FACT_STREAM_USAGE_UNSUPPORTED, True)
+    assert len(dirty_store.all_facts()) == 2

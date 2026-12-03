@@ -607,3 +607,83 @@ def test_rust_writes_zstd_dicts_wire_and_search_python_reads_cleanly(
     sample_text = b"hello"
     expected_check = struct.pack("<II", zlib.crc32(sample_text), len(sample_text))
     assert len(expected_check) == 8
+
+
+def test_rust_detail_rollup_parity_with_python_stats(tmp_path: Path) -> None:
+    db_path = tmp_path / "detail-parity" / "requests.db"
+    now = 1_760_200_000.0
+    records = [
+        {
+            "id": "d-err-1",
+            "ts_epoch": now,
+            "endpoint": "/v1/messages",
+            "protocol": "anthropic",
+            "provider": "openai",
+            "resolved_model": "gpt-5",
+            "status": "error",
+            "error_kind": "api_error",
+            "error_message": "Upstream overloaded",
+        },
+        {
+            "id": "d-fb-div-1",
+            "ts_epoch": now + 1.0,
+            "endpoint": "/v1/messages",
+            "protocol": "anthropic",
+            "provider": "openrouter",
+            "resolved_model": "claude-sonnet",
+            "requested_model": "opus",
+            "route_attempt": 1,
+            "route_primary_model": "anthropic/claude-opus",
+            "route_diverted_from": "deepseek/deepseek-chat",
+            "route_diversion": "vision_unavailable",
+            "status": "success",
+            "duration_ms": 200.0,
+            "attempts": [
+                {
+                    "attempt": 1,
+                    "provider": "openrouter",
+                    "model_ref": "openrouter/claude-sonnet",
+                    "outcome": "succeeded",
+                    "ladder_tries": 2,
+                    "params": {
+                        "ladder": {
+                            "tries": [
+                                {"status": 429},
+                                {"status": 200},
+                            ]
+                        }
+                    },
+                }
+            ],
+        },
+    ]
+    _run_cli(
+        ["db-write-sample", "--db", str(db_path), "--stdin", "--json"],
+        stdin_text=json.dumps({"records": records, "compress_bodies": True}),
+    )
+
+    py_store = RequestLogStore(db_path, compress_bodies=True)
+    try:
+        stats = py_store.stats()
+        assert stats["top_errors"] == [{"message": "Upstream overloaded", "count": 1}]
+        assert stats["fallback_routes"] == [
+            {
+                "primary": "anthropic/claude-opus",
+                "served_by": "openrouter/claude-sonnet",
+                "count": 1,
+            }
+        ]
+        assert stats["diverted_routes"] == [
+            {
+                "diverted_from": "deepseek/deepseek-chat",
+                "reason": "vision_unavailable",
+                "served_by": "openrouter/claude-sonnet",
+                "count": 1,
+            }
+        ]
+        assert sorted(stats["upstream_statuses"], key=lambda x: x["status"]) == [
+            {"status": 200, "count": 1, "requests": 1},
+            {"status": 429, "count": 1, "requests": 1},
+        ]
+    finally:
+        py_store.close()

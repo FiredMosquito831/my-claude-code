@@ -37,9 +37,41 @@ pub const FACT_RESPONSES_REASONING_ITEM_REJECTED: &str = "responses_reasoning_it
 pub const FACT_HISTORY_THINKING_REJECTED: &str = "history_thinking_rejected";
 pub const FACT_REASONING_CHANNEL: &str = "reasoning_channel";
 pub const FACT_PROMPT_CACHE_LIFETIME_REFUSED: &str = "prompt_cache_lifetime_refused";
+pub const FACT_MEDIA_PARAM_REQUIRED: &str = "media_param_required";
+pub const FACT_MEDIA_PARAM_REFUSED: &str = "media_param_refused";
+pub const FACT_MEDIA_ENDPOINT_SURFACE: &str = "media_endpoint_surface";
+pub const FACT_MEDIA_ENDPOINT_REFUSED: &str = "media_endpoint_refused";
+pub const FACT_MEDIA_PARAM_ENUM: &str = "media_param_enum";
+pub const FACT_MEDIA_ENCODING_REFUSED: &str = "media_encoding_refused";
 
-/// All permitted `fact_kind` keys from `providers/recovery/facts.py::ALLOWED_FACT_KINDS`.
-pub const ALLOWED_FACT_KINDS: [&str; 21] = [
+pub const PROVIDER_WIDE_MODEL_ID: &str = "*";
+pub const LEARNED_FACTS_DOCUMENT_VERSION: u32 = 2;
+
+pub const SOURCE_REJECTION: &str = "rejection";
+pub const SOURCE_PROBE: &str = "probe";
+pub const SOURCE_OBSERVATION: &str = "observation";
+
+pub const ALLOWED_FACT_SOURCES: [&str; 3] = [SOURCE_REJECTION, SOURCE_PROBE, SOURCE_OBSERVATION];
+
+/// Fact kinds superseded before a given `learned_facts.json` document version.
+pub fn superseded_kinds(document_version: u32) -> &'static [&'static str] {
+    if document_version < 2 {
+        &[FACT_REASONING_FIELD_REJECTED]
+    } else {
+        &[]
+    }
+}
+
+/// Optional per-evidence-class TTL overrides (seconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FactTtlOverrides {
+    pub stated_seconds: Option<f64>,
+    pub inferred_seconds: Option<f64>,
+    pub withheld_seconds: Option<f64>,
+}
+
+/// All 27 permitted `fact_kind` keys from `providers/recovery/facts.py::ALLOWED_FACT_KINDS`.
+pub const ALLOWED_FACT_KINDS: [&str; 27] = [
     FACT_OUTPUT_CAP,
     FACT_REASONING_FIELD_REJECTED,
     FACT_MODEL_WITHHELD,
@@ -61,10 +93,20 @@ pub const ALLOWED_FACT_KINDS: [&str; 21] = [
     FACT_HISTORY_THINKING_REJECTED,
     FACT_REASONING_CHANNEL,
     FACT_PROMPT_CACHE_LIFETIME_REFUSED,
+    FACT_MEDIA_PARAM_REQUIRED,
+    FACT_MEDIA_PARAM_REFUSED,
+    FACT_MEDIA_ENDPOINT_SURFACE,
+    FACT_MEDIA_ENDPOINT_REFUSED,
+    FACT_MEDIA_PARAM_ENUM,
+    FACT_MEDIA_ENCODING_REFUSED,
 ];
 
-/// Canonical TTL in seconds for each `fact_kind`.
-pub fn fact_ttl_seconds(fact_kind: &str) -> f64 {
+/// Canonical TTL in seconds for each `fact_kind` (with optional evidence-class overrides).
+pub fn fact_ttl_seconds_with_overrides(
+    fact_kind: &str,
+    overrides: Option<FactTtlOverrides>,
+) -> f64 {
+    let ov = overrides.unwrap_or_default();
     match fact_kind {
         FACT_OUTPUT_CAP
         | FACT_EFFORT_ENUM
@@ -72,11 +114,20 @@ pub fn fact_ttl_seconds(fact_kind: &str) -> f64 {
         | FACT_RESPONSES_TOOL_NAME_MAX_LENGTH
         | FACT_RESPONSES_TOOL_SCHEMA_KEYWORD
         | FACT_RESPONSES_TOOLS_MAX_COUNT
+        | FACT_MEDIA_PARAM_REQUIRED
+        | FACT_MEDIA_PARAM_REFUSED
+        | FACT_MEDIA_PARAM_ENUM
+        | FACT_MEDIA_ENCODING_REFUSED
         | FACT_PROMPT_CACHE_LIFETIME_REFUSED
-        | FACT_CLIENT_IDENTITY_REQUIRED => STATED_FACT_TTL_SECONDS,
-        FACT_MODEL_WITHHELD => WITHHELD_FACT_TTL_SECONDS,
-        _ => INFERRED_FACT_TTL_SECONDS,
+        | FACT_CLIENT_IDENTITY_REQUIRED => ov.stated_seconds.unwrap_or(STATED_FACT_TTL_SECONDS),
+        FACT_MODEL_WITHHELD => ov.withheld_seconds.unwrap_or(WITHHELD_FACT_TTL_SECONDS),
+        _ => ov.inferred_seconds.unwrap_or(INFERRED_FACT_TTL_SECONDS),
     }
+}
+
+/// Canonical TTL in seconds for each `fact_kind`.
+pub fn fact_ttl_seconds(fact_kind: &str) -> f64 {
+    fact_ttl_seconds_with_overrides(fact_kind, None)
 }
 
 fn strip_echoed_json_keys(value: &mut serde_json::Value, depth: usize) {
@@ -166,9 +217,12 @@ pub enum RecoveryActionPlan {
     None,
     ClampMaxTokens,
     StripReasoningField,
+    StripOutputConfigEffort,
+    FallbackManualThinkingBudget,
     DowngradeReasoningEffort,
     StripHistoryThinking,
     StripStructuredOutput,
+    StripToolStrict,
     SanitizeToolSchemas,
     CapToolsCount,
     ForceToolChoiceAuto,
@@ -224,6 +278,88 @@ fn extract_tools_max_count(complaint: &str) -> Option<u64> {
         .filter(|&v| v > 0)
 }
 
+pub fn complaint_is_about_the_body(complaint: &str, field: &str) -> bool {
+    static HISTORY_LOC_RE: OnceLock<Regex> = OnceLock::new();
+    static OC_EFFORT_EXTRA_RE: OnceLock<Regex> = OnceLock::new();
+    let hist_re = HISTORY_LOC_RE
+        .get_or_init(|| Regex::new(r"\bmessages\.\d+\.").expect("valid history loc regex"));
+    let lower = complaint.to_ascii_lowercase();
+    if hist_re.is_match(&lower) {
+        return true;
+    }
+    let field_lower = field.to_ascii_lowercase();
+    if field_lower == "output_config" {
+        let oc_re = OC_EFFORT_EXTRA_RE.get_or_init(|| {
+            Regex::new(r"\boutput_config\.effort:\s*extra\b").expect("valid oc effort extra regex")
+        });
+        if oc_re.is_match(&lower) {
+            return false;
+        }
+    }
+    let pattern = format!(r"\b{}\.[\w.\[\]]+:\s*extra\b", regex::escape(&field_lower));
+    Regex::new(&pattern)
+        .map(|re| re.is_match(&lower))
+        .unwrap_or(false)
+}
+
+fn has_sampling_parameter_evidence(complaint: &str) -> bool {
+    static SAMPLING_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SAMPLING_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:top_p|top_k|min_p|temperature|seed|frequency_penalty|presence_penalty|repetition_penalty|length_penalty)\b",
+        )
+        .expect("valid sampling param regex")
+    });
+    re.is_match(complaint)
+}
+
+fn mentions_adaptive_thinking_rejection(complaint: &str) -> bool {
+    static ADAPTIVE_RE: OnceLock<Regex> = OnceLock::new();
+    static THINKING_RE: OnceLock<Regex> = OnceLock::new();
+    let adaptive_re =
+        ADAPTIVE_RE.get_or_init(|| Regex::new(r"(?i)\badaptive\b").expect("valid adaptive regex"));
+    let thinking_re =
+        THINKING_RE.get_or_init(|| Regex::new(r"(?i)\bthinking\b").expect("valid thinking regex"));
+    adaptive_re.is_match(complaint) && thinking_re.is_match(complaint)
+}
+
+fn mentions_output_config_effort_refusal(complaint: &str) -> bool {
+    static OC_RE: OnceLock<Regex> = OnceLock::new();
+    static EFFORT_RE: OnceLock<Regex> = OnceLock::new();
+    static THINKING_RE: OnceLock<Regex> = OnceLock::new();
+    let oc_re = OC_RE.get_or_init(|| Regex::new(r"(?i)\boutput_config\b").expect("valid oc regex"));
+    let effort_re =
+        EFFORT_RE.get_or_init(|| Regex::new(r"(?i)\beffort\b").expect("valid effort regex"));
+    let thinking_re =
+        THINKING_RE.get_or_init(|| Regex::new(r"(?i)\bthinking\b").expect("valid thinking regex"));
+
+    let lower = complaint.to_ascii_lowercase();
+    if (lower.contains("format") || lower.contains("json_schema") || lower.contains("structured"))
+        && !lower.contains("effort")
+    {
+        return false;
+    }
+    let names_output_config = oc_re.is_match(&lower)
+        && (lower.contains("effort")
+            || (!lower.contains("format")
+                && !lower.contains("json_schema")
+                && !lower.contains("structured")));
+    let names_effort_without_thinking = effort_re.is_match(&lower) && !thinking_re.is_match(&lower);
+    (names_output_config || names_effort_without_thinking)
+        && !has_sampling_parameter_evidence(&lower)
+}
+
+fn mentions_tool_strict_refusal(complaint: &str) -> bool {
+    let lower = complaint.to_ascii_lowercase();
+    lower.contains("strict")
+        && (lower.contains("tool")
+            || lower.contains("extra inputs are not permitted")
+            || lower.contains("unrecognized")
+            || lower.contains("unknown")
+            || lower.contains("unsupported")
+            || lower.contains("invalid"))
+}
+
 fn mentions_reasoning_rejection(complaint: &str) -> bool {
     let lower = complaint.to_ascii_lowercase();
     const PATTERNS: [&str; 9] = [
@@ -243,14 +379,33 @@ fn mentions_reasoning_rejection(complaint: &str) -> bool {
 
 fn mentions_structured_output_refusal(complaint: &str) -> bool {
     let lower = complaint.to_ascii_lowercase();
+    if lower.contains("effort")
+        && !lower.contains("format")
+        && !lower.contains("json_schema")
+        && !lower.contains("structured")
+    {
+        return false;
+    }
+    if lower.contains("verbosity")
+        && !lower.contains("format")
+        && !lower.contains("json_schema")
+        && !lower.contains("structured")
+    {
+        return false;
+    }
     (lower.contains("response_format")
         || lower.contains("json_schema")
         || lower.contains("output_config")
-        || lower.contains("text.format"))
+        || lower.contains("text.format")
+        || lower.contains("structured_output")
+        || lower.contains("json_object"))
         && (lower.contains("unsupported")
             || lower.contains("not supported")
             || lower.contains("invalid")
-            || lower.contains("extra inputs"))
+            || lower.contains("extra inputs")
+            || lower.contains("unrecognized")
+            || lower.contains("unknown")
+            || lower.contains("not allowed"))
 }
 
 fn mentions_tool_schema_refusal(complaint: &str) -> bool {
@@ -281,6 +436,164 @@ fn mentions_cache_ttl_refusal(complaint: &str) -> bool {
         && (lower.contains("ttl")
             || lower.contains("extra inputs")
             || lower.contains("unsupported"))
+}
+
+/// Standard prompt fallback instruction for `json_object` / `json_schema` structured outputs.
+pub const JSON_OBJECT_INSTRUCTION: &str = "Respond with a single valid JSON object and nothing else. Do not wrap it in Markdown code fences and do not add commentary.";
+
+fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::new();
+            for (k, v) in entries {
+                out.insert(k.clone(), canonicalize_json(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Render a prompt-fallback instruction for any structured-output spec (`core/anthropic/structured_output.py`).
+pub fn render_response_format_instruction(spec: &serde_json::Value) -> Option<String> {
+    let obj = spec.as_object()?;
+    let format_type = obj.get("type").and_then(serde_json::Value::as_str)?;
+    match format_type {
+        "text" => None,
+        "json_object" => Some(JSON_OBJECT_INSTRUCTION.to_string()),
+        "json_schema" => {
+            let source = obj
+                .get("json_schema")
+                .and_then(serde_json::Value::as_object)
+                .unwrap_or(obj);
+            let schema = source.get("schema").filter(|v| v.is_object())?;
+            let name_label = source
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!(" named '{n}'"))
+                .unwrap_or_default();
+            let canonical_schema = canonicalize_json(schema);
+            let dumped = serde_json::to_string(&canonical_schema).ok()?;
+            Some(format!(
+                "{JSON_OBJECT_INSTRUCTION} The object{name_label} must validate against this JSON Schema:\n{dumped}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Clone an Anthropic Messages body without `output_config.format`, injecting prompt fallback into `system`.
+pub fn apply_anthropic_structured_output_fallback(
+    body: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut cloned = body.as_object()?.clone();
+    let oc = cloned.get_mut("output_config")?.as_object_mut()?;
+    let fmt = oc.remove("format")?;
+    if !fmt.is_object() {
+        return None;
+    }
+    if oc.is_empty() {
+        cloned.remove("output_config");
+    }
+    if let Some(instruction) = render_response_format_instruction(&fmt) {
+        match cloned.get_mut("system") {
+            Some(serde_json::Value::String(existing)) => {
+                if existing.is_empty() {
+                    *existing = instruction;
+                } else {
+                    *existing = format!("{existing}\n\n{instruction}");
+                }
+            }
+            Some(serde_json::Value::Array(blocks)) => {
+                blocks.push(serde_json::json!({"type": "text", "text": instruction}));
+            }
+            _ => {
+                cloned.insert("system".to_string(), serde_json::Value::String(instruction));
+            }
+        }
+    }
+    Some(serde_json::Value::Object(cloned))
+}
+
+/// Clone an OpenAI Chat body without `response_format`, injecting prompt fallback into `messages[0]`.
+pub fn apply_chat_structured_output_fallback(
+    body: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut cloned = body.as_object()?.clone();
+    let fmt = cloned.remove("response_format")?;
+    if !fmt.is_object() {
+        return None;
+    }
+    if let Some(instruction) = render_response_format_instruction(&fmt) {
+        let msgs = cloned
+            .entry("messages")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if let Some(arr) = msgs.as_array_mut() {
+            let updated_first = arr
+                .first_mut()
+                .and_then(serde_json::Value::as_object_mut)
+                .filter(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("system"))
+                .is_some_and(|sys| match sys.get_mut("content") {
+                    Some(serde_json::Value::String(existing)) => {
+                        *existing = if existing.is_empty() {
+                            instruction.clone()
+                        } else {
+                            format!("{existing}\n\n{instruction}")
+                        };
+                        true
+                    }
+                    Some(serde_json::Value::Array(blocks)) => {
+                        blocks.push(serde_json::json!({"type": "text", "text": instruction}));
+                        true
+                    }
+                    _ => false,
+                });
+            if !updated_first {
+                arr.insert(
+                    0,
+                    serde_json::json!({"role": "system", "content": instruction}),
+                );
+            }
+        }
+    }
+    Some(serde_json::Value::Object(cloned))
+}
+
+/// Clone an Anthropic body downgraded from `thinking.type == "adaptive"` to a manual `budget_tokens`.
+pub fn apply_manual_thinking_fallback(
+    body: &serde_json::Value,
+    budget: u64,
+    preserve_effort: bool,
+) -> Option<serde_json::Value> {
+    let mut cloned = body.as_object()?.clone();
+    let max_tokens = cloned.get("max_tokens").and_then(serde_json::Value::as_u64);
+    let bounded = match max_tokens {
+        Some(mt) if mt <= 1 => None,
+        Some(mt) => Some(budget.clamp(1024.min(mt - 1), mt - 1)),
+        None => Some(budget.max(1024)),
+    };
+    if !preserve_effort && let Some(serde_json::Value::Object(oc)) = cloned.get_mut("output_config")
+    {
+        oc.remove("effort");
+        if oc.is_empty() {
+            cloned.remove("output_config");
+        }
+    }
+    let Some(b) = bounded else {
+        cloned.remove("thinking");
+        return None;
+    };
+    cloned.insert(
+        "thinking".to_string(),
+        serde_json::json!({"type": "enabled", "budget_tokens": b}),
+    );
+    Some(serde_json::Value::Object(cloned))
 }
 
 /// Classify a provider error + recovery context into learned facts and next progressive step.
@@ -358,6 +671,46 @@ pub fn classify_recovery_complaint(ctx: &RecoveryContext) -> ClassificationOutco
                 facts,
             };
         }
+        if ctx
+            .sent_reasoning_field
+            .as_deref()
+            .is_some_and(|f| f == "thinking" || f == "thinking.adaptive")
+            && !complaint_is_about_the_body(&pruned, "thinking")
+            && mentions_adaptive_thinking_rejection(&pruned)
+        {
+            push_fact(
+                &mut facts,
+                FACT_EFFORT_VALUE_REJECTED,
+                serde_json::json!("thinking.type=adaptive"),
+            );
+            return ClassificationOutcome {
+                failure,
+                pruned_complaint: pruned,
+                action: RecoveryActionPlan::FallbackManualThinkingBudget,
+                extracted_limit: None,
+                facts,
+            };
+        }
+        if ctx
+            .sent_reasoning_field
+            .as_deref()
+            .is_some_and(|f| f == "output_config" || f == "output_config.effort")
+            && !complaint_is_about_the_body(&pruned, "output_config")
+            && mentions_output_config_effort_refusal(&pruned)
+        {
+            push_fact(
+                &mut facts,
+                FACT_REASONING_FIELD_REJECTED,
+                serde_json::json!("output_config"),
+            );
+            return ClassificationOutcome {
+                failure,
+                pruned_complaint: pruned,
+                action: RecoveryActionPlan::StripOutputConfigEffort,
+                extracted_limit: None,
+                facts,
+            };
+        }
         if ctx.sent_reasoning_field.is_some() && mentions_reasoning_rejection(&pruned) {
             let field = ctx.sent_reasoning_field.as_deref().unwrap_or("reasoning");
             push_fact(
@@ -400,6 +753,17 @@ pub fn classify_recovery_complaint(ctx: &RecoveryContext) -> ClassificationOutco
                 pruned_complaint: pruned,
                 action: RecoveryActionPlan::CapToolsCount,
                 extracted_limit: Some(max_tools),
+                facts,
+            };
+        }
+        if (ctx.sent_tools_count > 0 || pruned.to_ascii_lowercase().contains("tool"))
+            && mentions_tool_strict_refusal(&pruned)
+        {
+            return ClassificationOutcome {
+                failure,
+                pruned_complaint: pruned,
+                action: RecoveryActionPlan::StripToolStrict,
+                extracted_limit: None,
                 facts,
             };
         }
@@ -475,5 +839,100 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(echoed.action, RecoveryActionPlan::None);
+    }
+
+    #[test]
+    fn classifies_additional_python_rungs_and_helpers() {
+        // 1. tools[].strict refusal
+        let strict_res = classify_recovery_complaint(&RecoveryContext {
+            status_code: Some(400),
+            body: "tools.0.strict: Extra inputs are not permitted".to_string(),
+            sent_tools_count: 2,
+            ..Default::default()
+        });
+        assert_eq!(strict_res.action, RecoveryActionPlan::StripToolStrict);
+        assert!(strict_res.facts.is_empty());
+
+        // 2. output_config.effort refusal (even when structured output is active)
+        let effort_res = classify_recovery_complaint(&RecoveryContext {
+            status_code: Some(400),
+            body: "output_config.effort: Extra inputs are not permitted".to_string(),
+            sent_reasoning_field: Some("output_config".to_string()),
+            sent_structured_output: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            effort_res.action,
+            RecoveryActionPlan::StripOutputConfigEffort
+        );
+        assert_eq!(effort_res.facts[0].fact_kind, FACT_REASONING_FIELD_REJECTED);
+
+        // 3. thinking.type == "adaptive" -> manual budget fallback
+        let adaptive_res = classify_recovery_complaint(&RecoveryContext {
+            status_code: Some(400),
+            body: "thinking.type: 'adaptive' is not supported for this model".to_string(),
+            sent_reasoning_field: Some("thinking".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            adaptive_res.action,
+            RecoveryActionPlan::FallbackManualThinkingBudget
+        );
+        assert_eq!(adaptive_res.facts[0].fact_kind, FACT_EFFORT_VALUE_REJECTED);
+        assert_eq!(
+            adaptive_res.facts[0].value,
+            serde_json::json!("thinking.type=adaptive")
+        );
+
+        let body = serde_json::json!({
+            "model": "claude-sonnet",
+            "max_tokens": 8192,
+            "thinking": {"type": "adaptive"},
+            "output_config": {
+                "effort": "high",
+                "format": {
+                    "type": "json_schema",
+                    "name": "answer",
+                    "schema": {"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "integer"}}}
+                }
+            }
+        });
+        let downgraded =
+            apply_manual_thinking_fallback(&body, 4096, true).expect("manual fallback");
+        assert_eq!(
+            downgraded["thinking"],
+            serde_json::json!({"type": "enabled", "budget_tokens": 4096})
+        );
+        assert_eq!(downgraded["output_config"]["effort"], "high");
+
+        let so_fallback =
+            apply_anthropic_structured_output_fallback(&body).expect("structured fallback");
+        assert!(so_fallback["output_config"].get("format").is_none());
+        let sys = so_fallback["system"].as_str().expect("system instruction");
+        assert!(sys.contains(JSON_OBJECT_INSTRUCTION));
+        assert!(sys.contains("JSON Schema"));
+
+        // 4. All 27 fact kinds have positive TTLs and overrides apply per evidence class
+        assert_eq!(ALLOWED_FACT_KINDS.len(), 27);
+        for kind in ALLOWED_FACT_KINDS {
+            assert!(fact_ttl_seconds(kind) > 0.0, "missing TTL for {kind}");
+        }
+        let ov = FactTtlOverrides {
+            stated_seconds: Some(120.0),
+            inferred_seconds: Some(60.0),
+            withheld_seconds: Some(30.0),
+        };
+        assert_eq!(
+            fact_ttl_seconds_with_overrides(FACT_MEDIA_PARAM_REQUIRED, Some(ov)),
+            120.0
+        );
+        assert_eq!(
+            fact_ttl_seconds_with_overrides(FACT_MEDIA_ENDPOINT_SURFACE, Some(ov)),
+            60.0
+        );
+        assert_eq!(
+            fact_ttl_seconds_with_overrides(FACT_MODEL_WITHHELD, Some(ov)),
+            30.0
+        );
     }
 }

@@ -749,3 +749,45 @@ def test_recovery_classifier_and_failure_policy_parity() -> None:
             assert expected_fact in ALLOWED_FACT_KINDS
             assert rust_out["facts"][0]["fact_kind"] == expected_fact
             assert rust_out["facts"][0]["ttl_seconds"] == expected_ttl
+
+    # Additional Python recovery rungs: tools[].strict, output_config.effort, adaptive->manual
+    strict_out = _run_cli(
+        ["recovery-classify", "--stdin"],
+        stdin_text=json.dumps(
+            {
+                "status_code": 400,
+                "body": "tools.0.strict: Extra inputs are not permitted",
+                "sent_tools_count": 1,
+            }
+        ),
+    )
+    assert strict_out["action"] == "strip_tool_strict"
+    assert strict_out["facts"] == []
+
+    oc_effort_out = _run_cli(
+        ["recovery-classify", "--stdin"],
+        stdin_text=json.dumps(
+            {
+                "status_code": 400,
+                "body": "output_config.effort: Extra inputs are not permitted",
+                "sent_reasoning_field": "output_config",
+                "sent_structured_output": True,
+            }
+        ),
+    )
+    assert oc_effort_out["action"] == "strip_output_config_effort"
+    assert oc_effort_out["facts"][0]["fact_kind"] == "reasoning_field_rejected"
+
+    adaptive_out = _run_cli(
+        ["recovery-classify", "--stdin"],
+        stdin_text=json.dumps(
+            {
+                "status_code": 400,
+                "body": "thinking.type: 'adaptive' is not supported",
+                "sent_reasoning_field": "thinking",
+            }
+        ),
+    )
+    assert adaptive_out["action"] == "fallback_manual_thinking_budget"
+    assert adaptive_out["facts"][0]["fact_kind"] == "effort_value_rejected"
+    assert adaptive_out["facts"][0]["value"] == "thinking.type=adaptive"
