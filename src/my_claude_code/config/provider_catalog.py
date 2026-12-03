@@ -68,6 +68,14 @@ MISTRAL_DEFAULT_BASE = "https://api.mistral.ai/v1"
 # Official regional La Plateforme endpoints (1.1x regional pricing per docs.mistral.ai).
 MISTRAL_EU_BASE = "https://api.eu.mistral.ai/v1"
 MISTRAL_US_BASE = "https://api.us.mistral.ai/v1"
+# The regions ``MISTRAL_VIBE_REGION`` accepts, and the host each one names
+# (8.85.0). ``auto`` is deliberately absent: it means "whatever this card's
+# default is", so the default can move later without ``auto`` moving with it.
+MISTRAL_VIBE_REGIONAL_BASES: tuple[tuple[str, str], ...] = (
+    ("global", MISTRAL_DEFAULT_BASE),
+    ("eu", MISTRAL_EU_BASE),
+    ("us", MISTRAL_US_BASE),
+)
 # Codestral IDE/personal endpoint (distinct from La Plateforme ``api.mistral.ai`` keys).
 CODESTRAL_DEFAULT_BASE = "https://codestral.mistral.ai/v1"
 LMSTUDIO_DEFAULT_BASE = "http://localhost:1234/v1"
@@ -255,6 +263,19 @@ class ProviderDescriptor:
     free_tier_credential_attr: str | None = None
     default_base_url: str | None = None
     base_url_attr: str | None = None
+    # A region selector whose value names one of ``regional_base_urls``, used
+    # only when ``base_url_attr`` is empty: an endpoint an operator typed is a
+    # statement about where their account is and always wins, and the region
+    # in turn wins over ``default_base_url``. Empty for every provider but
+    # ``mistral_vibe`` (8.85.0), whose global and regional hosts are the same
+    # API served from different addresses.
+    #
+    # Declared data rather than a branch in the config builder: which hosts a
+    # provider publishes is a property of the provider, and a second provider
+    # that publishes regions declares them here instead of somebody adding a
+    # second name to an ``if``.
+    base_url_region_attr: str | None = None
+    regional_base_urls: tuple[tuple[str, str], ...] = ()
     proxy_attr: str | None = None
     dynamic: bool = False
     # The effort words this host was measured accepting, for a dynamic
@@ -538,6 +559,12 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
         credential_attr="mistral_vibe_api_key",
         default_base_url=MISTRAL_DEFAULT_BASE,
         base_url_attr="mistral_vibe_base_url",
+        # 8.85.0: the region selector, used only while the Base URL above is
+        # empty. ``auto`` names no entry here and therefore resolves to
+        # ``default_base_url`` -- the global host, exactly the address 8.84.1
+        # dialled.
+        base_url_region_attr="mistral_vibe_region",
+        regional_base_urls=MISTRAL_VIBE_REGIONAL_BASES,
         proxy_attr="mistral_vibe_proxy",
         group="subscription",
     ),

@@ -3769,6 +3769,30 @@ OLLAMA_BASE_URL="http://127.0.0.1:11434"</code></pre>
                     and <code>responses</code> (<code>/v1/responses</code>), keeping
                     learned surfaces isolated per pool.
                   </p>
+                  <p>
+                    <strong>Vibe client identity (8.85.0, opt-in).</strong>
+                    <code>MISTRAL_VIBE_CLIENT_IDENTITY</code> on the Vibe card
+                    decides whether Vibe Chat Completions requests say which
+                    client is calling. <code>off</code> &mdash; the default
+                    &mdash; adds nothing. <code>vibe</code> sends the Vibe
+                    CLI&rsquo;s user-agent, an <code>x-affinity</code> header
+                    carrying a conversation-stable session id, and a body
+                    <code>metadata</code> block with
+                    <code>call_source: "vibe_code"</code>, the claimed release in
+                    every version field, and this machine&rsquo;s real OS facts.
+                    <code>mcc</code> keeps the same shape and sends
+                    <code>my-claude-code</code> and
+                    <code>call_source: "mcc"</code> instead, so it claims nothing
+                    about which program is running. The claimed release follows
+                    the latest published <code>mistral-vibe</code> release,
+                    checked at most once a day and never on a request&rsquo;s
+                    path; pin it with
+                    <code>MISTRAL_VIBE_CLIENT_VERSION</code>. What is
+                    <strong>assumed</strong>, not known: Mistral routes and bills
+                    on its own unpublished rule, and the only evidence is one
+                    operator&rsquo;s field test. If the claim changes nothing on
+                    your account, nothing is broken.
+                  </p>
                 </div>
 
                 <h3 id="guide-models">Map model tiers</h3>

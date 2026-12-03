@@ -1,0 +1,94 @@
+{
+  "recorded_by": "capture_mistral_off.py in D:/mcc-scratch-vibe-spoof",
+  "recorded_from": "84be9e96 (v8.84.1)",
+  "requests": {
+    "mistral": {
+      "body": {
+        "max_tokens": 100,
+        "messages": [
+          {
+            "content": "System prompt",
+            "role": "system"
+          },
+          {
+            "content": "Hello",
+            "role": "user"
+          }
+        ],
+        "model": "fixture-model",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        },
+        "temperature": 0.5,
+        "top_p": 0.9
+      },
+      "header_names": [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-stainless-arch",
+        "x-stainless-async",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-read-timeout",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version"
+      ],
+      "method": "POST",
+      "url": "https://api.mistral.ai/v1/chat/completions",
+      "user_agent": "AsyncOpenAI/Python 2.54.0"
+    },
+    "mistral_vibe": {
+      "body": {
+        "max_tokens": 100,
+        "messages": [
+          {
+            "content": "System prompt",
+            "role": "system"
+          },
+          {
+            "content": "Hello",
+            "role": "user"
+          }
+        ],
+        "model": "fixture-model",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        },
+        "temperature": 0.5,
+        "top_p": 0.9
+      },
+      "header_names": [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-stainless-arch",
+        "x-stainless-async",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-read-timeout",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version"
+      ],
+      "method": "POST",
+      "url": "https://api.mistral.ai/v1/chat/completions",
+      "user_agent": "AsyncOpenAI/Python 2.54.0"
+    }
+  }
+}

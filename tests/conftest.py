@@ -313,6 +313,23 @@ def _isolate_opencode_client_version():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_mistral_vibe_client_version():
+    """No test may inherit another test's reading of the Vibe release.
+
+    The release behind the opt-in Vibe claim is cached process-wide for a day
+    and the refresh runs on a background thread. A test that pins it, or that
+    starts a refresh, must not hand either to whatever runs next -- the
+    generation bump in ``reset_vibe_identity_state`` also makes a read still in
+    flight unable to write its answer into the next test.
+    """
+    from my_claude_code.providers.openai_chat import vibe_identity
+
+    vibe_identity.reset_vibe_identity_state()
+    yield
+    vibe_identity.reset_vibe_identity_state()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_codex_catalogue_state(monkeypatch):
     """No test may inherit another test's Codex live cache, binary memo, or CODEX_HOME."""
     from my_claude_code.providers.chatgpt_oauth import codex_catalogue

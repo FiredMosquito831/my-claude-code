@@ -384,6 +384,24 @@ def string_setting(settings: Settings, attr_name: str | None, default: str = "")
     return value if isinstance(value, str) else default
 
 
+def regional_base_url(descriptor: ProviderDescriptor, settings: Settings) -> str:
+    """The host this descriptor's region selector names, or ``""``.
+
+    Only consulted when the provider's own Base URL is empty -- an endpoint an
+    operator typed outranks any selector -- and only for a descriptor that
+    declares both a selector and the hosts it can name. An unknown or empty
+    value answers ``""`` so the caller falls through to the default host: a
+    typo must never be able to point a provider at nothing.
+    """
+    if descriptor.base_url_region_attr is None or not descriptor.regional_base_urls:
+        return ""
+    region = string_setting(settings, descriptor.base_url_region_attr).strip().lower()
+    for name, url in descriptor.regional_base_urls:
+        if region == name:
+            return url
+    return ""
+
+
 def provider_credential(descriptor: ProviderDescriptor, settings: Settings) -> str:
     """Return the configured credential for a provider descriptor."""
     if descriptor.static_credential is not None:
@@ -456,7 +474,11 @@ def build_provider_config(
     base_url = string_setting(
         settings, descriptor.base_url_attr, descriptor.default_base_url or ""
     )
-    resolved_base_url = base_url or descriptor.default_base_url
+    resolved_base_url = (
+        base_url
+        or regional_base_url(descriptor, settings)
+        or descriptor.default_base_url
+    )
     if not resolved_base_url:
         raise ApplicationUnavailableError(
             f"{descriptor.provider_id.upper()}_BASE_URL is not set. "

@@ -330,7 +330,17 @@ async def test_builtin_mistral_off_is_byte_identical_and_on_emits_affinity(
         off_headers, off_body = captured[-1]
         assert "x-affinity" not in off_headers
         assert "prompt_cache_key" not in off_body
-        assert provider._profile.client_identity is None
+        if provider_id == "mistral":
+            # Studio declares no client identity at all.
+            assert provider._profile.client_identity is None
+        else:
+            # 8.85.0 gives Vibe a declared identity whose own switch is off by
+            # default, so the profile carries one and it still sends nothing --
+            # no header, no default -- which is the property this test is for.
+            identity = provider._profile.client_identity
+            assert identity is not None
+            assert identity.default_headers() == {}
+            assert identity.headers_for("root-mistral-1") == {}
 
         # Hot-toggle ON without rebuilding the provider!
         _set_mistral_affinity(monkeypatch, True)

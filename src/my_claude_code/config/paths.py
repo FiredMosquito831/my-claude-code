@@ -87,6 +87,11 @@ MCP_MEDIA_CATALOGUE_CACHE_FILENAME = "mcp-media-catalogue.json"
 CACHE_DIRNAME = "cache"
 OPENROUTER_LIVE_CACHE_FILENAME = "openrouter-models.json"
 LITELLM_CACHE_FILENAME = "litellm-prices.json"
+# The latest ``mistral-vibe`` release the package index last answered with, for
+# the opt-in Vibe client claim (8.85.0). Beside the other fetched catalogues
+# and not in ``.env``: it is an observation about somebody else's release
+# cadence, refreshed by the proxy, and an operator's pin lives in the setting.
+MISTRAL_VIBE_VERSION_CACHE_FILENAME = "mistral-vibe-version.json"
 RC_SESSIONS_DB_FILENAME = "rc_sessions.db"
 RC_DEVICES_FILENAME = "rc_devices.json"
 RC_SESSION_SECRET_FILENAME = "rc_session_secret.key"
@@ -804,6 +809,12 @@ def litellm_cache_path() -> Path:
     """Return the LiteLLM price map cache path."""
 
     return config_dir_path() / CACHE_DIRNAME / LITELLM_CACHE_FILENAME
+
+
+def mistral_vibe_version_cache_path() -> Path:
+    """Return the last package-index answer for the ``mistral-vibe`` release."""
+
+    return config_dir_path() / CACHE_DIRNAME / MISTRAL_VIBE_VERSION_CACHE_FILENAME
 
 
 def chatgpt_oauth_auth_path() -> Path:

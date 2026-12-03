@@ -149,7 +149,7 @@ from .cache_affinity import (
     resolve_affinity_digest,
 )
 from .chunks import adopt_chat_stream
-from .client_identity import identity_headers_for_body
+from .client_identity import ClientIdentity, identity_headers_for_body
 from .identity_enforcement import observe_identity_enforcement
 from .marketplace import (
     MarketplaceAttempt,
@@ -540,6 +540,24 @@ class OpenAIChatProvider(BaseProvider):
         if messages is not None:
             await messages.aclose()
 
+    def _identity_for_surface(self, surface: ResponseSurface) -> ClientIdentity | None:
+        """The declared identity a given door carries, or ``None``.
+
+        ``client_identity_surfaces`` is the declaration saying which doors this
+        profile's claim belongs to; ``None`` -- every profile but Mistral
+        Vibe's -- means every door, which is exactly what the two OpenCode
+        profiles have always sent. A door the declaration does not name gets no
+        identity at all, so a claim is never stretched onto a surface it was
+        not measured on. The Chat Completions seam reads
+        ``self._profile.client_identity`` directly and is Chat Completions by
+        construction; this is for the senders it does not go through.
+        """
+        identity = self._profile.client_identity
+        declared = self._profile.client_identity_surfaces
+        if identity is None or declared is None or surface in declared:
+            return identity
+        return None
+
     @property
     def _responses(self) -> ResponsesTransport:
         """This provider's Responses sender, built on first use."""
@@ -549,7 +567,7 @@ class OpenAIChatProvider(BaseProvider):
                 self._config,
                 base_url=self._base_url,
                 provider_name=self._provider_name,
-                identity=self._profile.client_identity,
+                identity=self._identity_for_surface(ResponseSurface.RESPONSES),
                 api_key=self._api_key,
                 rate_limiter=self._rate_limiter,
                 api_key_provider=self._api_key_provider,
@@ -581,7 +599,7 @@ class OpenAIChatProvider(BaseProvider):
                 base_url=self._base_url,
                 provider_name=self._provider_name,
                 provider_id=self._provider_id,
-                identity=self._profile.client_identity,
+                identity=self._identity_for_surface(ResponseSurface.MESSAGES),
                 api_key=self._api_key,
                 rate_limiter=self._rate_limiter,
                 api_key_provider=self._api_key_provider,
