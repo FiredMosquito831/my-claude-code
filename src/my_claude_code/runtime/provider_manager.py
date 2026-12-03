@@ -204,6 +204,8 @@ class ProviderRuntimeManager:
         model_overrides: Callable[[], ModelParameterOverrides] = (
             current_model_overrides
         ),
+        snapshot_config_dir: Path | None = None,
+        emit_startup_snapshot: bool = True,
     ) -> None:
         self._runtime_factory = runtime_factory
         self._connected_provider_ids = connected_provider_ids
@@ -268,11 +270,7 @@ class ProviderRuntimeManager:
         self._unpublished: set[ProviderRuntime] = set()
         self._closing = False
         self._closed = False
-        self._snapshot_config_dir: Path | None = None
-        try:
-            self._snapshot_config_dir = config_dir_path()
-        except Exception:
-            self._snapshot_config_dir = None
+        self._snapshot_config_dir: Path | None = snapshot_config_dir
         self._current = _ProviderGeneration(
             generation_id=1,
             settings=settings,
@@ -280,7 +278,8 @@ class ProviderRuntimeManager:
         )
         self._trace_published(self._current, previous=None, reason="startup")
         _install_credential_digests(settings)
-        self.emit_snapshot("startup", config_dir=self._snapshot_config_dir)
+        if emit_startup_snapshot:
+            self.emit_snapshot("startup", config_dir=self._snapshot_config_dir)
 
     def emit_snapshot(
         self,
@@ -291,12 +290,10 @@ class ProviderRuntimeManager:
         """Emit the current runtime snapshot non-fatally."""
         if self._closing or self._closed:
             return None
-        if config_dir is None:
+        target_dir = config_dir if config_dir is not None else self._snapshot_config_dir
+        if target_dir is None:
             with contextlib.suppress(Exception):
-                self._snapshot_config_dir = config_dir_path()
-            target_dir = self._snapshot_config_dir
-        else:
-            target_dir = config_dir
+                target_dir = config_dir_path()
         catalogue_records = None
         model_kinds: dict[str, str] = {}
         with contextlib.suppress(Exception):

@@ -192,7 +192,7 @@ def create_test_app(
     """Build an API app with explicit in-memory runtime services."""
     settings = settings or Settings()
     if providers is None:
-        manager = ProviderRuntimeManager(settings)
+        manager = ProviderRuntimeManager(settings, emit_startup_snapshot=False)
     else:
         manager = ProviderRuntimeManager(
             settings,
@@ -200,6 +200,7 @@ def create_test_app(
                 snapshot,
                 dict(providers),
             ),
+            emit_startup_snapshot=False,
         )
     runtime = ApplicationRuntime(
         manager,
