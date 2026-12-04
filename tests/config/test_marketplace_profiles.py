@@ -96,7 +96,9 @@ def test_no_file_is_no_profiles() -> None:
 
 def test_the_15th_key_is_a_non_body_key() -> None:
     assert MARKETPLACE_PROFILE_OVERRIDE in NON_BODY_OVERRIDE_PARAMETERS
-    assert len(NON_BODY_OVERRIDE_PARAMETERS) == 7
+    # 8 since 8.85.1 added ``stop_sequence_limit``. The count is a deliberate
+    # tripwire: widening the non-body set is always a conscious edit.
+    assert len(NON_BODY_OVERRIDE_PARAMETERS) == 8
 
 
 def _table(document: dict[str, Any]) -> ModelParameterOverrides:

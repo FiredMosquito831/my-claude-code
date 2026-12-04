@@ -151,6 +151,15 @@ ALLOWED_OVERRIDE_PARAMETERS: frozenset[str] = frozenset(
 #: while keeping the rest of the fallback ladder intact. Unlike
 #: ``response_surface`` (which pins exclusively to one door), a preference
 #: leads the ladder and falls back cleanly inside the same attempt if refused.
+#:
+#: ``stop_sequence_limit`` (8.85.1) is the opt-in for the Chat Completions
+#: ``stop`` clamp on a host other than Command Code, whose profile declares it
+#: by default. A positive whole number cut a longer client list to that many
+#: entries, in the client's order; the drop is recorded on the request as
+#: ``stop_sequences_clamped``. Only the **client's** list is clamped -- a
+#: ``stop`` from this same file is applied afterwards and ships untouched.
+#: Absent or ``null`` leaves the profile's own value in charge (there is no
+#: opt-out: the number is the schema's documented cap).
 NON_BODY_OVERRIDE_PARAMETERS: frozenset[str] = frozenset(
     {
         "response_surface",
@@ -160,6 +169,7 @@ NON_BODY_OVERRIDE_PARAMETERS: frozenset[str] = frozenset(
         "context_length",
         "prompt_cache_ttl",
         "marketplace_profile",
+        "stop_sequence_limit",
     }
 )
 
@@ -170,6 +180,7 @@ MAX_OUTPUT_TOKENS_OVERRIDE = "max_output_tokens"
 CONTEXT_LENGTH_OVERRIDE = "context_length"
 PROMPT_CACHE_TTL_OVERRIDE = "prompt_cache_ttl"
 MARKETPLACE_PROFILE_OVERRIDE = "marketplace_profile"
+STOP_SEQUENCE_LIMIT_OVERRIDE = "stop_sequence_limit"
 
 #: Valid wire surface spellings for ``preferred_surface`` (never ``unservable``).
 PREFERRED_SURFACE_VALUES: tuple[str, ...] = (
@@ -459,6 +470,37 @@ class ModelParameterOverrides:
             logger.warning(
                 "MODEL OVERRIDES: '{}' for {} must be greater than zero; ignoring it",
                 MAX_OUTPUT_TOKENS_OVERRIDE,
+                model_ref,
+            )
+            return None
+        return value
+
+    def stop_sequence_limit(self, provider_id: str, model_ref: str) -> int | None:
+        """Return the operator's per-model Chat ``stop`` cap, or ``None``.
+
+        The opt-in for the Chat Completions clamp on a host whose profile does
+        not declare one (every host but Command Code). ``None`` -- nobody
+        stated one, or the value is unusable -- leaves the profile's own value
+        in charge rather than inventing a number. ``bool`` is rejected
+        explicitly because it is an ``int`` in Python and ``True`` would
+        otherwise read as a one-entry cap.
+        """
+
+        value = self.resolve(provider_id, model_ref).get(STOP_SEQUENCE_LIMIT_OVERRIDE)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            logger.warning(
+                "MODEL OVERRIDES: '{}' for {} is not a whole number of stop "
+                "sequences; ignoring it",
+                STOP_SEQUENCE_LIMIT_OVERRIDE,
+                model_ref,
+            )
+            return None
+        if value <= 0:
+            logger.warning(
+                "MODEL OVERRIDES: '{}' for {} must be greater than zero; ignoring it",
+                STOP_SEQUENCE_LIMIT_OVERRIDE,
                 model_ref,
             )
             return None

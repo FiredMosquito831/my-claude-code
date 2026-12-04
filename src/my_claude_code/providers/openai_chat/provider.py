@@ -40,6 +40,7 @@ from my_claude_code.application.model_metadata import (
 )
 from my_claude_code.config.settings import configured_chat_structured_reasoning
 from my_claude_code.core.anthropic import (
+    CHAT_STOP_SEQUENCES_CLAMPED,
     ContentChunk,
     ContentType,
     HeuristicToolParser,
@@ -47,6 +48,7 @@ from my_claude_code.core.anthropic import (
     ThinkTagParser,
     apply_chat_structured_output_fallback,
     empty_system_messages_note,
+    stop_sequences_clamped_note,
 )
 from my_claude_code.core.anthropic.models import MessagesRequest, Tool
 from my_claude_code.core.anthropic.openai_tool_names import (
@@ -177,6 +179,7 @@ from .reasoning_details import (
 from .request_policy import (
     OpenAIChatRequestPolicy,
     build_openai_chat_request_body,
+    chat_stop_sequence_limit,
     chat_tool_schema_note,
     model_accepts_pdf_for_provider,
 )
@@ -2293,6 +2296,44 @@ class _OpenAIChatStreamRunner:
             return {}
         return {"marketplace": self._marketplace}
 
+    def _record_stop_sequence_clamp(self, body: dict[str, Any]) -> None:
+        """Record the Chat ``stop`` clamp this body actually carries, if any.
+
+        A client list longer than the limit is cut to its first ``limit``
+        entries by the body build, and
+        :func:`build_openai_chat_request_body` never records that itself --
+        the attempt's ``params.wire`` is this mapping. Records nothing for a
+        request at or below the cap, for a policy without a limit (every host
+        but Command Code's, unless an operator opted one in), or for a body
+        whose ``stop`` an override replaced.
+
+        Derived from the **built** body rather than from the request alone,
+        because :func:`apply_model_parameter_overrides` runs after the clamp
+        and wins: a ``stop`` list the operator forced is never shortened
+        (Q3, decision of 2026-12-04), so recording a clamp there would be
+        false. The predicate is therefore "the client asked for more than the
+        limit *and* the body carries exactly the clamped prefix", which is
+        true only when the clamp is what reached the wire.
+        """
+
+        requested = self._request.stop_sequences
+        if not requested:
+            return
+        limit = chat_stop_sequence_limit(
+            self._provider.effective_request_policy_for(
+                self._request.model, self._provider._profile.request_policy
+            ),
+            provider_id=self._provider._provider_id,
+            model=str(body.get("model") or ""),
+        )
+        if limit is None or len(requested) <= limit:
+            return
+        if body.get("stop") != list(requested[:limit]):
+            return
+        self._wire_notes[CHAT_STOP_SEQUENCES_CLAMPED] = stop_sequences_clamped_note(
+            limit, len(requested)
+        )
+
     async def run(self) -> AsyncIterator[str]:
         """Convert the upstream OpenAI-chat stream into Anthropic SSE."""
         tag = self._provider._provider_name
@@ -2325,6 +2366,11 @@ class _OpenAIChatStreamRunner:
             # all captured -- leaves it exactly as it was.
             wire_notes=self._wire_notes,
         )
+        # Read off the body just built, after every postprocessor and the
+        # operator's own override, so the line and the body cannot disagree.
+        # ``{}`` for every request at or below the cap -- every request on
+        # this machine's log -- and for every host but Command Code's.
+        self._record_stop_sequence_clamp(body)
         # The same body back -- not a copy -- when no lifetime was chosen.
         body = apply_chat_prompt_cache_lifetime(
             body, self._prompt_cache, self._wire_notes

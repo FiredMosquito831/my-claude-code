@@ -39,6 +39,20 @@ _EMPTY_INLINE_SYSTEM_MESSAGE = (
     "contain text."
 )
 
+#: The Chat Completions schema documents ``stop`` as "up to 4 strings" (OpenAI
+#: ``create`` reference, retrieved 2026-12-04), while Anthropic's
+#: ``stop_sequences`` carries no such cap. A request policy may declare this as
+#: its ``stop_sequence_limit``; ``None`` on a policy means no clamp at all, and
+#: only the Command Code profile sets it (decision of 2026-12-04).
+CHAT_STOP_SEQUENCE_LIMIT = 4
+
+#: The ``params.wire`` key recording that the Chat body carried fewer stop
+#: sequences than the client asked for. Counts only, never the stop text --
+#: the rule ``empty_system_messages_dropped`` keeps. Not spelled
+#: ``reasoning_*``/``thinking_*``, so the wire recorder never reads it as a
+#: reasoning instruction (``is_reasoning_key``).
+CHAT_STOP_SEQUENCES_CLAMPED = "stop_sequences_clamped"
+
 #: The ``params.wire`` key recording that the OpenAI-format converter left out
 #: inline system messages with no content at all (``content: []``). Counts
 #: only, never text -- the rule ``history_thinking_omitted`` and
@@ -100,6 +114,23 @@ def empty_system_messages_marker(
         return {}
     note = wire_notes.get(EMPTY_SYSTEM_MESSAGES_DROPPED)
     return {EMPTY_SYSTEM_MESSAGES_DROPPED: note} if note else {}
+
+
+def stop_sequences_clamped_note(limit: int, requested: int) -> str:
+    """The ``stop_sequences_clamped`` sentence for one clamped Chat body.
+
+    Counts only, never the stop text -- the rule
+    :func:`empty_system_messages_note` keeps. ``limit`` is the number of
+    entries the body carries (the documented maximum); ``requested`` is how
+    many the client asked for. The line is recorded only when the clamp is
+    what reached the wire: a ``stop`` list the operator forced through
+    ``model_overrides.json`` is applied after the clamp, is never shortened,
+    and therefore records nothing.
+    """
+    return (
+        f"sent the first {limit} of {requested} stop sequences "
+        f"(the Chat Completions schema documents at most {limit})"
+    )
 
 
 class ReasoningReplayMode(StrEnum):

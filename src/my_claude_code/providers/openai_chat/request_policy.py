@@ -74,6 +74,17 @@ class OpenAIChatRequestPolicy:
     # would pass every test. Declared here, each policy names its own file's
     # function.
     reasoning_details_source: ReasoningDetailsSource | None = None
+    # The Chat Completions schema documents ``stop`` as "up to 4 strings"
+    # (OpenAI ``create`` reference, retrieved 2026-12-04). A client's longer
+    # list is cut to its first ``stop_sequence_limit`` entries, in the client's
+    # order, and the drop is recorded on the request as
+    # ``stop_sequences_clamped``. ``None`` disables the clamp -- it is off for
+    # every policy that does not set it; only the Command Code policy sets 4
+    # (user decision 2026-12-04: CommandCode-only default, per-provider
+    # opt-in through ``model_overrides.json``'s ``stop_sequence_limit``).
+    # Only the **client's** list is clamped: :func:`apply_model_parameter_overrides`
+    # runs after and a value it forces ships exactly as configured (Q3).
+    stop_sequence_limit: int | None = None
 
 
 def _last_resort_max_tokens(policy: OpenAIChatRequestPolicy) -> int | None:
@@ -90,6 +101,52 @@ def _last_resort_max_tokens(policy: OpenAIChatRequestPolicy) -> int | None:
     if policy.default_max_tokens is None:
         return None
     return configured_default_max_output_tokens()
+
+
+def chat_stop_sequence_limit(
+    policy: OpenAIChatRequestPolicy,
+    *,
+    provider_id: str,
+    model: str,
+    overrides: ModelParameterOverrides | None = None,
+) -> int | None:
+    """The ``stop``-list cap this request is built with, or ``None``.
+
+    The policy's own declaration answers for every request; an operator's
+    ``stop_sequence_limit`` row for this provider/model (a non-body override
+    key) takes precedence when one is stated. Read per request, so a
+    ``model_overrides.json`` edit reaches the next request without a restart.
+    ``None`` -- nothing declared and nothing stated, which is every policy but
+    Command Code's -- means the clamp is off and the client's list ships
+    unchanged.
+    """
+    if provider_id:
+        table = overrides if overrides is not None else current_model_overrides()
+        stated = table.stop_sequence_limit(
+            provider_id, model_ref_for(provider_id, model)
+        )
+        if stated is not None:
+            return stated
+    return policy.stop_sequence_limit
+
+
+def _clamp_client_stop_sequences(body: dict[str, Any], limit: int | None) -> None:
+    """Clamp the **client's** ``stop`` list to its first ``limit`` entries.
+
+    Q3 (decision of 2026-12-04): only input the client sent is clamped. The
+    operator's own ``stop`` from ``model_overrides.json`` is applied later, by
+    :func:`apply_model_parameter_overrides`, so it replaces this list wholesale
+    and ships exactly as configured -- never shortened by this function.
+    ``limit`` of ``None`` (every policy but Command Code's, unless an operator
+    opted in) leaves the body untouched. Nothing is created: a request with no
+    stops keeps no ``stop`` key, and a list at or below the limit keeps the
+    identical list it carried before.
+    """
+    if limit is None:
+        return
+    stop_sequences = body.get("stop")
+    if isinstance(stop_sequences, list) and len(stop_sequences) > limit:
+        body["stop"] = stop_sequences[:limit]
 
 
 def build_openai_chat_request_body(
@@ -179,6 +236,21 @@ def build_openai_chat_request_body(
         )
     except OpenAIConversionError as exc:
         raise InvalidRequestError(str(exc)) from exc
+
+    # Before every postprocessor and before the operator's overrides, so the
+    # only list this can shorten is the one the client sent (Q3). The limit is
+    # ``None`` for every policy but Command Code's unless an operator opted a
+    # host in, which leaves every other body byte-identical. The built model is
+    # what every override lookup keys on, so it is read here too.
+    _clamp_client_stop_sequences(
+        body,
+        chat_stop_sequence_limit(
+            policy,
+            provider_id=provider_id,
+            model=str(body.get("model") or ""),
+            overrides=overrides,
+        ),
+    )
 
     request_extra = request_data.extra_body
     if isinstance(request_extra, dict) and request_extra:

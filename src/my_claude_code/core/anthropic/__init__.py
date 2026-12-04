@@ -2,6 +2,8 @@
 
 from .content import extract_text_from_content, get_block_attr, get_block_type
 from .conversion import (
+    CHAT_STOP_SEQUENCE_LIMIT,
+    CHAT_STOP_SEQUENCES_CLAMPED,
     EMPTY_SYSTEM_MESSAGES_DROPPED,
     AnthropicToOpenAIConverter,
     OpenAIConversionError,
@@ -10,6 +12,7 @@ from .conversion import (
     empty_system_messages_marker,
     empty_system_messages_note,
     is_synthetic_openai_tool_turn_boundary,
+    stop_sequences_clamped_note,
 )
 from .errors import (
     anthropic_error_payload,
@@ -99,6 +102,8 @@ from .tools import FunctionTagToolParser, HeuristicToolParser
 from .utils import set_if_not_none
 
 __all__ = [
+    "CHAT_STOP_SEQUENCES_CLAMPED",
+    "CHAT_STOP_SEQUENCE_LIMIT",
     "EMPTY_SYSTEM_MESSAGES_DROPPED",
     "EMPTY_TOOL_CATALOGUE",
     "TOOL_CHANGE_BLOCK_TYPES",
@@ -184,6 +189,7 @@ __all__ = [
     "request_image_inputs",
     "serialize_tool_result_content",
     "set_if_not_none",
+    "stop_sequences_clamped_note",
     "synthesize_missing_history_tools",
     "to_openai_chat_response_format",
     "to_responses_text_format",
