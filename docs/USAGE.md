@@ -83,6 +83,8 @@ My Claude Code is a **local router that speaks four protocols at once**: Anthrop
 
 Because the translation happens at the protocol level, streaming, tool use, reasoning blocks and image input keep working. Your agent doesn't know or care.
 
+One Chat-door detail is deliberate: the Chat Completions schema documents its `stop` field as holding at most four sequences, while Anthropic's `stop_sequences` has no such cap. When a client sends more than four on the way to a Chat provider, the request record says `stop_sequences_clamped` and the body carries the client's first four, in the client's order. This is on for Command Code only — another provider opts in with a `stop_sequence_limit` number in `model_overrides.json` — and every other provider forwards the client's list unchanged. A `stop` value you set yourself in `model_overrides.json` is never shortened. The record is on the request — nothing is added to the agent's response.
+
 Three consequences worth internalising before you start:
 
 1. **The server must be running.** It's a daemon, not a library. Close the terminal and your agent stops working.

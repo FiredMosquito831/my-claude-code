@@ -14,7 +14,10 @@ from my_claude_code.application.model_metadata import (
 from my_claude_code.config.constants import ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
 from my_claude_code.config.marketplaces import INFERHUB_MARKETPLACE, MarketplaceDialect
 from my_claude_code.config.settings import configured_mistral_prompt_cache_affinity
-from my_claude_code.core.anthropic import ReasoningReplayMode
+from my_claude_code.core.anthropic import (
+    CHAT_STOP_SEQUENCE_LIMIT,
+    ReasoningReplayMode,
+)
 from my_claude_code.core.anthropic.models import MessagesRequest
 from my_claude_code.core.anthropic.openai_tool_names import (
     OPENAI_TOOL_NAME_MAX_LENGTH,
@@ -1418,6 +1421,13 @@ COMMANDCODE_CHAT_PROFILE = OpenAIChatProfile(
         ReasoningReplayMode.REASONING_CONTENT,
         include_extra_body=True,
         extra_body_validator=validate_extra_body_does_not_override_canonical_fields,
+        # The one default-on clamp in the tree (decision of 2026-12-04): the
+        # Chat schema documents ``stop`` as "up to 4 strings", so a longer
+        # client list is cut to its first four and recorded on the request.
+        # Every other profile leaves the field ``None`` and keeps today's
+        # bytes; an operator opts a host in with the non-body
+        # ``stop_sequence_limit`` key in ``model_overrides.json``.
+        stop_sequence_limit=CHAT_STOP_SEQUENCE_LIMIT,
     ),
     NamedEffortReasoning(_COMMANDCODE_EFFORTS, enabled_value="max"),
     reasoning_delta_field="reasoning_content",
