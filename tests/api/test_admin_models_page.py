@@ -599,6 +599,35 @@ def test_the_models_payload_carries_the_measured_reasoning_counts():
     assert payload["measured_days"] == 7
 
 
+def test_the_models_payload_carries_the_8_86_cross_tab_and_median():
+    """The new keys reach the page through ``dict(measured)``, unwritten here.
+
+    ``build_models_page_payload`` passes the store's row through unchanged,
+    and the cached half's merge does the same -- so this asserts the plumbing,
+    not a second definition of the counts.
+    """
+    payload = _payload_with_measurement(
+        {
+            "ghost/model": {
+                "model_ref": "ghost/model",
+                "attempts": 12,
+                "requested": 10,
+                "returned": 6,
+                "unmeasured": 2,
+                "withheld": 1,
+                "no_thinking": 2,
+                "asked_and_returned": 6,
+                "asked_and_nothing": 4,
+                "median_tokens_out": 812.5,
+            }
+        }
+    )
+    measured = payload["providers"][0]["models"][0]["reasoning_measured"]
+    assert measured["asked_and_returned"] == 6
+    assert measured["asked_and_nothing"] == 4
+    assert measured["median_tokens_out"] == 812.5
+
+
 def test_a_model_with_no_traffic_reports_no_measurement():
     """Absence is not zero: a zeroed row would claim a measurement never made."""
     payload = _payload_with_measurement({})

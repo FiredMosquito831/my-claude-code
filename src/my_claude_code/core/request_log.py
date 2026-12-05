@@ -11297,6 +11297,24 @@ class RequestLogStore:
         ``reasoning_tokens > 0`` (the model thought; the provider kept the
         text), or a reported ``0`` (it did not think). A NULL there was never
         measured and is in neither -- unknown is not "did not think".
+
+        ``asked_and_returned`` and ``asked_and_nothing`` (8.86.0) are the
+        cross-tab the six counts above cannot give: ``requested`` and
+        ``returned`` are counted independently, so "asked, and nothing came
+        back at all" is neither of them. Both are subsets -- of ``returned``
+        and of ``attempts - returned`` respectively -- and neither replaces
+        either parent count, which stay computed exactly as they were.
+
+        ``median_tokens_out`` (8.86.0) is the answer length over the same
+        attempts, in the same query, because a low "asked and nothing" rate
+        read without it says the host ignores the request: measured on real
+        traffic, the same effort returned reasoning on 0.2% of 1-100-token
+        answers and 81.3% of 1001+-token ones. Median, not mean, so one
+        200k-token answer cannot move it, and interpolated exactly as
+        ``_interpolated_percentiles`` does (the average of the two middle
+        values, or the middle one). It is taken over attempts whose
+        ``tokens_out`` was recorded, and is ``None`` when none was -- never
+        measured is not a zero-length answer.
         """
 
         cache_key = ("reasoning_by_model", since, limit)
@@ -11325,23 +11343,49 @@ class RequestLogStore:
                 else (" AND a.ts_epoch >= ?" if dated else " AND r.ts_epoch >= ?")
             )
             rows = conn.execute(
-                "SELECT a.model_ref AS model_ref,"
+                "SELECT model_ref,"
                 " COUNT(*) AS attempts,"
-                " SUM(CASE WHEN a.reasoning_emitted = 1 THEN 1 ELSE 0 END)"
+                " SUM(CASE WHEN reasoning_emitted = 1 THEN 1 ELSE 0 END)"
                 " AS requested,"
-                " SUM(CASE WHEN a.reasoning_emitted IS NULL THEN 1 ELSE 0 END)"
+                " SUM(CASE WHEN reasoning_emitted IS NULL THEN 1 ELSE 0 END)"
                 " AS unmeasured,"
-                " SUM(CASE WHEN COALESCE(r.thinking_chars, 0) > 0 THEN 1 ELSE 0 END)"
+                " SUM(CASE WHEN COALESCE(thinking_chars, 0) > 0 THEN 1 ELSE 0 END)"
                 " AS returned,"
-                " SUM(CASE WHEN COALESCE(r.thinking_chars, 0) = 0"
-                " AND r.reasoning_tokens > 0 THEN 1 ELSE 0 END) AS withheld,"
-                " SUM(CASE WHEN COALESCE(r.thinking_chars, 0) = 0"
-                " AND r.reasoning_tokens = 0 THEN 1 ELSE 0 END) AS no_thinking"
+                " SUM(CASE WHEN COALESCE(thinking_chars, 0) = 0"
+                " AND reasoning_tokens > 0 THEN 1 ELSE 0 END) AS withheld,"
+                " SUM(CASE WHEN COALESCE(thinking_chars, 0) = 0"
+                " AND reasoning_tokens = 0 THEN 1 ELSE 0 END) AS no_thinking,"
+                " SUM(CASE WHEN reasoning_emitted = 1"
+                " AND COALESCE(thinking_chars, 0) > 0 THEN 1 ELSE 0 END)"
+                " AS asked_and_returned,"
+                " SUM(CASE WHEN reasoning_emitted = 1"
+                " AND COALESCE(thinking_chars, 0) = 0 THEN 1 ELSE 0 END)"
+                " AS asked_and_nothing,"
+                # The interpolated median of ``_interpolated_percentiles``:
+                # position 0.5*(n-1) is the two middle ranks when n is even
+                # and the single middle one when n is odd. ``tok_rn`` is
+                # 1-based over the recorded ``tokens_out`` only (NULLs sort
+                # last and get ranks past ``tok_n``, so they never enter).
+                " AVG(CASE WHEN tok_rn = (tok_n - 1) / 2 + 1"
+                " OR (tok_n % 2 = 0 AND tok_rn = (tok_n - 1) / 2 + 2)"
+                " THEN tokens_out END) AS median_tokens_out"
+                " FROM ("
+                " SELECT a.model_ref AS model_ref,"
+                " a.reasoning_emitted AS reasoning_emitted,"
+                " r.thinking_chars AS thinking_chars,"
+                " r.reasoning_tokens AS reasoning_tokens,"
+                " r.tokens_out AS tokens_out,"
+                " ROW_NUMBER() OVER ("
+                " PARTITION BY a.model_ref"
+                " ORDER BY (r.tokens_out IS NULL), r.tokens_out"
+                " ) AS tok_rn,"
+                " COUNT(r.tokens_out) OVER (PARTITION BY a.model_ref) AS tok_n"
                 " FROM request_attempts a"
                 " JOIN requests r ON r.id = a.request_id"
                 " WHERE a.outcome = 'succeeded' AND a.model_ref IS NOT NULL"
                 f"{since_clause}"
-                " GROUP BY a.model_ref"
+                " )"
+                " GROUP BY model_ref"
                 " ORDER BY attempts DESC"
                 " LIMIT ?",
                 [*args, limit],
@@ -11355,6 +11399,11 @@ class RequestLogStore:
                 "unmeasured": int(row["unmeasured"] or 0),
                 "withheld": int(row["withheld"] or 0),
                 "no_thinking": int(row["no_thinking"] or 0),
+                # Appended after the six pre-8.86.0 keys, in this order, so
+                # every existing key keeps its value and its position.
+                "asked_and_returned": int(row["asked_and_returned"] or 0),
+                "asked_and_nothing": int(row["asked_and_nothing"] or 0),
+                "median_tokens_out": _rounded(row["median_tokens_out"]),
             }
             for row in rows
         ]

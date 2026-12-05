@@ -5,6 +5,7 @@ import hashlib
 import sqlite3
 import time
 from compression import zstd
+from contextlib import closing
 from typing import Any
 
 import pytest
@@ -2407,6 +2408,384 @@ def test_reasoning_by_model_honours_the_since_window(store: RequestLogStore) -> 
     assert store.reasoning_by_model()[0]["attempts"] == 2
     (row,) = store.reasoning_by_model(since=now - 86_400)
     assert row["attempts"] == 1
+
+
+# ------------------------------------------- the 8.86.0 cross-tab and median --
+
+
+def _attempt_record(
+    request_id: str,
+    *,
+    model_ref: str,
+    emitted: bool | None,
+    thinking_chars: int,
+    tokens_out: int | None = 20,
+    reasoning_tokens: int | None = None,
+    ts_epoch: float | None = None,
+    outcome: RouteAttemptOutcome = RouteAttemptOutcome.SUCCEEDED,
+) -> RequestRecord:
+    """One request whose single attempt carries exactly these reasoning facts."""
+    overrides: dict[str, Any] = {
+        "thinking_chars": thinking_chars,
+        "reasoning_tokens": reasoning_tokens,
+        "tokens_out": tokens_out,
+        "attempts": (
+            RouteAttempt(
+                attempt=0,
+                provider=model_ref.split("/")[0],
+                model_ref=model_ref,
+                outcome=outcome,
+                reasoning_emitted=emitted,
+            ),
+        ),
+    }
+    if ts_epoch is not None:
+        overrides["ts_epoch"] = ts_epoch
+    return _record(request_id, **overrides)
+
+
+# The v8.85.2 query, frozen as the "before" of the equality contract: the six
+# pre-existing keys must not move when the cross-tab and the median are added
+# beside them. This is deliberately a copy, not a call into the module -- the
+# point is to prove the old answer and the new one agree on the same rows.
+_REASONING_SQL_BEFORE_8_86 = (
+    "SELECT a.model_ref AS model_ref,"
+    " COUNT(*) AS attempts,"
+    " SUM(CASE WHEN a.reasoning_emitted = 1 THEN 1 ELSE 0 END) AS requested,"
+    " SUM(CASE WHEN a.reasoning_emitted IS NULL THEN 1 ELSE 0 END) AS unmeasured,"
+    " SUM(CASE WHEN COALESCE(r.thinking_chars, 0) > 0 THEN 1 ELSE 0 END)"
+    " AS returned,"
+    " SUM(CASE WHEN COALESCE(r.thinking_chars, 0) = 0"
+    " AND r.reasoning_tokens > 0 THEN 1 ELSE 0 END) AS withheld,"
+    " SUM(CASE WHEN COALESCE(r.thinking_chars, 0) = 0"
+    " AND r.reasoning_tokens = 0 THEN 1 ELSE 0 END) AS no_thinking"
+    " FROM request_attempts a"
+    " JOIN requests r ON r.id = a.request_id"
+    " WHERE a.outcome = 'succeeded' AND a.model_ref IS NOT NULL"
+    " {since}"
+    " GROUP BY a.model_ref"
+    " ORDER BY attempts DESC"
+    " LIMIT 50"
+)
+
+
+def _seed_the_old_payload(path) -> None:
+    """Every shape the six pre-existing counts can take, across six models."""
+    now = time.time()
+    store = RequestLogStore(path, max_rows=1_000)
+    try:
+        for record in (
+            _attempt_record(
+                "asked_thought",
+                model_ref="commandcode/asked_thought",
+                emitted=True,
+                thinking_chars=100,
+                tokens_out=40,
+                ts_epoch=now - 100,
+            ),
+            _attempt_record(
+                "asked_silent",
+                model_ref="commandcode/asked_silent",
+                emitted=True,
+                thinking_chars=0,
+                tokens_out=10,
+                reasoning_tokens=0,
+                ts_epoch=now - 90,
+            ),
+            _attempt_record(
+                "unasked_thought",
+                model_ref="commandcode/unasked_thought",
+                emitted=False,
+                thinking_chars=50,
+                tokens_out=200,
+                ts_epoch=now - 80,
+            ),
+            _attempt_record(
+                "withheld",
+                model_ref="commandcode/withheld",
+                emitted=True,
+                thinking_chars=0,
+                tokens_out=5,
+                reasoning_tokens=511,
+                ts_epoch=now - 70,
+            ),
+            _attempt_record(
+                "unmeasured",
+                model_ref="commandcode/unmeasured",
+                emitted=None,
+                thinking_chars=0,
+                tokens_out=None,
+                ts_epoch=now - 60,
+            ),
+            _attempt_record(
+                "failed",
+                model_ref="commandcode/failed",
+                emitted=True,
+                thinking_chars=0,
+                outcome=RouteAttemptOutcome.FAILED,
+                ts_epoch=now - 50,
+            ),
+            _attempt_record(
+                "old_window",
+                model_ref="commandcode/old_window",
+                emitted=True,
+                thinking_chars=9,
+                ts_epoch=now - 10 * 86_400,
+            ),
+        ):
+            store.enqueue(record)
+    finally:
+        store.close()
+
+
+def _await_attempt_stamps(path, *, timeout: float = 60.0) -> None:
+    """Block until every attempt carries its own timestamp.
+
+    Once the marker is set, ``a.ts_epoch`` is the parent's ``r.ts_epoch``
+    copied down, so the frozen query's window and the live one's may differ
+    in shape without differing in rows -- which is what makes this an
+    equality test rather than a race.
+    """
+    deadline = time.monotonic() + timeout
+    key = request_log_module._ATTEMPTS_TS_BACKFILL_KEY
+    while time.monotonic() < deadline:
+        with closing(sqlite3.connect(path)) as conn:
+            row = conn.execute(
+                "SELECT value FROM request_log_meta WHERE key = ?", (key,)
+            ).fetchone()
+        if row is not None:
+            return
+        time.sleep(0.05)
+    raise AssertionError("the attempt timestamp backfill never finished")
+
+
+def test_reasoning_by_model_changes_no_pre_existing_key(tmp_path) -> None:
+    """The equality contract: every pre-8.86.0 key is byte-identical.
+
+    The old query is run against the same rows the new one read, with and
+    without a window, and all six of its counts must agree exactly.
+    """
+    path = tmp_path / "requests.db"
+    _seed_the_old_payload(path)
+    since = time.time() - 86_400
+
+    store = RequestLogStore(path, max_rows=1_000)
+    try:
+        _await_attempt_stamps(path)
+        for window in (None, since):
+            current = {
+                row["model_ref"]: row for row in store.reasoning_by_model(since=window)
+            }
+            with closing(sqlite3.connect(path)) as conn:
+                conn.row_factory = sqlite3.Row
+                clause = (
+                    "" if window is None else f" AND r.ts_epoch >= {float(window)!r}"
+                )
+                before = {
+                    row["model_ref"]: dict(row)
+                    for row in conn.execute(
+                        _REASONING_SQL_BEFORE_8_86.format(since=clause)
+                    )
+                }
+            assert set(current) == set(before)
+            # The window is really applied: ten-day-old traffic is in one
+            # answer and not in the other, on both queries alike.
+            if window is None:
+                assert "commandcode/old_window" in current
+            else:
+                assert "commandcode/old_window" not in current
+            for model_ref, row in current.items():
+                for key in (
+                    "attempts",
+                    "requested",
+                    "returned",
+                    "unmeasured",
+                    "withheld",
+                    "no_thinking",
+                ):
+                    assert row[key] == before[model_ref][key], (model_ref, key)
+    finally:
+        store.close()
+
+
+def test_reasoning_by_model_counts_asked_and_returned_as_a_cross_tab(
+    store: RequestLogStore,
+) -> None:
+    """Asked, and nothing came back, is a fact neither parent count carries."""
+    store.enqueue(
+        _attempt_record(
+            "asked_thought",
+            model_ref="commandcode/m1",
+            emitted=True,
+            thinking_chars=100,
+        )
+    )
+    store.enqueue(
+        _attempt_record(
+            "asked_silent",
+            model_ref="commandcode/m1",
+            emitted=True,
+            thinking_chars=0,
+        )
+    )
+    store.enqueue(
+        _attempt_record(
+            "unasked_thought",
+            model_ref="commandcode/m1",
+            emitted=False,
+            thinking_chars=50,
+        )
+    )
+    store.enqueue(
+        _attempt_record(
+            "unmeasured",
+            model_ref="commandcode/m1",
+            emitted=None,
+            thinking_chars=0,
+        )
+    )
+    store.close()
+
+    (row,) = store.reasoning_by_model()
+    # The two requested/returned pairs are unchanged ...
+    assert (row["requested"], row["returned"]) == (2, 2)
+    # ... and the intersection says what they could not: of the two asked,
+    # one came back with text and one came back with nothing.
+    assert row["asked_and_returned"] == 1
+    assert row["asked_and_nothing"] == 1
+
+
+def test_reasoning_by_model_keeps_the_cross_tab_inside_its_parents(
+    store: RequestLogStore,
+) -> None:
+    """``asked_and_returned ⊆ returned`` and ``asked_and_nothing ⊆ attempts -
+    returned``, as invariants over every shape of attempt."""
+    for index, (emitted, thinking) in enumerate(
+        [(True, 100), (True, 0), (False, 100), (False, 0), (None, 100), (None, 0)]
+    ):
+        store.enqueue(
+            _attempt_record(
+                f"m1_{index}",
+                model_ref="commandcode/m1",
+                emitted=emitted,
+                thinking_chars=thinking,
+            )
+        )
+        store.enqueue(
+            _attempt_record(
+                f"m2_{index}",
+                model_ref="groq/m2",
+                emitted=emitted,
+                thinking_chars=thinking,
+            )
+        )
+    store.close()
+
+    rows = store.reasoning_by_model()
+    assert len(rows) == 2
+    for row in rows:
+        assert isinstance(row["asked_and_returned"], int)
+        assert isinstance(row["asked_and_nothing"], int)
+        assert row["asked_and_returned"] <= row["returned"]
+        assert row["asked_and_nothing"] <= row["attempts"] - row["returned"]
+        assert row["asked_and_returned"] + row["asked_and_nothing"] <= row["attempts"]
+
+
+def test_reasoning_by_model_medians_the_answer_length_of_the_same_attempts(
+    store: RequestLogStore,
+) -> None:
+    """Odd and even counts, interpolated exactly as ``_interpolated_percentiles``.
+
+    The number exists so a low "asked and nothing" rate is never read without
+    the answer length it was measured on (§4 of the 2026-12-04 spec).
+    """
+    for request_id, tokens in (("a", 10), ("b", 40), ("c", 90)):
+        store.enqueue(
+            _attempt_record(
+                request_id,
+                model_ref="commandcode/odd",
+                emitted=True,
+                thinking_chars=1,
+                tokens_out=tokens,
+            )
+        )
+    for request_id, tokens in (("d", 10), ("e", 20), ("f", 30), ("g", 100)):
+        store.enqueue(
+            _attempt_record(
+                request_id,
+                model_ref="commandcode/even",
+                emitted=True,
+                thinking_chars=1,
+                tokens_out=tokens,
+            )
+        )
+    store.close()
+
+    rows = {row["model_ref"]: row for row in store.reasoning_by_model()}
+    assert rows["commandcode/odd"]["median_tokens_out"] == 40.0
+    # The average of the two middle values: 25, not the mean of all four (40).
+    assert rows["commandcode/even"]["median_tokens_out"] == 25.0
+
+
+def test_reasoning_by_model_excludes_unrecorded_and_failed_answers_from_the_median(
+    store: RequestLogStore,
+) -> None:
+    """A NULL ``tokens_out`` was never measured, and a failed attempt answered
+    nothing -- neither may pull the median toward zero."""
+    store.enqueue(
+        _attempt_record(
+            "one",
+            model_ref="commandcode/m1",
+            emitted=True,
+            thinking_chars=1,
+            tokens_out=10,
+        )
+    )
+    store.enqueue(
+        _attempt_record(
+            "null",
+            model_ref="commandcode/m1",
+            emitted=True,
+            thinking_chars=1,
+            tokens_out=None,
+        )
+    )
+    store.enqueue(
+        _attempt_record(
+            "three",
+            model_ref="commandcode/m1",
+            emitted=True,
+            thinking_chars=1,
+            tokens_out=90,
+        )
+    )
+    store.enqueue(
+        _attempt_record(
+            "failed",
+            model_ref="commandcode/m1",
+            emitted=True,
+            thinking_chars=1,
+            tokens_out=1_000,
+            outcome=RouteAttemptOutcome.FAILED,
+        )
+    )
+    # A second model whose attempts recorded no answer length at all.
+    store.enqueue(
+        _attempt_record(
+            "null_only",
+            model_ref="commandcode/m2",
+            emitted=True,
+            thinking_chars=1,
+            tokens_out=None,
+        )
+    )
+    store.close()
+
+    rows = {row["model_ref"]: row for row in store.reasoning_by_model()}
+    # The median of (10, 90); the NULL and the failed 1,000 are neither.
+    assert rows["commandcode/m1"]["median_tokens_out"] == 50.0
+    # Never measured is not a zero-length answer.
+    assert rows["commandcode/m2"]["median_tokens_out"] is None
 
 
 def test_migrates_a_database_created_before_attempt_params(tmp_path) -> None:

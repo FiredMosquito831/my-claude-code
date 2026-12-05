@@ -4472,6 +4472,14 @@ OLLAMA_BASE_URL="http://127.0.0.1:11434"</code></pre>
                   the endpoint sends only <code>encrypted_content</code> and no summary
                   still reads <code>0</code>, and correctly &mdash; the model thought and
                   released none of it, so no empty block is invented.
+                  Since <strong>8.86.0</strong> that chip also prints <em>asked and
+                  returned</em> and <em>asked but nothing back</em> &mdash; the same
+                  attempts, counted only where an instruction went out &mdash; beside
+                  the median answer length over those attempts, and any single turn's
+                  request detail carries the four answers its <em>Thinking</em> line can
+                  give (<em>shown</em>, <em>text withheld</em>, <em>did not think</em>,
+                  <em>not measured</em>) with the requested-versus-sent reasoning pair
+                  that produced them.
                 </p>
                 <p>
                   <code>MAX_OUTPUT_TOKENS_CEILING</code> on

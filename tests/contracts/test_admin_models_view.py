@@ -423,6 +423,21 @@ def test_the_measured_reasoning_chip_names_its_window_and_both_numbers() -> None
     assert "measured_days" in _script()
 
 
+def test_the_measured_reasoning_chip_names_the_cross_tab_and_the_median() -> None:
+    """8.86.0: the pair neither parent count carries, and the answer length
+    that stops a low rate from being read as a host ignoring the request."""
+    script = _script()
+    assert (
+        "asked and returned ${Number(measured.asked_and_returned)}/${total}" in script
+    )
+    assert (
+        "asked but nothing back ${Number(measured.asked_and_nothing)}/${total}"
+        in script
+    )
+    assert "median answer ${median.toLocaleString()} tokens" in script
+    assert "reasoning instruction not recorded ${unmeasured}/${total}" in script
+
+
 def test_the_measured_chip_is_not_rendered_without_a_measurement() -> None:
     """No traffic is not a measured zero, so no chip rather than a zeroed one."""
     assert "if (measured && measured.attempts) {" in _script()
