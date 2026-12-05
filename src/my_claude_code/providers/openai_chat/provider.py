@@ -618,6 +618,10 @@ class OpenAIChatProvider(BaseProvider):
                 # provider.
                 signs_thinking=self._profile.messages_signs_thinking,
                 extract_think_tags=self._profile.messages_extract_think_tags,
+                # Command Code's two /messages normalisations (8.85.2).
+                # Declared on the profile, so nothing here names a provider.
+                split_mixed_tool_turns=self._profile.messages_split_mixed_tool_turns,
+                convert_tool_references=self._profile.messages_convert_tool_references,
             )
             self._messages_transport = transport
         return transport

@@ -290,6 +290,8 @@ class MessagesTransport:
         marketplace: MarketplaceDialect | None = None,
         signs_thinking: bool = True,
         extract_think_tags: bool = False,
+        split_mixed_tool_turns: bool = False,
+        convert_tool_references: bool = False,
     ) -> None:
         self._identity = identity
         # The price marketplace this host is (7.109.0), or ``None`` -- every
@@ -338,6 +340,13 @@ class MessagesTransport:
             # -- every profile but OpenCode Go's -- builds exactly the body
             # this transport has always built.
             signs_thinking=signs_thinking,
+            # Command Code's two /messages normalisations (8.85.2), declared on
+            # its profile like ``signs_thinking`` above: the host's validator
+            # refuses ``tool_reference`` blocks inside tool results and the
+            # mixed tool-result turn Claude Code writes beside them. ``False``
+            # -- every other profile -- builds the same body as before.
+            split_mixed_tool_turns=split_mixed_tool_turns,
+            convert_tool_references=convert_tool_references,
             memory=self._memory,
             recovery_surface="messages",
             declared_reasoning_dialect=ANTHROPIC_GATEWAY_REASONING_DIALECT,

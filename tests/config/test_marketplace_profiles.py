@@ -13,8 +13,10 @@ from my_claude_code.config.marketplace_profiles import (
     save_marketplace_profiles,
 )
 from my_claude_code.config.model_overrides import (
+    CONVERT_TOOL_REFERENCES_OVERRIDE,
     MARKETPLACE_PROFILE_OVERRIDE,
     NON_BODY_OVERRIDE_PARAMETERS,
+    SPLIT_MIXED_TOOL_TURNS_OVERRIDE,
     ModelParameterOverrides,
     StatedMarketplaceProfile,
     apply_model_parameter_overrides,
@@ -96,9 +98,13 @@ def test_no_file_is_no_profiles() -> None:
 
 def test_the_15th_key_is_a_non_body_key() -> None:
     assert MARKETPLACE_PROFILE_OVERRIDE in NON_BODY_OVERRIDE_PARAMETERS
-    # 8 since 8.85.1 added ``stop_sequence_limit``. The count is a deliberate
-    # tripwire: widening the non-body set is always a conscious edit.
-    assert len(NON_BODY_OVERRIDE_PARAMETERS) == 8
+    # 8 since 8.85.1 added ``stop_sequence_limit``; 10 since 8.85.2 added
+    # ``split_mixed_tool_turns`` and ``convert_tool_references``. The count is
+    # a deliberate tripwire: widening the non-body set is always a conscious
+    # edit.
+    assert SPLIT_MIXED_TOOL_TURNS_OVERRIDE in NON_BODY_OVERRIDE_PARAMETERS
+    assert CONVERT_TOOL_REFERENCES_OVERRIDE in NON_BODY_OVERRIDE_PARAMETERS
+    assert len(NON_BODY_OVERRIDE_PARAMETERS) == 10
 
 
 def _table(document: dict[str, Any]) -> ModelParameterOverrides:

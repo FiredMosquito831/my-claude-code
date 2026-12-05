@@ -160,6 +160,16 @@ ALLOWED_OVERRIDE_PARAMETERS: frozenset[str] = frozenset(
 #: ``stop`` from this same file is applied afterwards and ships untouched.
 #: Absent or ``null`` leaves the profile's own value in charge (there is no
 #: opt-out: the number is the schema's documented cap).
+#:
+#: ``split_mixed_tool_turns`` and ``convert_tool_references`` (8.85.2) are the
+#: opt-ins for Command Code's two ``/messages`` normalisations on any other
+#: host: split a user turn that mixes ``tool_result`` blocks with other blocks
+#: into two consecutive user messages, and replace ``tool_reference`` blocks
+#: inside a tool result with text. Each is a bool-like word or JSON boolean
+#: (``"on"``/``"true"``/``"1"``, ``"off"``/``"false"``/``"0"``); absence
+#: leaves the profile's own declaration in charge. Both are recorded on the
+#: request (``tool_turns_split`` / ``tool_references_converted``, counts only)
+#: and neither ever reaches a body as a field.
 NON_BODY_OVERRIDE_PARAMETERS: frozenset[str] = frozenset(
     {
         "response_surface",
@@ -170,6 +180,8 @@ NON_BODY_OVERRIDE_PARAMETERS: frozenset[str] = frozenset(
         "prompt_cache_ttl",
         "marketplace_profile",
         "stop_sequence_limit",
+        "split_mixed_tool_turns",
+        "convert_tool_references",
     }
 )
 
@@ -181,6 +193,8 @@ CONTEXT_LENGTH_OVERRIDE = "context_length"
 PROMPT_CACHE_TTL_OVERRIDE = "prompt_cache_ttl"
 MARKETPLACE_PROFILE_OVERRIDE = "marketplace_profile"
 STOP_SEQUENCE_LIMIT_OVERRIDE = "stop_sequence_limit"
+SPLIT_MIXED_TOOL_TURNS_OVERRIDE = "split_mixed_tool_turns"
+CONVERT_TOOL_REFERENCES_OVERRIDE = "convert_tool_references"
 
 #: Valid wire surface spellings for ``preferred_surface`` (never ``unservable``).
 PREFERRED_SURFACE_VALUES: tuple[str, ...] = (
@@ -213,6 +227,11 @@ OWNED_ELSEWHERE_PARAMETERS: dict[str, str] = {
 # or, for ``stop``, a list of strings, and an object here would mean the user is
 # describing something this file does not model.
 _ALLOWED_VALUE_TYPES = (bool, int, float, str, list)
+
+#: The text spellings a bool-like non-body flag accepts (8.85.2). A JSON
+#: boolean, and the integers 0 and 1, are accepted as themselves.
+_FLAG_TRUE_WORDS: frozenset[str] = frozenset({"1", "true", "on"})
+_FLAG_FALSE_WORDS: frozenset[str] = frozenset({"0", "false", "off"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,6 +524,66 @@ class ModelParameterOverrides:
             )
             return None
         return value
+
+    def split_mixed_tool_turns(self, provider_id: str, model_ref: str) -> bool | None:
+        """Return the operator's per-model mixed-turn split choice, or ``None``.
+
+        The opt-in for Command Code's ``/messages`` turn split on a host whose
+        profile does not declare it. ``None`` -- nobody stated one, or the
+        value is unusable -- leaves the profile's own declaration in charge.
+        """
+
+        return self._bool_override(
+            SPLIT_MIXED_TOOL_TURNS_OVERRIDE, provider_id, model_ref
+        )
+
+    def convert_tool_references(self, provider_id: str, model_ref: str) -> bool | None:
+        """Return the operator's per-model ``tool_reference`` conversion choice.
+
+        The opt-in for Command Code's ``/messages`` reference conversion on a
+        host whose profile does not declare it. ``None`` -- nobody stated one,
+        or the value is unusable -- leaves the profile's own declaration in
+        charge.
+        """
+
+        return self._bool_override(
+            CONVERT_TOOL_REFERENCES_OVERRIDE, provider_id, model_ref
+        )
+
+    def _bool_override(
+        self, name: str, provider_id: str, model_ref: str
+    ) -> bool | None:
+        """Read one bool-like non-body flag, rejecting what is not one.
+
+        A JSON boolean is taken as itself; the text spellings a hand-written
+        file tends to use are ``on``/``true``/``1`` and ``off``/``false``/``0``
+        (case-insensitive). Anything else is logged once and ignored, which
+        leaves the profile's declaration in charge rather than inventing an
+        answer. ``bool`` is checked before ``int`` because it is one in Python
+        and ``True`` must not read as the number 1 under a different rule.
+        """
+
+        value = self.resolve(provider_id, model_ref).get(name)
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            if value in (0, 1):
+                return bool(value)
+        elif isinstance(value, str):
+            word = value.strip().casefold()
+            if word in _FLAG_TRUE_WORDS:
+                return True
+            if word in _FLAG_FALSE_WORDS:
+                return False
+        logger.warning(
+            "MODEL OVERRIDES: '{}' for {} is not a boolean ('on'/'true'/'1' or "
+            "'off'/'false'/'0'); ignoring it",
+            name,
+            model_ref,
+        )
+        return None
 
     def context_length(self, model_ref: str) -> StatedContextLength | None:
         """Return the operator's context window for one model, or ``None``.

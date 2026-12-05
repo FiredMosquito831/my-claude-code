@@ -15,6 +15,10 @@ from my_claude_code.application.prompt_cache import (
     choose_prompt_cache_lifetime,
     prompt_cache_ask_for_attempt,
 )
+from my_claude_code.config.model_overrides import (
+    current_model_overrides,
+    model_ref_for,
+)
 from my_claude_code.config.prompt_cache_lifetimes import PromptCacheLifetimeFamily
 from my_claude_code.core.anthropic.models import MessagesRequest
 from my_claude_code.core.anthropic.openai_tool_names import (
@@ -293,6 +297,8 @@ class AnthropicMessagesProvider(BaseProvider):
         forward_thinking_display: bool = False,
         prompt_cache_family: PromptCacheLifetimeFamily | None = None,
         signs_thinking: bool = True,
+        split_mixed_tool_turns: bool = False,
+        convert_tool_references: bool = False,
         memory: RecoveryMemory | None = None,
         recovery_surface: str | None = None,
         declared_reasoning_dialect: ReasoningDialect | None = None,
@@ -316,6 +322,16 @@ class AnthropicMessagesProvider(BaseProvider):
         # it, and both the history drop and the tool-follow-up suppression
         # stop treating its own thinking as another model's.
         self._signs_thinking = signs_thinking
+        # Command Code's two /messages normalisations (8.85.2), declared on its
+        # profile -- the transport that fronts the door passes them here -- and
+        # on its native delegate explicitly. ``False`` -- every other host and
+        # every other door -- builds exactly the body every release before
+        # 8.85.2 built, byte for byte. An operator opts a host in with the
+        # non-body ``split_mixed_tool_turns`` / ``convert_tool_references``
+        # keys in ``model_overrides.json``; both are read per model beside
+        # ``_signs_thinking_for`` so an edit reaches the next request.
+        self._split_mixed_tool_turns = split_mixed_tool_turns
+        self._convert_tool_references = convert_tool_references
         # The catalogue id, which is what the learned-facts store keys on.
         # ``provider_name`` is the log label and several providers share one.
         self._provider_id = provider_id
@@ -510,6 +526,49 @@ class AnthropicMessagesProvider(BaseProvider):
             return True
         return self._recovery_memory.history_thinking_refused_for(model)
 
+    def _split_mixed_tool_turns_for(self, model: str) -> bool:
+        """Whether this request's mixed tool-result turns are split (8.85.2).
+
+        The declaration alone, unless this host is not declared and an
+        operator opted it in. ``self._split_mixed_tool_turns`` is read first
+        and short-circuits, so Command Code -- the only declared host -- never
+        touches the override table, and an operator's statement can only add
+        the behaviour to a host that does not have it. Read per request, like
+        every ``model_overrides.json`` value, so an edit reaches the next body
+        without a restart.
+        """
+
+        if self._split_mixed_tool_turns:
+            return True
+        return self._stated_flag(
+            model, current_model_overrides().split_mixed_tool_turns
+        )
+
+    def _convert_tool_references_for(self, model: str) -> bool:
+        """Whether this request's ``tool_reference`` blocks become text (8.85.2).
+
+        The same rule as :meth:`_split_mixed_tool_turns_for`: the profile
+        declaration answers for Command Code, and the non-body
+        ``convert_tool_references`` key opts any other host in.
+        """
+
+        if self._convert_tool_references:
+            return True
+        return self._stated_flag(
+            model, current_model_overrides().convert_tool_references
+        )
+
+    def _stated_flag(
+        self, model: str, reader: Callable[[str, str], bool | None]
+    ) -> bool:
+        """Apply one operator-stated bool-like override for this model."""
+
+        if not self._provider_id:
+            return False
+        return (
+            reader(self._provider_id, model_ref_for(self._provider_id, model)) is True
+        )
+
     def _remember_refused_history_thinking(
         self, error: Exception, body: dict[str, Any]
     ) -> None:
@@ -575,6 +634,8 @@ class AnthropicMessagesProvider(BaseProvider):
             suppress_structured_output=self._recovery_memory.structured_output_refused(
                 request.model
             ),
+            split_mixed_tool_turns=self._split_mixed_tool_turns_for(request.model),
+            convert_tool_references=self._convert_tool_references_for(request.model),
         )
 
     async def probe(self, model_id: str) -> None:
@@ -828,6 +889,8 @@ class AnthropicMessagesProvider(BaseProvider):
             suppress_structured_output=self._recovery_memory.structured_output_refused(
                 request.model
             ),
+            split_mixed_tool_turns=self._split_mixed_tool_turns_for(request.model),
+            convert_tool_references=self._convert_tool_references_for(request.model),
         )
         if tool_names is not None:
             # Before the wire capture and before every recovery rung, so what
