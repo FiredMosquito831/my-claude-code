@@ -815,8 +815,23 @@ const modelsFor = (providerId, hiddenTail) =>
               },
             ]
           : [],
+    // 8.86.0: one row with every key the Models chip reads, including the
+    // cross-tab and the median answer length; every other row unmeasured, so
+    // "no chip" stays a fact this page can prove.
     reasoning_measured:
-      index === 2 ? { attempts: 12, requested: 12, returned: 12 } : null,
+      index === 2
+        ? {
+            attempts: 12,
+            requested: 10,
+            returned: 6,
+            unmeasured: 2,
+            withheld: 1,
+            no_thinking: 2,
+            asked_and_returned: 6,
+            asked_and_nothing: 4,
+            median_tokens_out: 812,
+          }
+        : null,
     reasoning_dialect:
       index === 3 ? { known: true, style: "effort", origin: "stated" } : null,
     /* The five shapes the preference control has to draw, one per row:
@@ -8969,6 +8984,9 @@ if (modelsLink) {
     ),
   ).sort();
   models.measuredBadges = tree.querySelectorAll(".models-chip-measured").length;
+  models.measuredChips = Array.from(
+    tree.querySelectorAll(".models-chip-measured"),
+  ).map((chip) => ({ text: flat(chip), title: chip.title || "" }));
   // The Learned column: one chip per stored fact, the stale one marked as
   // such and the disagreement marked as such, plus the refresh readout.
   models.learnedChips = tree.querySelectorAll(".models-chip-learned").length;
@@ -13352,6 +13370,23 @@ const successViews = {};
       'reasoningOutcomeTail({attempts: 10, requested: 10, returned: 2, withheld: 6, no_thinking: 1})',
     ),
   ];
+  // 8.86.0: the cross-tab and answer-length tail, on the same shapes the real
+  // payload sends -- plus one payload from before the keys existed, which
+  // must draw nothing rather than a zero it never measured.
+  successViews.crossTabTails = {
+    full: window.eval(
+      'reasoningCrossTabTail({attempts: 12, requested: 10, returned: 6, unmeasured: 2, asked_and_returned: 6, asked_and_nothing: 4, median_tokens_out: 812})',
+    ),
+    noMedian: window.eval(
+      'reasoningCrossTabTail({attempts: 4, requested: 4, returned: 4, unmeasured: 0, asked_and_returned: 4, asked_and_nothing: 0, median_tokens_out: null})',
+    ),
+    zeroUnmeasured: window.eval(
+      'reasoningCrossTabTail({attempts: 6, requested: 6, returned: 3, unmeasured: 0, asked_and_returned: 3, asked_and_nothing: 3, median_tokens_out: 1200})',
+    ),
+    oldPayload: window.eval(
+      'reasoningCrossTabTail({attempts: 6, requested: 6, returned: 3, unmeasured: 0})',
+    ),
+  };
 
   // --- the panel and the card note, through the page's own load
   const readPanel = () => ({

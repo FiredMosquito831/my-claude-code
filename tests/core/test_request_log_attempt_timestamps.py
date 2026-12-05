@@ -220,6 +220,11 @@ def test_reasoning_by_model_answers_the_same_before_and_after_the_backfill(
             # reports no reasoning tokens, so both stay 0.
             "withheld": 0,
             "no_thinking": 0,
+            # 8.86.0: the cross-tab over the same attempts, and their answer
+            # length. Both new rows asked; one came back with thinking text.
+            "asked_and_returned": 1,
+            "asked_and_nothing": 1,
+            "median_tokens_out": 20.0,
         }
     ]
 

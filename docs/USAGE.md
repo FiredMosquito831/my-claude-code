@@ -5944,7 +5944,7 @@ raw lines; they keep their normalised form.
 
 #### Why the totals stop rising
 
-The request detail view shows the outbound body per attempt: sampling and reasoning parameters are stored whole however large the body is, and only the message and tool structure degrades to counts and names under `REQUEST_LOG_WIRE_BODY_MAX_CHARS`. On the Models page, *reasoning requested* and *reasoning returned* are independent measurements — what left, and whether thinking text came back.
+The request detail view shows the outbound body per attempt: sampling and reasoning parameters are stored whole however large the body is, and only the message and tool structure degrades to counts and names under `REQUEST_LOG_WIRE_BODY_MAX_CHARS`. On the Models page, *reasoning requested* and *reasoning returned* are independent measurements — what left, and whether thinking text came back. Since 8.86.0 that chip also prints *asked and returned* and *asked but nothing back* — the same attempts, counted only where an instruction went out — beside the median answer length over them, and a single request's detail carries the four answers its *Thinking* line can give (shown, text withheld, did not think, not measured) with the requested-versus-sent reasoning pair.
 
 <div align="center">
   <img src="../assets/admin-analytics-storage.png" alt="A Request log storage card of nine settings controlling whether requests are recorded, how many are kept, whether prompts and replies are stored, and how much of each body" width="860">

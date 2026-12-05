@@ -1570,6 +1570,55 @@ def test_the_measured_badge_still_renders_in_the_new_row(rendered) -> None:
     assert models["openBodies"] == 1
 
 
+def test_the_measured_badge_names_the_cross_tab_and_the_answer_length(rendered) -> None:
+    """8.86.0: asked-and-returned and asked-but-nothing-back are the one pair
+    neither requested nor returned can give, and the median answer length
+    rides beside them so a low rate is never read without it.
+
+    Read off the rendered chip, so this is the text a reader sees -- every
+    pre-8.86.0 clause unchanged in front of the additions.
+    """
+    (chip,) = rendered["models"]["measuredChips"]
+
+    assert chip["text"] == (
+        "last 7d: reasoning requested 10/12, returned 6/12, "
+        "thought with text withheld 1/12, did not think 2/12, not measured 3/12, "
+        "asked and returned 6/12, asked but nothing back 4/12, "
+        "median answer 812 tokens, reasoning instruction not recorded 2/12"
+    )
+    assert "Asked and returned / asked but nothing back" in chip["title"]
+    assert "Median answer: the middle output-token count" in chip["title"]
+    assert "Reasoning instruction not recorded" in chip["title"]
+
+
+def test_the_cross_tab_tail_is_additive_and_names_what_was_not_recorded(
+    rendered,
+) -> None:
+    """The pure tail: the same shape the chip appends, on four payloads.
+
+    A payload from before the keys existed draws nothing -- never a zero it
+    never measured -- and an unrecorded instruction is named rather than
+    folded into "asked".
+    """
+    tails = rendered["successViews"]["crossTabTails"]
+
+    assert tails["full"] == (
+        ", asked and returned 6/12, asked but nothing back 4/12, "
+        "median answer 812 tokens, reasoning instruction not recorded 2/12"
+    )
+    # No recorded answer length: the two counts still print, the median does
+    # not invent a zero.
+    assert tails["noMedian"] == (", asked and returned 4/4, asked but nothing back 0/4")
+    # A measured zero-length tail: the key is present, so nothing extra is
+    # said, and the thousands separator is the page's own formatting.
+    assert tails["zeroUnmeasured"] == (
+        ", asked and returned 3/6, asked but nothing back 3/6, "
+        "median answer 1,200 tokens"
+    )
+    # A payload from before 8.86.0: exactly as blank as it always was.
+    assert tails["oldPayload"] == ""
+
+
 def test_the_bulk_bar_and_the_result_panel_are_toggled_by_hidden_not_by_style(
     rendered,
 ) -> None:

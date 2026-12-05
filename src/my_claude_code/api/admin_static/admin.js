@@ -51051,7 +51051,8 @@ function buildModelSummary(model) {
       "measured",
       `last ${days}d: reasoning requested ${measured.requested}/${measured.attempts}, ` +
         `returned ${measured.returned}/${measured.attempts}` +
-        reasoningOutcomeTail(measured),
+        reasoningOutcomeTail(measured) +
+        reasoningCrossTabTail(measured),
     );
     chip.title =
       "Requested is what the outbound body carried; returned is whether the " +
@@ -51061,6 +51062,22 @@ function buildModelSummary(model) {
         " Thought, text withheld: no thinking text, but the provider reported " +
         "reasoning tokens. Did not think: the provider reported 0. Not " +
         "measured: the provider reported nothing either way.";
+    }
+    if (measured.asked_and_returned != null || measured.asked_and_nothing != null) {
+      chip.title +=
+        " Asked and returned / asked but nothing back: the attempts where a " +
+        "reasoning instruction went out, split by whether thinking text came " +
+        "back -- a pairing neither requested nor returned carries alone.";
+    }
+    if (measured.median_tokens_out != null) {
+      chip.title +=
+        " Median answer: the middle output-token count over the same " +
+        "attempts, so a low rate is read against how long the answers were.";
+    }
+    if (Number(measured.unmeasured || 0)) {
+      chip.title +=
+        " Reasoning instruction not recorded: attempts the log cannot say an " +
+        "instruction went out for, counted apart from a measured zero.";
     }
     second.appendChild(chip);
   }
@@ -51144,6 +51161,43 @@ function reasoningOutcomeTail(measured) {
   if (none) tail += `, did not think ${none}/${total}`;
   const unknown = total - Number(measured.returned || 0) - withheld - none;
   if (unknown > 0) tail += `, not measured ${unknown}/${total}`;
+  return tail;
+}
+
+/* 8.86.0: what the same attempts say when the two counts are read together.
+   `requested` and `returned` are counted independently -- deliberately -- so
+   "asked, and nothing came back at all" is a number neither of them carries.
+   The median answer length rides in the same phrase because it is the only
+   thing that keeps the cross-tab honest: on real traffic, at the same
+   requested effort and the same model, reasoning came back on 0.2% of
+   1-100-token answers and 81.3% of 1001+-token ones, so a low rate read
+   without its answer length says "the host ignores the request" when short
+   answers simply do not think.
+
+   Appended after every pre-8.86.0 part, so a chip that shows none of this
+   reads exactly as it always did -- and an older payload (no new keys) draws
+   nothing at all rather than a zero it never measured. The payload's
+   `unmeasured` is named separately: it is the request side (no instruction
+   was recorded), which the reply-side "not measured" above is not. */
+function reasoningCrossTabTail(measured) {
+  const total = Number(measured.attempts || 0);
+  let tail = "";
+  if (measured.asked_and_returned != null) {
+    tail += `, asked and returned ${Number(measured.asked_and_returned)}/${total}`;
+  }
+  if (measured.asked_and_nothing != null) {
+    tail += `, asked but nothing back ${Number(measured.asked_and_nothing)}/${total}`;
+  }
+  if (measured.median_tokens_out != null) {
+    const median = Number(measured.median_tokens_out);
+    if (Number.isFinite(median)) {
+      tail += `, median answer ${median.toLocaleString()} tokens`;
+    }
+  }
+  const unmeasured = Number(measured.unmeasured || 0);
+  if (unmeasured) {
+    tail += `, reasoning instruction not recorded ${unmeasured}/${total}`;
+  }
   return tail;
 }
 
