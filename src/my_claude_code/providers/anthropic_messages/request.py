@@ -67,6 +67,26 @@ FOREIGN_THINKING_DROPPED = "foreign_thinking_dropped"
 #: Present only when a lifetime setting applied to the request.
 PROMPT_CACHE_TTL_NOTE = "prompt_cache_ttl"
 
+#: The ``params.wire`` key recording that this build replaced the client's
+#: ``tool_reference`` blocks inside tool results with text (8.85.2). Command
+#: Code's ``/messages`` door refuses a ``tool_result`` carrying one
+#: (``Invalid input at messages.N.content``), and a third-party live isolation
+#: reproduced it on that door: references only -> 400, references replaced by
+#: text -> 200. Counts only, never a tool name written by the client's own
+#: history -- the sentence names the substitution, not the tools.
+TOOL_REFERENCES_CONVERTED = "tool_references_converted"
+
+#: The ``params.wire`` key recording that this build split a user turn mixing
+#: ``tool_result`` blocks with other blocks into two consecutive user messages
+#: (8.85.2). Counts only. The split is a stable partition, so the model reads
+#: the same blocks in the same order; only the turn boundary is new.
+TOOL_TURNS_SPLIT = "tool_turns_split"
+
+#: What a ``tool_reference`` becomes. Anthropic's deferred-tool flow writes the
+#: reference when a ``ToolSearch`` call loads a tool; the wording is the one
+#: the third-party field fix for this door shipped and reported as accepted.
+TOOL_REFERENCE_TEXT = "Tool {} is loaded and can be called now."
+
 
 def build_anthropic_messages_body(
     request: MessagesRequest,
@@ -80,6 +100,8 @@ def build_anthropic_messages_body(
     suppress_thinking: bool = False,
     effort_capable: bool = False,
     suppress_structured_output: bool = False,
+    split_mixed_tool_turns: bool = False,
+    convert_tool_references: bool = False,
 ) -> dict[str, Any]:
     """Build one native Messages request without exposing FCC-only fields.
 
@@ -112,6 +134,19 @@ def build_anthropic_messages_body(
     request while nothing is set, and every caller but the two first-party
     Anthropic providers -- never reaches that step, so the body is the one
     this function always built.
+
+    ``convert_tool_references`` and ``split_mixed_tool_turns`` are Command
+    Code's two normalisations (8.85.2), declared on its profile and off
+    everywhere else -- every other caller builds exactly the body it built
+    before. ``convert_tool_references`` replaces each ``tool_reference`` block
+    inside a ``tool_result``'s content list with a text block saying the tool
+    is loaded, and drops ``defer_loading`` from the tool definition each
+    converted reference names; that host's validator refuses the reference
+    itself. ``split_mixed_tool_turns`` is a stable partition of a user turn
+    that mixes ``tool_result`` blocks with other blocks: all the tool results
+    first, then every other block, in two consecutive user messages. Neither
+    pass mutates the client's request; both count what they changed so
+    ``wire_notes`` records only a body that was actually rewritten.
     """
     body = request.model_dump(exclude_none=True)
     for field in _INTERNAL_FIELDS:
@@ -126,7 +161,38 @@ def build_anthropic_messages_body(
         native, signs_thinking=signs_thinking, carrier_counts=carrier_counts
     )
     messages = _strip_true_orphan_tool_results(messages)
+    # 8.85.2: Command Code's two /messages normalisations, in this order --
+    # references first, so the split sees exactly the blocks that will ship.
+    # The order cannot matter for a request carrying both (a conversion edits
+    # the *inside* of a tool_result and never changes an outer block type),
+    # but stating it keeps the two passes' independence checkable.
+    converted_references = 0
+    converted_tool_names: set[str] = set()
+    if convert_tool_references:
+        messages, converted_references, converted_tool_names = _convert_tool_references(
+            messages
+        )
+        if converted_tool_names:
+            _drop_defer_loading(body.get("tools"), converted_tool_names)
+    split_turns = 0
+    if split_mixed_tool_turns:
+        messages, split_turns = _split_mixed_tool_turns(messages)
     body["messages"] = messages
+    if converted_references and wire_notes is not None:
+        # Counts only, like every note here: the client's own history already
+        # carries the names, and the sentence names the substitution instead.
+        noun = "block" if converted_references == 1 else "blocks"
+        wire_notes[TOOL_REFERENCES_CONVERTED] = (
+            f"converted {converted_references} tool_reference {noun} to text "
+            '("Tool <name> is loaded and can be called now.") for this '
+            "host's /messages door"
+        )
+    if split_turns and wire_notes is not None:
+        noun = "turn" if split_turns == 1 else "turns"
+        wire_notes[TOOL_TURNS_SPLIT] = (
+            f"split {split_turns} mixed user {noun} into a tool-result "
+            "message followed by a text message"
+        )
     body["stream"] = True
     if body.get("max_tokens") is None:
         # The operator's last resort, reached only when routing never bound
@@ -279,6 +345,156 @@ def _strip_true_orphan_tool_results(
     if kept is None:
         return messages
     return kept or messages
+
+
+def _convert_tool_references(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int, set[str]]:
+    """Replace ``tool_reference`` blocks inside tool results with text.
+
+    Returns ``(messages, converted, tool_names)``. Only a ``tool_result``
+    whose ``content`` is a **list** is touched, and only the ``tool_reference``
+    blocks in it whose ``tool_name`` is a non-empty string: a reference MCC
+    cannot name is left exactly where it is, as is an ``mcp_tool_reference``
+    and every other inner block, in its original order. A string ``content``,
+    a single object, or a list with no reference is returned by identity.
+
+    ``messages`` is rebuilt without mutating anything the caller owns -- the
+    same rule :func:`_strip_true_orphan_tool_results` follows -- so the
+    client's own ``MessagesRequest`` (and the next turn built from it) is
+    untouched. ``tool_names`` is what the caller needs to drop
+    ``defer_loading`` from those tools' definitions.
+    """
+
+    converted = 0
+    names: set[str] = set()
+    out: list[dict[str, Any]] | None = None
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if message.get("role") != "user" or not isinstance(content, list):
+            if out is not None:
+                out.append(message)
+            continue
+        rewritten: list[Any] | None = None
+        for position, block in enumerate(content):
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            inner = block.get("content")
+            if not isinstance(inner, list):
+                continue
+            converted_inner, converted_names = _tool_reference_texts(inner)
+            if not converted_names:
+                continue
+            if rewritten is None:
+                rewritten = list(content)
+            rewritten[position] = {**block, "content": converted_inner}
+            converted += len(converted_names)
+            names.update(converted_names)
+        if rewritten is None:
+            if out is not None:
+                out.append(message)
+            continue
+        if out is None:
+            out = list(messages[:index])
+        out.append({**message, "content": rewritten})
+    if out is None:
+        return messages, 0, set()
+    return out, converted, names
+
+
+def _tool_reference_texts(inner: list[Any]) -> tuple[list[Any], list[str]]:
+    """Rewrite the named ``tool_reference`` blocks of one result's content.
+
+    Returns ``(content, converted_names)``. ``content`` is the list it was
+    given (by identity) when nothing was converted, so a ``tool_result`` with
+    no usable reference is byte-identical.
+    """
+
+    rewritten: list[Any] | None = None
+    names: list[str] = []
+    for position, part in enumerate(inner):
+        if not isinstance(part, dict) or part.get("type") != "tool_reference":
+            continue
+        tool_name = part.get("tool_name")
+        if not isinstance(tool_name, str) or not tool_name:
+            continue
+        if rewritten is None:
+            rewritten = list(inner)
+        rewritten[position] = {
+            "type": "text",
+            "text": TOOL_REFERENCE_TEXT.format(tool_name),
+        }
+        names.append(tool_name)
+    if rewritten is None:
+        return inner, []
+    return rewritten, names
+
+
+def _drop_defer_loading(tools: Any, names: set[str]) -> None:
+    """Drop ``defer_loading`` from the tool definitions ``names`` refers to.
+
+    ``tools`` is the body's own list, built by this function from the client's
+    request, so editing it here cannot reach the client's object. A tool the
+    client marked deferred and then referenced is no longer deferred once its
+    reference is text -- that is the second half of the third-party fix this
+    follows, and a tool definition of any other name is untouched.
+    """
+
+    if not isinstance(tools, list):
+        return
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("name") in names and "defer_loading" in tool:
+            tool.pop("defer_loading", None)
+
+
+def _split_mixed_tool_turns(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Split each user turn that mixes tool results with other blocks.
+
+    A stable partition, not a cut at the last ``tool_result``: the first
+    emitted message carries every ``tool_result`` block in its original order,
+    the second every other block in its original order. The two forms are
+    identical for the trailing-text shape every observed request has; the
+    partition is the form that also removes the interleaved one, and it is the
+    order Anthropic's own tool-use guide states ("the ``tool_result`` blocks
+    must come FIRST ... any text must come AFTER all tool results").
+
+    A turn with no ``tool_result``, a turn whose tool results are already last,
+    and every non-user turn are returned by identity -- untouching them is
+    what keeps the 17 clean Command Code successes byte-identical. Nothing is
+    added, dropped or edited: one ``{"role": "user"}`` wrapper per mixed turn
+    is the whole change, so the model reads the same blocks in the same order
+    (Anthropic combines consecutive same-role turns into one).
+    """
+
+    out: list[dict[str, Any]] = []
+    split = 0
+    for message in messages:
+        content = message.get("content")
+        if message.get("role") != "user" or not isinstance(content, list):
+            out.append(message)
+            continue
+        results: list[Any] = []
+        others: list[Any] = []
+        last_result = -1
+        for position, block in enumerate(content):
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                results.append(block)
+                last_result = position
+            else:
+                others.append(block)
+        if not results or last_result == len(content) - 1:
+            out.append(message)
+            continue
+        out.append({**message, "content": results})
+        out.append({**message, "content": others})
+        split += 1
+    if not split:
+        return messages, 0
+    return out, split
 
 
 def _apply_structured_output(

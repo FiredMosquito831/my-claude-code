@@ -97,6 +97,14 @@ class CommandCodeProvider(BaseProvider):
             # only on the models this delegate serves.
             prompt_cache_family=prompt_cache_gateway_family(),
             declared_reasoning_dialect=ANTHROPIC_GATEWAY_REASONING_DIALECT,
+            # The same host, the same documented door (8.85.2): this delegate
+            # is what serves ``claude-*`` and every model whose ``/models``
+            # row declares ``/messages`` alone, so it does not inherit the
+            # profile the OpenAIChatProvider beside it reads. Leaving it out
+            # would normalise ``deepseek/*`` on the registry route and silently
+            # not the Claude models on this one.
+            split_mixed_tool_turns=True,
+            convert_tool_references=True,
         )
 
     def reasoning_dialect(self, model_id: str) -> ReasoningDialect | None:

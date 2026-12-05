@@ -384,6 +384,36 @@ class OpenAIChatProfile:
     # nothing about Chat Completions or Responses, which have no signature
     # concept at all.
     messages_signs_thinking: bool = True
+    #: Whether this host's *Messages* door needs a ``tool_reference`` block
+    #: inside a tool result replaced by text (8.85.2). ``False`` -- every
+    #: profile but Command Code's -- forwards the client's block unchanged.
+    #: Command Code's validator refuses the reference itself: a clean user turn
+    #: whose ``tool_result`` carries one is answered ``400 Invalid input at
+    #: messages.N.content`` (reproduced live on that door by a third party,
+    #: 2026-11-26: references only -> 400, references replaced by text -> 200),
+    #: and on this machine 29 of 29 Messages-door failures carried a
+    #: ``ToolSearch`` follow-up against 17 of 17 successes without one.
+    #:
+    #: A field on the profile rather than a check on the provider id, exactly
+    #: as ``messages_signs_thinking`` above: "this host's validator refuses a
+    #: block Anthropic defines" is a property of a host, and the day another
+    #: one does, it declares it here. It says nothing about Chat Completions or
+    #: Responses, whose builders never see this field.
+    messages_convert_tool_references: bool = False
+    #: Whether this host's *Messages* door needs a user turn that mixes
+    #: ``tool_result`` blocks with other blocks split into two consecutive user
+    #: messages (8.85.2). ``False`` -- every profile but Command Code's --
+    #: forwards the client's turn structure unchanged.
+    #:
+    #: The split is a stable partition (all tool results first, then every
+    #: other block, both in original order), which is the order Anthropic's own
+    #: tool-use guide states and what Anthropic combines back into one turn;
+    #: it changes no block and adds exactly one ``{"role": "user"}`` wrapper.
+    #: Command Code's validator rejected the mixed form in every recorded
+    #: attempt; the trailing text it carries is perfectly confounded in this
+    #: log with the ``tool_reference`` above, so both declarations ship
+    #: together and either may prove redundant.
+    messages_split_mixed_tool_turns: bool = False
     #: Whether this host's *Messages* SSE stream parses ``<think>...</think>``
     #: tags out of ``text_delta`` into ``thinking_delta`` blocks. ``True`` --
     #: every OpenAI-compatible gateway profile -- aligns non-Anthropic
@@ -1441,6 +1471,12 @@ COMMANDCODE_CHAT_PROFILE = OpenAIChatProfile(
     optimistic_first_try=False,
     messages_signs_thinking=False,
     messages_extract_think_tags=True,
+    # The two /messages normalisations (8.85.2): this door's validator refuses
+    # a ``tool_reference`` block inside a tool result and the mixed tool-result
+    # turn Claude Code writes beside it. Both are off on every other profile,
+    # and both are read only by the Messages builder.
+    messages_convert_tool_references=True,
+    messages_split_mixed_tool_turns=True,
     surface_excluded_model=is_commandcode_messages_model,
 )
 

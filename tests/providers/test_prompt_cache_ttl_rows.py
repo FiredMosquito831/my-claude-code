@@ -9,8 +9,10 @@ host (no network):
   the row; the tier still applies to a sibling model;
 * Command Code's ``claude-*`` models and OpenCode Zen's Messages models (the
   gateways of Q7): with no row they send exactly the client's bytes -- even
-  with a Model Config lifetime stamped -- and with a row they send the mapped
-  lifetime on the client's markers, adding none;
+  with a Model Config lifetime stamped, and, since 8.85.2, after Command
+  Code's two ``/messages`` normalisations, which this fixture's history
+  triggers -- and with a row they send the mapped lifetime on the client's
+  markers, adding none;
 * a gateway's refusal is learned for the whole host and stops lifetimes on
   every model behind it, with no new call; Forget restores them.
 """
@@ -357,9 +359,15 @@ async def test_a_gateway_refusal_is_learned_for_the_host_and_forget_restores() -
     # The next request -- and one to another model of the same host -- carries
     # no lifetime of MCC's at all.
     host.accepted = frozenset({"5m", "1h"})
+    # 8.85.2: this host's /messages door normalises the history before sending
+    # it -- the reference conversion and the mixed-turn split this payload
+    # carries -- so the client's bytes *on this door* are the normalised ones.
     client_bytes = _wire(
         build_anthropic_messages_body(
-            _request(_ttl_less_payload()), reasoning=DEFAULT_REASONING_POLICY
+            _request(_ttl_less_payload()),
+            reasoning=DEFAULT_REASONING_POLICY,
+            split_mixed_tool_turns=True,
+            convert_tool_references=True,
         )
     )
     note = await _send(provider, _request(_ttl_less_payload()))
