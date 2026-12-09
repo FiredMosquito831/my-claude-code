@@ -16,6 +16,7 @@ from my_claude_code.core.request_log import (
     RouteAttempt,
     RouteAttemptOutcome,
     get_request_log_store,
+    reset_request_log_writer_health,
 )
 from tests.api.support import create_test_app
 
@@ -207,6 +208,43 @@ def test_pulse_endpoint(client, seeded_store) -> None:
     ).json()
     assert windowed["total"] == 0
     assert windowed["last_ts"] is None
+
+
+def test_the_requests_payloads_report_the_writers_health(client, seeded_store) -> None:
+    """8.86.1: the writer's state rides beside the rows the page already fetches.
+
+    The page's list request is the one payload it always awaits, and the pulse
+    is what auto-refresh polls; both now carry ``request_log`` so the indicator
+    can say "logging stopped" without a new route. The equality contract is the
+    other half: every pre-existing key is untouched.
+    """
+
+    reset_request_log_writer_health()
+    listed = client.get("/admin/api/requests", params={"limit": 1}).json()
+    assert listed["enabled"] is True
+    assert listed["total"] == 5
+    assert len(listed["rows"]) == 1
+    health = listed["request_log"]
+    assert set(health) == {
+        "writer_alive",
+        "dropped_batches",
+        "dropped_rows",
+        "last_error",
+        "last_drop_at",
+    }
+    assert health["writer_alive"] is True
+    assert health["dropped_batches"] == 0
+    assert health["dropped_rows"] == 0
+    assert health["last_error"] is None
+    assert health["last_drop_at"] is None
+
+    pulse = client.get("/admin/api/requests/pulse").json()
+    assert pulse["enabled"] is True
+    assert pulse["total"] == 5
+    assert pulse["last_ts"] is not None
+    assert pulse["in_flight"] is None or isinstance(pulse["in_flight"], int)
+    assert pulse["request_log"]["writer_alive"] is True
+    assert pulse["request_log"]["dropped_rows"] == 0
 
 
 def test_pulse_endpoint_rejects_invalid_status(client, seeded_store) -> None:

@@ -269,6 +269,45 @@ class LoopHealth:
                 busy_reason=self._reason_locked() if busy else "",
             )
 
+    def last_beat_age_seconds(self) -> float | None:
+        """How long ago the beat task last woke. ``None`` when nothing is beating.
+
+        Read-only on purpose: the loop-hold watchdog samples this from its own
+        thread, and a sampler that called :meth:`snapshot` would itself open and
+        close busy windows -- changing the very LOOP FREEZE lines it exists to
+        explain. ``None`` (not a growing number) before the monitor arms: a
+        record nobody is measuring must never claim the loop is late.
+        """
+
+        with self._lock:
+            if not self._armed:
+                return None
+            return max(0.0, time.monotonic() - self._last_beat)
+
+    def last_beat_monotonic(self) -> float | None:
+        """The monotonic stamp of the last beat, or ``None`` before the first.
+
+        The watchdog compares this between samples: a value that has not moved
+        is the identity of one hold, so it can note the record counter at the
+        beat a hold began from and write one block per hold.
+        """
+
+        with self._lock:
+            return self._last_beat if self._armed else None
+
+    def current_gesture(self) -> str:
+        """The gesture running right now, or ``""`` when none named itself.
+
+        Read-only and innermost-first, the same choice :meth:`_reason_locked`
+        makes for a busy answer: the gesture an operator can act on is the one
+        that is running. Unlike the busy answer this never falls back to the
+        last finished gesture -- a hold with nothing running is a fact the
+        dump should state as "nothing named itself", not as a stale guess.
+        """
+
+        with self._lock:
+            return self._frames[-1].reason if self._frames else ""
+
     def _reason_locked(self) -> str:
         """Which gesture a busy answer names. Caller holds the lock.
 

@@ -5266,6 +5266,10 @@ async def list_request_log(
         # The table renders a name instead of a mask when the operator gave the
         # key one; the store cannot say which, so the index rides along.
         "key_names": credential_name_index(),
+        # Whether the writer thread is alive and how many rows it has lost
+        # (8.86.1). Additive: every existing key above is untouched, and the
+        # page shows nothing unless there is something wrong.
+        "request_log": store.writer_health(),
     }
 
 
@@ -6045,6 +6049,10 @@ async def request_log_pulse(
     # page's change detection compares ``total`` and ``last_ts`` only, so a
     # moving count never triggers a table refresh on its own.
     result["in_flight"] = inflight_count()
+    # The writer's own state (8.86.1): a live auto-refreshing page is exactly
+    # where a writer that stopped should become visible, and this payload is
+    # already being polled. ``total``/``last_ts`` above are untouched.
+    result["request_log"] = store.writer_health()
     response.headers.update(_poll_busy_headers())
     return result
 

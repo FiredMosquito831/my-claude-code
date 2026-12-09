@@ -37161,6 +37161,50 @@ function noteAnalyticsAsOf(group, payload, requestedAt) {
   paintRequestsUpdated();
 }
 
+/** Paint the request-log writer's health from the payload's `request_log`.
+ *
+ * The writer thread is what turns finished requests into rows. Until 8.86.1 a
+ * single unexpected exception could end it -- or, now, park it after repeated
+ * crashes -- and the page went on painting an empty or stale table as though
+ * the server had served nothing. The server says whether the writer is alive
+ * and how many rows it lost; this renders something only when there is
+ * something wrong, in the chip the in-flight table already styles, so a
+ * healthy page gains no new furniture.
+ */
+function paintRequestLogHealth(health) {
+  const chip = byId("reqLogHealth");
+  if (!chip) return;
+  const droppedBatches = Number(health && health.dropped_batches) || 0;
+  const droppedRows = Number(health && health.dropped_rows) || 0;
+  const lastDropAt = Number(health && health.last_drop_at) || 0;
+  const recentDrop = lastDropAt > 0 && Date.now() / 1000 - lastDropAt <= 3600;
+  chip.classList.remove("inflight-phase-backing_off", "inflight-phase-streaming_stopped");
+  if (health && health.writer_alive === false) {
+    chip.hidden = false;
+    chip.classList.add("inflight-phase-streaming_stopped");
+    chip.textContent =
+      droppedRows > 0
+        ? `Logging stopped — ${droppedRows} row${droppedRows === 1 ? "" : "s"} dropped`
+        : "Logging stopped — no request rows are being written";
+    chip.title = health.last_error
+      ? `The request-log writer is not running. Last error: ${health.last_error}`
+      : "The request-log writer is not running.";
+    return;
+  }
+  if (recentDrop && droppedRows > 0) {
+    chip.hidden = false;
+    chip.classList.add("inflight-phase-backing_off");
+    chip.textContent =
+      `Log dropping rows — ${droppedRows} row${droppedRows === 1 ? "" : "s"} ` +
+      `in ${droppedBatches} batch${droppedBatches === 1 ? "" : "es"} in the last hour`;
+    chip.title = health.last_error ? `Last error: ${health.last_error}` : "";
+    return;
+  }
+  chip.hidden = true;
+  chip.textContent = "";
+  chip.title = "";
+}
+
 /** "Updated hh:mm:ss" for the table, and how old the totals above it are. */
 function paintRequestsUpdated() {
   const target = byId("reqLastUpdated");
@@ -37238,6 +37282,7 @@ async function loadRequestsTable(params) {
   renderRequestsTable(list.rows || []);
   renderReqPager();
   reqState.listUpdatedAt = Date.now();
+  paintRequestLogHealth(list.request_log);
   paintRequestsUpdated();
 }
 
@@ -37413,6 +37458,9 @@ async function loadRequestsView({ auto = false } = {}) {
     byId("reqBodiesIndicator").textContent = "Request log disabled (REQUEST_LOG_ENABLED=false)";
     renderReqPager();
     byId("reqLastUpdated").textContent = "Logging disabled";
+    // Logging is off by the operator's setting, which is not a sick writer:
+    // there is no health to report, and the line above already says so.
+    paintRequestLogHealth(null);
     return;
   }
   // From the list payload, not the stats one: both carry the flag, and the
@@ -37420,6 +37468,8 @@ async function loadRequestsView({ auto = false } = {}) {
   byId("reqBodiesIndicator").textContent = list.capture_bodies
     ? "Bodies: captured"
     : "Bodies: hashes only (REQUEST_LOG_CAPTURE_BODIES=false)";
+  // Whether the writer behind these rows is alive, from the same payload.
+  paintRequestLogHealth(list.request_log);
   // Set before anything renders: the chips, the filter datalist and the
   // breakdown all read their display names out of this.
   reqState.harnessLabels =
@@ -46711,6 +46761,10 @@ async function pollRequestPulse({ timeoutMs = 0 } = {}) {
   const clean = !answer.busy;
   // The in-flight count rides along (7.44.0): one `len`, no query.
   if (typeof pulse.in_flight === "number") setInflightBadge(pulse.in_flight);
+  // And so does the writer's state (8.86.1): a poll that discovers a stopped
+  // writer is the cheapest way the operator learns, and it never triggers the
+  // table reload below (the change detection reads `total` and `last_ts`).
+  paintRequestLogHealth(pulse.request_log);
   if (pulse.enabled === false) return { clean };
   const signature = params.toString();
   const first =

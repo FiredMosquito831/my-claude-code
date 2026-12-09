@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1047,3 +1048,36 @@ async def test_scoped_refresh_retries_once_then_reports_the_failure() -> None:
     assert failure.error_type == "PermissionError"
     assert runtime.provider.list_model_infos.await_count == 2
     await manager.close()
+
+
+def test_every_catalogue_publication_call_names_itself_for_loop_health() -> None:
+    """PR B0/D3: every ``_publish_model_catalog`` call is a named gesture.
+
+    The publish is the most repeated on-loop cost in the server (12 call
+    sites, 810 ms warm / 2 818 ms cold, and the only mechanism that matches
+    the 44.2 s hold that emitted 686 records). 802 of the 823 freeze lines in
+    the 2026-12 corpus named no holder, because nothing told the loop-health
+    record what was running. Each call site is wrapped so the family is named
+    -- and so a future site that forgets is a test failure rather than another
+    anonymous hold.
+    """
+
+    source = Path("src/my_claude_code/runtime/provider_manager.py").read_text(
+        encoding="utf-8"
+    )
+    lines = source.splitlines()
+    calls = [
+        index
+        for index, line in enumerate(lines)
+        if line.strip()
+        in {"self._publish_model_catalog()", "self._ensure_model_catalog()"}
+    ]
+    assert len(calls) >= 11, "the publication call sites were not found"
+    for index in calls:
+        context = "\n".join(lines[max(0, index - 5) : index])
+        assert "with loop_health().working(" in context, (
+            "a catalogue publication at "
+            f"provider_manager.py:{index + 1} is not wrapped in "
+            "loop_health().working(...)"
+        )
+        assert "publishing the model catalogue" in context

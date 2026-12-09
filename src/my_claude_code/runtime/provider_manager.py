@@ -660,7 +660,10 @@ class ProviderRuntimeManager:
             return
         if outcome.status == "fetched":
             # The agent catalogues read the rung; republish them on the new list.
-            self._publish_model_catalog()
+            with loop_health().working(
+                "publishing the model catalogue (OpenRouter's live list arrived)"
+            ):
+                self._publish_model_catalog()
 
     def schedule_litellm_refresh(self, settings: Settings | None = None) -> None:
         """Fetch LiteLLM's price table in the background if it is due (7.97.0).
@@ -801,7 +804,10 @@ class ProviderRuntimeManager:
         logger.info("LiteLLM price table refreshed: {}", path.name)
         # The kind lists and agent catalogues read the map's own words
         # (7.85.0); republish them on the new table, as the live list does.
-        self._publish_model_catalog()
+        with loop_health().working(
+            "publishing the model catalogue (the LiteLLM price table arrived)"
+        ):
+            self._publish_model_catalog()
 
     def _declaration_at(
         self, provider_id: str, model_id: str
@@ -933,7 +939,10 @@ class ProviderRuntimeManager:
         model_infos: Iterable[ProviderModelInfo],
     ) -> None:
         self._model_cache.cache_model_infos(provider_id, model_infos)
-        self._publish_model_catalog()
+        with loop_health().working(
+            "publishing the model catalogue (a provider's models were cached)"
+        ):
+            self._publish_model_catalog()
 
     async def warm_referenced_model_cache(self) -> ProviderModelRefreshResult:
         """Warm routed provider catalogs before clients perform model discovery."""
@@ -945,7 +954,10 @@ class ProviderRuntimeManager:
                 self._model_cache,
             )
             result = await discovery.warm_referenced_model_cache()
-            self._ensure_model_catalog()
+            with loop_health().working(
+                "publishing the model catalogue (the referenced model cache was warmed)"
+            ):
+                self._ensure_model_catalog()
             return result
         finally:
             await lease.release()
@@ -953,7 +965,10 @@ class ProviderRuntimeManager:
     def _on_models_dev_refreshed(self, _path: Path) -> None:
         if self._closing or self._closed:
             return
-        self._publish_model_catalog()
+        with loop_health().working(
+            "publishing the model catalogue (models.dev revalidated)"
+        ):
+            self._publish_model_catalog()
 
     def set_discovery_result_listener(
         self, listener: Callable[[ProviderModelRefreshResult], None] | None
@@ -1052,7 +1067,10 @@ class ProviderRuntimeManager:
             if not connected:
                 self._model_cache.remove_provider(provider_id)
                 self._discovery_status.pop(provider_id, None)
-                self._publish_model_catalog()
+                with loop_health().working(
+                    "publishing the model catalogue (a provider disconnected)"
+                ):
+                    self._publish_model_catalog()
                 return ProviderModelRefreshResult()
             self._model_cache.add_provider(provider_id)
             discovery = ProviderModelDiscovery(
@@ -1063,7 +1081,10 @@ class ProviderRuntimeManager:
             )
             result = await discovery.refresh_provider(provider_id)
             self._record_discovery_results(result)
-            self._publish_model_catalog()
+            with loop_health().working(
+                "publishing the model catalogue (a provider connected)"
+            ):
+                self._publish_model_catalog()
             return result
 
     async def refresh_providers(
@@ -1094,7 +1115,10 @@ class ProviderRuntimeManager:
             result = await discovery._refresh_model_infos(targets)
             self._record_discovery_results(result, notify=False)
             if result.refreshed_provider_ids:
-                self._publish_model_catalog()
+                with loop_health().working(
+                    "publishing the model catalogue (a targeted refresh)"
+                ):
+                    self._publish_model_catalog()
             return result
 
     async def refresh_provider_models(
@@ -1130,7 +1154,10 @@ class ProviderRuntimeManager:
                 if not result.failed_provider_ids:
                     break
             self._record_discovery_results(result)
-            self._publish_model_catalog()
+            with loop_health().working(
+                "publishing the model catalogue (one provider refreshed)"
+            ):
+                self._publish_model_catalog()
             return result
 
     def _sync_declared_endpoints_snapshot(self) -> None:
@@ -1427,7 +1454,10 @@ class ProviderRuntimeManager:
             )
             self._model_cache.set_available_providers(available)
             self._prune_discovery_status(available)
-            self._publish_model_catalog()
+            with loop_health().working(
+                "publishing the model catalogue (a settings change)"
+            ):
+                self._publish_model_catalog()
             previous.retired = True
             self._retired[previous.generation_id] = previous
             self._trace_published(
@@ -1551,7 +1581,10 @@ class ProviderRuntimeManager:
             self._last_refresh_at = time.time()
             self._catalogue_from_store = False
             self._record_discovery_results(result, at=self._last_refresh_at)
-            self._publish_model_catalog()
+            with loop_health().working(
+                "publishing the model catalogue (a discovery sweep)"
+            ):
+                self._publish_model_catalog()
             # On a worker thread: a 1 MB document written under the event loop
             # is a stall on every configured provider's behalf, and nothing
             # waits for this.
