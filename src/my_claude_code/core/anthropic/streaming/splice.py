@@ -42,6 +42,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from my_claude_code.core.sse_buffer import SseFrameScanner
+
 from ..stream_contracts import SSEEvent, parse_sse_text
 from ..tokens import count_text_tokens
 from .emitter import format_sse_event
@@ -248,7 +250,7 @@ class ContinuationSplicer:
         self._dest_text_index = freeze.open_text_index if keep_text_open else None
         self._decision_buffer_chars = decision_buffer_chars
         self._next_index = freeze.next_index
-        self._buffer = ""
+        self._scanner = SseFrameScanner()
         self._index_map: dict[int, int] = {}
         self._dropped_sources: set[int] = set()
         self._adopted_source: int | None = None
@@ -273,9 +275,7 @@ class ContinuationSplicer:
     def rewrite(self, chunk: str) -> list[str]:
         """The frames of one continuation chunk that may reach the client."""
         out: list[str] = []
-        self._buffer += chunk
-        while "\n\n" in self._buffer:
-            frame, self._buffer = self._buffer.split("\n\n", 1)
+        for frame in self._scanner.feed(chunk):
             for event in parse_sse_text(frame):
                 out.extend(self._rewrite_event(event))
         return out

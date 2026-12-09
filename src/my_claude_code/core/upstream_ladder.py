@@ -57,7 +57,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from my_claude_code.core.diagnostics import redact_sensitive_error_text
+from my_claude_code.core.diagnostics import (
+    redact_sensitive_error_text_bounded,
+)
 from my_claude_code.core.proxy_attribution import current_proxy
 from my_claude_code.core.wire_capture import redact_wire_value
 
@@ -517,13 +519,13 @@ def redact_try_body(body: Any, limit: int) -> tuple[str | None, bool]:
         try:
             parsed = json.loads(text)
         except ValueError:
-            cleaned = redact_sensitive_error_text(text)
+            cleaned = redact_sensitive_error_text_bounded(text, limit)
         else:
             cleaned = json.dumps(redact_wire_value(parsed), default=str)
     elif isinstance(body, Mapping | list | tuple):
         cleaned = json.dumps(redact_wire_value(body), default=str)
     else:
-        cleaned = redact_sensitive_error_text(str(body))
+        cleaned = redact_sensitive_error_text_bounded(str(body), limit)
     if limit > 0 and len(cleaned) > limit:
         # Free text, not JSON that has to stay parseable: say it was cut and
         # cut it, rather than degrading the shape the way the wire summary does.

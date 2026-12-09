@@ -34,6 +34,7 @@ from my_claude_code.core.reported_cost import (
     record_reported_reasoning,
     reported_reasoning_tokens,
 )
+from my_claude_code.core.sse_buffer import SseFrameScanner
 from my_claude_code.core.wire_capture import ResponseShape
 from my_claude_code.providers.raw_upstream import (
     DOOR_OPENAI_RESPONSES,
@@ -1091,22 +1092,21 @@ async def iter_responses_sse_events(
     the code path (and the timing) it had.
     """
     raw_stream = capture_chunks(raw_stream, door, enabled=log_raw_bytes)
-    buffer = ""
+    scanner = SseFrameScanner("\n")
     async for chunk in raw_stream:
         if isinstance(chunk, bytes):
             text = chunk.decode("utf-8", errors="replace")
         else:
             text = str(chunk)
-        buffer += text
-        while "\n" in buffer:
-            line, buffer = buffer.split("\n", 1)
+        for line in scanner.feed(text):
             done, event = _parse_responses_sse_line(line)
             if done:
                 return
             if event is not None:
                 yield event
-    if buffer.strip():
-        done, event = _parse_responses_sse_line(buffer)
+    remainder = scanner.pending
+    if remainder.strip():
+        done, event = _parse_responses_sse_line(remainder)
         if not done and event is not None:
             yield event
 
