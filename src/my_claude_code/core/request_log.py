@@ -216,6 +216,17 @@ _TOOL_SWEEP_INTERVAL_SECONDS = 3600.0
 _SHA_LOOKUP_CHUNK = 500
 _WRITER_BATCH_SIZE = 50
 _WRITER_POLL_SECONDS = 0.25
+# How many times the writer thread may be restarted after a crash inside one
+# window before it parks. Before 8.86.1 any non-``sqlite3`` exception ended the
+# daemon thread and request logging stopped for the life of the process, with
+# every later record dropped by ``put_nowait`` and nothing said beyond the one
+# exception -- the request log is the only durable record of every request, so
+# the failure mode is silent, permanent loss (INVESTIGATION-LOOP-BLOCKERS X-1,
+# INVESTIGATION-RACES-AND-LOCKS R6). Five restarts a minute is generous for a
+# transient fault and stops a poison state from becoming a hot loop; after that
+# the writer parks in a state the status surface can show.
+_WRITER_MAX_RESTARTS = 5
+_WRITER_RESTART_WINDOW_SECONDS = 60.0
 # The search index (7.92.0; ``core/request_search.py``). Its work between
 # requests -- the build the operator asks for, catching up new bodies the
 # writer did not index itself, dropping entries for bodies the log no longer
@@ -3423,6 +3434,102 @@ _MEDIA_BLOB_UPSERT_SQL = (
     " stored = MAX(media_blobs.stored, excluded.stored)"
 )
 
+# ------------------------------------------------------------ writer health --
+#
+# Process-global, not per store: the request log is the only durable record of
+# every request, and what matters to the operator is whether *the* writer lost
+# anything. A store is shared per path and built once per process, but the
+# counters are kept here so a later reader (the status payload) sees the same
+# numbers even across a store that was reopened (8.86.1).
+#
+# ``dropped_rows`` counts rows that were not written: a batch a flush could not
+# commit, a batch the writer lost with its crashed session, and a record the
+# queue refused. ``dropped_batches`` counts only batches, so a queue overflow
+# moves the row counter alone.
+
+_writer_health_lock = threading.Lock()
+_writer_dropped_batches = 0
+_writer_dropped_rows = 0
+_writer_last_error: str | None = None
+_writer_last_drop_at: float | None = None
+
+
+def _describe_error(error: BaseException | str) -> str:
+    """One line naming what went wrong, for the counters and the status payload."""
+
+    if isinstance(error, str):
+        return error
+    text = str(error).strip()
+    name = type(error).__name__
+    return f"{name}: {text}" if text else name
+
+
+def request_log_writer_health() -> dict[str, object]:
+    """The process-global writer counters and the last error it hit.
+
+    Additive read for the admin status payload. ``last_drop_at`` is epoch
+    seconds -- the dashboard uses it to stop calling an old, already-recovered
+    drop "drops occurred in the last hour".
+    """
+
+    with _writer_health_lock:
+        return {
+            "dropped_batches": _writer_dropped_batches,
+            "dropped_rows": _writer_dropped_rows,
+            "last_error": _writer_last_error,
+            "last_drop_at": _writer_last_drop_at,
+        }
+
+
+def reset_request_log_writer_health() -> None:
+    """Forget the counters. Tests, and a second start in one process.
+
+    The same precedent as ``core.request_tasks.reset()``: process-global state
+    a suite has to be able to reset between cases.
+    """
+
+    global _writer_dropped_batches, _writer_dropped_rows
+    global _writer_last_error, _writer_last_drop_at
+    with _writer_health_lock:
+        _writer_dropped_batches = 0
+        _writer_dropped_rows = 0
+        _writer_last_error = None
+        _writer_last_drop_at = None
+
+
+def _note_writer_error(error: BaseException | str) -> str:
+    """Remember an error without counting a loss (a crash that restarted)."""
+
+    global _writer_last_error
+    text = _describe_error(error)
+    with _writer_health_lock:
+        _writer_last_error = text
+    return text
+
+
+def _note_dropped_batch(rows: int, error: BaseException | str) -> None:
+    """One batch (and its rows) will never be written. Record it."""
+
+    global _writer_dropped_batches, _writer_dropped_rows
+    global _writer_last_error, _writer_last_drop_at
+    text = _describe_error(error)
+    with _writer_health_lock:
+        _writer_dropped_batches += 1
+        _writer_dropped_rows += max(0, int(rows))
+        _writer_last_error = text
+        _writer_last_drop_at = time.time()
+
+
+def _note_dropped_row(error: BaseException | str) -> None:
+    """One queued record was refused (a full queue). Record the row only."""
+
+    global _writer_dropped_rows, _writer_last_error, _writer_last_drop_at
+    text = _describe_error(error)
+    with _writer_health_lock:
+        _writer_dropped_rows += 1
+        _writer_last_error = text
+        _writer_last_drop_at = time.time()
+
 
 class RequestLogStore:
     """Durable per-request log drained by a single background writer thread."""
@@ -3603,7 +3710,7 @@ class RequestLogStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
         self._writer = threading.Thread(
-            target=self._writer_loop,
+            target=self._writer_supervisor,
             name="mcc-request-log-writer",
             daemon=True,
         )
@@ -3612,6 +3719,22 @@ class RequestLogStore:
     @property
     def db_path(self) -> Path:
         return self._db_path
+
+    def writer_health(self) -> dict[str, Any]:
+        """Whether the writer thread is alive, and how many rows it has lost.
+
+        The one question the dashboard could not ask before 8.86.1: a writer
+        that died (or parked after repeated crashes) drops every later record
+        silently, and the page went on painting an empty table as though the
+        server had served nothing. ``writer_alive`` is the thread's own state;
+        the counters come from :func:`request_log_writer_health` and are
+        process-global, so a reopened store still reports them.
+        """
+
+        return {
+            "writer_alive": bool(self._writer.is_alive()),
+            **request_log_writer_health(),
+        }
 
     def retune(
         self,
@@ -7243,6 +7366,9 @@ class RequestLogStore:
         try:
             self._queue.put_nowait(record)
         except queue.Full:
+            # Counted, not just logged: an overflow is a lost request row, and
+            # until 8.86.1 it moved no number anywhere (R6(c)).
+            _note_dropped_row("the request-log queue was full")
             logger.warning("Request log queue full; dropping record {}", record.id)
 
     def touch_session_soon(self) -> None:
@@ -7256,11 +7382,78 @@ class RequestLogStore:
         with contextlib.suppress(queue.Full):
             self._queue.put_nowait(_TOUCH)
 
+    def _writer_supervisor(self) -> None:
+        """Keep one writer session running for the life of the store.
+
+        Until 8.86.1 the session below *was* the whole body: one unguarded
+        function whose connection was opened outside any ``try`` and whose
+        flush caught only ``sqlite3.Error``. Any other exception -- a
+        ``TypeError`` from a malformed record, a ``zstd`` error, a store that
+        could not be opened -- ended the daemon thread, and ``enqueue`` kept
+        accepting records into a queue nobody drained, silently and for the
+        life of the process (INVESTIGATION-LOOP-BLOCKERS X-1,
+        INVESTIGATION-RACES-AND-LOCKS R6). Now each session runs under a
+        bounded restart policy; when it is exhausted the writer parks and says
+        so, and ``writer_health`` reports it to the dashboard.
+        """
+
+        restarts: list[float] = []
+        while True:
+            try:
+                self._writer_loop()
+                return
+            except BaseException as exc:
+                # Deliberately BaseException: a daemon thread that dies on
+                # anything it did not expect is the defect this method exists
+                # to remove, and KeyboardInterrupt/SystemExit reach a worker
+                # thread only if something sent them to it.
+                now = time.monotonic()
+                restarts = [
+                    moment
+                    for moment in restarts
+                    if now - moment <= _WRITER_RESTART_WINDOW_SECONDS
+                ]
+                if self._closed.is_set():
+                    _note_writer_error(exc)
+                    logger.debug(
+                        "Request log writer stopped during shutdown: {}",
+                        _describe_error(exc),
+                    )
+                    return
+                if len(restarts) >= _WRITER_MAX_RESTARTS:
+                    text = _note_writer_error(exc)
+                    logger.error(
+                        "Request log writer stopped after {} restarts in {:.0f} s: "
+                        "request rows are no longer being written (last error: {}).",
+                        _WRITER_MAX_RESTARTS,
+                        _WRITER_RESTART_WINDOW_SECONDS,
+                        text,
+                    )
+                    return
+                restarts.append(now)
+                logger.warning(
+                    "Request log writer crashed and will restart "
+                    "({} of {} restarts in {:.0f} s): {}",
+                    len(restarts),
+                    _WRITER_MAX_RESTARTS,
+                    _WRITER_RESTART_WINDOW_SECONDS,
+                    _note_writer_error(exc),
+                )
+
     def _writer_loop(self) -> None:
+        """One writer generation: connect, migrate, then drain until stopped.
+
+        Named for the loop it is: the queue drain every later batch runs
+        through, and the only place the one-time migrations and the partial
+        indexes are built -- never the constructor, which this method's own
+        test pins.
+        """
         pending: list[RequestRecord] = []
         stopping = False
-        # One connection for the writer thread's lifetime; reconnecting per
-        # batch re-runs the WAL/synchronous pragmas on every flush.
+        # One connection for this session's lifetime; reconnecting per batch
+        # re-runs the WAL/synchronous pragmas on every flush. A restart builds
+        # a fresh one, which is why this is inside the guarded body now: a
+        # connection that cannot be opened is a writer failure like any other.
         conn = self._connect()
         try:
             # Both of these are one-time migrations that can take seconds on a
@@ -7364,6 +7557,15 @@ class RequestLogStore:
             # server actually stopped rather than up to one heartbeat earlier.
             self._touch_session(conn, session_id, time.time())
             self._save_search_build()
+        except BaseException as exc:
+            # The records this session had dequeued and not yet committed die
+            # with the frame. Count them before the supervisor restarts, so the
+            # one thing this release promises -- that loss is never silent --
+            # holds for the crash path too. ``_flush`` contains its own
+            # failures, so an exception here cannot have committed ``pending``.
+            if pending:
+                _note_dropped_batch(len(pending), exc)
+            raise
         finally:
             conn.close()
             search_conn, self._search_conn = self._search_conn, None
@@ -8656,25 +8858,30 @@ class RequestLogStore:
         # Fingerprinted here, on the writer thread, and nowhere else: a
         # 212-tool catalogue is milliseconds of hashing that no request should
         # wait for. Before the rows, because the row carries the hash.
-        for record in batch:
-            if record.tool_catalogue is None and record.tools:
-                try:
-                    record.tool_catalogue = self._tool_fingerprinter.fingerprint(
-                        record.tools
-                    )
-                except Exception as exc:
-                    logger.debug("Tool catalogue fingerprint skipped: {}", exc)
-            self._price_record(record)
-        rows = [self._record_to_row(record) for record in batch]
-        packed: dict[str, tuple[bytes | None, bytes | None]] = {}
-        if self._compress_bodies:
-            for record in batch:
-                blobs = self._pack_record(record)
-                if blobs != (None, None):
-                    packed[record.id] = blobs
-        already_stored: set[str] = set()
-        stored_blobs: dict[str, tuple[bytes, str]] = {}
+        #
+        # The whole write -- the per-record work, the packing and the one
+        # transaction -- sits under the widened catch below. Before 8.86.1 only
+        # the transaction was guarded, so a ``TypeError`` from one malformed
+        # record killed the writer thread and every later batch with it.
         try:
+            for record in batch:
+                if record.tool_catalogue is None and record.tools:
+                    try:
+                        record.tool_catalogue = self._tool_fingerprinter.fingerprint(
+                            record.tools
+                        )
+                    except Exception as exc:
+                        logger.debug("Tool catalogue fingerprint skipped: {}", exc)
+                self._price_record(record)
+            rows = [self._record_to_row(record) for record in batch]
+            packed: dict[str, tuple[bytes | None, bytes | None]] = {}
+            if self._compress_bodies:
+                for record in batch:
+                    blobs = self._pack_record(record)
+                    if blobs != (None, None):
+                        packed[record.id] = blobs
+            already_stored: set[str] = set()
+            stored_blobs: dict[str, tuple[bytes, str]] = {}
             with conn:
                 already_stored = self._existing_ids(
                     conn, [record.id for record in batch]
@@ -8706,38 +8913,60 @@ class RequestLogStore:
                 # can never drift ahead of the table it summarises.
                 self._accumulate_rollup(conn, fresh)
         except sqlite3.Error as exc:
+            # The caller clears the batch: these rows will never be written.
+            # Count them -- the whole point of 8.86.1 is that this is never a
+            # silent loss -- and keep the wording this line has always had.
+            _note_dropped_batch(len(batch), exc)
             logger.warning("Request log write failed: {}", exc)
             return
-        # After the commit, never inside it: indexing the batch's bodies for
-        # search (7.92.0) holds no lock of the log, and a failure there costs
-        # only the index (the rows stay searched the old way).
-        if stored_blobs:
-            self._search_index_written(conn, stored_blobs)
-        if already_stored or len({record.id for record in batch}) < len(batch):
-            # A request written again replaces its links, so a body, picture
-            # or file its earlier write named may now be named by nothing.
-            # After the commit, so the pass that sweeps for it can see it.
-            self._owe_full_sweeps("body_blobs", "image_blobs", "media_blobs")
-        # After the rows are committed, so the files this batch stored are
-        # counted -- with the cap of the newest request that stored one.
-        cap = next(
-            (
-                record.media_store_max_bytes
-                for record in reversed(batch)
-                if any(output.stored for output in record.media_outputs)
-            ),
-            0,
-        )
-        if cap > 0:
-            self._trim_media(conn, cap)
-        self._inserts_since_prune += len(batch)
-        if self._inserts_since_prune >= _PRUNE_EVERY_INSERTS:
-            self._inserts_since_prune = 0
-            self.prune()
-            # Arithmetic on what is in memory unless a kind is due; this is
-            # what lets a fresh install start compressing properly, and a
-            # dictionary be relearned, without waiting for a restart.
-            self._maybe_refresh_dictionaries()
+        except Exception as exc:
+            # The widened half (was ``sqlite3.Error`` only): a malformed
+            # record, a zstd failure, a pricing lookup that raises. Same
+            # outcome as a refused transaction -- the batch is dropped and
+            # counted -- but the writer thread lives and drains the next batch.
+            _note_dropped_batch(len(batch), exc)
+            logger.warning("Request log write failed: {}: {}", type(exc).__name__, exc)
+            return
+        # Everything below runs after the commit. A failure here costs the
+        # index or a maintenance pass -- never the rows -- so it is reported
+        # but not counted as a lost batch, and it does not restart the writer.
+        try:
+            # After the commit, never inside it: indexing the batch's bodies for
+            # search (7.92.0) holds no lock of the log, and a failure there costs
+            # only the index (the rows stay searched the old way).
+            if stored_blobs:
+                self._search_index_written(conn, stored_blobs)
+            if already_stored or len({record.id for record in batch}) < len(batch):
+                # A request written again replaces its links, so a body, picture
+                # or file its earlier write named may now be named by nothing.
+                # After the commit, so the pass that sweeps for it can see it.
+                self._owe_full_sweeps("body_blobs", "image_blobs", "media_blobs")
+            # After the rows are committed, so the files this batch stored are
+            # counted -- with the cap of the newest request that stored one.
+            cap = next(
+                (
+                    record.media_store_max_bytes
+                    for record in reversed(batch)
+                    if any(output.stored for output in record.media_outputs)
+                ),
+                0,
+            )
+            if cap > 0:
+                self._trim_media(conn, cap)
+            self._inserts_since_prune += len(batch)
+            if self._inserts_since_prune >= _PRUNE_EVERY_INSERTS:
+                self._inserts_since_prune = 0
+                self.prune()
+                # Arithmetic on what is in memory unless a kind is due; this is
+                # what lets a fresh install start compressing properly, and a
+                # dictionary be relearned, without waiting for a restart.
+                self._maybe_refresh_dictionaries()
+        except Exception as exc:
+            logger.warning(
+                "Request log maintenance after a committed batch failed: {}: {}",
+                type(exc).__name__,
+                exc,
+            )
 
     def _store_request_values(
         self, conn: sqlite3.Connection, rows: list[tuple[Any, ...]]

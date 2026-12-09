@@ -1645,6 +1645,10 @@
                 <button id="reqRefreshButton" class="secondary-button" type="button">
                   Refresh
                 </button>
+                <!-- 8.86.1: the request-log writer's health. Painted only when
+                     there is something wrong -- the writer stopped, or it lost
+                     rows in the last hour -- so a healthy page gains no chip. -->
+                <span id="reqLogHealth" class="inflight-chip" hidden></span>
                 <span id="reqLastUpdated" class="last-updated">Not loaded</span>
               </div>
             </div>

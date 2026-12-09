@@ -5994,6 +5994,8 @@ MEDIA_STORE_MAX_MB=0               # 0 = keep until the row is pruned; >0 drops 
 
 All of these are editable in **Admin UI → Analytics** without touching the file — they are the **Request log storage** card at the bottom of the same page whose contents they govern. Leaving one blank means "use the default" rather than "invalid", so clearing a field can never stop the server starting, and a value outside its range is refused by the form and clamped (with a warning) if it was edited into the file by hand.
 
+**If the machinery that stores requests stops, Analytics says so.** Since 8.86.1 the header of that page carries a *logging stopped* chip when the request log's writer thread has ended, and a *log dropping rows* chip with the counts when it lost rows in the last hour; it is silent otherwise, and the writer now restarts itself a bounded number of times before it parks instead of dying silently.
+
 #### What is compressed, and how the dictionaries stay fresh
 
 - **Prompts, replies, thinking and tool calls** are compressed against a dictionary per kind: one learned from prompts, one from everything else in a body. One shared dictionary measured 28.0 MB where a prompt-only one wrote 19.7 MB for the same prompts.

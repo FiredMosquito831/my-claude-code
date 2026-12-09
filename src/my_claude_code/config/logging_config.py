@@ -63,6 +63,42 @@ _TRACE_PAYLOAD_BINDING = "trace_payload"
 # ``server_log_retain_files`` field's own range.
 _MAX_ROTATED_FILES = 100_000
 
+#: Records this process has written to its server-log sink.
+#:
+#: A monotonic counter, incremented where a record actually reaches the file
+#: (on loguru's writer thread, after the flush) rather than where somebody
+#: called ``logger.info``. The loop-hold instrument reads two numbers to say
+#: how many records a hold emitted: 686 records inside a 44.2 s hold is a
+#: synchronous walk on the loop, while 0 is a hard block, and until 8.86.1 the
+#: difference could only be recovered by reading the file afterwards
+#: (INVESTIGATION-LOOP-BLOCKERS §2, §6.4). The lock is held for an increment;
+#: two sinks (server.log and raw-diagnostics.log) have writer threads of their
+#: own, so a bare ``+=`` would not be an increment.
+_records_emitted = 0
+_records_lock = threading.Lock()
+
+
+def records_emitted() -> int:
+    """How many records this process has written to its server log so far."""
+
+    with _records_lock:
+        return _records_emitted
+
+
+def reset_records_emitted() -> None:
+    """Forget the count. Tests, and a second start in one process."""
+
+    global _records_emitted
+    with _records_lock:
+        _records_emitted = 0
+
+
+def _note_record_emitted() -> None:
+    global _records_emitted
+    with _records_lock:
+        _records_emitted += 1
+
+
 # Context keys we promote to top-level JSON for traceability / grep
 _CONTEXT_KEYS = (
     "request_id",
@@ -313,6 +349,7 @@ class _ServerLogSink:
         *,
         nominal_path: Path | None = None,
         retain_files: int = _default_retain_files,
+        count_records: bool = True,
     ) -> None:
         # The *nominal* path is always ``server.log``, even when
         # ``initial_path`` is already a per-process fallback (a startup
@@ -322,6 +359,10 @@ class _ServerLogSink:
         self._active_path = initial_path
         self._fallback = initial_path != self._nominal_path
         self._retain_files = max(0, int(retain_files))
+        # ``raw-diagnostics.log`` wraps this sink and would otherwise count
+        # every raw record a second time: the number means "records written to
+        # server.log", the file the freeze corpus is read from.
+        self._count_records = count_records
         self._fh = _open_for_append(Path(initial_path))
         self._size = self._fh.tell()
 
@@ -337,6 +378,8 @@ class _ServerLogSink:
         self._fh.write(data)
         self._fh.flush()
         self._size += encoded_len
+        if self._count_records:
+            _note_record_emitted()
 
     def _rotate(self) -> None:
         current_path = self._active_path
@@ -968,7 +1011,9 @@ class _RawDiagnosticsSink:
     """
 
     def __init__(self, path: Path, *, retain_files: int = _default_retain_files):
-        self._file = _ServerLogSink(path, retain_files=retain_files)
+        self._file = _ServerLogSink(
+            path, retain_files=retain_files, count_records=False
+        )
 
     @property
     def active_path(self) -> Path:
