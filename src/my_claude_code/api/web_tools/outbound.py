@@ -1499,29 +1499,67 @@ async def _run_web_fetch_detail(
 
         break
 
-    text = body_bytes.decode(encoding, errors="replace")
-    title = final_url
     if "html" in content_type.lower():
-        parser = HTMLTextParser()
-        parser.feed(text)
-        title = parser.title or final_url
-        data, extractor_used, truncated = fetch_extract.text_detail_for(
-            text,
-            "\n".join(parser.text_parts),
-            extractor=effective_extractor,
-            max_chars=effective_max_chars,
+        # The decode, the HTML parse and the extractor are 2.5-3.8 s on a
+        # 2 MiB page (INVESTIGATION-LOOP-BLOCKERS L-01): both take a string
+        # and return strings, so they run on a worker thread rather than
+        # between two awaits on the event loop.
+        payload, extractor_used, truncated = await asyncio.to_thread(
+            _extract_html_page,
+            body_bytes,
+            encoding,
+            final_url,
+            effective_extractor,
+            effective_max_chars,
         )
     else:
+        text = body_bytes.decode(encoding, errors="replace")
         extractor_used = "plain"
         truncated = len(text) > effective_max_chars
         data = text[:effective_max_chars]
-    payload = {
-        "url": final_url,
-        "title": title,
-        "media_type": "text/plain",
-        "data": data,
-    }
+        payload = {
+            "url": final_url,
+            "title": final_url,
+            "media_type": "text/plain",
+            "data": data,
+        }
     return payload, extractor_used, truncated
+
+
+def _extract_html_page(
+    body_bytes: bytes,
+    encoding: str,
+    final_url: str,
+    extractor: str,
+    max_chars: int,
+) -> tuple[dict[str, str], str, bool]:
+    """Decode and extract one HTML page without holding the event loop.
+
+    Exactly the work the handler used to do inline after the last ``await``:
+    the decode, ``HTMLTextParser`` and :func:`fetch_extract.text_detail_for`.
+    The parser instance and every intermediate string are local to this call.
+    """
+
+    text = body_bytes.decode(encoding, errors="replace")
+    parser = HTMLTextParser()
+    parser.feed(text)
+    title = parser.title or final_url
+    data, extractor_used, truncated = fetch_extract.text_detail_for(
+        text,
+        "\n".join(parser.text_parts),
+        extractor=extractor,
+        max_chars=max_chars,
+    )
+    return (
+        {
+            "url": final_url,
+            "title": title,
+            "media_type": "text/plain",
+            "data": data,
+        },
+        extractor_used,
+        truncated,
+    )
 
 
 def _is_cloudflare_challenge_status(status: int, headers: Mapping[str, str]) -> bool:

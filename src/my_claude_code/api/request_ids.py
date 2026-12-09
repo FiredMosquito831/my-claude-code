@@ -3,6 +3,7 @@
 import uuid
 
 from fastapi import Request, Response
+from fastapi.responses import JSONResponse
 from loguru import logger
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -77,6 +78,22 @@ class RequestCorrelationMiddleware:
             claude_session_id=claude_sid,
             request_id=request_id,
         ):
+            # 8.86.2: a model door's body ceiling, before FastAPI parses it.
+            # A body inside the ceiling is replayed byte for byte; a refusal
+            # is answered here, in the door's own error envelope, because the
+            # routing layer cannot see the body before parsing it.
+            receive_for_app, refusal = await inbound_body.guard_model_door_body(
+                scope,
+                receive,
+                path=path,
+                method=method,
+                request_id=request_id,
+            )
+            if refusal is not None:
+                await JSONResponse(status_code=400, content=refusal)(
+                    scope, receive, send_with_correlation
+                )
+                return
             # 8.8.0: the client's own body, recorded beside the outbound one.
             # ``wrap_receive`` returns ``receive`` itself when the setting is
             # off or the path is not a model door, so this line costs one
@@ -84,7 +101,7 @@ class RequestCorrelationMiddleware:
             await self._app(
                 scope,
                 inbound_body.wrap_receive(
-                    receive,
+                    receive_for_app,
                     path,
                     request_id=request_id,
                     enabled=self._inbound_enabled(),

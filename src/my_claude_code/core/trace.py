@@ -49,6 +49,28 @@ def sanitize_trace_value(obj: Any) -> Any:
     return obj
 
 
+def trace_enabled() -> bool:
+    """Whether a DEBUG-level trace row would reach a sink.
+
+    Loguru drops a record before formatting it when its level sits below the
+    minimum of every sink (``Logger._log``: ``level_no < core.min_level``).
+    Reading the same pair here lets a caller skip building a payload the sink
+    would discard -- the whole-request snapshot at
+    ``application.execution.ProviderExecutor.stream`` costs 2-126 ms per
+    request and is only ever read at DEBUG (INVESTIGATION-HOTPATH-PERFORMANCE
+    P2). The private attribute is pinned by
+    ``tests/application/test_trace_snapshot_guard.py``, which flips the level
+    at runtime; if a loguru release moves it, the answer is "enabled" so trace
+    output never changes.
+    """
+
+    core = getattr(logger, "_core", None)
+    min_level = getattr(core, "min_level", None)
+    if min_level is None:
+        return True
+    return logger.level("DEBUG").no >= min_level
+
+
 def trace_event(*, stage: str, event: str, source: str, **fields: Any) -> None:
     """Emit one structured DEBUG trace row merged into JSON by the log sink."""
     payload = sanitize_trace_value(
