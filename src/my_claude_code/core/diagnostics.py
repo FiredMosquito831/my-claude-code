@@ -94,6 +94,87 @@ def redact_sensitive_error_text(text: str) -> str:
     return sanitized
 
 
+#: How much of an oversized diagnostic body the bounded redaction reads.
+#: ``record_upstream_try`` keeps at most a ``limit``-character prefix of the
+#: redacted text (800 by default), so redacting a long prefix of the body is
+#: enough unless the cut lands inside a credential -- checked below.
+_REDACT_PREFIX_SCAN_CHARS = 64 * 1024
+#: The window at the end of that prefix inspected for a construct that could
+#: continue past the cut.
+_REDACT_PREFIX_TAIL_CHARS = 512
+#: How many characters before the cut may sit in one unbroken token run. Any
+#: provider credential a pattern describes is either keyword-led (bounded) or
+#: a run this short; a longer run means a value may straddle the cut.
+_REDACT_MAX_TRAILING_RUN_CHARS = 64
+
+#: Starts of every construct the redaction patterns can match. A marker in the
+#: tail window means a match could begin before the cut and finish after it.
+_REDACT_TAIL_MARKER_RE = re.compile(
+    r"(?i)authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"client[_-]?secret|secret|password|token|bearer|"
+    r"sk-|nvapi-|hf_|gsk_|github_pat_|gh[pousr]_|aiza|csk-|xai-|fw_|ya29\.|"
+    r"akia|asia|eyj"
+)
+#: Characters no credential-value class admits (whitespace, comma, semicolon):
+#: a run that crosses one cannot be a value continuing past the cut.
+_REDACT_RUN_BREAK_RE = re.compile(r"[\s,;]")
+
+
+def redact_sensitive_error_text_bounded(text: str, limit: int) -> str:
+    """Redact *text* so its first *limit* redacted characters are exact.
+
+    ``redact_sensitive_error_text`` costs seven regex passes over the whole
+    input, and the upstream-try record keeps only the first ``limit``
+    characters of the result. A multi-megabyte error body (a gateway echoing
+    the request, a proxy error page) therefore spent seconds of the event
+    loop redacting text the caller truncated away (measured at 8.86.2: 1.95 s
+    for a 4 MB body).
+
+    A body longer than ``_REDACT_PREFIX_SCAN_CHARS`` is redacted from its
+    prefix when the result provably matches the whole body's for every
+    character that survives the caller's cap, and from the whole body
+    otherwise. The proof is a boundary inspection, not a heuristic argument
+    about typical text:
+
+    * a match that runs to the end of the prefix may continue in the body
+      (both the value classes and the trailing lookaheads change verdict at
+      end-of-string), so any pass whose match reaches the prefix's end
+      disqualifies it;
+    * a marker (a credential keyword or token prefix) inside the tail window
+      may start such a match before the cut;
+    * a trailing run longer than ``_REDACT_MAX_TRAILING_RUN_CHARS`` with no
+      whitespace/comma/semicolon in it means the value at the cut is longer
+      than any keyword-led construct, so its match may also be under way.
+
+    When none of those holds, every match inside the prefix is identical in
+    the whole body, any match that starts after the cut alters only output at
+    or after the redacted prefix's length, and that length exceeds ``limit``
+    -- so the caller's cap keeps exactly the characters this returned.
+    """
+    if limit <= 0 or len(text) <= _REDACT_PREFIX_SCAN_CHARS:
+        return redact_sensitive_error_text(text)
+    prefix = text[:_REDACT_PREFIX_SCAN_CHARS]
+    tail = prefix[-_REDACT_PREFIX_TAIL_CHARS:]
+    if _REDACT_TAIL_MARKER_RE.search(tail) is not None:
+        return redact_sensitive_error_text(text)
+    last_break_end = 0
+    for match in _REDACT_RUN_BREAK_RE.finditer(tail):
+        last_break_end = match.end()
+    if len(tail) - last_break_end > _REDACT_MAX_TRAILING_RUN_CHARS:
+        return redact_sensitive_error_text(text)
+    sanitized = prefix
+    for pattern, replacement in _SECRET_TEXT_REPLACEMENTS:
+        reaches_end = any(
+            match.end() == len(sanitized) for match in pattern.finditer(sanitized)
+        )
+        sanitized = pattern.sub(replacement, sanitized)
+        if reaches_end:
+            return redact_sensitive_error_text(text)
+    if len(sanitized) <= limit:
+        return redact_sensitive_error_text(text)
+    return sanitized
+
+
 def safe_exception_message(
     exc: BaseException,
     *,

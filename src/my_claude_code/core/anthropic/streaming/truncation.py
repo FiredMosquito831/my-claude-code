@@ -22,6 +22,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from my_claude_code.core.sse_buffer import SseFrameScanner
+
 from ..stream_contracts import SSEEvent, parse_sse_text
 from ..tokens import count_text_tokens
 from .emitter import format_sse_event
@@ -80,7 +82,7 @@ class CommittedStreamTracker:
     answer the reader was actually left with.
     """
 
-    _buffer: str = ""
+    _scanner: SseFrameScanner = field(default_factory=SseFrameScanner)
     _open_blocks: dict[int, str] = field(default_factory=dict)
     _tool_json: dict[int, list[str]] = field(default_factory=dict)
     #: The name each open tool block announced, so a stream that dies inside
@@ -105,9 +107,7 @@ class CommittedStreamTracker:
 
     def observe(self, chunk: str) -> None:
         """Record one chunk on its way to the client."""
-        self._buffer += chunk
-        while "\n\n" in self._buffer:
-            frame, self._buffer = self._buffer.split("\n\n", 1)
+        for frame in self._scanner.feed(chunk):
             for event in parse_sse_text(frame):
                 self._observe_event(event)
 

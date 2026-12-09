@@ -3,7 +3,7 @@
 import json
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -24,6 +24,54 @@ _FUNCTION_TAG_END = "</function>"
 _PARAMETER_TAG_START = "<parameter="
 _PARAMETER_TAG_END = "</parameter>"
 _MAX_FUNCTION_TAG_CANDIDATE_CHARS = 4 * 1024 * 1024
+
+#: The web-tool keyword the Chat stream's text can announce, with the same
+#: word boundaries and optional "use" prefix the regex used until 8.86.3.
+_WEB_TOOL_KEYWORD_PATTERN = re.compile(
+    r"(?i)(?<!\w)(?:use\s+)?(?P<tool>WebFetch|WebSearch)(?!\w)"
+)
+
+
+def _iter_web_tool_json_candidates(
+    text: str,
+) -> Iterator[tuple[str, str, tuple[int, int]]]:
+    """Yield ``(tool, json_text, span)`` for each web-tool candidate in *text*.
+
+    This reproduces the extracted spans of the lazy expression the parser used
+    until 8.86.3::
+
+        (?is)\\b(?:use\\s+)?(?P<tool>WebFetch|WebSearch)\\b.*?(?P<json>\\{.*?\\})
+
+    That expression was quadratic on a delta that mentioned a tool and then
+    never closed a brace (measured at 8.86.2: 753 ms at 16 KB, 3.54 s at
+    32 KB, and a held buffer multiplied it per delta): both lazy quantifiers
+    re-walked the unmatched run from every attempt. The scan below walks the
+    buffer forward once per candidate -- ``str.find`` for the first opening
+    brace, then for the first closing one -- so a buffer with no closing brace
+    costs one pass.
+
+    The span is the expression's, not a JSON parser's: it ends at the FIRST
+    ``}`` after the first ``{``. A nested object or a ``}`` inside a string is
+    therefore truncated exactly as the expression truncated it, and the
+    ``json.loads`` verdict the caller reaches on the same input is unchanged.
+    """
+    position = 0
+    while True:
+        keyword = _WEB_TOOL_KEYWORD_PATTERN.search(text, position)
+        if keyword is None:
+            return
+        opening = text.find("{", keyword.end())
+        if opening < 0:
+            return
+        closing = text.find("}", opening + 1)
+        if closing < 0:
+            return
+        yield (
+            keyword.group("tool"),
+            text[opening : closing + 1],
+            (keyword.start(), closing + 1),
+        )
+        position = closing + 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,9 +330,6 @@ class HeuristicToolParser:
     _PARAM_PATTERN = re.compile(
         r"<parameter=([^>]+)>(.*?)(?:</parameter>|$)", re.DOTALL
     )
-    _WEB_TOOL_JSON_PATTERN = re.compile(
-        r"(?is)\b(?:use\s+)?(?P<tool>WebFetch|WebSearch)\b.*?(?P<json>\{.*?\})"
-    )
 
     def __init__(self):
         self._state = ParserState.TEXT
@@ -296,15 +341,14 @@ class HeuristicToolParser:
     def _extract_web_tool_json_calls(self) -> tuple[str, list[dict[str, Any]]]:
         detected_tools: list[dict[str, Any]] = []
 
-        for match in self._WEB_TOOL_JSON_PATTERN.finditer(self._buffer):
+        for tool_name, raw_json, _span in _iter_web_tool_json_candidates(self._buffer):
             try:
-                tool_input = json.loads(match.group("json"))
+                tool_input = json.loads(raw_json)
             except json.JSONDecodeError:
                 continue
             if not isinstance(tool_input, dict):
                 continue
 
-            tool_name = match.group("tool")
             if tool_name == "WebFetch" and "url" not in tool_input:
                 continue
             if tool_name == "WebSearch" and "query" not in tool_input:

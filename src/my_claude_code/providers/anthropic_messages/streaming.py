@@ -16,6 +16,7 @@ from my_claude_code.core.reported_cost import (
     record_reported_reasoning,
     reported_reasoning_tokens,
 )
+from my_claude_code.core.sse_buffer import SseFrameScanner
 from my_claude_code.core.wire_capture import ResponseShape
 from my_claude_code.providers.stream_recovery import TruncatedProviderStreamError
 
@@ -285,7 +286,7 @@ async def iter_anthropic_sse_frames(
     describing the reply costs no second parse and no buffered copy.
     """
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    buffer = ""
+    scanner = SseFrameScanner(normalize_crlf=True)
     terminal_seen = False
     normalizer = (
         AnthropicMessagesThinkTagNormalizer(output_reasoning=output_reasoning)
@@ -300,42 +301,36 @@ async def iter_anthropic_sse_frames(
             return [(event_name, payload)]
         return normalizer.feed(event_name, payload)
 
-    async for chunk in chunks:
-        buffer += decoder.decode(chunk)
-        buffer = buffer.replace("\r\n", "\n")
-        while "\n\n" in buffer:
-            raw, buffer = buffer.split("\n\n", 1)
-            frame, event_name, payload = _validated_frame(raw)
-            if frame is None or event_name is None or payload is None:
-                continue
-            if event_name == _ERROR_EVENT:
-                raise anthropic_stream_failure(payload)
-            if normalizer is None:
-                terminal_seen = terminal_seen or event_name == _TERMINAL_EVENT
-                _note_frame_shape(shape, event_name, payload)
-                yield frame
-            else:
-                for norm_event, norm_payload in _emit_normalized(event_name, payload):
-                    terminal_seen = terminal_seen or norm_event == _TERMINAL_EVENT
-                    _note_frame_shape(shape, norm_event, norm_payload)
-                    yield _format_sse_frame(norm_event, norm_payload)
+    def _handle_raw(raw: str) -> list[str]:
+        nonlocal terminal_seen
+        frame, event_name, payload = _validated_frame(raw)
+        if frame is None or event_name is None or payload is None:
+            return []
+        if event_name == _ERROR_EVENT:
+            raise anthropic_stream_failure(payload)
+        if normalizer is None:
+            terminal_seen = terminal_seen or event_name == _TERMINAL_EVENT
+            _note_frame_shape(shape, event_name, payload)
+            return [frame]
+        emitted: list[str] = []
+        for norm_event, norm_payload in _emit_normalized(event_name, payload):
+            terminal_seen = terminal_seen or norm_event == _TERMINAL_EVENT
+            _note_frame_shape(shape, norm_event, norm_payload)
+            emitted.append(_format_sse_frame(norm_event, norm_payload))
+        return emitted
 
-    buffer += decoder.decode(b"", final=True)
-    buffer = buffer.replace("\r\n", "\n")
-    if buffer.strip():
-        frame, event_name, payload = _validated_frame(buffer)
-        if frame is not None and event_name is not None and payload is not None:
-            if event_name == _ERROR_EVENT:
-                raise anthropic_stream_failure(payload)
-            if normalizer is None:
-                terminal_seen = terminal_seen or event_name == _TERMINAL_EVENT
-                _note_frame_shape(shape, event_name, payload)
+    async for chunk in chunks:
+        for raw in scanner.feed(decoder.decode(chunk)):
+            for frame in _handle_raw(raw):
                 yield frame
-            else:
-                for norm_event, norm_payload in _emit_normalized(event_name, payload):
-                    terminal_seen = terminal_seen or norm_event == _TERMINAL_EVENT
-                    _note_frame_shape(shape, norm_event, norm_payload)
-                    yield _format_sse_frame(norm_event, norm_payload)
+
+    for raw in scanner.feed(decoder.decode(b"", final=True)):
+        for frame in _handle_raw(raw):
+            yield frame
+    remainder = scanner.pending.replace("\r\n", "\n")
+    if remainder.strip():
+        for frame in _handle_raw(remainder):
+            yield frame
     if normalizer is not None:
         for norm_event, norm_payload in normalizer.flush():
             terminal_seen = terminal_seen or norm_event == _TERMINAL_EVENT

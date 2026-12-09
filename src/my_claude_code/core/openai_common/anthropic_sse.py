@@ -12,6 +12,7 @@ from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
+from my_claude_code.core.sse_buffer import SseFrameScanner
 from my_claude_code.core.trace import close_stream_input
 
 
@@ -24,23 +25,23 @@ class AnthropicSseEvent:
 async def iter_sse_events(
     chunks: AsyncIterable[Any],
 ) -> AsyncIterator[AnthropicSseEvent]:
-    buffer = ""
+    scanner = SseFrameScanner()
     iterator = aiter(chunks)
     try:
         async for chunk in iterator:
             if isinstance(chunk, bytes):
-                buffer += chunk.decode("utf-8", errors="replace")
+                text = chunk.decode("utf-8", errors="replace")
             else:
-                buffer += str(chunk)
+                text = str(chunk)
 
-            while "\n\n" in buffer:
-                raw, buffer = buffer.split("\n\n", 1)
+            for raw in scanner.feed(text):
                 event = parse_sse_event(raw)
                 if event is not None:
                     yield event
 
-        if buffer.strip():
-            event = parse_sse_event(buffer)
+        remainder = scanner.pending
+        if remainder.strip():
+            event = parse_sse_event(remainder)
             if event is not None:
                 yield event
     finally:
