@@ -599,41 +599,100 @@ def _openai_user_content_parts(content: Any) -> list[dict[str, Any]]:
     )
 
 
-def _merge_openai_user_content(first: Any, second: Any) -> str | list[dict[str, Any]]:
-    """Combine adjacent user content while preserving multimodal part order."""
-    if isinstance(first, str) and isinstance(second, str):
-        return f"{first}\n\n{second}"
+def _merge_openai_user_content_run(
+    contents: list[Any],
+) -> str | list[dict[str, Any]]:
+    """Combine one run of adjacent user contents, in one linear pass.
 
-    first_parts = _openai_user_content_parts(first)
-    second_parts = _openai_user_content_parts(second)
-    first_ends_in_text = bool(first_parts) and first_parts[-1].get("type") == "text"
-    second_starts_with_text = (
-        bool(second_parts) and second_parts[0].get("type") == "text"
-    )
-    if first_ends_in_text and second_starts_with_text:
-        first_text = first_parts[-1].get("text", "")
-        second_text = second_parts.pop(0).get("text", "")
-        first_parts[-1]["text"] = f"{first_text}\n\n{second_text}"
-    return [*first_parts, *second_parts]
+    Produces exactly what the pairwise chain
+    ``f"{first}\n\n{second}"`` / part-list merge produced before 8.86.2,
+    without re-copying the accumulated result per message. Adjacent user
+    messages are the one client-shaped input whose conversion was quadratic
+    (INVESTIGATION-HOTPATH-PERFORMANCE P8: 446 ms at 2,048 messages, ~37 s at
+    16,384), because every merge rebuilt the whole string -- or deep-copied
+    the whole part list -- so the total work grew with the square of the run.
+
+    Strings join with ``"\n\n"``; once any content is a part list, the run is
+    merged as parts in place, with a text part meeting a text part becoming
+    one part holding the separator. ``contents`` must hold at least two
+    entries -- a lone message is never passed through this function, so its
+    object identity and content stay untouched, as before.
+    """
+
+    first = contents[0]
+    if isinstance(first, str):
+        texts = [first]
+        for index, content in enumerate(contents[1:], start=1):
+            if isinstance(content, str):
+                texts.append(content)
+                continue
+            parts = [{"type": "text", "text": "\n\n".join(texts)}]
+            _extend_openai_user_parts(parts, contents[index:])
+            return parts
+        return "\n\n".join(texts)
+    parts = _openai_user_content_parts(first)
+    _extend_openai_user_parts(parts, contents[1:])
+    return parts
+
+
+def _extend_openai_user_parts(parts: list[dict[str, Any]], contents: list[Any]) -> None:
+    """Merge the rest of a user-content run into ``parts``, without re-copying.
+
+    Every part is already owned by this run (the first list was deep-copied by
+    :func:`_openai_user_content_parts` and every later list is deep-copied on
+    entry), so mutating the tail text part in place is the same result the
+    pairwise merge produced from its own fresh copies.
+    """
+
+    for content in contents:
+        if isinstance(content, str):
+            if parts and parts[-1].get("type") == "text":
+                parts[-1]["text"] = f"{parts[-1].get('text', '')}\n\n{content}"
+            else:
+                parts.append({"type": "text", "text": content})
+            continue
+        other = _openai_user_content_parts(content)
+        if (
+            parts
+            and parts[-1].get("type") == "text"
+            and other
+            and other[0].get("type") == "text"
+        ):
+            parts[-1]["text"] = (
+                f"{parts[-1].get('text', '')}\n\n{other[0].get('text', '')}"
+            )
+            parts.extend(other[1:])
+        else:
+            parts.extend(other)
 
 
 def _coalesce_openai_user_messages(
     messages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Combine adjacent user messages after transcript ordering is complete."""
+    """Combine adjacent user messages after transcript ordering is complete.
+
+    One linear pass over the transcript: a run of consecutive ``role: "user"``
+    messages is merged in a single call instead of merging pairwise into the
+    growing previous message (:func:`_merge_openai_user_content_run`).
+    """
+
     result: list[dict[str, Any]] = []
-    for message in messages:
-        if (
-            message.get("role") == "user"
-            and result
-            and result[-1].get("role") == "user"
-        ):
-            previous = result[-1]
-            previous["content"] = _merge_openai_user_content(
-                previous.get("content"), message.get("content")
+    index = 0
+    total = len(messages)
+    while index < total:
+        message = messages[index]
+        end = index + 1
+        if message.get("role") == "user":
+            while end < total and messages[end].get("role") == "user":
+                end += 1
+        if end - index == 1:
+            result.append(message)
+        else:
+            message["content"] = _merge_openai_user_content_run(
+                [messages[position].get("content") for position in range(index, end)]
             )
-            continue
-        result.append(message)
+            result.append(message)
+        index = end
     return result
 
 

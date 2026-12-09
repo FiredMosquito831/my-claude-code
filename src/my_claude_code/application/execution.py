@@ -66,6 +66,7 @@ from my_claude_code.core.failures import (
 )
 from my_claude_code.core.trace import (
     close_stream_input,
+    trace_enabled,
     trace_event,
     traced_async_stream,
 )
@@ -953,14 +954,15 @@ class ProviderExecutor:
             ledger.publish()
             raise _all_quota_failure(failures) or failures[-1]
 
-        trace_event(
-            stage="ingress",
-            event=_trace_event_name(wire_api, "request.received"),
-            source="api",
-            message_count=len(plan.primary.request.messages),
-            snapshot=anthropic_request_snapshot(plan.primary.request),
-            request_id=request_id,
-        )
+        if trace_enabled():
+            trace_event(
+                stage="ingress",
+                event=_trace_event_name(wire_api, "request.received"),
+                source="api",
+                message_count=len(plan.primary.request.messages),
+                snapshot=anthropic_request_snapshot(plan.primary.request),
+                request_id=request_id,
+            )
 
         if self._log_raw_payloads:
             logger.debug(f"{raw_log_label} [{{}}]: {{}}", request_id, raw_log_payload)
