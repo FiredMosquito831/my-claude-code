@@ -11,8 +11,8 @@ Now the tail keeps ``through`` and its counters in ``chunk_tail_v1``
 (``_CHUNK_TAIL_KEY``). The history document never changes once done; the
 store's readout merges the two documents, so the numbers a reader sees are the
 same ones the old single document produced. The tail is seeded once from the
-history's own cursor, never from 0 -- on the live log that is 1,685,000-odd
-blob rowids that must not be walked again.
+history's own cursor, never from 0 -- on the live log that is about 1.68
+million blob rowids that must not be walked again.
 """
 
 import hashlib
