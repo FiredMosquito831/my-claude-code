@@ -301,6 +301,13 @@ def test_the_tail_seeds_its_cursor_from_the_history_and_never_walks_from_zero(
 
     steps: list[dict[str, Any]] = []
     real = RequestLogStore._convert_chunks_step
+    statements: list[str] = []
+    real_connect = RequestLogStore._connect
+
+    def traced(self: RequestLogStore) -> sqlite3.Connection:
+        conn = real_connect(self)
+        conn.set_trace_callback(statements.append)
+        return conn
 
     def recording(
         self: RequestLogStore, conn: sqlite3.Connection, *, tail: bool = False
@@ -310,6 +317,7 @@ def test_the_tail_seeds_its_cursor_from_the_history_and_never_walks_from_zero(
             steps.append({"tail": _tail(path), "history": _meta(path, _HISTORY)})
         return result
 
+    monkeypatch.setattr(RequestLogStore, "_connect", traced)
     monkeypatch.setattr(RequestLogStore, "_convert_chunks_step", recording)
     # A step small enough that a walk from 0 could not reach the new rows.
     monkeypatch.setattr(request_log_module, "_CHUNKS_STEP_BLOBS", 5)
@@ -326,6 +334,27 @@ def test_the_tail_seeds_its_cursor_from_the_history_and_never_walks_from_zero(
     assert first["tail"]["converted"] == 4
     assert first["tail"]["failed"] == 0
     assert first["history"] == _meta(path, _HISTORY)
+    # The statement counter: one candidate query, then a payload read per new
+    # prompt -- and never a payload read at or below the history's cursor,
+    # which is what a walk from 0 would have done first.
+    candidates = [
+        sql
+        for sql in statements
+        if sql.startswith("SELECT b.rowid, b.sha, b.dict_id FROM body_blobs b")
+    ]
+    assert candidates
+    point_reads = [
+        sql
+        for sql in statements
+        if sql.startswith("SELECT payload FROM body_blobs WHERE rowid =")
+    ]
+    assert len(point_reads) == 4
+    named = {
+        int(sql.rsplit(" ", 1)[-1])
+        for sql in point_reads
+        if sql.rsplit(" ", 1)[-1].isdigit()
+    }
+    assert named and all(rowid > cursor for rowid in named)
     assert hashlib.sha256(_prompt_bytes(_record(100))).hexdigest() in _chunked(path)
     assert int(_tail(path)["converted"]) == 4
 
