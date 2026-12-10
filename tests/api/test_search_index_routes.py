@@ -1,5 +1,6 @@
 """The search index's routes on the Requests page (7.92.0)."""
 
+import sqlite3
 import time
 from pathlib import Path
 
@@ -12,7 +13,11 @@ from my_claude_code.config.settings import Settings
 from my_claude_code.core import request_log as rl
 from my_claude_code.core.request_log import RequestLogStore
 from tests.api.support import create_test_app
-from tests.support.search_log import build_search_log
+from tests.support.search_log import (
+    build_search_log,
+    old_search_index_coverage,
+    settle_search_index,
+)
 
 
 @pytest.fixture
@@ -168,6 +173,31 @@ def test_pause_and_build_answers_carry_the_last_count_without_counting(
         "covered": 80,
     }
     assert len(counted) == 2
+
+
+def test_the_status_answer_is_the_old_joins_coverage_exactly(
+    client: TestClient, store: RequestLogStore
+) -> None:
+    """The payload the page renders, on a log the index only half covers.
+
+    8.86.7 replaced the count's six-way join with set reads; the endpoint is
+    the contract, so what it returns is compared to the join it replaced.
+    """
+
+    assert store._search is not None
+    settle_search_index(store)
+    index = sqlite3.connect(store._search.path)
+    with index:
+        keys = [int(row[0]) for row in index.execute("SELECT key FROM blobs")]
+        index.executemany(
+            "DELETE FROM blobs WHERE key = ?", [(key,) for key in keys[::3]]
+        )
+    index.close()
+
+    body = client.get("/admin/api/requests/search-index").json()
+
+    assert body["coverage"] == old_search_index_coverage(store)
+    assert 0 < body["coverage"]["covered"] < body["coverage"]["rows"]
 
 
 def test_the_routes_are_loopback_only(

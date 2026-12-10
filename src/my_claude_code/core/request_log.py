@@ -13532,38 +13532,100 @@ class RequestLogStore:
     def search_index_coverage(self) -> dict[str, int] | None:
         """How many requests a search answers from the index, of all of them.
 
-        One read of every request's two blob links: seconds on a large log, so
-        a caller runs it off the event loop and keeps the answer a while. A
+        A caller runs it off the event loop and keeps the answer a while. A
         request with no stored body needs no index and counts as covered.
         None when there is no index.
+
+        Until 8.86.7 this was one six-way ``LEFT JOIN``: from each of N
+        requests into ``request_bodies`` and from there into ``body_blobs``
+        twice and the index twice, one point read per link. On the live log
+        that was 6.9 million reads, 28.2 GB and 58 s per call, and the page's
+        reuse window turned it into ~48 MB/s of disk for as long as the
+        dashboard was open. The same numbers come from three set reads now:
+        the requests are counted (``COUNT(*)``, 0.03 s on that log), the
+        bodies whose address the index lacks are collected in one scan
+        (``uncovered_body`` below), and two index probes per stored link say
+        which links name one. A link is uncovered exactly when it names a
+        body the log holds and the index does not -- the old query's
+        ``br.rowid IS NOT NULL AND xr.key IS NULL`` -- so the answer is still
+        the old join's answer to the request. One INFO line per run records
+        both counts and how long it took; there is no admin access log.
         """
 
         search = self._search
         if search is None or search.unusable is not None:
             return None
+        started = time.perf_counter()
         conn = self._connect()
         try:
             if not search.attach(conn):
-                total = int(conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0])
-                return {"rows": total, "covered": 0}
-            self._search_cache(conn)
-            schema = SEARCH_SCHEMA
-            row = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(CASE"
-                " WHEN r.request_id IS NULL THEN 1"
-                " WHEN (br.rowid IS NULL OR xr.key IS NOT NULL)"
-                " AND (bi.rowid IS NULL OR xi.key IS NOT NULL) THEN 1"
-                " ELSE 0 END), 0)"
-                " FROM requests q"
-                " LEFT JOIN request_bodies r ON r.request_id = q.id"
-                " LEFT JOIN body_blobs br ON br.sha = r.sha"
-                " LEFT JOIN body_blobs bi ON bi.sha = r.input_sha"
-                f" LEFT JOIN {schema}.blobs xr ON xr.sha = unhex(br.sha)"
-                f" LEFT JOIN {schema}.blobs xi ON xi.sha = unhex(bi.sha)"
-            ).fetchone()
-            return {"rows": int(row[0]), "covered": int(row[1])}
+                rows = int(conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0])
+                covered = 0
+            else:
+                self._search_cache(conn)
+                rows, covered = self._count_search_coverage(conn)
         finally:
             conn.close()
+        logger.info(
+            "Search index coverage: {} of {} requests covered in {:.2f}s",
+            covered,
+            rows,
+            time.perf_counter() - started,
+        )
+        return {"rows": rows, "covered": covered}
+
+    @staticmethod
+    def _count_search_coverage(conn: sqlite3.Connection) -> tuple[int, int]:
+        """``(rows, covered)`` for a connection with the search index attached.
+
+        The old join's answer without the join (8.86.7): the bodies the log
+        holds whose content address the index does not, then the stored links
+        that name one. ``uncovered_body`` is kept in memory -- it is half a
+        million short strings and the whole point is to stop reading the disk
+        -- and the ``IN`` subqueries let the planner walk the two
+        ``request_bodies`` indexes (``sha``, ``input_sha``) instead of a row
+        at a time.
+        """
+
+        schema = SEARCH_SCHEMA
+        rows = int(conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0])
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute(
+            "CREATE TEMP TABLE uncovered_body(sha TEXT PRIMARY KEY) WITHOUT ROWID"
+        )
+        conn.execute(
+            "INSERT INTO uncovered_body SELECT b.sha FROM body_blobs b"
+            " WHERE b.sha IS NOT NULL AND NOT EXISTS"
+            f" (SELECT 1 FROM {schema}.blobs x WHERE x.sha = unhex(b.sha))"
+        )
+        uncovered = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM request_bodies r"
+                " WHERE r.sha IN (SELECT sha FROM uncovered_body)"
+                " OR r.input_sha IN (SELECT sha FROM uncovered_body)"
+            ).fetchone()[0]
+        )
+        # A stored body whose request is gone is not one of the requests
+        # counted above -- the old join never reached it either, because it
+        # drove from ``requests``. Only such a log pays the second read.
+        orphans = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM request_bodies r"
+                " LEFT JOIN requests q ON q.id = r.request_id"
+                " WHERE q.id IS NULL"
+            ).fetchone()[0]
+        )
+        if orphans:
+            uncovered -= int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM request_bodies r"
+                    " LEFT JOIN requests q ON q.id = r.request_id"
+                    " WHERE q.id IS NULL AND (r.sha IN"
+                    " (SELECT sha FROM uncovered_body) OR r.input_sha IN"
+                    " (SELECT sha FROM uncovered_body))"
+                ).fetchone()[0]
+            )
+        return rows, rows - uncovered
 
     def match_rows(
         self,
