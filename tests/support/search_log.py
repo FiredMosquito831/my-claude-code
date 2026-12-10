@@ -9,7 +9,10 @@ every status and sub-label, local answers, several providers, harnesses and
 keys, sessions and folders, and exits on attempts.
 """
 
+import hashlib
 import random
+import sqlite3
+import time
 from pathlib import Path
 
 from my_claude_code.core.request_log import (
@@ -19,6 +22,7 @@ from my_claude_code.core.request_log import (
     RouteAttempt,
     RouteAttemptOutcome,
 )
+from my_claude_code.core.request_search import SEARCH_SCHEMA, search_index_path
 
 BASE_TS = 1_760_000_000.0
 
@@ -240,3 +244,138 @@ def build_search_log(
     store = RequestLogStore(path, max_rows=0)
     store.close()
     return store, [times[index] for index in order]
+
+
+def old_search_index_coverage(store: RequestLogStore) -> dict[str, int] | None:
+    """``search_index_coverage`` exactly as 8.86.6 computed it.
+
+    The six-way ``LEFT JOIN`` the rewrite replaced, kept verbatim as the
+    equality oracle: every test of the new count compares against the query it
+    must agree with, never against a number written down here.
+    """
+
+    search = store._search
+    if search is None or search.unusable is not None:
+        return None
+    conn = store._connect()
+    try:
+        if not search.attach(conn):
+            total = int(conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0])
+            return {"rows": total, "covered": 0}
+        store._search_cache(conn)
+        schema = SEARCH_SCHEMA
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(CASE"
+            " WHEN r.request_id IS NULL THEN 1"
+            " WHEN (br.rowid IS NULL OR xr.key IS NOT NULL)"
+            " AND (bi.rowid IS NULL OR xi.key IS NOT NULL) THEN 1"
+            " ELSE 0 END), 0)"
+            " FROM requests q"
+            " LEFT JOIN request_bodies r ON r.request_id = q.id"
+            " LEFT JOIN body_blobs br ON br.sha = r.sha"
+            " LEFT JOIN body_blobs bi ON bi.sha = r.input_sha"
+            f" LEFT JOIN {schema}.blobs xr ON xr.sha = unhex(br.sha)"
+            f" LEFT JOIN {schema}.blobs xi ON xi.sha = unhex(bi.sha)"
+        ).fetchone()
+        return {"rows": int(row[0]), "covered": int(row[1])}
+    finally:
+        conn.close()
+
+
+def build_bulk_search_log(
+    path: Path, rows: int = 100_000, *, indexed_share: float = 0.5
+) -> tuple[RequestLogStore, dict[str, int]]:
+    """A big log filled straight into the tables, with its coverage by construction.
+
+    The writer takes minutes on a log this size and the coverage count reads
+    only ``requests``, ``request_bodies``, ``body_blobs`` and the index's
+    ``blobs``; so those are written here in one batch each. One request in
+    twenty has no stored body (an inline row, covered without the index), the
+    rest name a reply of their own and a prompt shared by three requests, and
+    ``indexed_share`` of the distinct bodies are in the search index. The
+    expected count is computed while the rows are written -- a second answer,
+    independent of both the old join and the new one.
+    """
+
+    store = RequestLogStore(path, max_rows=0)
+    store.close()
+    requests: list[tuple[str, float, str, str, str, str]] = []
+    bodies: list[tuple[str, str, str]] = []
+    # Every stored body once, keyed by address (bodies are content-addressed).
+    blobs: dict[str, tuple[str, None, bytes]] = {}
+    for number in range(rows):
+        request_id = f"req-{number:07d}"
+        requests.append(
+            (
+                request_id,
+                1_700_000_000.0 + number,
+                "2026-01-01T00:00:00Z",
+                "/v1/messages",
+                "anthropic",
+                "success",
+            )
+        )
+        if number % 20 == 0:
+            continue
+        reply = hashlib.sha256(f"reply-{number}".encode()).hexdigest()
+        prompt = hashlib.sha256(f"prompt-{number // 3}".encode()).hexdigest()
+        bodies.append((request_id, reply, prompt))
+        blobs[reply] = (reply, None, b"payload")
+        blobs[prompt] = (prompt, None, b"payload")
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA synchronous=OFF")
+        with conn:
+            conn.executemany(
+                "INSERT INTO requests"
+                " (id, ts_epoch, ts_iso, endpoint, protocol, status)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                requests,
+            )
+            conn.executemany(
+                "INSERT INTO request_bodies (request_id, sha, input_sha)"
+                " VALUES (?, ?, ?)",
+                bodies,
+            )
+            conn.executemany(
+                "INSERT INTO body_blobs (sha, dict_id, payload) VALUES (?, ?, ?)",
+                list(blobs.values()),
+            )
+    finally:
+        conn.close()
+    addresses = sorted(blobs)
+    indexed = set(addresses[: int(len(addresses) * indexed_share)])
+    index = sqlite3.connect(search_index_path(path))
+    try:
+        with index:
+            index.executemany(
+                "INSERT INTO blobs (sha, fields) VALUES (?, 0)",
+                [(bytes.fromhex(address),) for address in sorted(indexed)],
+            )
+    finally:
+        index.close()
+    covered = 0
+    for _request_id, reply, prompt in bodies:
+        if reply in indexed and prompt in indexed:
+            covered += 1
+    covered += rows - len(bodies)  # the inline rows: nothing to index
+    return RequestLogStore(path, max_rows=0), {"rows": rows, "covered": covered}
+
+
+def settle_search_index(store: RequestLogStore, timeout: float = 30.0) -> None:
+    """Wait for the index work an open writer owes before the index is read.
+
+    A store with a running writer indexes, between requests, the bodies the
+    index does not hold yet (an older version wrote them); the store
+    ``build_search_log`` returns is already closed, so nothing can move. A
+    test that deletes an index entry to make rows uncovered would see it put
+    back while it compares one answer with another -- the wait is for that,
+    and it is a no-op on a closed store.
+    """
+
+    if not store._writer.is_alive():
+        return
+    deadline = time.monotonic() + timeout
+    while store._search_catchup_due and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert not store._search_catchup_due

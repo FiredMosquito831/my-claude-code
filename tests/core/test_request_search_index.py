@@ -33,7 +33,13 @@ from my_claude_code.core.request_log import (
     searchable_text,
     unpack_bodies,
 )
-from tests.support.search_log import CORPUS, build_search_log
+from tests.support.search_log import (
+    CORPUS,
+    build_bulk_search_log,
+    build_search_log,
+    old_search_index_coverage,
+    settle_search_index,
+)
 
 FILTER_NAMES = (
     "provider",
@@ -1717,3 +1723,254 @@ def test_a_sparse_index_decides_every_entry_in_bounded_slices(
     assert not any(" IN (" in sql for sql in log.statements), log.statements
     # ... and the answer is the uncapped sweep's own answer.
     assert _index_dump(bounded_path) == _index_dump(whole_path)
+
+
+# ------------------------------------------------ the coverage count (8.86.7)
+#
+# The count the Requests page shows used to be a six-way LEFT JOIN: from every
+# request into its two bodies and from there into the index twice, one point
+# read per link (28.2 GB and 58 s on the live log, every ten minutes at the
+# page's reuse window). It reads sets now. These tests hold it to the old
+# query's answer -- verbatim, in ``old_search_index_coverage`` -- on every log
+# shape whose coverage can differ, including the ones only a damaged or
+# hand-edited log has.
+
+
+class _InfoLines:
+    """Records what the module logs at INFO, and ignores the other levels."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def info(self, message: str, *args: Any, **kwargs: Any) -> None:
+        self.lines.append(message.format(*args, **kwargs))
+
+    def warning(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    def debug(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+
+def _attach(store: RequestLogStore) -> sqlite3.Connection:
+    """A connection of ``store``'s own with its search index attached."""
+
+    assert store._search is not None
+    conn = store._connect()
+    assert store._search.attach(conn)
+    return conn
+
+
+def _shapes(tmp_path: Path) -> list[tuple[str, RequestLogStore]]:
+    """Logs whose coverage the new count must equal the old join's on."""
+
+    def built(name: str, rows: int, *, seed: int, **kw: Any) -> RequestLogStore:
+        path = tmp_path / name / "requests.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store, _times = build_search_log(path, rows=rows, seed=seed, **kw)
+        settle_search_index(store)
+        return store
+
+    shapes: list[tuple[str, RequestLogStore]] = []
+
+    empty_path = tmp_path / "empty" / "requests.db"
+    empty_path.parent.mkdir(parents=True, exist_ok=True)
+    RequestLogStore(empty_path, max_rows=0).close()
+    shapes.append(("an empty log", RequestLogStore(empty_path, max_rows=0)))
+
+    shapes.append(("legacy and compressed bodies", built("mixed", 120, seed=5)))
+    shapes.append(
+        ("every body compressed", built("compressed", 90, seed=3, inline_share=0.0))
+    )
+
+    chunked = built("chunked", 70, seed=4, inline_share=0.0)
+    conn = chunked._connect()
+    with conn:
+        # Prompts kept as chunks of the index file (7.93.0): the link has no
+        # address of its own and the prompt needs no body read either way.
+        conn.execute("UPDATE request_bodies SET input_sha = NULL")
+    conn.close()
+    shapes.append(("every prompt stored as chunks", chunked))
+
+    half = built("half", 80, seed=6)
+    assert half._search is not None
+    index = sqlite3.connect(half._search.path)
+    with index:
+        keys = [int(row[0]) for row in index.execute("SELECT key FROM blobs")]
+        index.executemany(
+            "DELETE FROM blobs WHERE key = ?", [(key,) for key in keys[::2]]
+        )
+    index.close()
+    shapes.append(("half the bodies indexed", half))
+
+    dangling = built("dangling", 70, seed=7)
+    conn = dangling._connect()
+    with conn:
+        conn.execute("DELETE FROM body_blobs WHERE rowid % 4 = 0")
+    conn.close()
+    shapes.append(("a link naming a body the log no longer holds", dangling))
+
+    orphan = built("orphan", 50, seed=8)
+    conn = _attach(orphan)
+    with conn:
+        # A stored body whose request is gone: the old join never reached it.
+        conn.execute(
+            "INSERT OR REPLACE INTO request_bodies (request_id, sha, input_sha)"
+            " SELECT 'gone-request', sha, input_sha FROM request_bodies LIMIT 1"
+        )
+    conn.close()
+    shapes.append(("a body row whose request is gone", orphan))
+
+    orphan_uncovered = built("orphan-uncovered", 50, seed=9)
+    conn = _attach(orphan_uncovered)
+    with conn:
+        address = conn.execute("SELECT sha FROM body_blobs LIMIT 1").fetchone()[0]
+        conn.execute(
+            "INSERT OR REPLACE INTO request_bodies (request_id, sha, input_sha)"
+            " VALUES ('gone-request', ?, NULL)",
+            (str(address),),
+        )
+    conn.close()
+    assert orphan_uncovered._search is not None
+    index = sqlite3.connect(orphan_uncovered._search.path)
+    with index:
+        index.execute("DELETE FROM blobs WHERE sha = unhex(?)", (str(address),))
+    index.close()
+    shapes.append(("... whose link is not indexed either", orphan_uncovered))
+
+    folded = built("folded", 60, seed=10)
+    assert folded._search is not None
+    conn = _attach(folded)
+    with conn:
+        conn.execute("UPDATE request_bodies SET sha = NULL WHERE rowid % 5 = 0")
+        conn.execute("UPDATE request_bodies SET input_sha = NULL WHERE rowid % 3 = 0")
+        # An address the index holds, upper-cased on both sides: the join is
+        # the text, so it still finds the body and the address still matches.
+        covered_sha = conn.execute(
+            f"SELECT r.sha FROM request_bodies r JOIN {rs.SEARCH_SCHEMA}.blobs x"
+            " ON x.sha = unhex(r.sha) LIMIT 1"
+        ).fetchone()[0]
+        # ... and one it will not hold, upper-cased on both sides: uncovered.
+        bare_sha = conn.execute(
+            "SELECT input_sha FROM request_bodies WHERE input_sha IS NOT NULL"
+            " AND input_sha != ? LIMIT 1",
+            (covered_sha,),
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE request_bodies SET sha = upper(sha) WHERE sha = ?", (covered_sha,)
+        )
+        conn.execute(
+            "UPDATE body_blobs SET sha = upper(sha) WHERE sha = ?", (covered_sha,)
+        )
+        conn.execute(
+            "UPDATE request_bodies SET input_sha = upper(input_sha) WHERE input_sha = ?",
+            (bare_sha,),
+        )
+        conn.execute(
+            "UPDATE body_blobs SET sha = upper(sha) WHERE sha = ?", (bare_sha,)
+        )
+    conn.close()
+    index = sqlite3.connect(folded._search.path)
+    with index:
+        index.execute("DELETE FROM blobs WHERE sha = unhex(?)", (str(bare_sha),))
+    index.close()
+    shapes.append(("null links and upper-cased addresses", folded))
+
+    no_index = built("no-index", 50, seed=11, inline_share=0.0)
+    assert no_index._search is not None
+    # The store ``build_search_log`` returns has no writer running, so the
+    # file stays gone and the count takes its no-index path: rows, none
+    # covered. (Reopening the store would recreate and refill the file.)
+    no_index._search.path.unlink()
+    for suffix in ("-wal", "-shm"):
+        no_index._search.path.with_name(no_index._search.path.name + suffix).unlink(
+            missing_ok=True
+        )
+    shapes.append(("no index file to attach", no_index))
+    return shapes
+
+
+def test_the_coverage_count_is_the_old_joins_answer_on_every_log_shape(
+    tmp_path: Path,
+) -> None:
+    """Equal to the query it replaced, integer for integer, on every shape."""
+
+    shapes = _shapes(tmp_path)
+    for label, store in shapes:
+        settle_search_index(store)
+        expected = old_search_index_coverage(store)
+        assert store.search_index_coverage() == expected, label
+    labelled = dict(shapes)
+    assert labelled["an empty log"].search_index_coverage() == {
+        "rows": 0,
+        "covered": 0,
+    }
+    # Without a file to attach the count says what it always said: every row,
+    # none of them answered from an index.
+    assert labelled["no index file to attach"].search_index_coverage() == {
+        "rows": 50,
+        "covered": 0,
+    }
+
+
+def test_the_coverage_count_says_in_one_line_what_it_counted_and_how_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One INFO line per run: both numbers and the duration, nothing else."""
+
+    store, _times = build_search_log(tmp_path / "requests.db", rows=40, seed=2)
+    recorder = _InfoLines()
+    monkeypatch.setattr(rl, "logger", recorder)
+    coverage = store.search_index_coverage()
+    assert coverage is not None
+    assert len(recorder.lines) == 1, recorder.lines
+    prefix = f"Search index coverage: {coverage['covered']} of {coverage['rows']}"
+    assert recorder.lines[0].startswith(prefix + " requests covered in ")
+    duration = recorder.lines[0][len(prefix + " requests covered in ") :]
+    assert duration.endswith("s")
+    assert float(duration[:-1]) >= 0.0
+    assert store.search_index_coverage() == coverage
+    assert len(recorder.lines) == 2, "one line per run, not one per store"
+
+
+@pytest.mark.local_serial
+def test_a_large_log_is_counted_from_sets_not_a_read_per_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """100,000 requests, 190,000 links: the count reads sets, and stays fast.
+
+    Two guards, because the defect this replaced was disk, not time: on the
+    live log the six-way join cost 28.2 GB and 58 s, but the same join on a
+    log small enough to sit in the page cache is barely slower than the
+    rewrite (measured: 4.84M and 4.30M SQLite VM steps), so a wall clock alone
+    cannot refuse it. The statements the count runs are recorded, and the
+    join -- which descends from every request into both blobs and the index --
+    must not be among them. The time bound is the brief's; this machine
+    measured 0.24 s per count, and the fixture's own expected answer is
+    checked with it, so a wrong count cannot pass by being quick.
+    """
+
+    statements: list[str] = []
+    original = RequestLogStore._connect
+
+    def recording(self: RequestLogStore) -> sqlite3.Connection:
+        conn = original(self)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(RequestLogStore, "_connect", recording)
+    store, expected = build_bulk_search_log(tmp_path / "requests.db", rows=100_000)
+    # The count opens its own connections; stopping the writer keeps its
+    # statements out of the recording.
+    store.close()
+    best = None
+    for _attempt in range(3):
+        statements.clear()
+        started = time.perf_counter()
+        assert store.search_index_coverage() == expected
+        took = time.perf_counter() - started
+        best = took if best is None else min(best, took)
+        assert not any("LEFT JOIN body_blobs" in sql for sql in statements), statements
+        assert not any("FROM requests q" in sql for sql in statements), statements
+    assert best is not None
+    assert best < 2.0, f"counting 100,000 requests took {best:.2f}s"
