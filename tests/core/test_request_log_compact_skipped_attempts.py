@@ -824,6 +824,12 @@ def _raw_skipped(path: Path) -> list[tuple[Any, ...]]:
 def test_history_keeps_orphans_mixed_requests_and_odd_values_as_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The orphan sweep deletes an attempt whose request is gone (8.86.5 runs it
+    # on the writer's idle branch); this test is the conversion's own rule that
+    # a row it cannot convert stays exactly as it was.
+    monkeypatch.setattr(
+        RequestLogStore, "_run_orphan_sweep", lambda self, conn, deadline: True
+    )
     path = tmp_path / "requests.db"
     _write(path, monkeypatch, [_record(index) for index in range(30)], as_rows=True)
     with closing(sqlite3.connect(path)) as conn, conn:
@@ -1020,9 +1026,13 @@ def test_a_whole_sweep_removes_compact_attempts_an_older_version_orphaned(
         _quiet(patch)
         store = RequestLogStore(path, max_rows=10_000)
         assert store._dictionaries_checked.wait(30)
-        assert "request_attempt_skips" in store._full_sweeps_owed
-        store.prune()
+        # The startup obligation, not a debt: 8.86.5 keeps the two apart so a
+        # clean stop can drop the former without touching the latter.
+        assert "request_attempt_skips" in store._startup_sweeps_owed
+        # The pass is driven from a stopped store so the writer's own idle
+        # slices cannot race the assertions; ``prune`` runs the job's slice.
         store.close()
+        store.prune()
     assert _table(
         path,
         "SELECT COUNT(*) FROM request_attempt_skips WHERE request_id NOT IN"

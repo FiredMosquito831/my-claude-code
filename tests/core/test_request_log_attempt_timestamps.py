@@ -117,8 +117,17 @@ def test_the_backfill_dates_the_attempts_that_predate_the_column(tmp_path) -> No
     assert _stamps(path) == {"a": _EARLY, "b": _LATE}
 
 
-def test_an_attempt_whose_request_is_gone_stays_undated(tmp_path) -> None:
-    """Nothing to copy is not a failure, and the walk must not retry forever."""
+def test_an_attempt_whose_request_is_gone_stays_undated(tmp_path, monkeypatch) -> None:
+    """Nothing to copy is not a failure, and the walk must not retry forever.
+
+    The orphan sweep is held back for this test: since 8.86.5 it runs on the
+    writer's idle branch before this backfill, and an attempt whose request is
+    gone is exactly what it deletes. The backfill's own rule -- leave the row
+    undated rather than walk it forever -- is what is under test.
+    """
+    monkeypatch.setattr(
+        RequestLogStore, "_run_orphan_sweep", lambda self, conn, deadline: True
+    )
     path = tmp_path / "requests.db"
     _seed(path, [_record("a", _EARLY), _record("orphan", _LATE)])
     with sqlite3.connect(path) as conn:

@@ -167,6 +167,11 @@ def _captured_plans(path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, st
             head = sql.lstrip().upper()
             if not head.startswith(("SELECT", "WITH")) or "?" in sql:
                 continue
+            # The store's own bookkeeping (sessions, the clean-shutdown claim
+            # and the sweep's watermarks, 8.86.5) differs by which run opened
+            # which marker; only the admin readers are being compared.
+            if "server_sessions" in sql or "request_log_meta" in sql:
+                continue
             try:
                 rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
             except sqlite3.Error:

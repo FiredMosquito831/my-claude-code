@@ -726,14 +726,15 @@ def test_a_second_run_changes_nothing(
     store.close()
 
     def dump() -> list[str]:
-        # Each opening of a store adds its own session row; nothing else may
-        # differ.
+        # Each opening of a store adds its own session row and its own
+        # clean-shutdown claim (8.86.5); nothing else may differ.
         with closing(sqlite3.connect(path)) as conn:
             return [
                 line
                 for line in conn.iterdump()
                 if not line.startswith('INSERT INTO "server_sessions"')
                 and "VALUES('server_sessions'," not in line
+                and "'clean_shutdown_v1'" not in line
             ]
 
     dump_before = dump()
