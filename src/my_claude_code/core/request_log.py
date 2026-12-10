@@ -5061,11 +5061,12 @@ class RequestLogStore:
         an upgraded log has no tail document and a history document whose
         ``through`` is exactly where the tail must continue. Seeding from 0
         instead would re-walk every blob rowid the conversion ever looked at
-        (1,684,264 on the live log at 8.86.8) -- the burst this arc exists to
-        avoid. The seed is that cursor as it stands, never 0. A cursor above
-        the newest blob rowid (``top``) is what a Clear log looks like -- its
-        rowids started again at 1 -- and the step's own rule (walk from 0 when
-        the cursor is above the table) is what makes such a log convert again;
+        (about 1.68 million: 1,684,264 at the 2026-12-10 probe, 1,684,856 at
+        this release's snapshot) -- the burst this arc exists to avoid. The
+        seed is that cursor as it stands, never 0. A cursor above the newest
+        blob rowid (``top``) is what a Clear log looks like -- its rowids
+        started again at 1 -- and the step's own rule (walk from 0 when the
+        cursor is above the table) is what makes such a log convert again;
         clamping the seed to ``top`` here would instead declare the rows the
         Clear created already converted. With no history document at all (the
         tail cannot run there: the history is not done) the seed is ``top``,
