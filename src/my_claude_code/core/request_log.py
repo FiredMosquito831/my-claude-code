@@ -337,8 +337,15 @@ _SEARCH_IDLE_SLICE_SECONDS = 1.0
 # decoded per batch inside a step.
 _SEARCH_WALK_ROWS = 256
 _SEARCH_DECODE_BATCH = 16
-# Index entries compared per query by the sweep.
+# Index entries compared per query by the sweep, and the most body rows one
+# slice's address range reads. The row cap is what keeps a *sparse* index --
+# a fresh one on an old log, before "Build search index" -- from turning one
+# slice's range into a walk of most of the log: a slice whose range holds more
+# rows than this decides the entries below the last row read and leaves the
+# rest for the next slice, so a slice's work stays bounded however far apart
+# the index's addresses are.
 _SEARCH_SWEEP_ROWS = 1_000
+_SEARCH_SWEEP_RANGE_ROWS = 4_096
 # A failed index step waits this long before the next try.
 _SEARCH_RETRY_SECONDS = 60.0
 # A build waits while the index file's WAL is over this size and a reader in
@@ -1699,6 +1706,15 @@ _HISTORY_PAUSED_KEY = "history_conversion_paused_v1"
 # (0xC1 starts no zstd frame), and shows the prompt as empty: nothing is
 # deleted, and the prompt comes back with an update.
 _CHUNKED_DICT_ID = -1
+# The chunk mark's read (8.86.6). The constant is written into the statement
+# rather than bound: a covering partial index is provably usable only when the
+# predicate spells the literal its WHERE was built over -- ``_CHUNK_MANIFEST_INDEX``
+# -- and a bound parameter cannot imply it at prepare time on every SQLite this
+# file supports. ``_CHUNKED_DICT_ID`` is this module's own constant, never
+# input. Without the index the statement runs exactly as it always did.
+_CHUNK_MARK_SQL = (
+    f"SELECT payload FROM body_blobs WHERE dict_id = {int(_CHUNKED_DICT_ID)}"
+)
 _CHUNK_ENVELOPE_V1 = 0xC1
 _CHUNK_CHECK_BYTES = 8
 # Blobs one conversion step (one commit) converts at most; the step also ends
@@ -2794,6 +2810,21 @@ _PARTIAL_INDEXES = (
 # ``ts_epoch`` leads so a window is a range seek; the two origin columns follow
 # so the filter subqueries never touch a row.
 
+# The chunk mark's index (8.86.6). ``_mark_chunks`` reads every chunked
+# prompt's envelope with ``SELECT payload FROM body_blobs WHERE dict_id = -1``;
+# ``dict_id`` had no index, so that was a full scan of ``body_blobs``. Measured
+# on a copy of the live 6.36 GB log (1,592,108 bodies, 677,859 of them chunked,
+# 62.1 MB of envelopes): 2,435.4 MB read in 27.7 s through the scan, and
+# 73.1 MB read in 21.5 s through this covering index -- the rest of the
+# time is the envelope parse, which is CPU, not I/O. The index itself is
+# 76.9 MB. It is built by ``_ensure_chunk_manifest_index`` on the writer
+# thread, only on a log that keeps a search index (nothing writes
+# ``_CHUNKED_DICT_ID`` without one).
+_CHUNK_MANIFEST_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_body_blobs_chunked_v1 ON body_blobs("
+    "dict_id, payload) WHERE dict_id = -1"
+)
+
 
 def pack_fields(values: dict[str, Any], fields: tuple[tuple[str, str], ...]) -> bytes:
     """Serialise the named body fields of one request into a blob."""
@@ -3722,7 +3753,9 @@ class RequestLogStore:
         self._search_retry_at = 0.0
         self._search_catchup_due = True
         self._search_sweep_due = True
-        self._search_sweep_from = 0
+        # The sweep's cursor: the last content address it compared, walking
+        # the index in address order, or None at the start of a pass (8.86.6).
+        self._search_sweep_from: bytes | None = None
         # The build the operator asks for ("Build search index"), resumable
         # across restarts through the index file's ``build`` document. Written
         # by any thread under the lock, run and saved by the writer thread.
@@ -4442,6 +4475,25 @@ class RequestLogStore:
         for statement in _PARTIAL_INDEXES:
             with contextlib.suppress(sqlite3.Error):
                 conn.execute(statement)
+
+    @staticmethod
+    def _ensure_chunk_manifest_index(conn: sqlite3.Connection) -> None:
+        """Build the covering index the chunk mark reads (8.86.6).
+
+        One ``CREATE INDEX IF NOT EXISTS`` on the writer thread, before the
+        first flush. SQLite has no incremental ``CREATE INDEX``, so the build
+        itself cannot be cut into slices -- but it is atomic: an interrupted
+        build leaves no index at all (not half of one), so the next start
+        simply runs the statement again and no marker is needed to resume it.
+        It runs once per log's lifetime; after that the statement is a
+        catalog lookup.
+
+        Measured on a copy of the live 6.36 GB log: 2,724 MB read, 8.6 s, and a
+        76.9 MB index over 677,859 rows (warm page cache; on a cold first start
+        it is a disk read of the table, once).
+        """
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute(_CHUNK_MANIFEST_INDEX)
 
     @staticmethod
     def _ensure_auto_vacuum(conn: sqlite3.Connection) -> None:
@@ -6108,10 +6160,7 @@ class RequestLogStore:
                 iconn.close()
             prompts = 0
             with self._trainer_conn_lock, self._connection() as conn:
-                cursor = conn.execute(
-                    "SELECT payload FROM body_blobs WHERE dict_id = ?",
-                    (_CHUNKED_DICT_ID,),
-                )
+                cursor = conn.execute(_CHUNK_MARK_SQL)
                 while not self._closed.is_set():
                     rows = cursor.fetchmany(_HISTORY_FETCH_ROWS * 32)
                     if not rows:
@@ -7595,6 +7644,12 @@ class RequestLogStore:
             # Sub-second to build even on a 4.5 GB log, but a migration all the
             # same, and migrations live here rather than on a request path.
             self._ensure_partial_indexes(conn)
+            if self._search is not None:
+                # Its build is one pass over ``body_blobs`` the first time a log
+                # sees it, so, like the others, never on a request path. Only
+                # the search index writes the rows it covers, and only the
+                # chunk mark reads them (8.86.6).
+                self._ensure_chunk_manifest_index(conn)
             # Before the rollup backfill, which keys every bucket on the stored
             # column this fills in.
             self._ensure_is_local_backfill(conn)
@@ -12870,7 +12925,7 @@ class RequestLogStore:
         if search.generation == self._search_seen_generation:
             return
         self._search_seen_generation = search.generation
-        self._search_sweep_from = 0
+        self._search_sweep_from = None
         self._search_catchup_due = True
         # A mark taken before the clear describes chunks that are gone.
         with self._chunk_mark_lock:
@@ -13155,42 +13210,92 @@ class RequestLogStore:
         A body pruned with its requests, or erased by another process: its text
         leaves the index with it, so retention applies to the index as it does
         to the log.
+
+        One slice reads the next ``_SEARCH_SWEEP_ROWS`` entries in content-
+        address order and then one address range of ``body_blobs`` -- the range
+        those entries span -- and the Python set is still the membership test,
+        so the same entries come out stale. Until 8.86.6 the check was one
+        ``IN (...)`` batch of 500 addresses per statement, which the planner
+        answers as 500 separate b-tree descents into the log's primary-key
+        index: measured on a copy of the live log, 2,192 such statements
+        carried 1,095,958 point probes and read 7,773.6 MB in 28.3 s. In
+        address order the slices tile the address space, so the same
+        primary-key index is walked once, in order, for the whole sweep:
+        1,096 range statements, 183.3 MB in 3.6 s on the same copy -- one
+        statement per slice, whatever number of addresses a slice holds.
+
+        A range read stops after ``_SEARCH_SWEEP_RANGE_ROWS`` rows. The scan
+        is in address order, so every entry at or below the last row read is
+        decided exactly, and the slice ends there; the rest of the entries
+        are read again, from the same addresses, by the next slice. That is
+        what keeps one slice bounded when the index is sparse enough that its
+        addresses span most of the log (a fresh index on an old log): the
+        alternative -- comparing the whole slice against the whole range --
+        would read the primary-key index once per sparse slice.
         """
 
         search = self._search
         if search is None:
             return True
         while self._search_may_go(deadline):
-            entries = [
-                (int(row[0]), bytes(row[1]))
-                for row in sconn.execute(
-                    "SELECT key, sha FROM blobs WHERE key > ? ORDER BY key LIMIT ?",
-                    (self._search_sweep_from, _SEARCH_SWEEP_ROWS),
-                )
-            ]
+            if self._search_sweep_from is None:
+                entries = [
+                    (int(row[0]), bytes(row[1]))
+                    for row in sconn.execute(
+                        "SELECT key, sha FROM blobs ORDER BY sha LIMIT ?",
+                        (_SEARCH_SWEEP_ROWS,),
+                    )
+                ]
+            else:
+                entries = [
+                    (int(row[0]), bytes(row[1]))
+                    for row in sconn.execute(
+                        "SELECT key, sha FROM blobs WHERE sha > ? ORDER BY sha LIMIT ?",
+                        (self._search_sweep_from, _SEARCH_SWEEP_ROWS),
+                    )
+                ]
             if not entries:
                 self._search_sweep_due = False
-                self._search_sweep_from = 0
+                self._search_sweep_from = None
                 return True
             addresses = [sha.hex() for _key, sha in entries]
-            held: set[str] = set()
-            for start in range(0, len(addresses), _SHA_LOOKUP_CHUNK):
-                part = addresses[start : start + _SHA_LOOKUP_CHUNK]
-                held.update(
-                    str(row[0])
-                    for row in conn.execute(
-                        "SELECT sha FROM body_blobs"
-                        f" WHERE sha IN ({', '.join('?' * len(part))})",
-                        part,
-                    )
+            # min/max rather than first/last: the bracketing must hold for an
+            # address of any length some older write left behind, and these
+            # are the same two bounds under the column's BINARY collation as
+            # under Python's ordering of ASCII hex.
+            rows = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT sha FROM body_blobs WHERE sha >= ? AND sha <= ?"
+                    " ORDER BY sha LIMIT ?",
+                    (
+                        min(addresses),
+                        max(addresses),
+                        _SEARCH_SWEEP_RANGE_ROWS,
+                    ),
                 )
-            stale = [key for key, sha in entries if sha.hex() not in held]
+            ]
+            # Every body at or below the last row of an address-ordered scan
+            # has been seen, so the entries at or below it are decided even
+            # when the range was cut short; the harder addresses wait for the
+            # next slice, whose range starts where this one stopped.
+            cut = None if len(rows) < _SEARCH_SWEEP_RANGE_ROWS else rows[-1]
+            held = set(rows)
+            decided = (
+                entries
+                if cut is None
+                else [entry for entry in entries if entry[1].hex() <= cut]
+            )
+            stale = [key for key, sha in decided if sha.hex() not in held]
             if stale:
                 with sconn:
                     search.remove(sconn, stale)
                 # Their chunks go by mark and sweep, never here (7.93.0).
                 self._chunk_sweep_due = True
-            self._search_sweep_from = entries[-1][0]
+            # When the range was cut, ``min(addresses)`` is at or below every
+            # row read, so at least one entry is always decided and the cursor
+            # always gets past this slice.
+            self._search_sweep_from = decided[-1][1]
         return False
 
     def _search_wal_pinned(self, sconn: sqlite3.Connection) -> bool:

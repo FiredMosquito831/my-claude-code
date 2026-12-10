@@ -11,6 +11,7 @@ an older version wrote, by retention and by Clear log.
 
 import hashlib
 import json
+import queue
 import random
 import sqlite3
 import sys
@@ -1385,3 +1386,334 @@ def test_a_newer_index_schema_is_left_alone(tmp_path: Path) -> None:
     store.close()
     assert store.search_index_status()["available"] is False
     assert [row for row, _ts in index_rows(store, "logged", local="all")] == [1]
+
+
+# --------------------------------------- the sweep's access path (8.86.6)
+#
+# The sweep compares every entry the index holds against the log's addresses.
+# Until 8.86.6 it did that one ``IN (...)`` batch per statement, which SQLite
+# answers with one b-tree descent per address. These tests hold the new access
+# path -- address-ordered slices, one range read of the log per slice -- to
+# that reader's exact answer, and to a statement count that does not depend on
+# how many addresses a slice holds.
+
+
+class _CountingConnection(sqlite3.Connection):
+    """A connection that remembers every statement it was asked to run."""
+
+    statements: list[str]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.statements = []
+
+    def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+        self.statements.append(" ".join(str(sql).split()))
+        return super().execute(sql, parameters)
+
+
+def _counting(path: Path) -> _CountingConnection:
+    return sqlite3.connect(str(path), factory=_CountingConnection)
+
+
+def _sweep_store(path: Path) -> RequestLogStore:
+    """The real store object, without its threads: enough to call the sweep."""
+
+    store = RequestLogStore.__new__(RequestLogStore)
+    store._search = rs.SearchIndex(path)
+    store._search_sweep_due = True
+    store._search_sweep_from = None
+    store._chunk_sweep_due = False
+    store._queue = queue.Queue()
+    store._search_lock = threading.Lock()
+    store._search_active = 0
+    return store
+
+
+def _stale_as_8_86_5(
+    conn: sqlite3.Connection, sconn: sqlite3.Connection, search: rs.SearchIndex
+) -> list[int]:
+    """The 8.86.5 reader, transcribed from a4e2643b: the equality oracle.
+
+    One ``IN (...)`` statement of up to ``_SHA_LOOKUP_CHUNK`` addresses per
+    batch, then the same ``remove`` the sweep has always used.
+    """
+
+    cursor = 0
+    stale: list[int] = []
+    while True:
+        entries = [
+            (int(row[0]), bytes(row[1]))
+            for row in sconn.execute(
+                "SELECT key, sha FROM blobs WHERE key > ? ORDER BY key LIMIT ?",
+                (cursor, rl._SEARCH_SWEEP_ROWS),
+            )
+        ]
+        if not entries:
+            return stale
+        addresses = [sha.hex() for _key, sha in entries]
+        held: set[str] = set()
+        for start in range(0, len(addresses), rl._SHA_LOOKUP_CHUNK):
+            part = addresses[start : start + rl._SHA_LOOKUP_CHUNK]
+            held.update(
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT sha FROM body_blobs"
+                    f" WHERE sha IN ({', '.join('?' * len(part))})",
+                    part,
+                )
+            )
+        found = [key for key, sha in entries if sha.hex() not in held]
+        if found:
+            with sconn:
+                search.remove(sconn, found)
+        stale.extend(found)
+        cursor = entries[-1][0]
+
+
+def _index_dump(path: Path) -> list[tuple[Any, ...]]:
+    """Everything a sweep may touch: blob keys, unit manifests and links."""
+
+    conn = sqlite3.connect(rs.search_index_path(path))
+    try:
+        blobs = conn.execute(
+            "SELECT key, sha, fields FROM blobs ORDER BY key"
+        ).fetchall()
+        units = conn.execute(
+            "SELECT key, field, hex(manifest) FROM units ORDER BY key, field"
+        ).fetchall()
+        links = conn.execute(
+            "SELECT chunk, key, field FROM links ORDER BY chunk, key, field"
+        ).fetchall()
+        return [*blobs, *units, *links]
+    finally:
+        conn.close()
+
+
+def _index_keys(path: Path) -> set[int]:
+    conn = sqlite3.connect(rs.search_index_path(path))
+    try:
+        return {int(row[0]) for row in conn.execute("SELECT key FROM blobs")}
+    finally:
+        conn.close()
+
+
+def _stale_fixture(path: Path) -> None:
+    """A log plus an index holding two kinds of stale entry.
+
+    Both are real: bodies the log no longer holds (what a prune leaves in the
+    index until its sweep), and addresses the log never held at all.
+    """
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        _record(n, 1000.0 + n, input_text=f"prompt {n} " * 40) for n in range(40)
+    ]
+    store = RequestLogStore(path, max_rows=0, queue_max_size=len(records) + 10)
+    for record in records:
+        store.enqueue(record)
+    _wait(lambda: _indexed_keys(store) == _log_blobs(store))
+    store.close()
+    log = sqlite3.connect(path)
+    try:
+        with log:
+            log.execute("DELETE FROM body_blobs WHERE rowid % 3 = 0")
+    finally:
+        log.close()
+    index = sqlite3.connect(rs.search_index_path(path))
+    try:
+        with index:
+            top = int(index.execute("SELECT MAX(key) FROM blobs").fetchone()[0])
+            for n in range(3):
+                index.execute(
+                    "INSERT INTO blobs (key, sha, fields) VALUES (?, ?, 1)",
+                    (top + 1 + n, hashlib.sha256(f"absent {n}".encode()).digest()),
+                )
+    finally:
+        index.close()
+
+
+def _log_entries(path: Path) -> int:
+    conn = sqlite3.connect(rs.search_index_path(path))
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def test_the_sweep_removes_exactly_what_the_batched_lookups_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The equality oracle: same stale keys, same index afterwards."""
+
+    monkeypatch.setattr(rl, "_SEARCH_SWEEP_ROWS", 7)
+    old_path = tmp_path / "old" / "requests.db"
+    new_path = tmp_path / "new" / "requests.db"
+    _stale_fixture(old_path)
+    _stale_fixture(new_path)
+    assert _index_dump(old_path) == _index_dump(new_path), (
+        "the two fixtures must be twins, or the comparison proves nothing"
+    )
+    entries = _log_entries(new_path)
+
+    old_log, old_index = _counting(old_path), _counting(rs.search_index_path(old_path))
+    try:
+        old_before = _index_keys(old_path)
+        removed_old = _stale_as_8_86_5(old_log, old_index, rs.SearchIndex(old_path))
+        old_after = _index_keys(old_path)
+    finally:
+        old_index.close()
+        old_log.close()
+
+    store = _sweep_store(new_path)
+    new_log = _counting(new_path)
+    new_index = _counting(rs.search_index_path(new_path))
+    try:
+        new_before = _index_keys(new_path)
+        assert store._search_sweep(new_log, new_index, time.monotonic() + 120.0)
+        new_after = _index_keys(new_path)
+    finally:
+        new_index.close()
+        new_log.close()
+
+    assert removed_old, "the fixture must hold stale entries"
+    assert set(removed_old) == old_before - old_after
+    assert old_before - old_after == new_before - new_after
+    assert _index_dump(old_path) == _index_dump(new_path)
+
+    # The access path: no address list, and one range read of the log per
+    # slice -- as many slices as the entry count needs, never one statement
+    # per address.
+    slices = -(-entries // 7)
+    range_sql = (
+        "SELECT sha FROM body_blobs WHERE sha >= ? AND sha <= ? ORDER BY sha LIMIT ?"
+    )
+    assert not any(" IN (" in sql for sql in new_log.statements), new_log.statements
+    assert new_log.statements.count(range_sql) == slices, new_log.statements
+    # The old reader, under the same slice size, issued one IN statement per
+    # batch of five hundred addresses -- the count these tests replace.
+    assert sum(1 for sql in old_log.statements if " IN (" in sql) == slices
+
+
+def test_the_sweep_statement_count_does_not_follow_the_batch_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One range statement per slice, whatever ``_SHA_LOOKUP_CHUNK`` says."""
+
+    monkeypatch.setattr(rl, "_SEARCH_SWEEP_ROWS", 5)
+    # The one value the old reader's statement count was proportional to. If
+    # any code still batches addresses, this makes it emit one statement per
+    # address and the equality test's count above can no longer hold.
+    monkeypatch.setattr(rl, "_SHA_LOOKUP_CHUNK", 1)
+    path = tmp_path / "requests.db"
+    _stale_fixture(path)
+    entries = _log_entries(path)
+
+    store = _sweep_store(path)
+    log = _counting(path)
+    index = _counting(rs.search_index_path(path))
+    try:
+        assert store._search_sweep(log, index, time.monotonic() + 120.0)
+    finally:
+        index.close()
+        log.close()
+    slices = -(-entries // 5)
+    range_sql = (
+        "SELECT sha FROM body_blobs WHERE sha >= ? AND sha <= ? ORDER BY sha LIMIT ?"
+    )
+    assert log.statements.count(range_sql) == slices, log.statements
+    assert not any(" IN (" in sql for sql in log.statements), log.statements
+
+
+def test_the_sweep_resumes_where_its_slice_budget_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exhausted budget: cursor kept, nothing half-done; the next call finishes."""
+
+    monkeypatch.setattr(rl, "_SEARCH_SWEEP_ROWS", 5)
+    whole_path = tmp_path / "whole" / "requests.db"
+    part_path = tmp_path / "part" / "requests.db"
+    _stale_fixture(whole_path)
+    _stale_fixture(part_path)
+
+    real = RequestLogStore._search_may_go
+    calls = {"n": 0}
+
+    def budget(self: RequestLogStore, deadline: float) -> bool:
+        calls["n"] += 1
+        return calls["n"] <= 2 and real(self, deadline)
+
+    store = _sweep_store(part_path)
+    log = sqlite3.connect(part_path)
+    index = sqlite3.connect(rs.search_index_path(part_path))
+    try:
+        monkeypatch.setattr(RequestLogStore, "_search_may_go", budget)
+        assert store._search_sweep(log, index, time.monotonic() + 120.0) is False
+        assert store._search_sweep_due is True
+        cursor = store._search_sweep_from
+        assert isinstance(cursor, bytes) and cursor
+        monkeypatch.setattr(RequestLogStore, "_search_may_go", real)
+        assert store._search_sweep(log, index, time.monotonic() + 120.0) is True
+        assert store._search_sweep_due is False
+        assert store._search_sweep_from is None
+    finally:
+        index.close()
+        log.close()
+
+    # The interrupted-and-resumed sweep deletes what one pass deletes.
+    whole = _sweep_store(whole_path)
+    whole_log = sqlite3.connect(whole_path)
+    whole_index = sqlite3.connect(rs.search_index_path(whole_path))
+    try:
+        assert whole._search_sweep(whole_log, whole_index, time.monotonic() + 120.0)
+    finally:
+        whole_index.close()
+        whole_log.close()
+    assert _index_dump(part_path) == _index_dump(whole_path)
+
+
+def test_a_sparse_index_decides_every_entry_in_bounded_slices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A range cut at its row cap decides the entries below the cut, exactly.
+
+    A fresh index on an old log holds a few addresses spread across the whole
+    address space; without the cap one slice's range would be most of the log.
+    """
+
+    monkeypatch.setattr(rl, "_SEARCH_SWEEP_ROWS", 3)
+    monkeypatch.setattr(rl, "_SEARCH_SWEEP_RANGE_ROWS", 2)
+    bounded_path = tmp_path / "bounded" / "requests.db"
+    whole_path = tmp_path / "whole" / "requests.db"
+    _stale_fixture(bounded_path)
+    _stale_fixture(whole_path)
+    entries = _log_entries(bounded_path)
+
+    store = _sweep_store(bounded_path)
+    log = _counting(bounded_path)
+    index = _counting(rs.search_index_path(bounded_path))
+    try:
+        assert store._search_sweep(log, index, time.monotonic() + 120.0)
+    finally:
+        index.close()
+        log.close()
+
+    whole = _sweep_store(whole_path)
+    whole_log = sqlite3.connect(whole_path)
+    whole_index = sqlite3.connect(rs.search_index_path(whole_path))
+    try:
+        assert whole._search_sweep(whole_log, whole_index, time.monotonic() + 120.0)
+    finally:
+        whole_index.close()
+        whole_log.close()
+
+    # The cut engaged: more slices than the entry count alone needs, and every
+    # one of them a single capped range read ...
+    range_sql = (
+        "SELECT sha FROM body_blobs WHERE sha >= ? AND sha <= ? ORDER BY sha LIMIT ?"
+    )
+    slices = log.statements.count(range_sql)
+    assert slices > -(-entries // 3)
+    assert not any(" IN (" in sql for sql in log.statements), log.statements
+    # ... and the answer is the uncapped sweep's own answer.
+    assert _index_dump(bounded_path) == _index_dump(whole_path)
