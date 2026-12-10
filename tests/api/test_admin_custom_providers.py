@@ -8,12 +8,15 @@ an in-memory dict plus one JSON file, so there is no reason to double it: point
 the real thing at ``tmp_path`` and the contract cannot drift again.
 """
 
+import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request as StarletteRequest
 
 from my_claude_code.api import admin_custom_routes
 from my_claude_code.config.provider_registry import ProviderRegistry
@@ -137,6 +140,56 @@ def test_list_custom_providers_serializes_entries(monkeypatch, tmp_path):
     assert provider["model_count"] == 0
     assert provider["added_at"].startswith("20")
     assert "sk-acme-aaaa1111bbbb" not in response.text
+
+
+def test_list_custom_providers_reads_wire_surfaces_off_the_event_loop(
+    monkeypatch, tmp_path
+) -> None:
+    """The store read must run on a worker, never on the loop (8.86.10).
+
+    Called inline it was the dashboard's whole freeze: on a live-size log the
+    scan behind ``recent_wire_surfaces`` took 21-46 s, and three watchdog dumps
+    caught the event loop's thread inside it on this route. This runs the
+    coroutine on this thread's own loop and records where the store call
+    executes, then compares the answer with the same route over HTTP.
+    """
+
+    registry = _seeded_registry(tmp_path)
+    app, _ = _make_app(monkeypatch, tmp_path, registry)
+    response = _local_client(app).get("/admin/api/custom-providers")
+    assert response.status_code == 200
+
+    services = app.state.services
+    surfaces = {
+        "by_model": {},
+        "by_provider": {},
+        "unlabeled_by_model": {},
+        "unlabeled_by_provider": {},
+    }
+    ran_on: list[threading.Thread] = []
+
+    def recording_surfaces():
+        ran_on.append(threading.current_thread())
+        return surfaces
+
+    monkeypatch.setattr(services.admin, "recent_wire_surfaces", recording_surfaces)
+    request = StarletteRequest(
+        {
+            "type": "http",
+            "app": app,
+            "method": "GET",
+            "path": "/admin/api/custom-providers",
+            "headers": [],
+            "client": ("127.0.0.1", 50000),
+        }
+    )
+    payload = asyncio.run(
+        admin_custom_routes.list_custom_providers(request, registry, services)
+    )
+
+    assert payload == response.json()
+    assert len(ran_on) == 1
+    assert ran_on[0] is not threading.current_thread()
 
 
 @pytest.mark.parametrize(

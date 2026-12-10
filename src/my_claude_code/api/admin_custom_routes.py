@@ -7,6 +7,7 @@ drifted, and the mismatch made *every* create return HTTP 500 while the tests
 stayed green against a fake shaped like the guess.
 """
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -460,7 +461,13 @@ async def list_custom_providers(
     require_loopback_admin(request)
     cached = services.admin.cached_model_ids()
     overrides = current_model_overrides()
-    recent_surfaces = services.admin.recent_wire_surfaces()
+    # 8.86.10: off the loop. On a live-size request log this reads the attempts
+    # table and was measured at 22-25 s solo and 45.5 s under a load like this
+    # page's own; run inline it held the event loop for the whole time (the
+    # 46.2 s / 42.5 s / 21.0 s dashboard freezes, three watchdog dumps with the
+    # loop's thread inside this call). The callable and its result are the
+    # same; only the thread changes.
+    recent_surfaces = await asyncio.to_thread(services.admin.recent_wire_surfaces)
     observed_by_provider = recent_surfaces.get("by_provider")
     unlabeled_by_provider = recent_surfaces.get("unlabeled_by_provider")
     return {

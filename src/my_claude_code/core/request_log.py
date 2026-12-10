@@ -2838,6 +2838,41 @@ _CHUNK_MANIFEST_INDEX = (
     "dict_id, payload) WHERE dict_id = -1"
 )
 
+# The recent-surfaces index (8.86.10). ``RequestLogStore.recent_wire_surfaces``
+# reads the newest ``max_rows`` attempts by ``ts_epoch`` with a non-NULL
+# ``params``; the only attempt index led with ``outcome``, so the planner chose
+# a full scan of ``request_attempts`` plus a temp b-tree sort. Measured on a
+# copy of the live 6.4 GB log (1,019,259 attempts, 1,017,100 with ``params``):
+# 45.5 s, 5.1 GB read and 3.3 GB of temp writes -> 0.006 s through this index,
+# which is 17.4 MB and takes 5.8 s to build once. It is small because it
+# carries one REAL plus the rowid, not because it holds few rows.
+#
+# Versioned name per the index rule. It is deliberately NOT executed by
+# ``_ensure_attempt_index`` or ``_ensure_partial_indexes``: both run on a
+# thread that request handling waits for (the opener and the writer), and the
+# build holds SQLite's single write lock for its whole duration. SQLite cannot
+# slice a ``CREATE INDEX``, so ``_build_attempt_params_index`` runs the one
+# atomic statement on a thread and connection of its own instead; the query
+# keeps its old plan, and stays correct, until the index exists.
+_ATTEMPT_PARAMS_TS_INDEX_NAME = "idx_request_attempts_params_ts_v1"
+_ATTEMPT_PARAMS_TS_INDEX = (
+    f"CREATE INDEX IF NOT EXISTS {_ATTEMPT_PARAMS_TS_INDEX_NAME}"
+    " ON request_attempts(ts_epoch) WHERE params IS NOT NULL"
+)
+# The builder's own lock wait, on its own connection. Long enough to slip
+# between a writer's short transactions; short enough that the writer thread is
+# never the one waiting on it for longer than the one build it cannot avoid.
+_ATTEMPT_PARAMS_TS_INDEX_BUSY_MS = 5_000
+# Retries after a failed attempt, on the builder thread. The total (12.5 min)
+# spans a first start busy with a one-time migration; after it the builder
+# stops and the next store open retries ``IF NOT EXISTS`` -- nothing is
+# marked, because an interrupted ``CREATE INDEX`` leaves no index to resume.
+_ATTEMPT_PARAMS_TS_INDEX_RETRY_SECONDS = (5.0, 30.0, 120.0, 600.0)
+# How long ``close()`` waits for the builder. A build already under way is one
+# atomic statement and cannot be cancelled; the wait only covers a thread that
+# has not taken the write lock yet.
+_ATTEMPT_PARAMS_TS_INDEX_CLOSE_SECONDS = 0.5
+
 
 def pack_fields(values: dict[str, Any], fields: tuple[tuple[str, str], ...]) -> bytes:
     """Serialise the named body fields of one request into a blob."""
@@ -3871,6 +3906,10 @@ class RequestLogStore:
         # hashed, so an unchanged array is recognised rather than re-serialised.
         self._tool_fingerprinter = ToolFingerprinter()
         self._closed = threading.Event()
+        # The recent-surfaces index builder (8.86.10): started at the end of
+        # ``_init_db`` and left ``None`` when the index is already there, so a
+        # restart never spawns a thread for a build that has nothing to do.
+        self._params_index_thread: threading.Thread | None = None
         self._stats_lock = threading.Lock()
         # OrderedDict as an LRU: ``move_to_end`` on every hit/insert keeps the
         # least recently used filter combination at the front for eviction.
@@ -4313,6 +4352,13 @@ class RequestLogStore:
                 self._ensure_bodies_index(conn)
         finally:
             conn.close()
+        # 8.86.10: the recent-surfaces partial index. Its build is seconds of
+        # write-locked work on a real log (5.8 s measured), so it is handed to
+        # a daemon thread of its own rather than run here, on the thread that
+        # opens the store. Until it exists the query keeps its old plan and
+        # returns the same answer; a failed build is logged and retried on
+        # this thread or, failing that, on the next store open.
+        self._start_attempt_params_index_build()
 
     @staticmethod
     def _drop_superseded_rollup_tables(conn: sqlite3.Connection) -> None:
@@ -4386,6 +4432,17 @@ class RequestLogStore:
         created, and the writer drops it in the background
         (``_drop_unused_attempt_index``) -- never here, on the constructing
         thread, because dropping 284 MB is seconds of work.
+
+        8.86.10 adds the recent-surfaces partial index,
+        ``idx_request_attempts_params_ts_v1`` (``_ATTEMPT_PARAMS_TS_INDEX``),
+        for ``recent_wire_surfaces``' ``ORDER BY ts_epoch DESC LIMIT ?`` over
+        rows with ``params``. Its build is 5.8 s of write-locked work on a
+        live-size log, so it is not run here either: the statement is one
+        atomic ``CREATE INDEX``, SQLite cannot slice it, and
+        ``_start_attempt_params_index_build`` (called at the end of
+        ``_init_db``) gives it a thread and a connection of its own. The
+        naming, the ``IF NOT EXISTS`` form and the versioned ``_v1`` follow
+        the index rule exactly as the index above does.
         """
 
         with contextlib.suppress(sqlite3.Error):
@@ -5194,6 +5251,114 @@ class RequestLogStore:
             _UNUSED_ATTEMPT_INDEX,
             time.perf_counter() - started,
         )
+
+    # ------------------------------------------- recent-surfaces index build
+
+    def _start_attempt_params_index_build(self) -> None:
+        """Start the one-shot builder for the recent-surfaces partial index.
+
+        Called from ``_init_db``, on the thread that opens the store. The
+        build is 5.8 s of work holding SQLite's single write lock on a
+        live-size log (measured on a 6.4 GB copy), so it runs neither here nor
+        on the writer, whose one connection must stay free for request rows:
+        it gets a daemon thread and a connection of its own, the shape
+        ``_drop_unused_attempt_index``'s pre-read thread already uses. The
+        catalog read below is the only work on this thread, and it keeps a
+        restart from spawning a builder for an index that is already there.
+        """
+
+        try:
+            with self._connection() as conn:
+                if self._attempt_params_index_present(conn):
+                    return
+        except sqlite3.Error as exc:
+            # A catalog that cannot be read now is not a reason to skip the
+            # build -- the builder will meet the same error, log it and retry.
+            logger.debug("Request log index check failed: {}", exc)
+        self._params_index_thread = threading.Thread(
+            target=self._attempt_params_index_thread,
+            name="mcc-request-log-params-index",
+            daemon=True,
+        )
+        self._params_index_thread.start()
+
+    @staticmethod
+    def _attempt_params_index_present(conn: sqlite3.Connection) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+                (_ATTEMPT_PARAMS_TS_INDEX_NAME,),
+            ).fetchone()
+            is not None
+        )
+
+    def _build_attempt_params_index(self) -> float | None:
+        """Build the recent-surfaces index on this thread's own connection.
+
+        Returns the seconds the build took when this call created the index,
+        and ``None`` when it was already there. Raises ``sqlite3.Error`` when
+        this attempt could not run; the caller logs and retries later, and the
+        read keeps its old plan -- and its exact answer -- either way.
+
+        The build is one ``CREATE INDEX`` and it is the whole of it: SQLite
+        cannot create an index in slices, so the only bound available is the
+        wait for the write lock (``_ATTEMPT_PARAMS_TS_INDEX_BUSY_MS``). Once
+        the statement holds the lock the writer thread waits for it, measured
+        at 5.8 s on the live-size copy, inside the writer's own 10 s busy
+        timeout.
+        """
+
+        with self._connection() as conn:
+            if self._attempt_params_index_present(conn):
+                return None
+            conn.execute(f"PRAGMA busy_timeout={_ATTEMPT_PARAMS_TS_INDEX_BUSY_MS}")
+            started = time.perf_counter()
+            conn.execute(_ATTEMPT_PARAMS_TS_INDEX)
+        return time.perf_counter() - started
+
+    def _attempt_params_index_thread(self) -> None:
+        """Daemon body: one build, then bounded retries, then give up.
+
+        A failed attempt is logged and leaves the query correct on its old
+        plan. The next store open retries ``IF NOT EXISTS`` regardless, so
+        nothing has to be marked to resume: an interrupted ``CREATE INDEX``
+        leaves no index at all. Retries stop the moment the store closes.
+        """
+
+        retries = iter(_ATTEMPT_PARAMS_TS_INDEX_RETRY_SECONDS)
+        while not self._closed.is_set():
+            try:
+                took = self._build_attempt_params_index()
+            except Exception as exc:
+                # Deliberately Exception: this is a daemon thread carrying an
+                # optimisation, and anything it did not expect (a database
+                # that went away, a test's injected failure) must end in a log
+                # line and a retry, never in a silent dead thread.
+                delay = next(retries, None)
+                if delay is None:
+                    logger.warning(
+                        "Request log could not build {} ({}); the next start"
+                        " will retry",
+                        _ATTEMPT_PARAMS_TS_INDEX_NAME,
+                        exc,
+                    )
+                    return
+                logger.warning(
+                    "Request log could not build {} ({}); retrying in {:.0f}s",
+                    _ATTEMPT_PARAMS_TS_INDEX_NAME,
+                    exc,
+                    delay,
+                )
+                if self._closed.wait(delay):
+                    return
+                continue
+            if took is not None:
+                logger.info(
+                    "Request log built {} in {:.1f}s",
+                    _ATTEMPT_PARAMS_TS_INDEX_NAME,
+                    took,
+                )
+            return
 
     def _history_step(self, conn: sqlite3.Connection) -> bool:
         """One bounded step of the conversion; False when there is nothing to do now.
@@ -9521,6 +9686,13 @@ class RequestLogStore:
         # result that arrives after the writer stopped is never stored.
         with self._trainer_conn_lock:
             pass
+        # The recent-surfaces index builder (8.86.10) notices the close
+        # between attempts. A build already holding the write lock is one
+        # atomic statement and cannot be cancelled, so this wait is bounded
+        # and a late finish leaves a complete, idempotent index behind.
+        builder = self._params_index_thread
+        if builder is not None:
+            builder.join(timeout=_ATTEMPT_PARAMS_TS_INDEX_CLOSE_SECONDS)
         # Chunked prompts read since are read through these; a reader that
         # starts after the close opens nothing (7.93.0).
         self._chunk_reader.close()
