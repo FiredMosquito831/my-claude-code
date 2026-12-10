@@ -528,6 +528,12 @@ def test_a_chunk_list_that_does_not_give_back_the_stored_bytes_is_never_written(
 def test_only_a_prompt_blob_exactly_as_the_writer_packs_it_is_converted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The sweep re-points the link below and would delete the prompt it left
+    # unnamed (8.86.5); the conversion's own rule -- only a blob exactly as the
+    # writer packs it converts -- is what is under test.
+    monkeypatch.setattr(
+        RequestLogStore, "_run_orphan_sweep", lambda self, conn, deadline: True
+    )
     path = tmp_path / "requests.db"
     records = _records(12)
     records.append(

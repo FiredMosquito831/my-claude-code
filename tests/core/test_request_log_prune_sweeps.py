@@ -753,8 +753,12 @@ def test_exempt_rows_reowe_the_sweep(
     assert store._full_sweeps_owed == {"image_blobs"}
 
     # The grace has passed and its request never arrived: the owed sweep
-    # removes it. (A negative grace stands in for an hour going by.)
+    # removes it. (A negative grace stands in for an hour going by, and the
+    # cleared re-owe floor for the ten minutes since 8.86.5 delays that second
+    # look by -- without it a fresh unnamed row would re-owe the sweep that
+    # keeps finding it on every idle tick.)
     monkeypatch.setattr(request_log_module, "_MEDIA_JOB_ORPHAN_GRACE_SECONDS", -1.0)
+    store._sweep_not_before.clear()
     assert store.prune() == 0
     assert store._full_sweeps_owed == set()
     assert not [row for row in _dump(new)["image_blobs"] if row[0] == "img-in-flight"]

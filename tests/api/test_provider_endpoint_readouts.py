@@ -2,6 +2,7 @@
 
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,16 @@ def _seed_attempts(
             ts_epoch,
             wire_body,
         ) in rows:
+            # The parent request, as the writer always writes it: since 8.86.5
+            # the orphan sweep runs on the writer's idle branch and an attempt
+            # whose request is gone is exactly what it deletes. An attempt is
+            # never written without its row in the product.
+            conn.execute(
+                "INSERT OR IGNORE INTO requests"
+                " (id, ts_epoch, ts_iso, endpoint, protocol, status)"
+                " VALUES (?, ?, ?, '/v1/messages', 'anthropic', 'success')",
+                (req_id, ts_epoch, _iso(ts_epoch)),
+            )
             conn.execute(
                 "INSERT INTO request_attempts"
                 " (request_id, attempt, provider, model_ref, outcome, params, ts_epoch, wire_body)"
@@ -85,6 +96,10 @@ def _seed_attempts(
                 ),
             )
     return store
+
+
+def _iso(ts_epoch: float) -> str:
+    return datetime.fromtimestamp(ts_epoch, tz=UTC).isoformat()
 
 
 def test_recent_wire_surfaces_bounded_and_handles_bad_rows(tmp_path: Path) -> None:

@@ -200,6 +200,104 @@ _LINK_BLOB_TABLES = (
     ("request_images", "image_blobs"),
     ("request_media", "media_blobs"),
 )
+# The key each whole-table orphan sweep walks, table by table. ``rowid`` for
+# every table but ``request_attempt_skips``, which is WITHOUT ROWID and is
+# walked on its text primary key. A chunk is one key range, so the sweep reads
+# each table once however many idle slices it takes (8.86.5).
+_ORPHAN_SWEEP_KEYS = {
+    "request_bodies": "rowid",
+    "body_blobs": "rowid",
+    "request_images": "rowid",
+    "request_attempts": "rowid",
+    "request_attempt_skips": "request_id",
+    "image_blobs": "rowid",
+    "request_media": "rowid",
+    "media_blobs": "rowid",
+}
+# The predicate that makes a row of each table an orphan: the same test every
+# pass before 7.72.2 ran over the whole table, kept here as the one definition
+# both the sliced sweep and its tests use. Interpolated names are literals from
+# the module; every value is bound.
+_ORPHAN_SWEEP_PREDICATES = {
+    "request_bodies": (
+        "NOT EXISTS (SELECT 1 FROM requests WHERE requests.id ="
+        " request_bodies.request_id)",
+        (),
+    ),
+    "body_blobs": (
+        "NOT EXISTS (SELECT 1 FROM request_bodies WHERE request_bodies.sha ="
+        " body_blobs.sha OR request_bodies.input_sha = body_blobs.sha)",
+        (),
+    ),
+    "request_images": (
+        "NOT EXISTS (SELECT 1 FROM requests WHERE requests.id ="
+        " request_images.request_id)",
+        (),
+    ),
+    "request_attempts": (
+        "NOT EXISTS (SELECT 1 FROM requests WHERE requests.id ="
+        " request_attempts.request_id)",
+        (),
+    ),
+    "request_attempt_skips": (
+        "NOT EXISTS (SELECT 1 FROM requests WHERE requests.id ="
+        " request_attempt_skips.request_id)",
+        (),
+    ),
+    # 7.95.0: a description stored within the grace is a picture whose request
+    # may still be in flight -- written before its row. Kept, and the sweep
+    # owed again so it goes once the grace has passed if no link ever arrives.
+    # ``sha IS NULL`` deletes exactly what the older ``NOT EXISTS`` deleted:
+    # ``NOT IN`` against a list would make a NULL key match nothing.
+    "image_blobs": (
+        "(sha IS NULL OR sha NOT IN (SELECT sha FROM request_images"
+        " WHERE sha IS NOT NULL))"
+        " AND (described_at IS NULL OR described_at <= ?)",
+        "grace",
+    ),
+    "request_media": (
+        "NOT EXISTS (SELECT 1 FROM requests WHERE requests.id ="
+        " request_media.request_id)",
+        (),
+    ),
+    # ``NOT IN`` over the non-NULL links reads ``request_media`` once for the
+    # whole chunk. The ``NOT EXISTS`` this used to be was planned as one scan
+    # of the link table per blob row -- a repeated full scan inside one
+    # statement, and the one genuine repetition this sweep had (8.86.5).
+    "media_blobs": (
+        "(sha256 IS NULL OR sha256 NOT IN (SELECT sha256 FROM request_media"
+        " WHERE sha256 IS NOT NULL))",
+        (),
+    ),
+}
+# Rows (rowid steps, for the rowid tables) per sweep chunk, and the bounds it
+# adapts between. The step doubles or halves after each chunk to keep one chunk
+# near the slice budget, so a cold cache and a warm one both pay about the same
+# writer block per idle tick.
+_SWEEP_CHUNK_ROWS = 4_096
+_SWEEP_CHUNK_ROWS_MIN = 256
+_SWEEP_CHUNK_ROWS_MAX = 65_536
+# The most one idle tick spends on the sweep. The writer checks its queue
+# between chunks, so a request behind it waits for at most one chunk.
+_SWEEP_SLICE_SECONDS = 0.25
+# Versioned progress marker for a sweep in flight, and the clean-shutdown claim
+# that lets the next start skip it entirely. Both are ``request_log_meta`` rows:
+# a single-row REPLACE in a transaction is atomic, so "partial" and "absent" are
+# the same, unreadable, conservative state.
+_ORPHAN_SWEEP_KEY = "orphan_sweep_v1"
+_CLEAN_SHUTDOWN_KEY = "clean_shutdown_v1"
+# How recent another store's session heartbeat must be, at start, to count as
+# a store still writing this log -- its writes are not covered by any clean
+# stop of ours, so the sweep is not skipped. Four writer heartbeats (one every
+# 30 s). At close the claim uses this store's own session start instead, where
+# it knows exactly which writes its sweep covers.
+_SWEEP_FOREIGN_SESSION_SECONDS = 120.0
+# A sweep that kept a picture described inside the grace owes ``image_blobs``
+# again, because the row can only go once the grace has passed. Without a
+# floor, an unnamed fresh description would re-owe on every idle tick and the
+# sweep would re-read the link table continuously; this is the least time
+# between two owes of the same reason (the grace itself is an hour).
+_IMAGE_SWEEP_REOWE_SECONDS = 600.0
 # Above this many requests removed by one pass, ``prune`` sweeps whole tables
 # (what every pass did before 7.72.2) rather than following each removed row:
 # both find the same orphans, and a whole-table sweep is the cheaper of the two
@@ -321,6 +419,15 @@ _STATS_CACHE_TTL_SECONDS = 5.0
 # connection is the behaviour of every release before this one.
 _MMAP_HEADROOM = 1.25
 _MMAP_MAX_BYTES = 1 << 30
+# 8.86.5: how large the write-ahead log may stay after a checkpoint. The live
+# log's WAL was 179.68 MB -- a high-water mark from the 7.74-7.93 history
+# conversion that no later checkpoint ever cut back, because this database
+# declared no limit (``-1``) while the search index has always set 64 MB. The
+# pragma is per connection and only bounds what a checkpoint of THIS connection
+# leaves behind; it does not change ``journal_mode`` or ``synchronous``. 64 MB
+# is the value the search index already uses and the one the 12-06
+# investigation measured and recommended.
+_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 # Bounds the stats cache to the most recently used filter combinations. Without
 # this, every distinct filter tuple a user tries leaks an entry holding a full
 # stats payload for the lifetime of the process.
@@ -3691,12 +3798,29 @@ class RequestLogStore:
         # Parsed ``attempt_skip_sets`` by id, for readers on any thread; see
         # ``_SKIP_SET_CACHE_MAX``.
         self._skip_set_cache: dict[int, tuple[tuple[Any, ...], ...]] = {}
-        # The orphan sweeps the next prune pass owes over a whole table; see
-        # ``prune``. All of them to begin with, so the first pass of a process
-        # is exactly the pass every prune ran before 7.72.2. Any thread may
-        # add to it; only ``prune`` takes from it.
+        # The whole-table orphan sweeps owed. ``_startup_sweeps_owed`` is the
+        # obligation every process inherits; a clean-shutdown marker consumed at
+        # start clears it, because then nothing can have become orphaned since
+        # the last sweep (see ``_consume_clean_shutdown``). ``_full_sweeps_owed``
+        # collects what this process's own writes made possible; any thread may
+        # add to it, and the writer's sweep job takes from both under the lock.
         self._sweep_lock = threading.Lock()
-        self._full_sweeps_owed: set[str] = set(_ORPHAN_SWEEP_TABLES)
+        self._startup_sweeps_owed: set[str] = set(_ORPHAN_SWEEP_TABLES)
+        self._full_sweeps_owed: set[str] = set()
+        # Writer thread only: the sweep plan in flight, one table at a time,
+        # with the key each table has been walked through and the high-water key
+        # it started at. ``None`` means no plan has been opened this process.
+        self._sweep_plan: list[str] | None = None
+        self._sweep_through: dict[str, Any] = {}
+        self._sweep_hi: dict[str, Any] = {}
+        self._sweep_chunk_rows = _SWEEP_CHUNK_ROWS
+        # A debt that should not be paid yet, by monotonic deadline: the image
+        # sweep's own re-owe is the only one (see ``_IMAGE_SWEEP_REOWE_SECONDS``).
+        self._sweep_not_before: dict[str, float] = {}
+        # One sweeper at a time. The writer is the only caller in production;
+        # this keeps a direct ``prune`` call from another thread (tests, an
+        # admin tool) from walking the same plan beside it.
+        self._sweep_job_lock = threading.Lock()
         # Used by the writer thread only: it remembers the tools it last
         # hashed, so an unchanged array is recognised rather than re-serialised.
         self._tool_fingerprinter = ToolFingerprinter()
@@ -3804,6 +3928,14 @@ class RequestLogStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # 8.86.5: a checkpoint this connection runs may cut the WAL back to
+        # 64 MB instead of leaving it at whatever the largest transaction of
+        # the database's life made it (measured at 179.68 MB on the live log).
+        # A reader connection carries the same value harmlessly -- the pragma
+        # only affects checkpoints the connection itself performs. Never a
+        # parameter: PRAGMA takes a literal, and this one is a module constant.
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute(f"PRAGMA journal_size_limit={_JOURNAL_SIZE_LIMIT_BYTES}")
         mmap_size = self._mmap_size()
         if mmap_size:
             # Not parameterisable: PRAGMA takes a literal. The value is an int
@@ -7483,6 +7615,10 @@ class RequestLogStore:
             self._load_active_dictionary(conn)
             self._maybe_refresh_dictionaries()
             self._dictionaries_checked.set()
+            # Before this process's session row exists: the marker names the
+            # session whose clean stop it claims, and the newest row must still
+            # be that one for the claim to hold (8.86.5).
+            self._consume_clean_shutdown(conn)
             session_id = self._open_session(conn)
             self._search_start(conn)
             # A pause pressed in an earlier run holds (7.93.0) unless the current
@@ -7520,6 +7656,13 @@ class RequestLogStore:
                     # commits per chunk and returns the moment a request is
                     # queued behind it, so the cost of it being in progress is
                     # bounded by one chunk rather than by the walk.
+                    #
+                    # The orphan sweep first: it is retention correctness, it
+                    # reads a key range per slice, and it is what a debt from
+                    # this process's own writes waits on (8.86.5).
+                    self._run_orphan_sweep(
+                        conn, time.monotonic() + _SWEEP_SLICE_SECONDS
+                    )
                     self._ensure_cost_backfill(conn)
                     self._ensure_attempts_ts_backfill(conn)
                     # Only after the operator asked; see
@@ -7557,6 +7700,10 @@ class RequestLogStore:
             # server actually stopped rather than up to one heartbeat earlier.
             self._touch_session(conn, session_id, time.time())
             self._save_search_build()
+            # After the final drain and the session touch, and only if nothing
+            # is owed or in flight: the next start may then skip its sweep
+            # (8.86.5; the ordering argument is on the method).
+            self._mark_clean_shutdown(conn, session_id)
         except BaseException as exc:
             # The records this session had dequeued and not yet committed die
             # with the frame. Count them before the supervisor restarts, so the
@@ -14157,16 +14304,20 @@ class RequestLogStore:
         disagree once retention has bitten.
 
         What the deleted requests leave behind goes in the same transaction;
-        see ``_sweep_orphans``. Until 7.72.2 that meant seven whole-table
-        scans on every pass -- about a minute on a 12 GB log, every hundred
+        see ``_sweep_orphans``. Until 7.72.2 every pass also ran seven
+        whole-table scans -- about a minute on a 12 GB log, every hundred
         requests, even when the pass deleted nothing. A pass now follows only
-        the requests it deleted, and sweeps a whole table only when something
-        other than this pass may have left an orphan in it (``_owe_full_sweeps``).
+        the requests it deleted; a whole-table sweep is owed only when
+        something other than a pass may have left an orphan in it
+        (``_owe_full_sweeps``), and since 8.86.5 it is paid by the writer's
+        idle sweep job in bounded chunks (``_run_orphan_sweep``) rather than
+        inside this transaction.
         """
         if self._max_rows <= 0:
             return 0
         with self._sweep_lock:
-            owed = set(self._full_sweeps_owed)
+            owed = self._startup_sweeps_owed | self._full_sweeps_owed
+            self._startup_sweeps_owed.clear()
             self._full_sweeps_owed.clear()
         committed = False
         conn = self._connect()
@@ -14183,7 +14334,7 @@ class RequestLogStore:
                     ).fetchall()
                 ]
                 removed = len(removed_ids)
-                self._sweep_orphans(conn, removed_ids, owed)
+                self._sweep_orphans(conn, removed_ids)
                 # A video job goes with its request row, after the grace: the
                 # job is written the moment it is accepted, its row only when
                 # the writer next flushes.
@@ -14219,24 +14370,54 @@ class RequestLogStore:
             if not committed:
                 # Rolled back: every sweep this pass owed is still owed.
                 self._owe_full_sweeps(*owed)
+            else:
+                if owed:
+                    self._owe_full_sweeps(*owed)
+                # Paid by the idle job now, not in this transaction (8.86.5):
+                # one bounded slice here, the rest as the writer goes idle, so
+                # a 6 GB log's eight whole-table scans no longer block a pass.
+                # A pass that removed more than the targeted bound owed every
+                # table while it ran, which is why the debts are re-read here.
+                with self._sweep_lock:
+                    pending = bool(self._startup_sweeps_owed or self._full_sweeps_owed)
+                if pending or self._sweep_plan:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._run_orphan_sweep(
+                            conn, time.monotonic() + _SWEEP_SLICE_SECONDS
+                        )
             conn.close()
 
     def _owe_full_sweeps(self, *tables: str) -> None:
-        """Make the next prune pass sweep these tables whole.
+        """Make the sweep job walk these tables whole.
 
         For anything that may leave an orphan other than a pass deleting
         requests: a request written again (its new links replace the old),
         a picture described before its request is logged, a video's file
         linked to a request that may be gone. Called after that write commits,
-        so the pass that pays the debt can see what it has to remove; a write
-        that lands while a pass is starting is swept by the next one.
+        so the sweep that pays the debt can see what it has to remove; a write
+        that lands while a sweep is starting is swept by the next one.
         """
         with self._sweep_lock:
             self._full_sweeps_owed.update(tables)
 
-    def _sweep_orphans(
-        self, conn: sqlite3.Connection, removed_ids: list[str], owed: set[str]
-    ) -> None:
+    def _owe_full_sweeps_after(self, delay: float, *tables: str) -> None:
+        """Owe these tables, but not before ``delay`` seconds have passed.
+
+        The debt stays owed -- it is visible in ``_full_sweeps_owed`` and keeps
+        the clean-shutdown claim from being made -- but the plan does not pick
+        it up until its deadline, so a reason that would otherwise re-owe on
+        every idle tick (a fresh, unnamed picture description inside the grace)
+        costs one sweep per delay, not one per tick.
+        """
+        deadline = time.monotonic() + delay
+        with self._sweep_lock:
+            self._full_sweeps_owed.update(tables)
+            for table in tables:
+                self._sweep_not_before[table] = max(
+                    deadline, self._sweep_not_before.get(table, 0.0)
+                )
+
+    def _sweep_orphans(self, conn: sqlite3.Connection, removed_ids: list[str]) -> None:
         """Remove what the requests a prune pass deleted leave behind.
 
         Links (bodies, pictures, attempts, media) are keyed by request id with
@@ -14245,32 +14426,25 @@ class RequestLogStore:
         can serve many requests -- so a blob goes only once no surviving link
         names it.
 
-        A table in ``owed`` is swept whole, by the statements every pass ran
-        before 7.72.2. Any other table follows only ``removed_ids``: their links
-        are deleted by request id, and each blob those links named goes only if
-        no link left names it. The two find the same rows. A table is owed
-        whenever anything but a pass may have left an orphan in it, so a table
-        that is not owed held no orphan before this pass; then its orphans are
-        exactly the links of the removed requests, and the blobs that only those
-        links named.
+        This follows only ``removed_ids``: their links are deleted by request
+        id, and each blob those links named goes only if no link left names it.
+        It is the same work the whole-table sweep finds for those rows, without
+        reading the tables, and it stays inside the pass's transaction because
+        the rows it removes were made orphans by it.
+
+        A table owed for another reason -- a re-write, a description, a video
+        file -- is swept whole by the writer's idle job instead (8.86.5), one
+        bounded key range at a time; a pass that removed more than
+        ``_TARGETED_SWEEP_MAX_ROWS`` rows hands every table to it too, because
+        following that many ids costs more than the whole sweep does.
         """
-        owed = set(owed)
-        targeted = 0 < len(removed_ids) <= _TARGETED_SWEEP_MAX_ROWS
         if len(removed_ids) > _TARGETED_SWEEP_MAX_ROWS:
-            owed.update(_ORPHAN_SWEEP_TABLES)
-        # A link table swept whole may drop links whose blobs were never
-        # collected, so its blob table is swept whole with it.
-        for link, blob in _LINK_BLOB_TABLES:
-            if link in owed:
-                owed.add(blob)
-        id_chunks = (
-            [
-                removed_ids[start : start + _SWEEP_CHUNK]
-                for start in range(0, len(removed_ids), _SWEEP_CHUNK)
-            ]
-            if targeted
-            else []
-        )
+            self._owe_full_sweeps(*_ORPHAN_SWEEP_TABLES)
+            return
+        id_chunks = [
+            removed_ids[start : start + _SWEEP_CHUNK]
+            for start in range(0, len(removed_ids), _SWEEP_CHUNK)
+        ]
 
         def follow(table: str, returning: str = "") -> set[str]:
             named: set[str] = set()
@@ -14292,62 +14466,25 @@ class RequestLogStore:
                 for start in range(0, len(ordered), _SWEEP_CHUNK)
             ]
 
-        body_shas: set[str] = set()
-        if "request_bodies" in owed:
+        body_shas = follow("request_bodies", " RETURNING sha, input_sha")
+        # Two NOT EXISTS, one per indexed column: the same test as the whole
+        # sweep's OR, each answered by an index lookup.
+        for chunk in blob_chunks(body_shas):
             conn.execute(
-                "DELETE FROM request_bodies WHERE NOT EXISTS ("
-                " SELECT 1 FROM requests WHERE requests.id ="
-                " request_bodies.request_id)"
+                "DELETE FROM body_blobs WHERE sha IN"
+                f" ({', '.join('?' * len(chunk))})"
+                " AND NOT EXISTS (SELECT 1 FROM request_bodies"
+                " WHERE request_bodies.sha = body_blobs.sha)"
+                " AND NOT EXISTS (SELECT 1 FROM request_bodies"
+                " WHERE request_bodies.input_sha = body_blobs.sha)",
+                chunk,
             )
-        else:
-            body_shas = follow("request_bodies", " RETURNING sha, input_sha")
-        if "body_blobs" in owed:
-            conn.execute(
-                "DELETE FROM body_blobs WHERE NOT EXISTS ("
-                " SELECT 1 FROM request_bodies WHERE request_bodies.sha ="
-                " body_blobs.sha OR request_bodies.input_sha = body_blobs.sha)"
-            )
-        else:
-            # Two NOT EXISTS, one per indexed column: the same test as the
-            # whole sweep's OR, each answered by an index lookup.
-            for chunk in blob_chunks(body_shas):
-                conn.execute(
-                    "DELETE FROM body_blobs WHERE sha IN"
-                    f" ({', '.join('?' * len(chunk))})"
-                    " AND NOT EXISTS (SELECT 1 FROM request_bodies"
-                    " WHERE request_bodies.sha = body_blobs.sha)"
-                    " AND NOT EXISTS (SELECT 1 FROM request_bodies"
-                    " WHERE request_bodies.input_sha = body_blobs.sha)",
-                    chunk,
-                )
         # Images follow the same rule as bodies: the link goes when its
         # request does, and the picture itself only once no surviving
         # request still points at it.
-        image_shas: set[str] = set()
-        if "request_images" in owed:
-            conn.execute(
-                "DELETE FROM request_images WHERE NOT EXISTS ("
-                " SELECT 1 FROM requests WHERE requests.id ="
-                " request_images.request_id)"
-            )
-        else:
-            image_shas = follow("request_images", " RETURNING sha")
-        if "request_attempts" in owed:
-            conn.execute(
-                "DELETE FROM request_attempts WHERE NOT EXISTS ("
-                " SELECT 1 FROM requests WHERE requests.id ="
-                " request_attempts.request_id)"
-            )
-        else:
-            follow("request_attempts")
-        if "request_attempt_skips" in owed:
-            conn.execute(
-                "DELETE FROM request_attempt_skips WHERE NOT EXISTS ("
-                " SELECT 1 FROM requests WHERE requests.id ="
-                " request_attempt_skips.request_id)"
-            )
-        else:
-            follow("request_attempt_skips")
+        image_shas = follow("request_images", " RETURNING sha")
+        follow("request_attempts")
+        follow("request_attempt_skips")
         # ``request_images`` has no index on ``sha``, so the NOT EXISTS every
         # pass ran before 7.72.2 scanned every link once per picture (24 s for
         # 1,020 pictures x 86,763 links on a real log). ``NOT IN`` over the
@@ -14356,93 +14493,503 @@ class RequestLogStore:
         still_named = (
             "sha NOT IN (SELECT sha FROM request_images WHERE sha IS NOT NULL)"
         )
-        if "image_blobs" in owed:
-            # 7.95.0: a description stored within the grace is a picture whose
-            # request may still be in flight -- written before its row, exactly
-            # the case ``_MEDIA_JOB_ORPHAN_GRACE_SECONDS`` gives a video job.
-            # Kept, and the whole sweep owed again so it goes once the grace
-            # has passed if no link ever arrives.
-            fresh = time.time() - _MEDIA_JOB_ORPHAN_GRACE_SECONDS
+        # The same exemption the whole sweep applies, so the two find the same
+        # rows: a picture an old, pruned request carried may be described right
+        # now for a new one whose row is not written yet.
+        fresh = time.time() - _MEDIA_JOB_ORPHAN_GRACE_SECONDS
+        kept = False
+        for chunk in blob_chunks(image_shas):
             conn.execute(
-                "DELETE FROM image_blobs WHERE (sha IS NULL OR"
-                f" {still_named}) AND (described_at IS NULL OR described_at <= ?)",
-                (fresh,),
+                "DELETE FROM image_blobs WHERE sha IN"
+                f" ({', '.join('?' * len(chunk))}) AND {still_named}"
+                " AND (described_at IS NULL OR described_at <= ?)",
+                [*chunk, fresh],
             )
-            if conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM image_blobs WHERE described_at > ?"
-                f" AND (sha IS NULL OR {still_named}))",
-                (fresh,),
-            ).fetchone()[0]:
-                self._owe_full_sweeps("image_blobs")
-        else:
-            # The same exemption, so the two sweeps still find the same rows:
-            # a picture an old, pruned request carried may be described right
-            # now for a new one whose row is not written yet.
-            fresh = time.time() - _MEDIA_JOB_ORPHAN_GRACE_SECONDS
-            kept = False
-            for chunk in blob_chunks(image_shas):
+            # A primary-key lookup, not a scan of the links: a fresh row
+            # still named by a link is owed a sweep it will survive, which
+            # costs one whole sweep and deletes nothing it should not.
+            kept = kept or bool(
                 conn.execute(
-                    "DELETE FROM image_blobs WHERE sha IN"
-                    f" ({', '.join('?' * len(chunk))}) AND {still_named}"
-                    " AND (described_at IS NULL OR described_at <= ?)",
+                    "SELECT EXISTS (SELECT 1 FROM image_blobs WHERE sha IN"
+                    f" ({', '.join('?' * len(chunk))}) AND described_at > ?)",
                     [*chunk, fresh],
-                )
-                # A primary-key lookup, not a scan of the links: a fresh row
-                # still named by a link is owed a sweep it will survive, which
-                # costs one whole sweep and deletes nothing it should not.
-                kept = kept or bool(
-                    conn.execute(
-                        "SELECT EXISTS (SELECT 1 FROM image_blobs WHERE sha IN"
-                        f" ({', '.join('?' * len(chunk))}) AND described_at > ?)",
-                        [*chunk, fresh],
-                    ).fetchone()[0]
-                )
-            if kept:
-                self._owe_full_sweeps("image_blobs")
+                ).fetchone()[0]
+            )
+        if kept:
+            self._owe_full_sweeps("image_blobs")
         # Generated media follow the same rule, and a stored file goes with
         # its last row. The files are deleted here, on the writer thread,
         # never on the event loop.
-        media_shas: set[str] = set()
-        if "request_media" in owed:
-            conn.execute(
-                "DELETE FROM request_media WHERE NOT EXISTS ("
-                " SELECT 1 FROM requests WHERE requests.id ="
-                " request_media.request_id)"
-            )
-        else:
-            media_shas = follow("request_media", " RETURNING sha256")
+        media_shas = follow("request_media", " RETURNING sha256")
         orphaned_media: list[str] = []
-        if "media_blobs" in owed:
-            orphaned_media = [
+        for chunk in blob_chunks(media_shas):
+            unnamed = (
+                f"sha256 IN ({', '.join('?' * len(chunk))})"
+                " AND NOT EXISTS (SELECT 1 FROM request_media"
+                " WHERE request_media.sha256 = media_blobs.sha256)"
+            )
+            orphaned_media.extend(
                 str(row[0])
                 for row in conn.execute(
-                    "SELECT sha256 FROM media_blobs WHERE stored = 1"
-                    " AND NOT EXISTS (SELECT 1 FROM request_media"
-                    " WHERE request_media.sha256 = media_blobs.sha256)"
+                    f"SELECT sha256 FROM media_blobs WHERE stored = 1 AND {unnamed}",
+                    chunk,
                 )
-            ]
-            conn.execute(
-                "DELETE FROM media_blobs WHERE NOT EXISTS ("
-                " SELECT 1 FROM request_media WHERE request_media.sha256 ="
-                " media_blobs.sha256)"
             )
-        else:
-            for chunk in blob_chunks(media_shas):
-                unnamed = (
-                    f"sha256 IN ({', '.join('?' * len(chunk))})"
-                    " AND NOT EXISTS (SELECT 1 FROM request_media"
-                    " WHERE request_media.sha256 = media_blobs.sha256)"
-                )
-                orphaned_media.extend(
-                    str(row[0])
-                    for row in conn.execute(
-                        f"SELECT sha256 FROM media_blobs WHERE stored = 1 AND {unnamed}",
-                        chunk,
-                    )
-                )
-                conn.execute(f"DELETE FROM media_blobs WHERE {unnamed}", chunk)
+            conn.execute(f"DELETE FROM media_blobs WHERE {unnamed}", chunk)
         if orphaned_media:
             delete_media_files(media_root(self._db_path), orphaned_media)
+
+    # ------------------------------------------------- whole-table sweep job
+    #
+    # ``_ORPHAN_SWEEP_PREDICATES`` is the eight whole-table statements every
+    # prune ran before 7.72.2, and what a debt still owes. On the live 6 GB log
+    # one pass of them blocked the writer for ~78 s and read ~4.5 GB (measured
+    # 2026-12-06), so since 8.86.5 they are paid the way the history conversion
+    # pays its own work: on the writer's idle branch, one bounded key range per
+    # chunk, resumable through a marker, and skipped entirely after a clean
+    # stop. Every chunk reads only rows no earlier chunk covered, so a table is
+    # still scanned exactly once per obligation.
+
+    def _run_orphan_sweep(self, conn: sqlite3.Connection, deadline: float) -> bool:
+        """Writer thread: one slice of the owed whole-table sweeps. True when done.
+
+        Each chunk is one key range of one table, in ``_ORPHAN_SWEEP_TABLES``
+        order, with its progress marker committed in the same transaction. The
+        queue is checked between chunks, so a request queued behind the sweep
+        waits for one chunk, never for a table.
+        """
+        if not self._sweep_job_lock.acquire(blocking=False):
+            # Another thread is sweeping; it will get to the rest.
+            return False
+        try:
+            if self._sweep_plan is None:
+                self._open_orphan_sweep(conn)
+            elif not self._sweep_plan:
+                # The last plan finished. A debt that arrived meanwhile (an
+                # image described while the sweep ran) opens the next one; with
+                # none, this costs a lock and no SQL.
+                with self._sweep_lock:
+                    if not (self._startup_sweeps_owed or self._full_sweeps_owed):
+                        return True
+                self._open_orphan_sweep(conn)
+            while self._sweep_plan:
+                if time.monotonic() >= deadline or not self._queue.empty():
+                    return False
+                self._orphan_sweep_chunk(conn)
+            return True
+        except sqlite3.Error as exc:
+            # The plan (in memory and in the marker) is where it was; the next
+            # idle tick resumes from the same key.
+            logger.warning("Request log orphan sweep paused: {}", exc)
+            return False
+        finally:
+            self._sweep_job_lock.release()
+
+    def _open_orphan_sweep(self, conn: sqlite3.Connection) -> None:
+        """Writer thread: take every owed table and start (or finish) the plan."""
+
+        with self._sweep_lock:
+            owed = self._startup_sweeps_owed | self._full_sweeps_owed
+            self._startup_sweeps_owed.clear()
+            self._full_sweeps_owed.clear()
+            now = time.monotonic()
+            delayed = {
+                table for table in owed if self._sweep_not_before.get(table, 0.0) > now
+            }
+            owed -= delayed
+            for table in owed:
+                self._sweep_not_before.pop(table, None)
+            if delayed:
+                # Still owed; the plan picks it up once its deadline passes.
+                self._full_sweeps_owed.update(delayed)
+        # A link table swept whole may drop links whose blobs were never
+        # collected, so its blob table is swept whole with it.
+        for link, blob in _LINK_BLOB_TABLES:
+            if link in owed:
+                owed.add(blob)
+        plan = [table for table in _ORPHAN_SWEEP_TABLES if table in owed]
+        self._sweep_through = {}
+        self._sweep_hi = {table: self._sweep_high_water(conn, table) for table in plan}
+        self._sweep_plan = plan
+        if plan:
+            self._save_orphan_sweep(conn)
+        elif self._meta_get(conn, _ORPHAN_SWEEP_KEY) is not None:
+            # Nothing owed, and a dead process left its marker: clear it once.
+            self._clear_orphan_sweep(conn)
+
+    def _orphan_sweep_chunk(self, conn: sqlite3.Connection) -> None:
+        """Writer thread: sweep the next key range of the plan's first table.
+
+        The DELETE and the marker that records how far it got are one
+        transaction: a crash either keeps the progress with the deletes or
+        loses both, so a resumed sweep can never skip a range.
+        """
+
+        if not self._sweep_plan:
+            return
+        table = self._sweep_plan[0]
+        key = _ORPHAN_SWEEP_KEYS[table]
+        hi = self._sweep_hi.get(table)
+        if hi is None:
+            # Empty when the plan was opened: nothing to walk.
+            self._finish_swept_table(conn, table)
+            return
+        cursor = self._sweep_through.get(table)
+        predicate, grace = _ORPHAN_SWEEP_PREDICATES[table]
+        if grace == "grace":
+            args: list[Any] = [time.time() - _MEDIA_JOB_ORPHAN_GRACE_SECONDS]
+        else:
+            args = []
+        if key == "rowid":
+            base = 0 if cursor is None else int(cursor)
+            upper = min(int(hi), base + self._sweep_chunk_rows)
+            done = upper >= int(hi)
+        else:
+            upper = self._sweep_text_bound(
+                conn, table, key, cursor, self._sweep_chunk_rows
+            )
+            done = upper is None
+        bound = upper if upper is not None else hi
+        if cursor is None:
+            clause = f"{key} <= ?"
+            range_args: list[Any] = [bound]
+        else:
+            clause = f"{key} > ? AND {key} <= ?"
+            range_args = [cursor, bound]
+        started = time.perf_counter()
+        files: list[str] = []
+        with conn:
+            if table == "media_blobs":
+                # The stored file goes with its last row, and only after the
+                # delete below commits.
+                files = [
+                    str(row[0])
+                    for row in conn.execute(
+                        f"SELECT sha256 FROM media_blobs WHERE {clause}"
+                        f" AND stored = 1 AND {predicate}",
+                        [*range_args, *args],
+                    )
+                ]
+            conn.execute(
+                f"DELETE FROM {table} WHERE {clause} AND {predicate}",
+                [*range_args, *args],
+            )
+            if done:
+                self._sweep_plan.pop(0)
+                self._sweep_through.pop(table, None)
+                self._sweep_hi.pop(table, None)
+            else:
+                self._sweep_through[table] = upper
+            self._write_orphan_sweep(conn)
+        if files:
+            # After the delete committed: a file whose row survives must never
+            # go first. A failure here costs the file, never the sweep.
+            try:
+                delete_media_files(media_root(self._db_path), files)
+            except Exception as exc:
+                logger.warning("Request log media file cleanup failed: {}", exc)
+        if done and table == "image_blobs" and self._image_sweep_kept_fresh(conn):
+            # 7.95.0, the whole-sweep half: a description inside the grace is
+            # kept even unnamed, and the sweep owed again so it goes once the
+            # grace has passed -- the next plan, exactly as the next pass did.
+            # Delayed, or an unnamed fresh row would re-owe the sweep that keeps
+            # finding it on every idle tick.
+            self._owe_full_sweeps_after(_IMAGE_SWEEP_REOWE_SECONDS, "image_blobs")
+        elapsed = time.perf_counter() - started
+        if elapsed > _SWEEP_SLICE_SECONDS:
+            self._sweep_chunk_rows = max(
+                _SWEEP_CHUNK_ROWS_MIN, self._sweep_chunk_rows // 2
+            )
+        elif elapsed < _SWEEP_SLICE_SECONDS / 4:
+            self._sweep_chunk_rows = min(
+                _SWEEP_CHUNK_ROWS_MAX, self._sweep_chunk_rows * 2
+            )
+
+    def _finish_swept_table(self, conn: sqlite3.Connection, table: str) -> None:
+        """Writer thread: drop a table that had nothing to walk from the plan."""
+
+        if not self._sweep_plan:
+            return
+        self._sweep_plan.pop(0)
+        self._sweep_through.pop(table, None)
+        self._sweep_hi.pop(table, None)
+        # Own transaction: a bare DELETE here would leave one open and break
+        # the next ``BEGIN IMMEDIATE`` on this connection.
+        with conn:
+            self._write_orphan_sweep(conn)
+
+    @staticmethod
+    def _sweep_high_water(conn: sqlite3.Connection, table: str) -> Any:
+        """The largest key the table holds now, so the chunk walk has an end.
+
+        Rows written while a sweep runs have larger keys for the rowid tables;
+        a row inserted under the text-keyed table after its range was walked is
+        a *new* row, written with its request in one transaction, so it cannot
+        be an orphan and missing it costs nothing.
+        """
+        key = _ORPHAN_SWEEP_KEYS[table]
+        row = conn.execute(f"SELECT MAX({key}) FROM {table}").fetchone()
+        return None if row is None else row[0]
+
+    @staticmethod
+    def _sweep_text_bound(
+        conn: sqlite3.Connection,
+        table: str,
+        key: str,
+        cursor: str | None,
+        rows: int,
+    ) -> str | None:
+        """The key ``rows`` rows past ``cursor``, or None when that is the last.
+
+        Interpolated names are module constants (``_ORPHAN_SWEEP_KEYS``); the
+        window size and cursor are bound.
+        """
+        if cursor is None:
+            row = conn.execute(
+                f"SELECT {key} FROM {table} ORDER BY {key} LIMIT 1 OFFSET ?",
+                (rows - 1,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                f"SELECT {key} FROM {table} WHERE {key} > ?"
+                f" ORDER BY {key} LIMIT 1 OFFSET ?",
+                (cursor, rows - 1),
+            ).fetchone()
+        return None if row is None else str(row[0])
+
+    @staticmethod
+    def _image_sweep_kept_fresh(conn: sqlite3.Connection) -> bool:
+        """Whether an unnamed, freshly described picture is still exempt."""
+
+        fresh = time.time() - _MEDIA_JOB_ORPHAN_GRACE_SECONDS
+        return bool(
+            conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM image_blobs WHERE described_at > ?"
+                " AND (sha IS NULL OR sha NOT IN"
+                " (SELECT sha FROM request_images WHERE sha IS NOT NULL)))",
+                (fresh,),
+            ).fetchone()[0]
+        )
+
+    def _write_orphan_sweep(self, conn: sqlite3.Connection) -> None:
+        """Persist the plan and its cursors; called inside the caller's transaction."""
+
+        if not self._sweep_plan:
+            conn.execute(
+                "DELETE FROM request_log_meta WHERE key = ?", (_ORPHAN_SWEEP_KEY,)
+            )
+            return
+        state = {
+            "v": 1,
+            "plan": list(self._sweep_plan),
+            "through": dict(self._sweep_through),
+            "hi": dict(self._sweep_hi),
+        }
+        self._meta_set(conn, _ORPHAN_SWEEP_KEY, json.dumps(state, sort_keys=True))
+
+    def _save_orphan_sweep(self, conn: sqlite3.Connection) -> None:
+        with conn:
+            self._write_orphan_sweep(conn)
+
+    def _clear_orphan_sweep(self, conn: sqlite3.Connection) -> None:
+        with conn:
+            conn.execute(
+                "DELETE FROM request_log_meta WHERE key = ?", (_ORPHAN_SWEEP_KEY,)
+            )
+
+    def _reset_orphan_sweep(self, conn: sqlite3.Connection) -> None:
+        """Writer thread, once per process: forget a marker a dead process left.
+
+        An unclean start owes every table from the beginning: a debt the dead
+        process had not yet paid (a re-write, a description) is not in its
+        marker, and a range it had already walked can have become orphaned
+        since. Starting the walk over is the only safe reading, and it is what
+        every release before this one did.
+        """
+        if self._meta_get(conn, _ORPHAN_SWEEP_KEY) is not None:
+            self._clear_orphan_sweep(conn)
+        self._sweep_plan = None
+        self._sweep_through = {}
+        self._sweep_hi = {}
+
+    # ---------------------------------------------- clean-shutdown marker ---
+
+    def _consume_clean_shutdown(self, conn: sqlite3.Connection) -> None:
+        """Writer thread, once per process: trade a clean stop for its sweep.
+
+        ``_mark_clean_shutdown`` wrote a marker only when the previous process
+        had drained with nothing owed and no sweep in flight, so nothing can
+        have become orphaned since the last whole-table sweep; that marker is
+        what lets this process start with no sweep at all. It is consumed --
+        deleted -- here, before this process's session row exists, so a crash
+        after this point leaves no marker and the next start sweeps, which is
+        the conservative side.
+
+        Anything that weakens the claim keeps the startup sweep owed: a sweep
+        marker still present, a session newer than the marker's, another store
+        heartbeating this log, or a high-water key that moved since.
+        """
+        if self._sweep_plan is not None:
+            # The writer session was restarted inside this process: its plan
+            # and debts are in memory and still stand.
+            return
+        try:
+            raw = self._meta_get(conn, _CLEAN_SHUTDOWN_KEY)
+            if raw is None:
+                self._reset_orphan_sweep(conn)
+                return
+            state: Any = None
+            with contextlib.suppress(ValueError, TypeError):
+                state = json.loads(raw)
+            valid = isinstance(state, dict) and self._clean_shutdown_holds(conn, state)
+            # Consumed either way: a claim that no longer holds must not
+            # survive to be read by a later start.
+            with conn:
+                conn.execute(
+                    "DELETE FROM request_log_meta WHERE key = ?",
+                    (_CLEAN_SHUTDOWN_KEY,),
+                )
+            if valid:
+                with self._sweep_lock:
+                    self._startup_sweeps_owed.clear()
+                logger.debug(
+                    "Request log orphan sweep skipped: the last stop was clean"
+                )
+            else:
+                self._reset_orphan_sweep(conn)
+        except sqlite3.Error as exc:
+            # The startup sweep stays owed, which is the conservative side.
+            logger.warning("Request log clean-shutdown marker unreadable: {}", exc)
+
+    def _clean_shutdown_holds(
+        self, conn: sqlite3.Connection, state: dict[str, Any]
+    ) -> bool:
+        """Whether a read clean-shutdown marker still describes this log."""
+
+        session = state.get("session")
+        marks = state.get("watermarks")
+        if not isinstance(session, int) or not isinstance(marks, dict):
+            return False
+        if state.get("v") != 1:
+            return False
+        if self._meta_get(conn, _ORPHAN_SWEEP_KEY) is not None:
+            # A sweep was in flight when the marker was written: impossible by
+            # construction, and unreadable as a claim if it ever appears.
+            return False
+        newest = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM server_sessions"
+        ).fetchone()[0]
+        if int(newest) > session:
+            # Another store opened after the clean stop: its writes are not
+            # covered by it.
+            return False
+        if self._foreign_session_active(conn, session):
+            return False
+        return self._sweep_watermarks(conn) == marks
+
+    def _mark_clean_shutdown(
+        self, conn: sqlite3.Connection, session_id: int | None
+    ) -> None:
+        """Writer thread, at the end of a drain: claim this log is orphan-free.
+
+        The ordering that makes the claim true: this runs after the last
+        queued record has been committed and after the final session touch, so
+        every row this process wrote is in the database; and it runs only when
+        nothing is owed and no sweep is in flight, so no write of this process
+        can have left an orphan unswept. A store that cannot make the claim
+        DELETES any existing marker -- another store's clean stop says nothing
+        about this one's writes, and a stale claim is worse than none.
+        """
+        with self._sweep_lock:
+            pending = bool(self._startup_sweeps_owed or self._full_sweeps_owed)
+        try:
+            started = (
+                None
+                if session_id is None
+                else conn.execute(
+                    "SELECT started_at FROM server_sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+            )
+            claimable = (
+                started is not None
+                and not pending
+                and not self._sweep_plan
+                and self._meta_get(conn, _ORPHAN_SWEEP_KEY) is None
+                # A store that went quiet before this session started is dead;
+                # anything it left was swept at this start. One that beat since
+                # may be writing the log right now.
+                and not self._foreign_session_active(
+                    conn, session_id, since=float(started[0])
+                )
+            )
+            if not claimable:
+                with conn:
+                    conn.execute(
+                        "DELETE FROM request_log_meta WHERE key = ?",
+                        (_CLEAN_SHUTDOWN_KEY,),
+                    )
+                return
+            state = {
+                "v": 1,
+                "session": session_id,
+                "pid": os.getpid(),
+                "at": time.time(),
+                "watermarks": self._sweep_watermarks(conn),
+            }
+            with conn:
+                self._meta_set(
+                    conn, _CLEAN_SHUTDOWN_KEY, json.dumps(state, sort_keys=True)
+                )
+        except sqlite3.Error as exc:
+            # The next start sweeps; that is the cost of a claim not written.
+            logger.warning("Request log clean-shutdown claim not written: {}", exc)
+
+    @staticmethod
+    def _foreign_session_active(
+        conn: sqlite3.Connection,
+        own_session: int | None,
+        *,
+        since: float | None = None,
+    ) -> bool:
+        """Whether another store may be writing this log.
+
+        ``since`` is the moment writes before which this store's own claim
+        already covers: its session's ``started_at`` at close (a store that
+        went quiet before this one started is dead, and whatever it left was
+        swept at this start), or None at consume, where the marker was written
+        seconds or hours ago and the heartbeat window is the only safe read.
+        """
+
+        cutoff = (
+            time.time() - _SWEEP_FOREIGN_SESSION_SECONDS if since is None else since
+        )
+        return bool(
+            conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM server_sessions"
+                " WHERE id IS NOT ? AND last_seen_at >= ?)",
+                (own_session, cutoff),
+            ).fetchone()[0]
+        )
+
+    @staticmethod
+    def _sweep_watermarks(conn: sqlite3.Connection) -> dict[str, Any]:
+        """The largest key of every swept table, as the clean claim records it.
+
+        A later start compares these before believing the claim, so a row
+        written to one of these tables by anything else -- another tool, a
+        direct edit, a VACUUM renumbering rowids -- turns the claim into a
+        sweep. Each is O(1) on its key index.
+        """
+        marks: dict[str, Any] = {}
+        for table, key in _ORPHAN_SWEEP_KEYS.items():
+            marks[table] = conn.execute(f"SELECT MAX({key}) FROM {table}").fetchone()[0]
+        # ``requests`` too: deleting request rows is what makes links orphans,
+        # and that must never happen behind a claim's back.
+        marks["requests"] = conn.execute("SELECT MAX(rowid) FROM requests").fetchone()[
+            0
+        ]
+        return marks
 
     @staticmethod
     def _sweep_tool_catalogues(conn: sqlite3.Connection) -> None:
