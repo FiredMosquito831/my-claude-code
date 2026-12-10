@@ -186,7 +186,8 @@ def test_parse_cli_event_error_logs_text_when_log_raw_cli_enabled():
     assert secret in flat
 
 
-def test_count_tokens_unexpected_error_default_logs_exclude_exception_text():
+@pytest.mark.asyncio
+async def test_count_tokens_unexpected_error_default_logs_exclude_exception_text():
     settings = Settings()
     assert settings.log_api_error_tracebacks is False
     secret = "count-tokens-leak-xyz"
@@ -209,7 +210,7 @@ def test_count_tokens_unexpected_error_default_logs_exclude_exception_text():
         patch.object(request_errors.logger, "error") as log_err,
         pytest.raises(HTTPException),
     ):
-        service.count(req)
+        await service.count(req)
 
     blob = _flatten_log_calls(log_err)
     assert secret not in blob

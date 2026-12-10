@@ -88,6 +88,7 @@ from my_claude_code.config.proxy_chains import (
 from my_claude_code.config.server_urls import local_admin_url, local_proxy_root_url
 from my_claude_code.config.settings import Settings, get_settings, parse_lockout_tiers
 from my_claude_code.core import request_tasks
+from my_claude_code.core.anthropic import close_token_pool
 from my_claude_code.core.diagnostics import redact_sensitive_error_text
 from my_claude_code.core.loop_health import loop_health
 from my_claude_code.core.proxy_rotation import configure_proxy_rotation
@@ -2073,6 +2074,14 @@ class ApplicationRuntime:
         await best_effort(
             "finalize_pool.close",
             close_finalize_pool(),
+            log_verbose_errors=self.settings.log_api_error_tracebacks,
+        )
+        # The token pool's own retirement, beside the finalize pool's. A count
+        # holds nothing that must survive, so this cancels what is queued and
+        # leaves a running one to finish on its own.
+        await best_effort(
+            "token_pool.close",
+            close_token_pool(),
             log_verbose_errors=self.settings.log_api_error_tracebacks,
         )
         # Every free-text search stopped where it is (an interrupt, a

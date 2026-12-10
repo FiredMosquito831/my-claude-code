@@ -134,7 +134,7 @@ async def _run(
     *routed: RoutedMessagesRequest,
 ) -> list[RouteAttemptRecord]:
     records: list[RouteAttemptRecord] = []
-    stream = _executor(providers).stream(
+    stream = await _executor(providers).stream(
         RoutedMessagesPlan(routed),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",

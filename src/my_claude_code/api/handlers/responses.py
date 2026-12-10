@@ -201,7 +201,7 @@ class ResponsesHandler:
             capture.set_routing(plan.primary)
 
             streamed = capture.wrap(
-                self._provider_executor.stream(
+                await self._provider_executor.stream(
                     plan,
                     wire_api="responses",
                     raw_log_label="FULL_RESPONSES_PAYLOAD",

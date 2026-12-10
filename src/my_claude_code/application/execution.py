@@ -31,6 +31,7 @@ from my_claude_code.core.anthropic import (
     SystemContent,
     Tool,
     anthropic_request_snapshot,
+    count_tokens_async,
     get_token_count,
 )
 from my_claude_code.core.anthropic.stream_contracts import (
@@ -875,7 +876,7 @@ class ProviderExecutor:
             raise _all_paused_failure(plan.paused_env_var)
         return plan.attempts[order[0]]
 
-    def stream(
+    async def stream(
         self,
         plan: RoutedMessagesPlan,
         *,
@@ -886,7 +887,13 @@ class ProviderExecutor:
         on_attempt: AttemptObserver | None = None,
         on_attempt_result: AttemptResultObserver | None = None,
     ) -> AsyncIterator[str]:
-        """Preflight synchronously, then return the traced provider stream.
+        """Preflight, count, then return the traced provider stream.
+
+        Preflight stays synchronous and ahead of everything else: a request
+        that cannot be converted at all must not pay for tokenization first.
+        The count itself runs on the token pool (``count_tokens_async``), so it
+        no longer holds the loop, and it returns the same integer the
+        synchronous estimator always did.
 
         Attempts are tried in order until one commits to the wire; past that
         point a failure propagates instead of moving to the next model, because
@@ -970,8 +977,11 @@ class ProviderExecutor:
         # Counted once and used twice: the input usage the client is told
         # about, and how much of the model's context window its answer still
         # has to fit in. Deliberately after preflight -- a request that cannot
-        # be converted at all should not pay for tokenization first.
-        input_tokens = self._token_counter(
+        # be converted at all should not pay for tokenization first -- and on
+        # the token pool rather than the loop: one 1 MB prompt is 220 ms of
+        # tiktoken, and a burst of them used to hold every other request.
+        input_tokens = await count_tokens_async(
+            self._token_counter,
             plan.primary.request.messages,
             plan.primary.request.system,
             plan.primary.request.tools,
@@ -1046,7 +1056,8 @@ class ProviderExecutor:
                     # carries the answer so far and the nudge, and the number
                     # the client was told about describes neither. One extra
                     # tokenization per resume, paid only on the rescue path.
-                    attempt_input_tokens = self._token_counter(
+                    attempt_input_tokens = await count_tokens_async(
+                        self._token_counter,
                         routed.request.messages,
                         routed.request.system,
                         routed.request.tools,

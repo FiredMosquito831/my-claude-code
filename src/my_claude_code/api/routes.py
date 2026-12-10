@@ -248,7 +248,7 @@ async def count_tokens(
 ):
     """Count tokens for a request."""
     handler = TokenCountHandler(settings, token_counter=get_token_count)
-    return handler.count(request_data, request_id=get_request_id(request))
+    return await handler.count(request_data, request_id=get_request_id(request))
 
 
 @router.api_route("/v1/messages/count_tokens", methods=["HEAD", "OPTIONS"])

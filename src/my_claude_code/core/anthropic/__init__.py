@@ -82,7 +82,12 @@ from .structured_output import (
     to_responses_text_format,
 )
 from .thinking import ContentChunk, ContentType, ThinkTagParser
-from .tokens import count_text_tokens, get_token_count
+from .tokens import (
+    close_token_pool,
+    count_text_tokens,
+    count_tokens_async,
+    get_token_count,
+)
 from .tool_changes import (
     TOOL_CHANGE_BLOCK_TYPES,
     ToolChangeFold,
@@ -162,7 +167,9 @@ __all__ = [
     "attach_structured_output_schema",
     "build_base_request_body",
     "carries_tool_changes",
+    "close_token_pool",
     "count_text_tokens",
+    "count_tokens_async",
     "disables_parallel_tool_use",
     "dump_messages_request",
     "effective_structured_output_spec",

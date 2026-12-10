@@ -1,6 +1,11 @@
 """Token estimation for Anthropic-compatible requests."""
 
+import asyncio
+import contextvars
 import json
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 
 from loguru import logger
 
@@ -186,3 +191,75 @@ def get_token_count(
         total_tokens += len(tools) * 5
 
     return max(1, total_tokens)
+
+
+#: Worker threads for token estimation.
+#:
+#: A count is exactly the shape a thread exists for: pure CPU that releases the
+#: GIL -- measured, the loop ticked every 1.6 ms median, 13.2 ms max, while a
+#: worker encoded 1 MB -- against 220 ms of the loop held for one 1 MB prompt
+#: and up to 1,812 ms for a 16 MiB ``count_tokens`` body. The pool is MCC's own
+#: rather than the loop's default executor for the same reason the finalize
+#: pool exists (``api/finalize_pool.py``): a burst of large prompts must never
+#: queue an admin read, and a dashboard scan must never queue a count behind
+#: itself. Four workers keep up with far more concurrent requests than a
+#: desktop proxy sees. It is a module constant, not a setting.
+TOKEN_POOL_WORKERS = 4
+
+_pool_lock = threading.Lock()
+_pool: ThreadPoolExecutor | None = None
+
+
+def _executor() -> ThreadPoolExecutor:
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = ThreadPoolExecutor(
+                max_workers=TOKEN_POOL_WORKERS,
+                thread_name_prefix="mcc-tokens",
+            )
+        return _pool
+
+
+async def close_token_pool() -> None:
+    """Retire the pool; the next count builds a fresh one.
+
+    Called from the server's shutdown sequence beside the other pools. Nothing
+    is drained: a count is short arithmetic whose result is discarded when its
+    request is gone, so queued counts are cancelled and running ones finish on
+    their own. Detaching the pool first means a count that still arrives during
+    teardown gets a fresh pool instead of an error.
+    """
+    global _pool
+    with _pool_lock:
+        pool, _pool = _pool, None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+async def count_tokens_async(
+    token_counter: Callable[..., int],
+    messages: list[Message],
+    system: str | list[SystemContent] | None = None,
+    tools: list[Tool] | None = None,
+) -> int:
+    """Run one estimate on the token pool and await the identical integer.
+
+    ``token_counter`` is the caller's own estimator -- ``get_token_count``
+    unless a test supplied a double -- so the arithmetic and the seam are
+    unchanged; only the thread is. The context is copied the way
+    ``asyncio.to_thread`` copies it, because the estimator logs at DEBUG (the
+    unexpected-block fallback) and those records must keep the request's ids.
+
+    The count is deterministic and the encoder is stateless, so the value is
+    bit-for-bit the one the synchronous call would have returned.
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _executor(),
+        contextvars.copy_context().run,
+        token_counter,
+        messages,
+        system,
+        tools,
+    )

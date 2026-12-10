@@ -1065,7 +1065,7 @@ async def test_the_executor_installs_the_client_family(
         lambda _provider_id: provider,
         token_counter=lambda _messages, _system, _tools: 7,
     )
-    stream = executor.stream(
+    stream = await executor.stream(
         RoutedMessagesPlan((_routed(),)),
         wire_api=wire_api,
         raw_log_label="TEST",

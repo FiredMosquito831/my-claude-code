@@ -496,7 +496,7 @@ async def _run_chain(
     )
     chunks = [
         chunk
-        async for chunk in executor.stream(
+        async for chunk in await executor.stream(
             RoutedMessagesPlan(
                 (
                     _routed("chatgpt_oauth", "gpt-6-luna"),
@@ -1045,7 +1045,7 @@ async def test_chatgpt_oauth_and_responses_transport_hold_start_and_fallback(
     )
     chunks_oauth = [
         c
-        async for c in executor_oauth.stream(
+        async for c in await executor_oauth.stream(
             RoutedMessagesPlan(
                 (
                     _routed("chatgpt_oauth", "gpt-6-luna"),
@@ -1087,7 +1087,7 @@ async def test_chatgpt_oauth_and_responses_transport_hold_start_and_fallback(
         )
         chunks_tr = [
             c
-            async for c in executor_tr.stream(
+            async for c in await executor_tr.stream(
                 RoutedMessagesPlan(
                     (
                         _routed("opencode", "muse-spark"),

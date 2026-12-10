@@ -426,7 +426,7 @@ class VisionDescribeAdapter:
                 paused_reported_cost(),
                 background_scope(),
             ):
-                stream = self._executor.stream(
+                stream = await self._executor.stream(
                     plan,
                     wire_api="messages",
                     raw_log_label="DESCRIBE_PAYLOAD",

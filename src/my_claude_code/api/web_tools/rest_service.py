@@ -481,7 +481,7 @@ async def _run_grounded_synthesis(
             retry_first=lease.settings.fallback_retry_first,
             provider_lookup=lambda pid: _throttle_lookup(lease, pid),
         )
-        stream = executor.stream(
+        stream = await executor.stream(
             plan,
             wire_api="messages",
             raw_log_label="FULL_PAYLOAD",

@@ -1126,7 +1126,7 @@ async def run_routed_web_tool_loop(
             raw_log_label if step_index == 0 else f"{raw_log_label}_STEP_{step_index}"
         )
         step_payload = raw_log_payload if step_index == 0 else step_request.model_dump()
-        streamed = provider_executor.stream(
+        streamed = await provider_executor.stream(
             plan,
             wire_api=wire_api,
             raw_log_label=step_label,

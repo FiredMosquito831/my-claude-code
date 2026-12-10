@@ -189,7 +189,7 @@ async def test_executor_uses_structural_provider_port_and_preflights_eagerly() -
         token_counter=lambda _messages, _system, _tools: 17,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(routed),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -218,7 +218,7 @@ async def test_closing_executor_stream_closes_provider_stream_once() -> None:
         lambda _provider_id: provider,
         token_counter=lambda _messages, _system, _tools: 17,
     )
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(routed),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -241,7 +241,7 @@ async def test_stream_construction_failure_remains_deferred_to_iteration() -> No
         token_counter=lambda _messages, _system, _tools: 17,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -253,7 +253,8 @@ async def test_stream_construction_failure_remains_deferred_to_iteration() -> No
         await anext(stream)
 
 
-def test_executor_preflight_failure_stays_before_token_count_and_stream() -> None:
+@pytest.mark.asyncio
+async def test_executor_preflight_failure_stays_before_token_count_and_stream() -> None:
     provider = FailingPreflightProvider()
     token_counter = MagicMock(return_value=17)
     executor = ProviderExecutor(
@@ -262,7 +263,7 @@ def test_executor_preflight_failure_stays_before_token_count_and_stream() -> Non
     )
 
     with pytest.raises(ValueError, match="invalid provider request"):
-        executor.stream(
+        await executor.stream(
             _plan(),
             wire_api="messages",
             raw_log_label="FULL_PAYLOAD",
@@ -328,7 +329,7 @@ async def test_a_model_the_provider_does_not_list_is_still_served() -> None:
 
     chunks = [
         chunk
-        async for chunk in executor.stream(
+        async for chunk in await executor.stream(
             _plan(routed),
             wire_api="messages",
             raw_log_label="FULL_PAYLOAD",
@@ -358,7 +359,7 @@ async def test_fallback_runs_when_primary_fails_before_the_first_chunk() -> None
     executor = _executor({"primary": primary, "secondary": secondary})
     attempts: list[tuple[int, str]] = []
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -387,7 +388,7 @@ async def test_failure_after_the_first_chunk_is_never_retried_on_a_fallback() ->
     secondary = FakeProvider()
     executor = _executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -419,7 +420,7 @@ async def test_non_streaming_request_falls_back_after_the_first_chunk() -> None:
     executor = _executor({"primary": primary, "secondary": secondary})
     attempts: list[tuple[int, str]] = []
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big", stream=False),
             _routed_request("secondary", "small", stream=False),
@@ -451,7 +452,7 @@ async def test_every_attempt_is_announced_even_when_the_chain_is_exhausted() -> 
     attempts: list[tuple[int, str]] = []
 
     with pytest.raises(ValueError, match="invalid provider request"):
-        executor.stream(
+        await executor.stream(
             _plan(
                 _routed_request("primary", "big"),
                 _routed_request("secondary", "small"),
@@ -474,7 +475,7 @@ async def test_preflight_failure_moves_to_the_next_attempt() -> None:
     secondary = FakeProvider()
     executor = _executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -490,7 +491,10 @@ async def test_preflight_failure_moves_to_the_next_attempt() -> None:
     assert secondary.stream_calls != []
 
 
-def test_every_attempt_failing_preflight_raises_the_last_error_synchronously() -> None:
+@pytest.mark.asyncio
+async def test_every_attempt_failing_preflight_raises_the_last_error_synchronously() -> (
+    None
+):
     providers = {
         "primary": FailingPreflightProvider(),
         "secondary": FailingPreflightProvider(),
@@ -498,7 +502,7 @@ def test_every_attempt_failing_preflight_raises_the_last_error_synchronously() -
     executor = _executor(providers)
 
     with pytest.raises(ValueError, match="invalid provider request"):
-        executor.stream(
+        await executor.stream(
             _plan(
                 _routed_request("primary", "big"),
                 _routed_request("secondary", "small"),
@@ -516,7 +520,7 @@ async def test_last_attempt_failure_propagates_its_own_error() -> None:
     secondary = ScriptedProvider(chunks=(), error=RuntimeError("second down"))
     executor = _executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -597,7 +601,7 @@ async def test_a_model_that_sends_no_first_token_hands_over_to_the_fallback() ->
     secondary = FakeProvider()
     executor = _deadline_executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -623,7 +627,7 @@ async def test_the_first_token_deadline_stops_applying_once_output_started() -> 
         total_timeout=0.0,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -649,7 +653,7 @@ async def test_a_committed_stall_ends_at_the_total_budget() -> None:
         total_timeout=0.05,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("primary", "big")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -687,7 +691,7 @@ async def test_the_chain_is_not_extended_once_the_budget_is_spent() -> None:
         total_timeout=0.05,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big", stream=False),
             _routed_request("secondary", "small", stream=False),
@@ -723,7 +727,7 @@ async def test_a_silent_primary_cannot_spend_the_whole_budget() -> None:
         total_timeout=0.2,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -754,7 +758,7 @@ async def test_a_producing_stream_is_not_cut_short_by_the_share() -> None:
         total_timeout=0.4,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -778,7 +782,7 @@ async def test_deadlines_disabled_never_abandon_an_attempt() -> None:
         {"primary": primary}, first_token_timeout=0.0, total_timeout=0.0
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("primary", "big")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -800,7 +804,7 @@ async def test_an_upstream_timeout_is_not_reported_as_a_routing_deadline() -> No
         total_timeout=30.0,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -831,7 +835,7 @@ async def test_a_model_benched_by_earlier_failures_is_skipped_entirely() -> None
     )
     attempts: list[tuple[int, str]] = []
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -857,7 +861,7 @@ async def test_a_served_request_clears_the_models_failure_streak() -> None:
     health.record_failure("primary/big", failure_kind="upstream")
     executor = _deadline_executor({"primary": provider}, health=health)
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("primary", "big")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -895,7 +899,7 @@ async def test_a_rescued_request_records_why_the_primary_was_abandoned() -> None
     second = _routed_request(provider_id="healthy")
     attempts, observer = _attempt_log()
 
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda provider_id: providers[provider_id],
         token_counter=lambda _m, _s, _t: 1,
     ).stream(
@@ -925,7 +929,7 @@ async def test_a_model_the_chain_never_reached_says_so() -> None:
     provider = FakeProvider()
     attempts, observer = _attempt_log()
 
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda _provider_id: provider,
         token_counter=lambda _m, _s, _t: 1,
     ).stream(
@@ -966,7 +970,7 @@ async def test_a_model_benched_by_recent_failures_is_recorded_as_benched() -> No
     health.record_failure("sick/provider-model", failure_kind="upstream")
     attempts, observer = _attempt_log()
 
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda _provider_id: FakeProvider(),
         token_counter=lambda _m, _s, _t: 1,
         health=health,
@@ -1005,7 +1009,7 @@ async def test_an_exhausted_chain_records_every_failure_not_just_the_last() -> N
     )
 
     with pytest.raises(ValueError):
-        executor.stream(
+        await executor.stream(
             _plan(
                 _routed_request(provider_id="a"),
                 _routed_request(provider_id="b"),
@@ -1048,7 +1052,7 @@ async def test_an_execution_failure_is_named_by_its_kind_not_its_class() -> None
         "limited": RateLimited(),
         "ok": FakeProvider(),
     }
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda provider_id: providers[provider_id],
         token_counter=lambda _m, _s, _t: 1,
     ).stream(
@@ -1082,7 +1086,7 @@ async def test_a_stream_that_dies_after_preflight_is_recorded_as_failed() -> Non
     providers: dict[str, ProviderPort] = {"broken": broken, "healthy": healthy}
     attempts, observer = _attempt_log()
 
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda provider_id: providers[provider_id],
         token_counter=lambda _m, _s, _t: 1,
     ).stream(
@@ -1212,7 +1216,7 @@ async def test_a_malformed_request_does_not_walk_the_whole_chain() -> None:
     attempts, observer = _attempt_log()
 
     with pytest.raises(ExecutionFailure):
-        _taxonomy_executor(
+        await _taxonomy_executor(
             {"first": broken, "second": healthy},
             skip_kinds=frozenset({FailureKind.INVALID_REQUEST}),
         ).stream(
@@ -1256,7 +1260,7 @@ async def test_every_other_failure_still_walks_the_chain() -> None:
                 )
 
         healthy = FakeProvider()
-        stream = _taxonomy_executor(
+        stream = await _taxonomy_executor(
             {"first": _Failing(), "second": healthy},
             skip_kinds=frozenset({FailureKind.INVALID_REQUEST}),
         ).stream(
@@ -1279,7 +1283,7 @@ async def test_every_other_failure_still_walks_the_chain() -> None:
 async def test_an_empty_skip_list_falls_back_on_absolutely_everything() -> None:
     """The literal reading of "a chain is for every error", if you want it."""
     healthy = FakeProvider()
-    stream = _taxonomy_executor(
+    stream = await _taxonomy_executor(
         {"first": _MalformedRequestProvider(), "second": healthy},
         skip_kinds=frozenset(),
     ).stream(
@@ -1358,7 +1362,7 @@ async def test_a_stream_that_goes_quiet_after_producing_is_stopped() -> None:
     the transport read timeout, minutes later, or forever.
     """
     provider = _ThenSilentProvider(before=(_TEXT,))
-    stream = _stall_executor({"primary": provider}, stall_timeout=0.05).stream(
+    stream = await _stall_executor({"primary": provider}, stall_timeout=0.05).stream(
         _plan(_routed_request(provider_id="primary")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -1412,7 +1416,7 @@ async def test_a_keepalive_does_not_count_as_progress() -> None:
             yield "event: message_stop\ndata: {}\n\n"
 
     provider = _PingsForever()
-    stream = _stall_executor({"primary": provider}, stall_timeout=0.1).stream(
+    stream = await _stall_executor({"primary": provider}, stall_timeout=0.1).stream(
         _plan(_routed_request(provider_id="primary")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -1455,7 +1459,9 @@ async def test_a_stream_that_keeps_producing_is_never_cut() -> None:
                 yield _TEXT
             yield "event: message_stop\ndata: {}\n\n"
 
-    stream = _stall_executor({"primary": _SlowButSteady()}, stall_timeout=0.1).stream(
+    stream = await _stall_executor(
+        {"primary": _SlowButSteady()}, stall_timeout=0.1
+    ).stream(
         _plan(_routed_request(provider_id="primary")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -1477,7 +1483,7 @@ async def test_a_buffered_request_that_stalls_falls_back_instead() -> None:
     """
     stalled = _ThenSilentProvider(before=(_TEXT,))
     healthy = FakeProvider()
-    stream = _stall_executor(
+    stream = await _stall_executor(
         {"primary": stalled, "secondary": healthy}, stall_timeout=0.05
     ).stream(
         _plan(
@@ -1518,7 +1524,7 @@ async def test_disabling_the_stall_guard_tolerates_a_long_pause() -> None:
             yield _TEXT
             yield "event: message_stop\ndata: {}\n\n"
 
-    stream = _stall_executor(
+    stream = await _stall_executor(
         {"primary": _PausesThenFinishes()}, stall_timeout=0.0, total_timeout=5.0
     ).stream(
         _plan(_routed_request(provider_id="primary")),
@@ -1619,7 +1625,7 @@ class _BufferedToolArgsProvider(FakeProvider):
 
 async def _run_buffered(provider: FakeProvider, request_id: str) -> list[str]:
     """Drive one attempt through the stall guard and return what reached the client."""
-    stream = _stall_executor({"primary": provider}, stall_timeout=0.3).stream(
+    stream = await _stall_executor({"primary": provider}, stall_timeout=0.3).stream(
         _plan(_routed_request(provider_id="primary")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -1715,7 +1721,7 @@ async def test_a_buffering_stream_that_goes_silent_is_still_stopped() -> None:
             await asyncio.sleep(3600)
             yield "event: never\n\n"
 
-    stream = _stall_executor(
+    stream = await _stall_executor(
         {"primary": _BuffersThenSilent()}, stall_timeout=0.3
     ).stream(
         _plan(_routed_request(provider_id="primary")),
@@ -1788,7 +1794,7 @@ async def test_a_context_overflow_moves_on_to_the_next_model() -> None:
     attempts, observer = _attempt_log()
     healthy = FakeProvider()
 
-    stream = _taxonomy_executor(
+    stream = await _taxonomy_executor(
         {"first": _ContextOverflowProvider(), "second": healthy},
         skip_kinds=frozenset({FailureKind.INVALID_REQUEST}),
     ).stream(
@@ -1817,7 +1823,7 @@ async def test_a_malformed_request_still_ends_the_route_beside_it() -> None:
     healthy = FakeProvider()
 
     with pytest.raises(ExecutionFailure):
-        _taxonomy_executor(
+        await _taxonomy_executor(
             {"first": _MalformedRequestProvider(), "second": healthy},
             skip_kinds=frozenset({FailureKind.INVALID_REQUEST}),
         ).stream(
@@ -1845,7 +1851,7 @@ async def test_an_operator_can_opt_back_into_aborting_on_a_context_overflow() ->
     healthy = FakeProvider()
 
     with pytest.raises(ExecutionFailure):
-        _taxonomy_executor(
+        await _taxonomy_executor(
             {"first": _ContextOverflowProvider(), "second": healthy},
             skip_kinds=parse_failure_kinds(settings.fallback_skip_kinds),
         ).stream(
@@ -1880,7 +1886,7 @@ async def test_the_default_policy_is_what_lets_a_context_overflow_fall_back() ->
 
     healthy = FakeProvider()
     providers = {"first": _ContextOverflowProvider(), "second": healthy}
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda provider_id: providers[provider_id],
         token_counter=lambda _m, _s, _t: 1,
     ).stream(
@@ -1906,7 +1912,7 @@ async def test_a_rate_limited_provider_is_stepped_over_rather_than_waited_on() -
     secondary = FakeProvider()
     executor = _executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "limited"),
             _routed_request("secondary", "free"),
@@ -1932,7 +1938,7 @@ async def test_the_last_model_is_tried_even_while_it_is_rate_limited() -> None:
     only.cooldown_seconds = 900.0
     executor = _executor({"only": only})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("only", "limited")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -1953,7 +1959,7 @@ async def test_a_cooldown_skip_is_recorded_as_its_own_verdict() -> None:
     records: list[RouteAttemptRecord] = []
     executor = _executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "limited"),
             _routed_request("secondary", "free"),
@@ -1988,7 +1994,7 @@ async def test_a_cooldown_skip_does_not_bench_the_model_it_skipped() -> None:
         {"primary": primary, "secondary": secondary}, health=health
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "limited"),
             _routed_request("secondary", "free"),
@@ -2068,7 +2074,7 @@ async def test_a_thinking_model_outlives_the_first_token_deadline() -> None:
         {"primary": primary, "secondary": secondary}, reasoning_answer_timeout=5.0
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "thinker"),
             _routed_request("secondary", "other"),
@@ -2092,7 +2098,7 @@ async def test_a_model_that_only_ever_thinks_hands_over_to_the_fallback() -> Non
         {"primary": primary, "secondary": secondary}, reasoning_answer_timeout=0.2
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "loops"),
             _routed_request("secondary", "answers"),
@@ -2113,7 +2119,7 @@ async def test_the_heartbeat_never_reaches_the_client() -> None:
     primary = ThinkingProvider(think_seconds=0.1)
     executor = _thinking_executor({"primary": primary}, reasoning_answer_timeout=5.0)
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("primary", "thinker")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -2140,7 +2146,7 @@ async def test_a_silent_model_is_still_judged_by_the_first_token_deadline() -> N
         {"primary": primary, "secondary": secondary}, reasoning_answer_timeout=3600.0
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "silent"),
             _routed_request("secondary", "answers"),
@@ -2315,7 +2321,7 @@ async def test_client_cancellation_publishes_an_interrupted_attempt_verdict() ->
         lambda _provider_id: provider,
         token_counter=lambda _m, _s, _t: 1,
     )
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request(provider_id="solo")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -2351,7 +2357,7 @@ async def test_a_post_commit_route_end_marks_downstream_models_unreachable() -> 
     attempts, observer = _attempt_log()
     executor = _executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request(provider_id="primary"),
             _routed_request(provider_id="secondary"),
@@ -2382,7 +2388,7 @@ async def test_sub_second_cooldowns_do_not_cost_the_chain_a_slot() -> None:
     secondary = FakeProvider()
     executor = _executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request(provider_id="primary"),
             _routed_request(provider_id="secondary"),
@@ -2405,7 +2411,7 @@ async def test_full_cooldowns_still_step_over_to_the_next_model() -> None:
     attempts, observer = _attempt_log()
     executor = _executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request(provider_id="primary"),
             _routed_request(provider_id="secondary"),
@@ -2429,7 +2435,7 @@ async def test_the_last_candidate_is_never_stepped_over_for_cooldown() -> None:
     provider.cooldown_seconds = 30.0
     executor = _executor({"solo": provider})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request(provider_id="solo")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -2582,7 +2588,7 @@ async def test_the_failure_kind_reaches_the_health_registry() -> None:
         health=registry,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -2610,7 +2616,7 @@ async def test_an_unclassified_failure_reports_no_kind_rather_than_raising() -> 
         health=registry,
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -2645,7 +2651,7 @@ async def test_retry_once_applies_to_every_request_not_once_per_process() -> Non
 
     async def run(request_id: str) -> list[tuple[int, str]]:
         seen: list[tuple[int, str]] = []
-        stream = executor.stream(
+        stream = await executor.stream(
             _plan(
                 _routed_request("primary", "big"),
                 _routed_request("secondary", "small"),
@@ -2711,7 +2717,7 @@ async def test_a_configured_step_over_floor_decides_which_cooldowns_are_routed()
             token_counter=lambda _messages, _system, _tools: 17,
             policy=RouteExecutionPolicy(cooldown_step_over_floor=floor),
         )
-        stream = executor.stream(
+        stream = await executor.stream(
             _plan(
                 _routed_request(provider_id="primary"),
                 _routed_request(provider_id="secondary"),
@@ -2808,7 +2814,7 @@ async def test_a_committed_text_stall_ends_the_message_instead_of_erroring() -> 
     )
 
     received = await _drain(
-        executor.stream(
+        await executor.stream(
             _plan(
                 _routed_request("primary", "big"),
                 _routed_request("secondary", "small"),
@@ -2847,7 +2853,7 @@ async def test_the_ended_attempt_still_records_the_failure_that_ended_it() -> No
     executor = _committed_executor({"primary": primary})
 
     await _drain(
-        executor.stream(
+        await executor.stream(
             _plan(_routed_request("primary", "big")),
             wire_api="messages",
             raw_log_label="FULL_PAYLOAD",
@@ -2878,7 +2884,7 @@ async def test_the_stalled_model_is_charged_for_the_failure_exactly_once() -> No
     executor = _committed_executor({"primary": primary}, health=registry)
 
     await _drain(
-        executor.stream(
+        await executor.stream(
             _plan(_routed_request("primary", "big")),
             wire_api="messages",
             raw_log_label="FULL_PAYLOAD",
@@ -2897,7 +2903,7 @@ async def test_disabling_the_clean_ending_restores_the_committed_error() -> None
     attempts, observer = _attempt_log()
     executor = _committed_executor({"primary": primary}, end_cleanly_after_commit=False)
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("primary", "big")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -2932,7 +2938,7 @@ async def test_a_stall_inside_a_tool_call_still_errors_and_says_so() -> None:
     attempts, observer = _attempt_log()
     executor = _committed_executor({"primary": primary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("primary", "big")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -2973,7 +2979,7 @@ async def test_a_committed_stall_between_blocks_ends_the_message() -> None:
     executor = _committed_executor({"primary": primary})
 
     received = await _drain(
-        executor.stream(
+        await executor.stream(
             _plan(_routed_request("primary", "big")),
             wire_api="messages",
             raw_log_label="FULL_PAYLOAD",
@@ -2998,7 +3004,7 @@ async def test_a_mid_stream_upstream_failure_also_ends_the_message() -> None:
     executor = _committed_executor({"primary": primary})
 
     received = await _drain(
-        executor.stream(
+        await executor.stream(
             _plan(_routed_request("primary", "big")),
             wire_api="messages",
             raw_log_label="FULL_PAYLOAD",
@@ -3020,7 +3026,7 @@ async def test_a_scaffolding_only_stall_keeps_the_old_error() -> None:
     primary = StallingProvider(before=("event: a\n\n",))
     executor = _committed_executor({"primary": primary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("primary", "big")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -3039,7 +3045,7 @@ async def test_a_responses_wire_request_keeps_the_old_error() -> None:
     primary = StallingProvider(before=_COMMITTED_TEXT_FRAMES)
     executor = _committed_executor({"primary": primary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("primary", "big")),
         wire_api="responses",
         raw_log_label="FULL_PAYLOAD",
@@ -3137,7 +3143,7 @@ async def _continued(
     on_attempt_result: AttemptResultObserver | None = None,
 ) -> list[SSEEvent]:
     received = await _drain(
-        executor.stream(
+        await executor.stream(
             _plan(*routed),
             wire_api=wire_api,
             raw_log_label="FULL_PAYLOAD",
@@ -3338,7 +3344,7 @@ async def test_a_truncated_tool_call_is_not_resumed() -> None:
     secondary = ContinuingProvider()
     executor = _committed_executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -3572,7 +3578,7 @@ async def test_a_responses_wire_request_is_never_resumed() -> None:
     secondary = ContinuingProvider()
     executor = _committed_executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -3607,7 +3613,7 @@ async def test_max_tokens_exhaustion_is_not_a_stall() -> None:
     secondary = ContinuingProvider()
     executor = _committed_executor({"primary": primary, "secondary": secondary})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("primary", "big"),
             _routed_request("secondary", "small"),
@@ -3905,7 +3911,7 @@ def recording_ladder():
 
 
 async def _run_plan(executor, plan, request_id):
-    stream = executor.stream(
+    stream = await executor.stream(
         plan,
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -3935,7 +3941,7 @@ async def test_a_rate_limited_model_jumps_to_the_next_model_on_the_same_provider
     other = FakeProvider()
     executor = _executor({"nim": nim, "other": other})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("nim", "kimi"),
             _routed_request("other", "glm"),
@@ -3965,7 +3971,7 @@ async def test_a_5xx_takes_the_next_model_in_chain_order_not_the_same_provider()
     broken = ScriptedProvider(chunks=(), error=RuntimeError("upstream 502"))
     executor = _executor({"nim": nim, "broken": broken})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(
             _routed_request("broken", "gpt"),
             _routed_request("nim", "glm"),
@@ -3992,7 +3998,7 @@ async def test_a_probe_that_answers_keeps_the_key_and_continues_the_chain() -> N
     other = FakeProvider()
     executor = _executor({"nim": nim, "other": other})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _probe_plan(
             _routed_request("nim", "kimi"),
             _routed_request("other", "glm"),
@@ -4053,7 +4059,7 @@ async def test_a_probe_that_429s_benches_the_key_and_rotates() -> None:
     other = FakeProvider()
     executor = _executor({"nim": nim, "other": other})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _probe_plan(
             _routed_request("nim", "kimi"),
             _routed_request("other", "glm"),
@@ -4084,7 +4090,7 @@ async def test_no_configured_model_on_the_provider_skips_the_probe() -> None:
     other = FakeProvider()
     executor = _executor({"nim": nim, "other": other})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _probe_plan(
             _routed_request("nim", "kimi"),
             _routed_request("other", "glm"),
@@ -4108,7 +4114,7 @@ async def test_an_inconclusive_probe_falls_back_to_the_old_behaviour() -> None:
     other = FakeProvider()
     executor = _executor({"nim": nim, "other": other})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _probe_plan(
             _routed_request("nim", "kimi"),
             _routed_request("other", "glm"),
@@ -4139,7 +4145,7 @@ async def test_the_rate_limit_failure_reaching_the_client_is_still_a_rate_limit(
     nim = _PooledProvider("nim", limited_models=frozenset({"kimi"}))
     executor = _executor({"nim": nim})
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("nim", "kimi")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -4229,7 +4235,7 @@ async def test_a_backoff_sleep_does_not_consume_the_first_token_deadline() -> No
     provider = _SleepingProvider(nap=0.1, naps=4)
     executor = _sleeping_executor(provider, first_token=0.25)
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("nim", "kimi")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -4274,7 +4280,7 @@ async def test_a_sleep_can_never_push_an_attempt_past_the_total_budget() -> None
     provider = _SleepingProvider(nap=0.05, naps=100)
     executor = _sleeping_executor(provider, first_token=0.1, total=0.3)
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("nim", "kimi")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -4307,7 +4313,7 @@ async def test_the_deadline_message_still_names_the_operators_number_after_a_sle
     provider = _SleepingProvider(nap=0.05, naps=2, answer=False)
     executor = _sleeping_executor(provider, first_token=0.25)
 
-    stream = executor.stream(
+    stream = await executor.stream(
         _plan(_routed_request("nim", "kimi")),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -4365,7 +4371,7 @@ async def test_a_paused_fallback_is_never_attempted_but_is_still_reported() -> N
     providers: dict[str, ProviderPort] = {"live": healthy, "off": skipped}
     attempts, observer = _attempt_log()
 
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda provider_id: providers[provider_id],
         token_counter=lambda _m, _s, _t: 1,
     ).stream(
@@ -4401,7 +4407,7 @@ async def test_a_paused_primary_is_skipped_and_the_first_active_fallback_serves(
     providers: dict[str, ProviderPort] = {"off": off, "live": live}
     attempts, observer = _attempt_log()
 
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda provider_id: providers[provider_id],
         token_counter=lambda _m, _s, _t: 1,
     ).stream(
@@ -4439,7 +4445,7 @@ async def test_a_route_with_every_model_paused_fails_with_a_named_error() -> Non
     attempts, observer = _attempt_log()
 
     with pytest.raises(ExecutionFailure) as caught:
-        stream = ProviderExecutor(
+        stream = await ProviderExecutor(
             lambda _provider_id: provider,
             token_counter=lambda _m, _s, _t: 1,
         ).stream(
@@ -4483,7 +4489,7 @@ async def test_a_model_that_is_both_benched_and_paused_reads_as_paused() -> None
     )
     health.record_failure("off/provider-model", failure_kind=FailureKind.UPSTREAM.value)
 
-    stream = ProviderExecutor(
+    stream = await ProviderExecutor(
         lambda provider_id: providers[provider_id],
         token_counter=lambda _m, _s, _t: 1,
         health=health,
@@ -4564,7 +4570,7 @@ async def test_a_model_that_refuses_a_400_hands_the_request_to_the_next_one() ->
     attempts, observer = _attempt_log()
     healthy = FakeProvider()
 
-    stream = _taxonomy_executor(
+    stream = await _taxonomy_executor(
         {"first": _ModelRejectedProvider(), "second": healthy},
         skip_kinds=frozenset({FailureKind.INVALID_REQUEST}),
     ).stream(
@@ -4594,7 +4600,7 @@ async def test_a_malformed_body_still_ends_the_route_under_the_default() -> None
     attempts, observer = _attempt_log()
 
     with pytest.raises(ExecutionFailure):
-        _taxonomy_executor(
+        await _taxonomy_executor(
             {"first": _MalformedRequestProvider(), "second": healthy},
             skip_kinds=RouteExecutionPolicy().skip_kinds,
         ).stream(
@@ -4632,7 +4638,7 @@ async def test_an_operator_can_restore_the_pre_6_46_0_behaviour() -> None:
     healthy = FakeProvider()
 
     with pytest.raises(ExecutionFailure):
-        _taxonomy_executor(
+        await _taxonomy_executor(
             {"first": _ModelRejectedProvider(), "second": healthy},
             skip_kinds=parse_failure_kinds(settings.fallback_skip_kinds),
         ).stream(

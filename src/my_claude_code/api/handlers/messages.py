@@ -1,7 +1,7 @@
 """Claude Messages API product flow."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from fastapi.responses import JSONResponse, Response
@@ -83,6 +83,7 @@ from my_claude_code.core.anthropic import (
     anthropic_error_type_for_failure,
     anthropic_failure_payload,
     anthropic_status_for_error_type,
+    count_tokens_async,
     get_token_count,
     trim_tool_results,
 )
@@ -113,7 +114,7 @@ class _MessagesCompleteResult:
 
 
 _MessagesResult = _MessagesStreamResult | _MessagesCompleteResult
-MessageIntercept = Callable[[RoutedMessagesPlan], _MessagesResult | None]
+MessageIntercept = Callable[[RoutedMessagesPlan], Awaitable[_MessagesResult | None]]
 
 
 class MessagesHandler:
@@ -250,13 +251,13 @@ class MessagesHandler:
                     capture=capture,
                 )
             elif multi_tool_mode == "passthrough":
-                result = self._intercept_local_optimization(plan)
+                result = await self._intercept_local_optimization(plan)
             else:
-                result = self._run_message_intercepts(plan)
+                result = await self._run_message_intercepts(plan)
             if result is None:
                 logger.debug("No optimization matched, routing to provider")
                 result = _MessagesStreamResult(
-                    self._provider_executor.stream(
+                    await self._provider_executor.stream(
                         plan,
                         wire_api="messages",
                         raw_log_label="FULL_PAYLOAD",
@@ -649,7 +650,7 @@ class MessagesHandler:
     ) -> RoutedMessagesPlan:
         return apply_message_routing_policies(plan, trace_fn=trace_event)
 
-    def _run_message_intercepts(
+    async def _run_message_intercepts(
         self, plan: RoutedMessagesPlan
     ) -> _MessagesResult | None:
         """Try each local answer in turn.
@@ -660,12 +661,12 @@ class MessagesHandler:
         the primary alone.
         """
         for intercept in self._message_intercepts:
-            result = intercept(plan)
+            result = await intercept(plan)
             if result is not None:
                 return result
         return None
 
-    def _intercept_web_server_tool(
+    async def _intercept_web_server_tool(
         self, plan: RoutedMessagesPlan
     ) -> _MessagesResult | None:
         routed = plan.primary
@@ -675,8 +676,11 @@ class MessagesHandler:
             return None
         tool = selected_server_tool_name(routed.request)
 
-        input_tokens = self._token_counter(
-            routed.request.messages, routed.request.system, routed.request.tools
+        input_tokens = await count_tokens_async(
+            self._token_counter,
+            routed.request.messages,
+            routed.request.system,
+            routed.request.tools,
         )
         trace_event(
             stage="routing",
@@ -707,11 +711,11 @@ class MessagesHandler:
             local_web_tool=tool,
         )
 
-    def _intercept_local_optimization(
+    async def _intercept_local_optimization(
         self, plan: RoutedMessagesPlan
     ) -> _MessagesResult | None:
         routed = plan.primary
-        optimized = try_optimizations(
+        optimized = await try_optimizations(
             routed.request, self._settings, self._token_counter
         )
         if optimized is None:

@@ -95,7 +95,7 @@ def _routed_request() -> RoutedMessagesRequest:
     )
 
 
-def _stream(
+async def _stream(
     routed: RoutedMessagesRequest, provider: _FakeProvider
 ) -> AsyncIterator[str]:
     """Call the executor; the ingress trace row is emitted inside this call."""
@@ -104,7 +104,7 @@ def _stream(
         lambda _provider_id: provider,
         token_counter=lambda _messages, _system, _tools: 17,
     )
-    return executor.stream(
+    return await executor.stream(
         RoutedMessagesPlan((routed,)),
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -135,7 +135,7 @@ async def test_the_snapshot_is_not_built_when_debug_is_off(
 
     routed = _routed_request()
     provider = _FakeProvider()
-    stream = _stream(routed, provider)
+    stream = await _stream(routed, provider)
 
     assert [chunk async for chunk in stream] == ["event: message_stop\ndata: {}\n\n"]
     assert provider.stream_calls
@@ -163,7 +163,7 @@ async def test_the_snapshot_is_built_and_identical_when_debug_is_on(
 
     routed = _routed_request()
     provider = _FakeProvider()
-    stream = _stream(routed, provider)
+    stream = await _stream(routed, provider)
 
     assert [chunk async for chunk in stream] == ["event: message_stop\ndata: {}\n\n"]
     assert provider.stream_calls
