@@ -1643,6 +1643,15 @@ _WIRE_ENVELOPE_V1 = 1
 # each step changes, so a step either happened with its bookkeeping or not at
 # all. Versioned name per the marker rule.
 _HISTORY_CONVERSION_KEY = "history_conversion_v1"
+# The chunk tail's own document (8.86.9); see ``_run_chunk_tail``. Until then
+# the tail -- the part of the chunk store that converts prompts written after
+# the history was done -- reused the history document's ``chunks`` part as its
+# cursor and saved that document on every step, so a finished "done" document
+# kept changing its bytes and its ``through`` drifted past its own recorded
+# ``end``. The tail now keeps ``through`` and its counters here and never
+# touches the history document, which an older release reads exactly as this
+# one leaves it (it never reads this key).
+_CHUNK_TAIL_KEY = "chunk_tail_v1"
 # Writer time one step may take before it commits and looks at the queue
 # again: the longest a request's row can wait behind the conversion. Measured
 # on the full-size copy against the writer's idle batch latency; see the PR.
@@ -1671,7 +1680,11 @@ _UNUSED_ATTEMPT_INDEX = "idx_request_attempts_model_v1"
 _INDEX_WARM_FETCH_ROWS = 20_000
 # Markers that do not describe the data: the conversion rewrites how values
 # are stored, never what they are, so a derived payload stays right across it.
-_DATA_MARK_IGNORED_KEYS = frozenset({_HISTORY_CONVERSION_KEY})
+# The chunk tail is the same kind of document (8.86.9): it records which
+# prompts are stored as chunk lists, and every reader returns those byte for
+# byte, so it must not move the data mark -- a busy log rewrites it every few
+# seconds, which would throw away every derived payload that often.
+_DATA_MARK_IGNORED_KEYS = frozenset({_HISTORY_CONVERSION_KEY, _CHUNK_TAIL_KEY})
 # The conversion's parts, in the order they run. Each is one key of the
 # ``_HISTORY_CONVERSION_KEY`` document. A part added by a later release is
 # missing from a document an earlier one finished; the document is then opened
@@ -5038,6 +5051,65 @@ class RequestLogStore:
     ) -> None:
         self._meta_set(conn, _HISTORY_CONVERSION_KEY, json.dumps(state, sort_keys=True))
 
+    @classmethod
+    def _load_chunk_tail_state(
+        cls, conn: sqlite3.Connection, *, top: int
+    ) -> dict[str, Any]:
+        """The chunk tail's own document (``_CHUNK_TAIL_KEY``), seeded once.
+
+        Until 8.86.9 the tail wrote the history document's ``chunks`` part, so
+        an upgraded log has no tail document and a history document whose
+        ``through`` is exactly where the tail must continue. Seeding from 0
+        instead would re-walk every blob rowid the conversion ever looked at
+        (about 1.68 million: 1,684,264 at the 2026-12-10 probe, 1,684,856 at
+        this release's snapshot) -- the burst this arc exists to avoid. The
+        seed is that cursor as it stands, never 0. A cursor above the newest
+        blob rowid (``top``) is what a Clear log looks like -- its rowids
+        started again at 1 -- and the step's own rule (walk from 0 when the
+        cursor is above the table) is what makes such a log convert again;
+        clamping the seed to ``top`` here would instead declare the rows the
+        Clear created already converted. With no history document at all (the
+        tail cannot run there: the history is not done) the seed is ``top``,
+        which converts nothing rather than everything.
+        """
+        raw = cls._meta_get(conn, _CHUNK_TAIL_KEY)
+        if raw:
+            with contextlib.suppress(ValueError, TypeError):
+                state = json.loads(raw)
+                if isinstance(state, dict) and isinstance(state.get("through"), int):
+                    return {
+                        "through": int(state["through"]),
+                        "converted": int(state.get("converted") or 0),
+                        "kept": int(state.get("kept") or 0),
+                        "failed": int(state.get("failed") or 0),
+                        "bytes_before": int(state.get("bytes_before") or 0),
+                        "bytes_after": int(state.get("bytes_after") or 0),
+                    }
+        through = int(top)
+        raw = cls._meta_get(conn, _HISTORY_CONVERSION_KEY)
+        if raw:
+            with contextlib.suppress(ValueError, TypeError):
+                history = json.loads(raw)
+                if isinstance(history, dict):
+                    chunks = history.get("chunks")
+                    if isinstance(chunks, dict):
+                        through = int(chunks.get("through") or 0)
+        return {
+            "through": through,
+            "converted": 0,
+            "kept": 0,
+            "failed": 0,
+            "bytes_before": 0,
+            "bytes_after": 0,
+        }
+
+    @classmethod
+    def _save_chunk_tail_state(
+        cls, conn: sqlite3.Connection, state: dict[str, Any]
+    ) -> None:
+        """Write the tail's document; called in the same transaction as its step."""
+        cls._meta_set(conn, _CHUNK_TAIL_KEY, json.dumps(state, sort_keys=True))
+
     @staticmethod
     def _freelist_count(conn: sqlite3.Connection) -> int:
         return int(conn.execute("PRAGMA freelist_count").fetchone()[0])
@@ -5812,8 +5884,10 @@ class RequestLogStore:
         Anything else -- an undecodable blob, a mismatch, a row changed
         meanwhile -- stays exactly as it is and is counted (``failed``), or,
         for blobs that are not a plain prompt, ``kept``. With ``tail`` the
-        history is done and this converts prompts written since: no part is
-        finished and no space is counted, because new rows reuse what it frees.
+        history is done and this converts prompts written since: its cursor
+        and counters live in ``_CHUNK_TAIL_KEY`` (8.86.9), never in the
+        history document, no part is finished and no space is counted, because
+        new rows reuse what it frees.
         """
         search, sconn = self._search, self._search_conn
         if search is None or search.unusable is not None:
@@ -5833,11 +5907,17 @@ class RequestLogStore:
         epoch = search.generation
         started = time.perf_counter()
         read_end = started + _HISTORY_STEP_SECONDS * _CHUNKS_READ_SHARE
-        state = self._load_history_state(conn)
-        marker = int(state["chunks"]["through"])
         top = int(
             conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM body_blobs").fetchone()[0]
         )
+        state: dict[str, Any] = {}
+        tail_state: dict[str, Any] = {}
+        if tail:
+            tail_state = self._load_chunk_tail_state(conn, top=top)
+            marker = int(tail_state["through"])
+        else:
+            state = self._load_history_state(conn)
+            marker = int(state["chunks"]["through"])
         # Rowids start again below the walk after a Clear log (or a VACUUM
         # renumbered the table): walk it again from the start; a prompt
         # stored as chunks already costs one look.
@@ -5921,15 +6001,21 @@ class RequestLogStore:
             return False
         conn.execute("BEGIN IMMEDIATE")
         try:
-            state = self._load_history_state(conn)
-            phase = state["chunks"]
+            if tail:
+                tail_state = self._load_chunk_tail_state(conn, top=top)
+                phase = tail_state
+            else:
+                state = self._load_history_state(conn)
+                phase = state["chunks"]
             if int(phase["through"]) != marker:
                 # Another process moved the walk meanwhile: its step stands.
                 conn.commit()
                 return True
-            if phase["end"] is None:
-                phase["end"] = top
-            freelist_before = self._freelist_count(conn)
+            freelist_before = 0
+            if not tail:
+                if phase["end"] is None:
+                    phase["end"] = top
+                freelist_before = self._freelist_count(conn)
             local: dict[int, bytes] = {}
             converted = 0
             bytes_before = bytes_after = 0
@@ -5976,14 +6062,17 @@ class RequestLogStore:
             phase["bytes_before"] += bytes_before
             phase["bytes_after"] += bytes_after
             phase["through"] = through
-            finished = walked_all and not tail
-            if finished:
-                phase["done_at"] = time.time()
-            if not tail:
+            if tail:
+                # The tail's own document, and only that one (8.86.9): the
+                # history document is final once ``done_at`` is set.
+                self._save_chunk_tail_state(conn, tail_state)
+            else:
+                if walked_all:
+                    phase["done_at"] = time.time()
                 state["freed_pages"] = int(state["freed_pages"]) + max(
                     0, self._freelist_count(conn) - freelist_before
                 )
-            self._save_history_state(conn, state)
+                self._save_history_state(conn, state)
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -6019,6 +6108,8 @@ class RequestLogStore:
     def _run_chunk_tail(self, conn: sqlite3.Connection, now: float) -> None:
         """Writer thread, idle only, after the history: store new prompts as chunks.
 
+        Its cursor and counters are ``_CHUNK_TAIL_KEY``, its own document
+        (8.86.9): the history document it used to share is final once done.
         One cheap look at the newest blob rowid per idle tick; steps only when
         a blob was written since the last look, and not while a search runs.
         """
@@ -6350,7 +6441,11 @@ class RequestLogStore:
         try:
             with self._connection() as conn:
                 raw = self._meta_get(conn, _HISTORY_CONVERSION_KEY)
+                tail_raw = self._meta_get(conn, _CHUNK_TAIL_KEY)
             state = json.loads(raw) if raw else None
+            tail: Any = None
+            with contextlib.suppress(ValueError, TypeError):
+                tail = json.loads(tail_raw) if tail_raw else None
         except sqlite3.Error, ValueError:
             return {**idle, "state": "unknown", "paused": self._history_paused}
         if not isinstance(state, dict):
@@ -6360,11 +6455,20 @@ class RequestLogStore:
         chunks = state.get("chunks") or {}
         # 7.93.0: what the prompt chunk store holds, and where (the search
         # index file now holds prompt text too, so its size is part of the log).
+        # 8.86.9: the tail counts in its own document, so the store's totals are
+        # the history's plus the tail's -- the same numbers the tail used to
+        # write into the history document itself. A missing tail document
+        # contributes zeros.
+        tail_chunks = tail if isinstance(tail, dict) else {}
         status["chunk_store"] = {
-            "prompts": int(chunks.get("converted") or 0),
-            "bytes_before": int(chunks.get("bytes_before") or 0),
-            "bytes_after": int(chunks.get("bytes_after") or 0),
-            "failed": int(chunks.get("failed") or 0),
+            "prompts": int(chunks.get("converted") or 0)
+            + int(tail_chunks.get("converted") or 0),
+            "bytes_before": int(chunks.get("bytes_before") or 0)
+            + int(tail_chunks.get("bytes_before") or 0),
+            "bytes_after": int(chunks.get("bytes_after") or 0)
+            + int(tail_chunks.get("bytes_after") or 0),
+            "failed": int(chunks.get("failed") or 0)
+            + int(tail_chunks.get("failed") or 0),
             "index_bytes": self._search_file_bytes(),
         }
         return status
