@@ -142,7 +142,7 @@ def test_the_comparison_is_not_vacuous(range_run) -> None:
 
 
 def test_every_existing_period_sends_the_base_trees_requests(range_run_written) -> None:
-    """TODAY MUST SEND BYTE-IDENTICAL REQUESTS. This is that proof.
+    """TODAY MUST SEND THE SAME REQUESTS. This is that proof.
 
     The baseline is the same scenario run against the BASE tree ``6eb5551b``
     (v8.8.0) with the same fixtures, the same zone and the same frozen clock.
@@ -151,9 +151,22 @@ def test_every_existing_period_sends_the_base_trees_requests(range_run_written) 
     else -- a diff of whole URLs would mostly be a diff of the filter boxes the
     scenario left alone, which says nothing about this release.
 
+    The entries are compared as a multiset: 8.86.11 changed WHEN the Analytics
+    panel requests are sent (the paint path first, the six panels two at a
+    time), which is that release's whole point and cannot leave the sequence
+    alone. What this baseline is about -- which route each period asks for and
+    which bound it carries, once each -- is unchanged, and a moved period, a
+    dropped request or an extra one still fails here.
+
     If this fails, a mutation has moved an existing period. That is the one
     outcome the user's governing constraint calls a blocker.
     """
+
+    def as_multiset(captured: dict[str, list[dict]]) -> dict[str, list[str]]:
+        return {
+            value: sorted(json.dumps(entry, sort_keys=True) for entry in entries)
+            for value, entries in captured.items()
+        }
 
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
     assert baseline["base_commit"] == "6eb5551b"
@@ -161,7 +174,13 @@ def test_every_existing_period_sends_the_base_trees_requests(range_run_written) 
     assert baseline["frozen_now_ms"] == FROZEN_NOW_MS
     assert baseline["zone"] == ZONE
 
-    assert range_run_written["toolbar"] == baseline["toolbar"], (
+    # NOT vacuous: every period still asks for the same number of routes.
+    assert {
+        value: len(entries) for value, entries in range_run_written["toolbar"].items()
+    } == {value: len(entries) for value, entries in baseline["toolbar"].items()}
+    assert as_multiset(range_run_written["toolbar"]) == as_multiset(
+        baseline["toolbar"]
+    ), (
         "the Analytics toolbar's requests for one of the five existing periods "
         "are not what the base tree sent"
     )

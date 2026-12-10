@@ -256,6 +256,10 @@ export function preparePausePollScenario({ window, html, script, ROUTES }) {
       ["MODEL_FABLE_PAUSED", ["p1/f0-sol", "p1/f1-muse"]],
     ]),
     holds: new Map(),
+    // 8.86.11: how long a route takes, in clock milliseconds. A stub that
+    // answers in the same instant cannot show which requests were on the wire
+    // together, and the stagger's whole claim is about that overlap.
+    delays: new Map(),
     fail: new Map(),
     busy: false,
     rows: [],
@@ -409,6 +413,10 @@ export function preparePausePollScenario({ window, html, script, ROUTES }) {
   const original = window.fetch;
 
   async function answer(url, path, method, body, options) {
+    // 8.86.11: a route can take clock time. Scheduled on the manual clock, so
+    // `t` and `end` in the log are measured, not inferred.
+    const delay = SERVER.delays.get(path);
+    if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay));
     const hold = SERVER.holds.get(path);
     if (hold) await hold.promise;
     const failure = SERVER.fail.get(path);
@@ -507,9 +515,9 @@ export function preparePausePollScenario({ window, html, script, ROUTES }) {
   window.fetch = scenarioFetch("tab1");
   const setHidden1 = installVisibility(window);
 
-  async function openTab2(errors) {
+  async function openTab(name, errors, savedState = null, settleMs = 2500) {
     const virtualConsole = new VirtualConsole();
-    virtualConsole.on("jsdomError", (error) => errors.push(`tab2: ${error.message}`));
+    virtualConsole.on("jsdomError", (error) => errors.push(`${name}: ${error.message}`));
     const dom = new JSDOM(html, {
       url: "http://127.0.0.1:8080/admin",
       runScripts: "outside-only",
@@ -517,19 +525,28 @@ export function preparePausePollScenario({ window, html, script, ROUTES }) {
       virtualConsole,
     });
     const win = dom.window;
+    if (savedState) {
+      // What a browser that was last looking at this view reloads into: the
+      // page's own saved state, written before the script runs.
+      win.localStorage.setItem("mcc-dashboard-state", JSON.stringify(savedState));
+    }
     prepareTabWindow(win);
-    clock.install(win, "tab2");
-    win.BroadcastChannel = bus.classFor("tab2");
-    win.fetch = scenarioFetch("tab2");
+    clock.install(win, name);
+    win.BroadcastChannel = bus.classFor(name);
+    win.fetch = scenarioFetch(name);
     const setHidden = installVisibility(win);
-    win.addEventListener("error", (event) => errors.push(`tab2: ${event.message}`));
+    win.addEventListener("error", (event) => errors.push(`${name}: ${event.message}`));
     win.addEventListener("unhandledrejection", (event) =>
-      errors.push(`tab2: ${String(event.reason)}`),
+      errors.push(`${name}: ${String(event.reason)}`),
     );
     win.eval(script);
     win.document.dispatchEvent(new win.Event("DOMContentLoaded", { bubbles: true }));
-    await clock.advance(2500);
+    if (settleMs) await clock.advance(settleMs);
     return { win, setHidden };
+  }
+
+  async function openTab2(errors) {
+    return openTab("tab2", errors);
   }
 
   /* ------------------------------------------------------------- reading */
@@ -882,6 +899,50 @@ export function preparePausePollScenario({ window, html, script, ROUTES }) {
     out.channel = {
       posted: bus.posted.length,
       types: [...new Set(bus.posted.map((entry) => entry.type))].sort(),
+    };
+
+    /* --------------- a page load that opens on Analytics, staggered (8.86.11)
+       The scenario above loads on Get Started, so none of the Requests view's
+       twelve requests fire at start-up. This third tab restores the Analytics
+       view -- what the user's own browser does on a reload -- and the server
+       holds the three paint-path routes for 160 ms and each of the six heavy
+       panels for 120 ms, so the log's (t, end) intervals record what was
+       really on the wire together. The Python tests read this slice: the three
+       paint requests first, then at most two panels at a time, then the two
+       status lines and the startup fan-out (`custom-providers` among them)
+       once the paint path has settled. */
+    mark = LOG.length;
+    const paintPathRoutes = [
+      "/admin/api/requests/stats",
+      "/admin/api/requests",
+      "/admin/api/requests/lifetime",
+    ];
+    for (const path of paintPathRoutes) SERVER.delays.set(path, 160);
+    for (const path of [
+      "/admin/api/requests/cost",
+      "/admin/api/requests/latency",
+      "/admin/api/requests/ttft",
+      "/admin/api/requests/no-answer",
+      "/admin/api/requests/origin",
+      "/admin/api/analytics/media",
+    ]) {
+      SERVER.delays.set(path, 120);
+    }
+    const requestsTabErrors = [];
+    await openTab("tab3", requestsTabErrors, { activeView: "requests" }, 3000);
+    SERVER.delays.clear();
+    out.requestsPageLoad = {
+      entries: since(mark, "tab3").map((entry) => ({
+        tab: entry.tab,
+        t: entry.t,
+        end: entry.end,
+        method: entry.method,
+        url: entry.url,
+        path: entry.path,
+        concurrent: entry.concurrent,
+        outcome: entry.outcome,
+      })),
+      errors: requestsTabErrors,
     };
 
     out.scriptErrors = [...scriptErrors];

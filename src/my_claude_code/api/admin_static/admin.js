@@ -982,6 +982,15 @@ async function loadDashboardState({
   // No `validate(false)` here: its answer was discarded, and it cost a full
   // settings prepare on the server's event loop on every page load. Validate
   // and Save still validate exactly as before.
+  // 8.86.11: when this page load opened on Analytics, the eleven calls below
+  // wait for the paint path (`stats`, the list, `lifetime`) to settle. They
+  // started beside it before, and `custom-providers` carries a scan of every
+  // attempt row on the server (measured at 22-25 s solo on a 6.5 GB log) --
+  // which is not what the reader on Analytics is waiting for. Nothing is
+  // dropped and the Providers page still fills in; this fetch keeps it
+  // populated, it just starts after the cards and the table. On any other
+  // view no paint path ran and this resolves at once.
+  await afterRequestsPaintPath();
   const secondaryResults = await Promise.allSettled([
     loadCustomProviders(),
     hydrateModelOptions(),
@@ -1213,11 +1222,17 @@ function setActiveView(
     // The view was just read in full; the next auto-refresh is an interval on.
     requestsPoller.restart();
     pollInflight();
-    loadOriginBackfillStatus().catch(() => {
-      // An older server has no backfill route; the card keeps its button.
-    });
-    loadSearchIndexStatus().catch(() => {
-      // An older server has no search index; the line stays hidden.
+    // 8.86.11: both status lines are one small read each and used to be sent
+    // beside the view's twelve, so they waited behind nothing in particular.
+    // They now start once the paint path (`stats`, the list, `lifetime`) has
+    // settled, which is what leaves the reader's three the first connections.
+    afterRequestsPaintPath().then(() => {
+      loadOriginBackfillStatus().catch(() => {
+        // An older server has no backfill route; the card keeps its button.
+      });
+      loadSearchIndexStatus().catch(() => {
+        // An older server has no search index; the line stays hidden.
+      });
     });
   }
 
@@ -37286,6 +37301,65 @@ async function loadRequestsTable(params) {
   paintRequestsUpdated();
 }
 
+/* ---------------------------------------------- the Analytics paint path (8.86.11)
+   One `loadRequestsView` asks for twelve routes. Three of them -- `stats`,
+   the list and `lifetime` -- are what the reader is looking at; the six panel
+   reads are exact scans that can take seconds each (measured on an 8.4 GB
+   log: cost 13.4 s, latency 9.2 s, origin 3.3 s) and one page load used to
+   put all of them on the wire at once. A browser keeps six connections per
+   origin, so the cards and the table queued behind scans that were still
+   reading gigabytes -- all eight payloads together measured 14.5 GB of reads
+   and each of them roughly doubled (spec §4.3). The paint path is issued
+   first now, the six panels follow it two at a time, and the view's own two
+   status lines plus the startup fan-out (`custom-providers` among them) wait
+   for it here. Every payload is still delivered, exactly once. */
+let requestsPaintSettled = null;
+
+/** Resolves when the last Analytics paint path settled; at once if none ran. */
+function afterRequestsPaintPath() {
+  return requestsPaintSettled || Promise.resolve();
+}
+
+/* How many of the six heavy panels may be on the wire at once: two is what a
+   browser's connection budget leaves for the three the page is waiting on. */
+const REQUEST_PANEL_SLOTS = 2;
+
+/** Start `tasks` (functions returning promises), at most `slots` in flight,
+ * each one as soon as a slot frees.
+ *
+ * The call, its arguments and its `loadId` guard are unchanged -- only when
+ * it is made moves. Every panel reports its own failure in its own card and
+ * none rethrows, so this only has to know when a slot is free again; the
+ * `catch` is what keeps a stray rejection from becoming an unhandled one. */
+function queueRequestPanels(tasks, slots = REQUEST_PANEL_SLOTS) {
+  let next = 0;
+  let running = 0;
+  const pump = () => {
+    while (running < slots && next < tasks.length) {
+      const task = tasks[next];
+      next += 1;
+      running += 1;
+      let started;
+      try {
+        // Called straight away, as the unawaited call was, so the first two
+        // panels still paint their "working..." notes in this same turn.
+        started = Promise.resolve(task());
+      } catch (_) {
+        // A panel that threw before its first await has nothing to paint
+        // with; the old unawaited call could only report it as a rejection.
+        started = Promise.resolve();
+      }
+      started
+        .finally(() => {
+          running -= 1;
+          pump();
+        })
+        .catch(() => {});
+    }
+  };
+  pump();
+}
+
 async function loadRequestsView({ auto = false } = {}) {
   const params = reqFilters();
   // An auto-refresh tick re-reads the table every interval and the heavy
@@ -37330,8 +37404,8 @@ async function loadRequestsView({ auto = false } = {}) {
   // stats, 0.15 s for the list and 0.004 s for lifetime on a 4.5 GB log.
   // Inside the Promise.all that made the whole page wait for it, so opening
   // Analytics cost nine seconds to show numbers that were ready in a tenth of
-  // one. The request still starts here, at the same moment as the other three;
-  // only the *wait* has moved, to after the page has painted.
+  // one. The wait moved in 7.67.0; 8.86.11 moves the request too, to behind
+  // the three the reader is waiting for (see `queueRequestPanels`).
   //
   // 7.91.2: with a search, the four panels that read it (cost, TTFT, no
   // answer, origin) ask once its pass has ended. A browser keeps six
@@ -37347,26 +37421,50 @@ async function loadRequestsView({ auto = false } = {}) {
         landSearch = resolve;
       })
     : null;
-  loadRequestCostPanel(loadId, params, searchOptions, searchLanded);
-  // Off the paint path for the same reason the cost panel is: it is the one
-  // Analytics query that scans `request_attempts`, measured at 3.3 s cold on
-  // a 4.5 GB log against 0.11 s for the stats it sits beside.
-  loadRequestLatencyPanel(loadId, params);
-  // Off the paint path for the same reason as the two above: an exact scan of
-  // `requests.ttft_ms`, measured at 0.69-0.99 s over 331,086 rows on a 4.5 GB
-  // log against the tenth of a second the rollup-served stats cost.
-  loadRequestTtftPanel(loadId, params, searchOptions, searchLanded);
-  // Off the paint path for the same reason again: the no-answer label reads
-  // columns no index carries, over every success in the window -- 0.3 s for a
-  // day and 5.2 s all time on an 8.4 GB log.
-  loadRequestNoAnswerPanel(loadId, params, searchOptions, searchLanded);
-  // Off the paint path for the same reason again: neither session nor folder
-  // is a rollup dimension, so these two tables are a row query, and the
-  // rollup-served stats the cards are drawn from stay exactly as they were.
-  loadRequestOriginPanel(loadId, params, searchOptions, searchLanded);
-  // 7.67.0: the Media card, off the paint path like the panels above. It
-  // reads only rows a media endpoint wrote, and only the window applies.
-  loadRequestMediaPanel(loadId, params);
+  const deferring = Boolean(params.get("q"));
+  // 8.86.11: the paint path owns the first connections. Its three requests
+  // are built here, before any panel is called, so the browser puts them on
+  // the wire first.
+  const paintPath = Promise.all([
+    deferring
+      ? Promise.resolve(reqPlaceholderStats())
+      : api(`/admin/api/requests/stats?${params}`),
+    api(
+      `/admin/api/requests?limit=${reqState.limit}&offset=${reqState.offset}&${params}`,
+      searchOptions,
+    ),
+    api("/admin/api/requests/lifetime"),
+  ]);
+  // The settle signal the status lines and the startup fan-out wait for. It
+  // never rejects: they want the settling, while the `await` below is what
+  // rethrows a failed paint exactly as it always did.
+  requestsPaintSettled = paintPath.then(
+    () => {},
+    () => {},
+  );
+  queueRequestPanels([
+    () => loadRequestCostPanel(loadId, params, searchOptions, searchLanded),
+    // Off the paint path for the same reason the cost panel is: it is the one
+    // Analytics query that scans `request_attempts`, measured at 3.3 s cold on
+    // a 4.5 GB log against 0.11 s for the stats it sits beside.
+    () => loadRequestLatencyPanel(loadId, params),
+    // Off the paint path for the same reason as the two above: an exact scan
+    // of `requests.ttft_ms`, measured at 0.69-0.99 s over 331,086 rows on a
+    // 4.5 GB log against the tenth of a second the rollup-served stats cost.
+    () => loadRequestTtftPanel(loadId, params, searchOptions, searchLanded),
+    // Off the paint path for the same reason again: the no-answer label reads
+    // columns no index carries, over every success in the window -- 0.3 s for
+    // a day and 5.2 s all time on an 8.4 GB log.
+    () => loadRequestNoAnswerPanel(loadId, params, searchOptions, searchLanded),
+    // Off the paint path for the same reason again: neither session nor
+    // folder is a rollup dimension, so these two tables are a row query, and
+    // the rollup-served stats the cards are drawn from stay exactly as they
+    // were.
+    () => loadRequestOriginPanel(loadId, params, searchOptions, searchLanded),
+    // 7.67.0: the Media card, off the paint path like the panels above. It
+    // reads only rows a media endpoint wrote, and only the window applies.
+    () => loadRequestMediaPanel(loadId, params),
+  ]);
   // A free-text search is the one filter whose *counting* queries cannot use
   // an index: the predicate is substring matching over stored bodies, so the
   // count and the filtered stats both decompress a body per row. Measured on a
@@ -37375,7 +37473,6 @@ async function loadRequestsView({ auto = false } = {}) {
   // 600 s. Both move off the wait -- exactly as the cost and latency panels
   // above did -- and land when they land. Every other filter is index-served
   // and keeps today's behaviour precisely.
-  const deferring = Boolean(params.get("q"));
   reqState.countDeferred = deferring;
   reqState.hasMore = false;
   if (deferring) {
@@ -37403,16 +37500,7 @@ async function loadRequestsView({ auto = false } = {}) {
   }
   reqState.fullLoadsPending += 1;
   try {
-    [stats, list, lifetime] = await Promise.all([
-      deferring
-        ? Promise.resolve(reqPlaceholderStats())
-        : api(`/admin/api/requests/stats?${params}`),
-      api(
-        `/admin/api/requests?limit=${reqState.limit}&offset=${reqState.offset}&${params}`,
-        searchOptions,
-      ),
-      api("/admin/api/requests/lifetime"),
-    ]);
+    [stats, list, lifetime] = await paintPath;
   } catch (error) {
     if (loadId !== reqState.loadId) return;
     throw error;

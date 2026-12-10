@@ -10166,6 +10166,149 @@ def test_a_dead_polling_tab_is_taken_over_within_the_lease(pause_polls) -> None:
     assert dead["takeoverMs"] <= 8_000
 
 
+# ---------------------------- 8.86.11 the Analytics page load's fetch order
+#
+# The pause scenario's third tab restores the Analytics view, the way a reload
+# of a saved dashboard does, and the server holds the paint-path routes for
+# 160 ms and the six panels for 120 ms, so every recorded (t, end) interval
+# says what was really on the wire together. These are the five properties of
+# the stagger in specs/INVESTIGATION-ADMIN-ANALYTICS-PAYLOADS.md §5.3: the
+# twelve routes are all still asked for, the paint path goes first, at most
+# two panels are pending at any instant, `custom-providers` (and the rest of
+# the startup fan-out) waits for the paint path, and every rendered-DOM
+# assertion elsewhere in this module is unchanged.
+
+ANALYTICS_LOAD_ROUTES = (
+    "/admin/api/requests/stats",
+    "/admin/api/requests",
+    "/admin/api/requests/lifetime",
+    "/admin/api/requests/cost",
+    "/admin/api/requests/latency",
+    "/admin/api/requests/ttft",
+    "/admin/api/requests/no-answer",
+    "/admin/api/requests/origin",
+    "/admin/api/analytics/media",
+    "/admin/api/requests/origin-backfill",
+    "/admin/api/requests/search-index",
+    "/admin/api/requests/in-flight",
+)
+ANALYTICS_PAINT_PATH = ANALYTICS_LOAD_ROUTES[:3]
+ANALYTICS_HEAVY_PANELS = ANALYTICS_LOAD_ROUTES[3:9]
+ANALYTICS_STATUS_LINES = (
+    "/admin/api/requests/origin-backfill",
+    "/admin/api/requests/search-index",
+)
+ANALYTICS_STARTUP = (
+    "/admin/api/custom-providers",
+    "/admin/api/models",
+    "/admin/api/providers/local-status",
+    "/admin/api/version",
+    "/admin/api/desktop",
+    "/admin/api/harnesses",
+    "/admin/api/desktop-apps",
+    "/admin/api/servers",
+    "/admin/api/rtk",
+    "/admin/api/claude-settings",
+)
+
+
+def _analytics_page_load(pause_polls) -> list[dict]:
+    load = pause_polls["requestsPageLoad"]
+    assert load["errors"] == []
+    assert load["entries"], "no Analytics page-load log -- every check would be vacuous"
+    return load["entries"]
+
+
+def _max_concurrent(intervals: list[tuple[int, int]]) -> int:
+    """How many half-open intervals cover the same instant.
+
+    An interval that ends exactly when another starts was never pending
+    beside it, which is what "on the wire together" means for these requests.
+    """
+
+    events = sorted(
+        [(start, 1) for start, _ in intervals] + [(end, -1) for _, end in intervals]
+    )
+    current = peak = 0
+    for _, delta in events:
+        current += delta
+        peak = max(peak, current)
+    return peak
+
+
+def test_an_analytics_page_load_still_asks_for_all_twelve_routes(pause_polls) -> None:
+    entries = _analytics_page_load(pause_polls)
+    paths = [entry["path"] for entry in entries]
+
+    missing = [route for route in ANALYTICS_LOAD_ROUTES if route not in paths]
+    assert missing == []
+    for route in ANALYTICS_LOAD_ROUTES:
+        # The in-flight reading has its own poller and is asked by both the
+        # view open and the startup sequence; the other eleven are once a load.
+        if route.endswith("/in-flight"):
+            continue
+        assert paths.count(route) == 1, route
+
+
+def test_an_analytics_page_load_starts_the_paint_path_before_any_panel(
+    pause_polls,
+) -> None:
+    entries = _analytics_page_load(pause_polls)
+    requested = [
+        entry["path"]
+        for entry in entries
+        if entry["path"].startswith("/admin/api/requests")
+    ]
+
+    assert requested[:3] == list(ANALYTICS_PAINT_PATH)
+
+
+def test_an_analytics_page_load_keeps_two_heavy_panels_in_flight_at_most(
+    pause_polls,
+) -> None:
+    entries = _analytics_page_load(pause_polls)
+    intervals = [
+        (entry["t"], entry["end"])
+        for entry in entries
+        if entry["path"] in ANALYTICS_HEAVY_PANELS and entry["end"] is not None
+    ]
+
+    assert len(intervals) == len(ANALYTICS_HEAVY_PANELS)
+    # The cap of two is also the anti-vacuity guard: the harness gives every
+    # panel 120 ms, so a log that never shows two of them pending together is
+    # not measuring the queue this test claims to measure.
+    assert _max_concurrent(intervals) == 2
+
+
+def test_the_startup_fan_out_waits_for_the_paint_path(pause_polls) -> None:
+    entries = _analytics_page_load(pause_polls)
+    painted = [entry for entry in entries if entry["path"] in ANALYTICS_PAINT_PATH]
+    assert len(painted) == len(ANALYTICS_PAINT_PATH)
+    assert all(entry["end"] is not None for entry in painted)
+    settled_at = max(entry["end"] for entry in painted)
+
+    custom = [
+        entry for entry in entries if entry["path"] == "/admin/api/custom-providers"
+    ]
+    startup = [entry for entry in entries if entry["path"] in ANALYTICS_STARTUP]
+    assert custom, "custom-providers was never asked for -- the check would be vacuous"
+    assert {entry["path"] for entry in startup} == set(ANALYTICS_STARTUP)
+    for entry in startup:
+        assert entry["t"] >= settled_at, entry
+
+
+def test_the_two_status_lines_wait_for_the_paint_path(pause_polls) -> None:
+    entries = _analytics_page_load(pause_polls)
+    painted = [entry for entry in entries if entry["path"] in ANALYTICS_PAINT_PATH]
+    assert all(entry["end"] is not None for entry in painted)
+    settled_at = max(entry["end"] for entry in painted)
+
+    status = [entry for entry in entries if entry["path"] in ANALYTICS_STATUS_LINES]
+    assert {entry["path"] for entry in status} == set(ANALYTICS_STATUS_LINES)
+    for entry in status:
+        assert entry["t"] >= settled_at, entry
+
+
 def test_each_model_picker_offers_only_its_own_kind(rendered) -> None:
     """7.78.2: chat routes chat models, each media rail its own kind.
 
