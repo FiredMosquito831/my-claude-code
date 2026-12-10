@@ -18,6 +18,7 @@ from my_claude_code.core.anthropic import (
     TokenCountRequest,
     TokenCountResponse,
     anthropic_request_snapshot,
+    count_tokens_async,
     get_token_count,
 )
 from my_claude_code.core.diagnostics import safe_exception_message
@@ -38,7 +39,7 @@ class TokenCountHandler:
         self._model_router = model_router or ModelRouter(settings)
         self._token_counter = token_counter
 
-    def count(
+    async def count(
         self, request_data: TokenCountRequest, *, request_id: str | None = None
     ) -> TokenCountResponse:
         """Count tokens for a request after applying configured model routing."""
@@ -52,8 +53,14 @@ class TokenCountHandler:
                 )
                 require_non_empty_messages(request_data.messages)
                 routed = self._model_router.resolve_token_count_request(request_data)
-                tokens = self._token_counter(
-                    routed.request.messages, routed.request.system, routed.request.tools
+                # ``MAX_BODY_BYTES`` is 16 MiB and client-controlled: the same
+                # body that costs this route 1,812 ms of tiktoken on the loop
+                # (measured) now costs the loop a thread hop.
+                tokens = await count_tokens_async(
+                    self._token_counter,
+                    routed.request.messages,
+                    routed.request.system,
+                    routed.request.tools,
                 )
                 trace_event(
                     stage="routing",

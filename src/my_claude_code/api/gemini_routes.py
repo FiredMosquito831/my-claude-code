@@ -30,7 +30,11 @@ from my_claude_code.application.ports import ProviderResolver, RequestRuntimeLea
 from my_claude_code.application.routing import ModelRouter
 from my_claude_code.config.model_overrides import current_model_overrides
 from my_claude_code.config.settings import Settings
-from my_claude_code.core.anthropic import MessagesRequest, get_token_count
+from my_claude_code.core.anthropic import (
+    MessagesRequest,
+    count_tokens_async,
+    get_token_count,
+)
 from my_claude_code.core.gemini_api import (
     COUNT_TOKENS,
     GENERATE_CONTENT,
@@ -195,7 +199,9 @@ async def gemini_generate_content(
             "named after a colon, e.g. models/<model>:generateContent."
         )
     if parsed.method == COUNT_TOKENS:
-        return _count_tokens(request_data.with_model(parsed.model), settings=settings)
+        return await _count_tokens(
+            request_data.with_model(parsed.model), settings=settings
+        )
     if parsed.method == PREDICT_LONG_RUNNING:
         return await serve_predict_long_running(
             request, services, request_data.with_model(parsed.model)
@@ -254,7 +260,7 @@ async def describe_gemini_model(
     return entry
 
 
-def _count_tokens(
+async def _count_tokens(
     request_data: GeminiGenerateContentRequest, *, settings: Settings
 ) -> JSONResponse:
     """Answer ``:countTokens`` from the same estimator ``/v1/messages`` uses.
@@ -272,7 +278,9 @@ def _count_tokens(
         payload = dict(conversion.payload)
         payload["model"] = request_data.model or "count-tokens"
         counted = MessagesRequest(**payload)
-        tokens = get_token_count(counted.messages, counted.system, counted.tools)
+        tokens = await count_tokens_async(
+            get_token_count, counted.messages, counted.system, counted.tools
+        )
     except GeminiApiAdapter.ConversionError:
         tokens = 0
     trace_event(

@@ -1,7 +1,7 @@
 import json
 from collections.abc import AsyncIterator
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -513,6 +513,7 @@ async def test_messages_handler_optimization_intercepts_before_provider_executio
 
     with patch(
         "my_claude_code.api.handlers.messages.try_optimizations",
+        new_callable=AsyncMock,
         return_value=optimized,
     ):
         assert await handler.create(request) is optimized.response
@@ -703,14 +704,15 @@ async def test_responses_handler_applies_safety_classifier_policy() -> None:
     ]
 
 
-def test_token_count_handler_routes_and_counts_tokens() -> None:
+@pytest.mark.asyncio
+async def test_token_count_handler_routes_and_counts_tokens() -> None:
     handler = TokenCountHandler(
         Settings(),
         token_counter=lambda messages, system, tools: len(messages) + 41,
     )
 
     with patch("my_claude_code.api.handlers.token_count.trace_event") as trace:
-        response = handler.count(
+        response = await handler.count(
             TokenCountRequest(
                 model="nvidia_nim/test-model",
                 messages=[Message(role="user", content="hi")],

@@ -300,7 +300,7 @@ async def test_the_shipped_policy_never_ends_a_silent_model_itself() -> None:
     """
     providers = {f"p{i}": _SilentProvider() for i in range(4)}
     plan = RoutedMessagesPlan(tuple(_routed(name) for name in providers))
-    stream = _executor(providers).stream(
+    stream = await _executor(providers).stream(
         plan,
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",
@@ -340,7 +340,7 @@ async def test_one_deadline_set_is_enough_to_get_the_failover_back() -> None:
         policy=RouteExecutionPolicy(first_token_timeout=0.05),
     )
 
-    stream = executor.stream(
+    stream = await executor.stream(
         plan,
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",

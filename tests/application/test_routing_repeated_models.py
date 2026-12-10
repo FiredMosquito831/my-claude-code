@@ -396,7 +396,7 @@ def _walk(
 
     async def run() -> None:
         try:
-            stream = executor.stream(
+            stream = await executor.stream(
                 plan,
                 wire_api="messages",
                 raw_log_label="X",

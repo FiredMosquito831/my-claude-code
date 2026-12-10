@@ -219,7 +219,7 @@ class ChatCompletionsHandler:
             capture.set_routing(plan.primary)
 
             streamed = capture.wrap(
-                self._provider_executor.stream(
+                await self._provider_executor.stream(
                     plan,
                     wire_api="chat_completions",
                     raw_log_label="FULL_CHAT_COMPLETIONS_PAYLOAD",

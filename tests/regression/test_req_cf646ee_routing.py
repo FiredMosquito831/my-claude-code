@@ -222,7 +222,7 @@ def _executor(
 
 
 async def _run(executor: ProviderExecutor, plan: RoutedMessagesPlan) -> list[str]:
-    stream = executor.stream(
+    stream = await executor.stream(
         plan,
         wire_api="messages",
         raw_log_label="FULL_PAYLOAD",

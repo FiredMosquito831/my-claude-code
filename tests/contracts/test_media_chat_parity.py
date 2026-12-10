@@ -613,7 +613,7 @@ def _run_chat(scenario: Scenario) -> dict[str, Any]:
         records: list[RouteAttemptRecord] = []
         error: BaseException | None = None
         try:
-            stream = executor.stream(
+            stream = await executor.stream(
                 plan,
                 wire_api="messages",
                 raw_log_label="X",
@@ -1287,7 +1287,7 @@ def test_video_pin_after_accept_matches_chat_commit() -> None:
         install_attribution()
         # However the committed stream ends (cleanly or raised), it is not re-sent.
         with contextlib.suppress(Exception):
-            async for _chunk in chat.stream(
+            async for _chunk in await chat.stream(
                 plan,
                 wire_api="chat_completions",
                 raw_log_label="X",

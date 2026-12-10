@@ -8,7 +8,7 @@ rule nobody can evaluate.
 """
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from loguru import logger
@@ -20,6 +20,7 @@ from my_claude_code.core.anthropic import (
     MessagesResponse,
     Usage,
     count_text_tokens,
+    count_tokens_async,
 )
 
 from .detection import (
@@ -100,7 +101,7 @@ OPTIMIZATION_RULE_SPECS: tuple[OptimizationRuleSpec, ...] = (
 )
 
 
-def _answer(
+async def _answer(
     request_data: MessagesRequest,
     text: str,
     *,
@@ -113,10 +114,14 @@ def _answer(
     ``output_tokens=5``) regardless of the request. They reach the client and
     feed its own accounting, so they are measured now: cl100k over the real
     request costs 0.5 ms at 1.5 KB and 7 ms at the median title prompt,
-    against the multi-second upstream round trip the match avoids.
+    against the multi-second upstream round trip the match avoids. The count
+    runs on the token pool, like every other ingress count.
     """
-    input_tokens = token_counter(
-        request_data.messages, request_data.system, request_data.tools
+    input_tokens = await count_tokens_async(
+        token_counter,
+        request_data.messages,
+        request_data.system,
+        request_data.tools,
     )
     output_tokens = count_text_tokens(text)
     logger.info("Optimization: {} answered locally", rule)
@@ -133,7 +138,7 @@ def _answer(
     )
 
 
-def try_title_skip(
+async def try_title_skip(
     request_data: MessagesRequest, settings: Settings, token_counter: TokenCounter
 ) -> LocalOptimization | None:
     """Skip title generation requests."""
@@ -142,7 +147,7 @@ def try_title_skip(
     if not is_title_generation_request(request_data):
         return None
 
-    return _answer(
+    return await _answer(
         request_data,
         TITLE_GENERATION_SKIP.answer,
         rule=TITLE_GENERATION_SKIP.rule,
@@ -150,7 +155,7 @@ def try_title_skip(
     )
 
 
-def try_suggestion_skip(
+async def try_suggestion_skip(
     request_data: MessagesRequest, settings: Settings, token_counter: TokenCounter
 ) -> LocalOptimization | None:
     """Skip suggestion mode requests."""
@@ -159,7 +164,7 @@ def try_suggestion_skip(
     if not is_suggestion_mode_request(request_data):
         return None
 
-    return _answer(
+    return await _answer(
         request_data,
         SUGGESTION_MODE_SKIP.answer,
         rule=SUGGESTION_MODE_SKIP.rule,
@@ -167,7 +172,7 @@ def try_suggestion_skip(
     )
 
 
-def try_probe_auto_response(
+async def try_probe_auto_response(
     request_data: MessagesRequest, settings: Settings, token_counter: TokenCounter
 ) -> LocalOptimization | None:
     """Answer a client's model-routing probe locally.
@@ -183,7 +188,7 @@ def try_probe_auto_response(
     if not is_model_routing_probe_request(request_data):
         return None
 
-    return _answer(
+    return await _answer(
         request_data,
         PROBE_AUTO_RESPONSE.answer,
         rule=PROBE_AUTO_RESPONSE.rule,
@@ -192,7 +197,7 @@ def try_probe_auto_response(
 
 
 OptimizationHandler = Callable[
-    [MessagesRequest, Settings, TokenCounter], LocalOptimization | None
+    [MessagesRequest, Settings, TokenCounter], Awaitable[LocalOptimization | None]
 ]
 
 # Cheapest/most common optimizations first for faster short-circuit.
@@ -212,12 +217,12 @@ OPTIMIZATION_RULES: tuple[str, ...] = tuple(
 )
 
 
-def try_optimizations(
+async def try_optimizations(
     request_data: MessagesRequest, settings: Settings, token_counter: TokenCounter
 ) -> LocalOptimization | None:
     """Run optimization handlers in order. Returns first match or None."""
     for handler in OPTIMIZATION_HANDLERS:
-        result = handler(request_data, settings, token_counter)
+        result = await handler(request_data, settings, token_counter)
         if result is not None:
             return result
     return None
