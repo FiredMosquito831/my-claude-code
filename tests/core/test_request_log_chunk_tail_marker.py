@@ -19,6 +19,7 @@ import hashlib
 import json
 import random
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -366,6 +367,61 @@ def test_the_seed_reads_the_history_cursor_and_never_zero(
         _delete(path, _TAIL)
         _delete(path, _HISTORY)
         assert RequestLogStore._load_chunk_tail_state(conn, top=top)["through"] == top
+
+
+def test_a_tail_step_that_dies_half_way_moves_nothing_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The columns, the doc and the index commit together or not at all."""
+    path = tmp_path / "requests.db"
+    _write(path, monkeypatch, [_record(index) for index in range(8)])
+    _finish_history(path)
+    # Absent, or the seed a close that reached the tail wrote: either way this
+    # must be exactly what is left after a step that dies.
+    seed = _tail(path)
+    _write(path, monkeypatch, [_record(index) for index in (100, 101, 102, 103)])
+    late_top = _top(path)
+    with closing(sqlite3.connect(path)) as conn:
+        rows_before = conn.execute(
+            "SELECT sha, dict_id, payload FROM body_blobs ORDER BY sha"
+        ).fetchall()
+
+    real = RequestLogStore._chunked_text
+    died = threading.Event()
+
+    def dying(self: RequestLogStore, envelope: bytes, **kw: Any) -> bytes | None:
+        if kw.get("local") is not None and not died.is_set():
+            died.set()
+            raise sqlite3.OperationalError("disk I/O error (simulated)")
+        return real(self, envelope, **kw)
+
+    monkeypatch.setattr(RequestLogStore, "_chunked_text", dying)
+    store = RequestLogStore(path, max_rows=0)
+    try:
+        assert died.wait(60)
+        time.sleep(0.3)
+        # The whole step rolled back: no row and no bookkeeping moved.
+        with closing(sqlite3.connect(path)) as conn:
+            assert (
+                conn.execute(
+                    "SELECT sha, dict_id, payload FROM body_blobs ORDER BY sha"
+                ).fetchall()
+                == rows_before
+            )
+        assert _tail(path) == seed
+        # The next try (after the pause a failed step takes) resumes.
+        store._history_retry_at = 0.0
+        _wait(lambda: int(_tail(path).get("converted") or 0) >= 4)
+    finally:
+        store.close()
+    tail = _tail(path)
+    assert tail["failed"] == 0
+    assert tail["through"] == late_top
+    chunked = _chunked(path)
+    for index in (100, 101, 102, 103):
+        address = hashlib.sha256(_prompt_bytes(_record(index))).hexdigest()
+        assert address in chunked
+    assert set(chunked) == _chunked_prompts(path)
 
 
 # --------------------------------------------------------------- readout
