@@ -6354,13 +6354,23 @@ async def start_origin_backfill(
     return {"enabled": True, **status}
 
 
-#: How long a search-index coverage count is reused (7.92.0). It reads every
-#: request's two blob links -- seconds on a large log -- and the page asks for
-#: it every couple of seconds while an index is being built. A count is also
-#: reused for ``SEARCH_COVERAGE_AGE_FACTOR`` times as long as it took: on a
-#: 550,000-row log one takes about 28 s, and counting again every 30 s would
-#: keep a core busy for the whole build.
-SEARCH_COVERAGE_MAX_AGE_SECONDS = 30.0
+#: How long a search-index coverage count is reused (7.92.0; five minutes
+#: since 8.86.8). It is a status metric -- how much of the log a search
+#: answers without reading stored bodies -- and a value a few minutes old is
+#: the same value to whoever reads it. The page asks for it every time the
+#: Requests view opens and every two seconds while a build runs, so the floor
+#: is what stops a status line from costing a full count per visit: since
+#: 8.86.7 one count on the owner's log takes about 3 s and reads about
+#: 0.43 GB, and the 30 s floor this used to have re-ran the whole count on
+#: every visit half a minute apart, and every 30 s for the length of a build
+#: (~14 MB/s of disk reads for a number that had not moved). A count is also
+#: reused for ``SEARCH_COVERAGE_AGE_FACTOR`` times as long as it took, which
+#: matters on a log where one takes tens of seconds: a 28 s count on a
+#: 550,000-row log is held 280 s by that factor alone. A finished build still
+#: forces the next answer to be counted (``fresh_after`` below), so the line
+#: after a build is exact; during one, the percentage and ETA come from the
+#: live status, so only the trailing coverage phrase waits on this window.
+SEARCH_COVERAGE_MAX_AGE_SECONDS = 300.0
 SEARCH_COVERAGE_AGE_FACTOR = 10.0
 _search_coverage: dict[int, tuple[float, float, asyncio.Future[Any]]] = {}
 

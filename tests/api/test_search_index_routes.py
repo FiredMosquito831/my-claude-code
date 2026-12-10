@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from my_claude_code.api import admin_routes
 from my_claude_code.api.dependencies import get_settings
+from my_claude_code.application import derived_payloads
 from my_claude_code.config.settings import Settings
 from my_claude_code.core import request_log as rl
 from my_claude_code.core.request_log import RequestLogStore
@@ -135,6 +136,47 @@ def test_a_slow_count_is_reused_for_ten_times_as_long_as_it_took(
     clock.advance(1.0)
     client.get("/admin/api/requests/search-index")
     assert len(counted) == 2
+
+
+def test_the_status_count_is_reused_for_five_minutes(
+    client: TestClient, store: RequestLogStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One count answers every ask for five minutes (8.86.8).
+
+    The line is a status metric; the page asks for it when the Requests view
+    opens and every two seconds while a build runs. Since 8.86.7 a count on a
+    large log costs about 3 s and 0.43 GB, so the old 30 s floor re-ran the
+    whole count on every visit half a minute apart.
+    """
+
+    clock = _FakeClock()
+    monkeypatch.setattr(admin_routes, "time", clock)
+    counted = _counting_coverage(store, monkeypatch)
+
+    first = client.get("/admin/api/requests/search-index")
+    clock.advance(299.0)
+    second = client.get("/admin/api/requests/search-index")
+
+    assert len(counted) == 1  # one count for the whole five minutes
+    assert second.content == first.content  # the same answer, byte for byte
+
+    clock.advance(2.0)  # past the five-minute floor
+    client.get("/admin/api/requests/search-index")
+
+    assert len(counted) == 2
+
+
+def test_the_coverage_window_is_this_endpoints_alone() -> None:
+    """The floor is 300 s here and the Analytics windows keep their own (8.86.8).
+
+    ``_search_index_coverage`` is the only reader of the floor, so raising it
+    cannot age another endpoint's answer; the Analytics cards keep the minute
+    the owner chose on 2026-10-01. A change to either number fails here.
+    """
+
+    assert admin_routes.SEARCH_COVERAGE_MAX_AGE_SECONDS == 300.0
+    assert admin_routes.SEARCH_COVERAGE_AGE_FACTOR == 10.0
+    assert derived_payloads.ANALYTICS_MAX_AGE_SECONDS == 60.0
 
 
 def test_build_starts_only_on_a_post_and_pause_pauses_it(
