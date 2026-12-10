@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -1013,3 +1014,134 @@ def test_a_cached_chunk_that_no_longer_matches_is_read_again(
     finally:
         store.close()
     assert _raws(path) == before
+
+
+# -------------------------------------- the chunk mark's access path (8.86.6)
+#
+# The mark reads every chunked prompt's envelope to know which chunks any
+# prompt still names. Without an index that read is a full scan of
+# ``body_blobs`` -- 2.67 GB on the live log for 62 MB of envelopes. The
+# covering partial index holds exactly the chunked rows; these tests prove the
+# statement reaches it, that its value is the scan's own value row for row,
+# and that the index is a writer-thread migration that comes back if lost.
+
+
+def _mark_from(path: Path, sql: str, top: int) -> tuple[bytearray, int]:
+    """The mark a statement produces: a bitmap over chunk ids, and prompts read."""
+
+    marks = rs.chunk_marks(top)
+    prompts = 0
+    with closing(sqlite3.connect(path)) as conn:
+        cursor = conn.execute(sql)
+        while True:
+            rows = cursor.fetchmany(64 * 32)
+            if not rows:
+                return marks, prompts
+            for (payload,) in rows:
+                try:
+                    chunk_ids, _check = rl._read_chunk_envelope(bytes(payload))
+                except ValueError:
+                    continue
+                prompts += 1
+                for chunk_id in chunk_ids:
+                    rs.mark_chunk(marks, chunk_id)
+
+
+def _top_chunk(path: Path) -> int:
+    with closing(sqlite3.connect(rs.search_index_path(path))) as conn:
+        return int(
+            conn.execute("SELECT COALESCE(MAX(id), 0) FROM chunks").fetchone()[0]
+        )
+
+
+def _chunk_mark_plan(path: Path, sql: str) -> str:
+    with closing(sqlite3.connect(path)) as conn:
+        return " | ".join(
+            str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql)
+        )
+
+
+def test_the_chunk_mark_reads_only_the_rows_its_covering_index_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "requests.db"
+    _write(path, monkeypatch, _records(30))
+    _convert(path)
+    assert _chunked(path), "the fixture must hold chunked prompts"
+    plan = _chunk_mark_plan(path, rl._CHUNK_MARK_SQL)
+    assert "idx_body_blobs_chunked_v1" in plan, plan
+    assert "COVERING" in plan, plan
+
+
+def test_the_chunk_index_name_is_versioned_like_every_other() -> None:
+    """A column change means a new name and a drop, never a silent keep."""
+
+    match = re.search(r"CREATE INDEX IF NOT EXISTS (\S+)", rl._CHUNK_MANIFEST_INDEX)
+    assert match is not None, rl._CHUNK_MANIFEST_INDEX
+    assert re.search(r"_v\d+$", match.group(1)), match.group(1)
+    assert " WHERE " in rl._CHUNK_MANIFEST_INDEX
+    assert "(dict_id, payload)" in rl._CHUNK_MANIFEST_INDEX
+    # The statement and the index must spell the same constant, or the
+    # predicate stops implying the index and the read is a scan again.
+    marker = f"dict_id = {int(rl._CHUNKED_DICT_ID)}"
+    assert rl._CHUNK_MANIFEST_INDEX.endswith(marker), rl._CHUNK_MANIFEST_INDEX
+    assert rl._CHUNK_MARK_SQL.endswith(marker), rl._CHUNK_MARK_SQL
+
+
+def test_the_chunk_mark_is_the_scan_value_row_for_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The equality oracle: the indexed read and the forced scan mark alike."""
+
+    path = tmp_path / "requests.db"
+    _write(path, monkeypatch, _records(30))
+    _convert(path)
+    top = _top_chunk(path)
+    indexed, prompts = _mark_from(path, rl._CHUNK_MARK_SQL, top)
+    scanned, scanned_prompts = _mark_from(
+        path,
+        f"SELECT payload FROM body_blobs NOT INDEXED WHERE dict_id = {int(rl._CHUNKED_DICT_ID)}",
+        top,
+    )
+    assert prompts == scanned_prompts > 0
+    assert indexed == scanned
+
+
+def test_the_chunk_mark_index_is_a_writer_migration_and_comes_back_if_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Built by the writer, idempotent, and rebuilt when the index goes missing."""
+
+    path = tmp_path / "requests.db"
+    _write(path, monkeypatch, _records(8))
+    _convert(path)
+    name = "idx_body_blobs_chunked_v1"
+
+    def present() -> bool:
+        with closing(sqlite3.connect(path)) as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    (name,),
+                ).fetchone()
+                is not None
+            )
+
+    assert present()
+    # Idempotent: the writer runs the statement again on every start.
+    store = RequestLogStore(path, max_rows=0)
+    try:
+        _wait(present)
+    finally:
+        store.close()
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(f"DROP INDEX {name}")
+    assert not present()
+    # A lost index is rebuilt by the next writer start -- one atomic CREATE
+    # INDEX, so an interrupted build leaves nothing to resume from.
+    store = RequestLogStore(path, max_rows=0)
+    try:
+        _wait(present)
+    finally:
+        store.close()
+    assert _top_chunk(path) >= 0
