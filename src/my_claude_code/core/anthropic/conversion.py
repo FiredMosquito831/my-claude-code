@@ -248,6 +248,36 @@ def _tool_call_ids(tool_calls: list[dict[str, Any]]) -> list[str]:
     return ids
 
 
+def _refuse_repeated_tool_use_ids(tool_ids: list[str]) -> None:
+    """Refuse one assistant turn that names the same ``tool_use`` id twice.
+
+    The ledger's ``_tool_results`` is keyed by id, so a turn with two
+    ``tool_use`` blocks under one id has one result for two uses: draining the
+    turn popped that single result once and raised ``KeyError`` on the second
+    (INVESTIGATION-HOTPATH-PERFORMANCE §10.2). Nothing classified the
+    ``KeyError``, so the chain treated it as model-shaped and re-ran the
+    conversion on every fallback, and the client got a 500.
+
+    Such a history cannot be replayed as OpenAI chat either way: the wire would
+    carry two tool calls under one id and a single ``role: "tool"`` message
+    answering both, which is not a pairing the format can express. It is
+    therefore refused here -- before any result is required -- with the same
+    clean conversion error every other un-replayable history raises, naming the
+    duplicated id. Valid histories never reach this: unique ids return
+    untouched and convert byte for byte as before.
+    """
+
+    seen: set[str] = set()
+    for tool_id in tool_ids:
+        if tool_id in seen:
+            raise OpenAIConversionError(
+                "OpenAI chat conversion cannot replay duplicate tool_use ids in "
+                f"one assistant turn; {tool_id!r} appears more than once. Give "
+                "every tool_use block a unique id."
+            )
+        seen.add(tool_id)
+
+
 def _index_first_tool_use(blocks: list[Any]) -> int | None:
     for i, block in enumerate(blocks):
         if get_block_type(block) == "tool_use":
@@ -1137,9 +1167,11 @@ class AnthropicToOpenAIConverter:
         pre_msg["tool_calls"] = tool_calls
         if tool_calls and pre_msg.get("content") == " ":
             pre_msg["content"] = ""
+        required_tool_ids = _tool_call_ids(tool_calls)
+        _refuse_repeated_tool_use_ids(required_tool_ids)
         return _ToolTurnSegment(
             assistant_message=pre_msg,
-            required_tool_ids=_tool_call_ids(tool_calls),
+            required_tool_ids=required_tool_ids,
             deferred_blocks=deferred_blocks,
             top_level_reasoning=reasoning_content,
             reasoning_replay=reasoning_replay,

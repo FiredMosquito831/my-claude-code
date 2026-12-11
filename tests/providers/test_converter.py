@@ -962,6 +962,80 @@ def test_convert_multiple_tool_results():
     assert result[2]["tool_call_id"] == "t2"
 
 
+def test_convert_repeated_tool_use_id_refuses_instead_of_raising_key_error():
+    """INVESTIGATION-HOTPATH-PERFORMANCE §10.2.
+
+    Two ``tool_use`` blocks under one id, then the one ``tool_result`` that id
+    can have: ``_tool_results`` is keyed by id, so the turn's single result was
+    popped once and the second pop raised ``KeyError``. No failure kind
+    classifies a ``KeyError``, so the chain re-ran the conversion on every
+    fallback and the client got a 500. The turn is now refused by the
+    converter itself, naming the duplicated id.
+    """
+    messages = [
+        MockMessage(
+            "assistant",
+            [
+                MockBlock(type="tool_use", id="call_dup", name="Read", input={}),
+                MockBlock(type="tool_use", id="call_dup", name="Write", input={}),
+            ],
+        ),
+        MockMessage(
+            "user",
+            [MockBlock(type="tool_result", tool_use_id="call_dup", content="contents")],
+        ),
+    ]
+
+    with pytest.raises(OpenAIConversionError) as raised:
+        AnthropicToOpenAIConverter.convert_messages(messages)
+
+    assert "'call_dup'" in str(raised.value)
+    assert "duplicate tool_use ids" in str(raised.value)
+    assert not isinstance(raised.value, KeyError)
+
+
+def test_convert_repeated_tool_use_id_without_a_result_is_the_same_refusal():
+    """The refusal does not depend on whether the one result arrived yet."""
+    messages = [
+        MockMessage(
+            "assistant",
+            [
+                MockBlock(type="tool_use", id="call_dup", name="Read", input={}),
+                MockBlock(type="tool_use", id="call_dup", name="Grep", input={}),
+            ],
+        )
+    ]
+
+    with pytest.raises(OpenAIConversionError, match="duplicate tool_use ids"):
+        AnthropicToOpenAIConverter.convert_messages(messages)
+
+
+def test_convert_two_calls_to_one_tool_with_distinct_ids_still_convert():
+    """The guard is on ids, never on names: a real double call is untouched."""
+    messages = [
+        MockMessage(
+            "assistant",
+            [
+                MockBlock(type="tool_use", id="call_a", name="Read", input={"f": "a"}),
+                MockBlock(type="tool_use", id="call_b", name="Read", input={"f": "b"}),
+            ],
+        ),
+        MockMessage(
+            "user",
+            [
+                MockBlock(type="tool_result", tool_use_id="call_a", content="A"),
+                MockBlock(type="tool_result", tool_use_id="call_b", content="B"),
+            ],
+        ),
+    ]
+
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+
+    assert [call["id"] for call in result[0]["tool_calls"]] == ["call_a", "call_b"]
+    assert [message["tool_call_id"] for message in result[1:]] == ["call_a", "call_b"]
+    assert [message["content"] for message in result[1:]] == ["A", "B"]
+
+
 def test_convert_user_message_tool_result_dict_as_json():
     content = [
         MockBlock(
