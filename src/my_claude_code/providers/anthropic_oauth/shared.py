@@ -59,6 +59,7 @@ from my_claude_code.providers.oauth_file_lock import (
     LockTiming,
     hold,
     try_acquire,
+    writes_allowed,
 )
 from my_claude_code.providers.oauth_ownership import (
     clear_known_dead,
@@ -637,10 +638,11 @@ async def locked_refresh(
                 ) from failure
             raise failure
         refreshed = creds._tokens_from_refresh(response.json(), previous=tokens)
-        compromised = refresh_lock.compromised or legacy_lock.compromised
         outcome, file_tokens = (
             ("failed", None)
-            if compromised
+            if not writes_allowed(
+                refresh_lock, legacy_lock, label="Claude Code's credential file"
+            )
             else await cas_write(slot.path, refreshed, posted)
         )
         if outcome == "wrote":
@@ -812,7 +814,13 @@ async def retry_pending_write_back(slot: SharedSlot) -> OAuthTokens:
     except LockBusy:
         return slot.seen
     try:
-        outcome, file_tokens = await _cas_write_fp(slot.path, slot.seen, record)
+        outcome, file_tokens = (
+            ("failed", None)
+            if not writes_allowed(
+                refresh_lock, legacy_lock, label="Claude Code's credential file"
+            )
+            else await _cas_write_fp(slot.path, slot.seen, record)
+        )
     finally:
         legacy_lock.release()
         refresh_lock.release()

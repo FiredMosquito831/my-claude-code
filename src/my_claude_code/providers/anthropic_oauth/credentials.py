@@ -80,9 +80,11 @@ from my_claude_code.providers.oauth_account_store import (
 from my_claude_code.providers.oauth_file_lock import (
     REFRESH_LOCK_TIMING,
     STORE_WRITE_LOCK_TIMING,
+    HeldLock,
     LockBusy,
     hold_reentrant,
     hold_sync_or_skip,
+    writes_allowed,
 )
 from my_claude_code.providers.oauth_names import (
     forget_account_name,
@@ -1482,11 +1484,16 @@ async def refresh_tokens(
     Code (read from its file by an Import or by the fallback) is refused here
     without a POST: :mod:`.shared` owns that path.
 
-    The result is always written to MCC's own store. It is written **back** to
-    the file the account was imported from only when that account's persisted
-    origin says MCC does not own it, write-back is on, and the monotonicity
-    guard in :func:`write_back_if_owned` says the write moves time forwards --
-    never for an account MCC signed in itself, which has no source file.
+    The result is written to MCC's own store -- **unless** the cross-process
+    lock was compromised: a holder that stalled past the stale window had its
+    directory taken by another process, its token may predate that takeover,
+    and a store write could overwrite the token the new holder stored. The
+    exchange's result is still served from memory; only the write is skipped
+    (logged once). It is written **back** to the file the account was imported
+    from only when that account's persisted origin says MCC does not own it,
+    write-back is on, and the monotonicity guard in
+    :func:`write_back_if_owned` says the write moves time forwards -- never for
+    an account MCC signed in itself, which has no source file.
 
     Single-flight per ``(credential file, account id)``, and double-checked
     inside the lock. A burst of concurrent requests that all noticed the same
@@ -1516,7 +1523,11 @@ async def refresh_tokens(
                 native_refresh_lock_path(), REFRESH_LOCK_TIMING
             ) as held:
                 return await _refresh_native_locked(
-                    tokens, account_id=account_id, waited=held.waited, proxy=proxy
+                    tokens,
+                    account_id=account_id,
+                    waited=held.waited,
+                    held=held,
+                    proxy=proxy,
                 )
         except LockBusy as error:
             record_decision(PROVIDER_ID, account_id or "mcc", "native:lock-busy")
@@ -1526,7 +1537,12 @@ async def refresh_tokens(
 
 
 async def _refresh_native_locked(
-    tokens: OAuthTokens, *, account_id: str, waited: bool, proxy: str = ""
+    tokens: OAuthTokens,
+    *,
+    account_id: str,
+    waited: bool,
+    held: HeldLock | None = None,
+    proxy: str = "",
 ) -> OAuthTokens:
     """The NATIVE refresh, inside both the in-process and the file lock."""
     assert tokens.refresh_token is not None
@@ -1577,16 +1593,24 @@ async def _refresh_native_locked(
     # This is also what upgrades a pre-6.36.0 store to the current shape
     # (millisecond ``expiresAt``, ``refreshTokenExpiresAt``,
     # ``rateLimitTier``) on the first successful refresh.
-    record = add_or_update_account(
-        refreshed,
-        origin=ORIGIN_MCC,
-        account_id=account_id or None,
-        match=tokens,
-    )
-    # A NATIVE credential never writes back (7.69.1): it has no source
-    # file. ``write_back_if_owned`` is still the single gate, and says no.
-    write_back_if_owned(record, refreshed)
-    record_decision(PROVIDER_ID, record.id, "native:refreshed")
+    #
+    # ...unless the cross-process lock was taken from this holder while it was
+    # stalled: the exchange succeeded, so the token is real, but a store write
+    # under a compromised lock may carry a token from before the takeover and
+    # overwrite the one the new holder stored. Serve it from memory instead.
+    if writes_allowed(held, label="MCC's Claude credential store"):
+        record = add_or_update_account(
+            refreshed,
+            origin=ORIGIN_MCC,
+            account_id=account_id or None,
+            match=tokens,
+        )
+        # A NATIVE credential never writes back (7.69.1): it has no source
+        # file. ``write_back_if_owned`` is still the single gate, and says no.
+        write_back_if_owned(record, refreshed)
+        record_decision(PROVIDER_ID, record.id, "native:refreshed")
+    else:
+        record_decision(PROVIDER_ID, account_id or "mcc", "native:refreshed")
 
     logger.info(
         "Refreshed Claude subscription OAuth credential (source={} expires_at={})",

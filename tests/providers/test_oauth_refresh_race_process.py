@@ -566,6 +566,7 @@ class _Race:
         account_id: str = "",
         notify: Path | None = None,
         gate: Path | None = None,
+        stall_after_lock: float = 0.0,
         locks: dict[str, float] = FAST_LOCKS,
     ) -> None:
         args = [
@@ -586,6 +587,8 @@ class _Race:
             args += ["--notify", str(notify)]
         if gate is not None:
             args += ["--gate", str(gate)]
+        if stall_after_lock:
+            args += ["--stall-after-lock", str(stall_after_lock)]
         if codex_import:
             args.append("--codex-import")
         for key, value in locks.items():
@@ -1112,6 +1115,80 @@ def test_codex_without_a_lock_never_writes_an_older_or_foreign_token(
             assert tokens["account_id"] == FOREIGN_ACCOUNT
             assert "shared:identity-changed" in mcc["decisions"], mcc
             assert CODEX_ACCOUNT not in records, "the old identity was kept"
+
+
+def test_a_stalled_holders_release_leaves_the_breaking_holders_lock(
+    tmp_path: Path,
+) -> None:
+    """R3: a release removes only the directory its holder created.
+
+    Three processes and MCC's own store (a NATIVE account):
+
+    * ``stalled`` takes ``<store>.refresh.lock``, then its event loop is
+      blocked for longer than the stale window -- a suspended process, whose
+      heartbeat cannot run -- and later releases;
+    * ``breaker`` breaks the stale directory, creates its own and refreshes,
+      with the fake endpoint holding its answer until the test says so;
+    * ``third`` starts the moment ``stalled`` reports its release.
+
+    Before the fix ``stalled``'s release deleted ``breaker``'s directory, so
+    ``third`` acquired a "free" lock at once and POSTed the refresh token the
+    breaker had already spent -- a second refresher beside the first. With the
+    identity check the directory survives the stalled release, ``third`` waits
+    for it, and adopts the breaker's rotated token with zero POSTs.
+    """
+
+    _assert_children_install_the_block()
+    stale = FAST_LOCKS["stale"]
+    stall = stale + 2.0
+
+    world = _World(tmp_path / "world")
+    world.write_anthropic_store(origin="mcc")
+    with _Race(world) as race:
+        race.start_endpoint(
+            mode="claude",
+            valid={CLAUDE_REFRESH_0: ACCOUNT_UUID},
+            hold_until=world.sync / "release-breaker",
+        )
+        race.mcc(
+            "stalled",
+            mode="hold",
+            stall_after_lock=stall,
+            notify=world.sync / "stalled-released",
+        )
+        race.mcc("breaker", wait_for=world.sync / "lock-held-stalled")
+        race.mcc("third", wait_for=world.sync / "stalled-released")
+        race.go()
+        _wait_for(world.sync / "stalled-released", 30.0)
+        lock = world.anthropic_store.with_name(
+            world.anthropic_store.name + ".refresh.lock"
+        )
+        assert lock.exists(), "the stalled holder's release removed the live lock"
+        (world.sync / "release-breaker").write_text("1", encoding="utf-8")
+        results = race.finish()
+        posts = race.stop_endpoint()
+
+    spend = _one_spend(posts, presented=CLAUDE_REFRESH_0)
+    stalled = results["stalled"]
+    assert stalled["ok"], stalled
+    assert stalled["stalled"], stalled
+    assert stalled["lock_present_after_release"], stalled
+    assert not stalled["own_lock_removed"], stalled
+
+    breaker = results["breaker"]
+    _assert_mcc_ok(breaker)
+    assert breaker["posts"] == 1, breaker
+    assert breaker["final_access_fp"] == spend["issued_access_fp"], breaker
+
+    third = results["third"]
+    _assert_mcc_ok(third)
+    assert third["posts"] == 0, f"a second refresher ran beside the breaker: {third}"
+    assert third["final_access_fp"] == spend["issued_access_fp"], third
+
+    store = _read_json(world.anthropic_store)
+    assert _fp(store["accessToken"]) == spend["issued_access_fp"]
+    assert _fp(store["refreshToken"]) == spend["issued_refresh_fp"]
+    world.assert_no_lock_left()
 
 
 def test_a_load_during_a_refresh_never_loses_the_rotated_token(tmp_path: Path) -> None:
