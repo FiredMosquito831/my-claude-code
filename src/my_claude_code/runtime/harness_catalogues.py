@@ -41,16 +41,17 @@ every catalogue -- which was not true of the old publisher and is the point of
 the exercise.
 """
 
+import asyncio
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from pathlib import Path
 
 from loguru import logger
 
 from my_claude_code.application.catalogue_model import (
     CatalogueModel,
-    build_catalogue_models,
+    catalogue_build_steps,
 )
 from my_claude_code.application.catalogue_snapshot import (
     catalogue_snapshot_key,
@@ -95,6 +96,7 @@ from my_claude_code.config.paths import harness_catalogue_path
 from my_claude_code.config.proxy_auth import proxy_auth_token
 from my_claude_code.config.server_urls import local_proxy_root_url
 from my_claude_code.config.settings import Settings
+from my_claude_code.providers.runtime.models_dev import pinned_models_dev_generation
 
 
 class HarnessCatalogueFanoutPublisher:
@@ -109,14 +111,54 @@ class HarnessCatalogueFanoutPublisher:
     def ensure_exists(self, runtime: RequestRuntimePort) -> None:
         """Write every MCC-owned catalogue at startup, creating what is absent."""
 
-        self._publish(runtime)
+        self._drain(runtime)
 
     def publish(self, runtime: RequestRuntimePort) -> None:
         """Rewrite every MCC-owned catalogue from the current ladder state."""
 
-        self._publish(runtime)
+        self._drain(runtime)
 
-    def _publish(self, runtime: RequestRuntimePort) -> None:
+    async def ensure_exists_async(self, runtime: RequestRuntimePort) -> None:
+        """:meth:`ensure_exists` with the ladder walk sliced across the loop."""
+
+        await self._publish_sliced(runtime)
+
+    async def publish_async(self, runtime: RequestRuntimePort) -> None:
+        """:meth:`publish` with the ladder walk sliced across the loop.
+
+        The walk is the cost this exists for: 810 ms warm and 2 818 ms cold on
+        a 1 200-model catalogue, measured wholly on the event loop (LOOP
+        BLOCKERS L-03). Driving the same steps generator as the synchronous
+        path, one ``await asyncio.sleep(0)`` per slice, hands the loop back
+        every :data:`~my_claude_code.application.catalogue_model.CATALOGUE_BUILD_YIELD_EVERY`
+        models without changing one byte of what is written.
+        """
+
+        await self._publish_sliced(runtime)
+
+    def _drain(self, runtime: RequestRuntimePort) -> None:
+        """Run every step without yielding -- a caller with no loop to protect."""
+
+        for _ in self._publish_steps(runtime):
+            pass
+
+    async def _publish_sliced(self, runtime: RequestRuntimePort) -> None:
+        steps = self._publish_steps(runtime)
+        try:
+            while True:
+                try:
+                    next(steps)
+                except StopIteration:
+                    return
+                await asyncio.sleep(0)
+        finally:
+            # A cancelled publication must run the generator's own cleanup --
+            # the per-walk models.dev pin is a ``with`` the generator holds
+            # across its yields, and abandoning it unclosed would leave that
+            # context set in this task for the rest of its life.
+            steps.close()
+
+    def _publish_steps(self, runtime: RequestRuntimePort) -> Generator[None]:
         # Settings first: a merge target's write is gated on whether the file
         # already names *this* server, which cannot be asked without knowing
         # this server's own proxy root.
@@ -139,7 +181,15 @@ class HarnessCatalogueFanoutPublisher:
         # ``/v1/models`` never pays for a second resolution of the same
         # catalogue.
         snapshot_key = catalogue_snapshot_key(runtime, harness_tiers)
-        models = build_catalogue_models(settings, runtime, harness_tiers=harness_tiers)
+        # One models.dev stat for the whole walk instead of one per ladder
+        # lookup (the models.dev index was stat'ed once per field, per model:
+        # ~10 000 file stats on a 1 200-model catalogue). The pin is per walk
+        # and never across walks -- the snapshot key below re-stats the file,
+        # so a refresh that lands mid-walk still drops the stale tuple.
+        with pinned_models_dev_generation():
+            models = yield from catalogue_build_steps(
+                settings, runtime, harness_tiers=harness_tiers
+            )
         if not models:
             # Preserve every last-known-good file rather than replacing them
             # with an empty picker during a provider outage.
@@ -152,17 +202,21 @@ class HarnessCatalogueFanoutPublisher:
             # re-walk the whole resolution ladder thirteen times to produce
             # thirteen identical lists on the install that has never opened the
             # Tiers section -- which is every install until somebody does.
-            per_harness = (
-                build_catalogue_models(
-                    settings,
-                    runtime,
-                    harness_id=spec.id,
-                    harness_tiers=harness_tiers,
-                )
-                if harness_tiers.for_harness(spec.id)
-                else models
-            )
+            if harness_tiers.for_harness(spec.id):
+                with pinned_models_dev_generation():
+                    per_harness = yield from catalogue_build_steps(
+                        settings,
+                        runtime,
+                        harness_id=spec.id,
+                        harness_tiers=harness_tiers,
+                    )
+            else:
+                per_harness = models
             self._publish_one(spec, path, per_harness, proxy_root_url, settings)
+            # One document per slice as well: serialising and writing thirteen
+            # harness files back to back is tens of milliseconds of work that
+            # would otherwise land in one hold after the last model.
+            yield None
 
     def _is_writable_target(
         self, spec: HarnessSpec, path: Path, proxy_root_url: str

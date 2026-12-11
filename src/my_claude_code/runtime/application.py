@@ -1024,6 +1024,11 @@ class ApplicationRuntime:
         cached = await cache_enriched_model_infos(
             provider_id, infos, self.provider_manager.cache_model_infos
         )
+        # ``cache_model_infos`` schedules the catalogue walk rather than holding
+        # the loop for it (8.86.12), so the button's answer waits for that walk:
+        # a person who just pressed Test and opens a CLI must find the model in
+        # its picker, not a catalogue from before their click.
+        await self.provider_manager.await_catalogue_publication()
         return {
             "provider_id": provider_id,
             "ok": True,

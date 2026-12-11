@@ -1,10 +1,11 @@
 """Single-owner provider generations and application model catalog."""
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -129,6 +130,168 @@ class ModelCatalogPublisher(Protocol):
 
     def publish(self, runtime: RequestRuntimePort) -> None: ...
 
+    #: The same two publications with the ladder walk sliced across the event
+    #: loop. The synchronous pair stays for callers with no loop to protect
+    #: (and for the recording doubles the tests build); the server always
+    #: takes this pair.
+    async def ensure_exists_async(self, runtime: RequestRuntimePort) -> None: ...
+
+    async def publish_async(self, runtime: RequestRuntimePort) -> None: ...
+
+
+@dataclass(slots=True)
+class _CataloguePublicationRun:
+    """One actual catalogue walk, and everyone waiting for it."""
+
+    reason: str
+    publication: Callable[[RequestRuntimePort], Awaitable[None]]
+    waiters: list[asyncio.Future[None]] = field(default_factory=list)
+
+
+class _CataloguePublicationQueue:
+    """Single-flight plus a dirty flag for the model catalogue publication.
+
+    The publication is the most repeated on-loop cost in the server (LOOP
+    BLOCKERS L-03): a settings apply, a discovery sweep, a models.dev
+    revalidation and a provider cache write all ask for one, and a single
+    gesture -- one settings apply -- can fan out into four of them back to
+    back. At 810 ms warm and 2 818 ms cold each, eleven triggers are 2.4-8.4 s
+    of a held loop for one catalogue.
+
+    So a request never walks on its own. The first one becomes the run in
+    flight; anything that arrives while it walks marks the catalogue dirty and
+    attaches to *one* follow-up run, which starts when the first finishes and
+    sees every input that changed in the meantime. A burst of eleven triggers
+    therefore costs at most two walks, and every caller still awaits a
+    completed publication of the state as of its own request: a request that
+    arrives mid-walk waits for the follow-up, never for the run that had
+    already read its inputs.
+
+    One gesture label per run. ``loop_health().working`` is entered around the
+    whole walk -- not per slice, which would write one history entry per
+    sixteen models and bury the dashboard -- so B0's named-gesture property
+    survives the walk moving out of the trigger's call frame.
+
+    Requests only exist while a loop does. A trigger with no running loop (the
+    synchronous tests, a worker thread) drains the publication inline in the
+    manager instead of queueing.
+    """
+
+    def __init__(self) -> None:
+        self._current: _CataloguePublicationRun | None = None
+        self._next: _CataloguePublicationRun | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def request(
+        self,
+        reason: str,
+        publication: Callable[[RequestRuntimePort], Awaitable[None]],
+        runtime: RequestRuntimePort,
+    ) -> asyncio.Future[None]:
+        """Ask for a publication; the future resolves when its state is written.
+
+        The returned future belongs to the run that *includes* this request:
+        the one in flight when there is none, otherwise the single follow-up
+        that this and every other mid-walk request share.
+        """
+
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        if self._closed:
+            waiter.set_result(None)
+            return waiter
+        if self._current is None:
+            run = _CataloguePublicationRun(reason, publication)
+            run.waiters.append(waiter)
+            self._current = run
+            self._task = loop.create_task(self._drive(run, runtime))
+            return waiter
+        target = self._next
+        if target is None:
+            target = _CataloguePublicationRun(reason, publication)
+            self._next = target
+        target.waiters.append(waiter)
+        return waiter
+
+    async def _drive(
+        self, run: _CataloguePublicationRun, runtime: RequestRuntimePort
+    ) -> None:
+        while True:
+            try:
+                with loop_health().working(run.reason):
+                    await run.publication(runtime)
+            except asyncio.CancelledError:
+                self._settle(run, cancel=True)
+                self._cancel_next()
+                raise
+            except Exception as exc:
+                # What ``_run_model_catalog_publication`` has done for the
+                # synchronous path since 8.21.0: one publication's failure is
+                # one publication's failure, never the trigger's.
+                logger.warning(
+                    "Model catalog publication failed: exc_type={}",
+                    type(exc).__name__,
+                )
+            self._settle(run)
+            following = self._next
+            if following is None:
+                self._current = None
+                self._task = None
+                return
+            self._current = following
+            self._next = None
+            run = following
+
+    @staticmethod
+    def _settle(run: _CataloguePublicationRun, *, cancel: bool = False) -> None:
+        for waiter in run.waiters:
+            if waiter.done():
+                continue
+            if cancel:
+                waiter.cancel()
+            else:
+                waiter.set_result(None)
+        run.waiters.clear()
+
+    def _cancel_next(self) -> None:
+        following = self._next
+        self._next = None
+        if following is not None:
+            self._settle(following, cancel=True)
+
+    async def settled(self) -> None:
+        """Wait until no publication is in flight and none is scheduled."""
+
+        while True:
+            target = self._next or self._current
+            if target is None:
+                return
+            waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            target.waiters.append(waiter)
+            await waiter
+
+    async def close(self) -> None:
+        """Drop the queued follow-up and let the run in flight finish."""
+
+        self._closed = True
+        self._cancel_next()
+        task = self._task
+        if task is None:
+            return
+        with contextlib.suppress(Exception):
+            await task
+
+
+def _running_loop() -> bool:
+    """Whether this thread is inside a running event loop."""
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
 
 @dataclass(slots=True, eq=False)
 class _ProviderGeneration:
@@ -205,6 +368,10 @@ class ProviderRuntimeManager:
         self._runtime_factory = runtime_factory
         self._connected_provider_ids = connected_provider_ids
         self._model_catalog_publisher = model_catalog_publisher
+        # One walk at a time, one follow-up for everything that asks mid-walk
+        # (8.86.12). Every trigger still observes a publication of its own
+        # state; a burst of eleven costs two walks instead of eleven.
+        self._catalogue_publications = _CataloguePublicationQueue()
         # A callable, never a table, for the reason routing's own preferences
         # are one: the Models page rewrites the file between any two requests.
         self._model_overrides = model_overrides
@@ -660,10 +827,9 @@ class ProviderRuntimeManager:
             return
         if outcome.status == "fetched":
             # The agent catalogues read the rung; republish them on the new list.
-            with loop_health().working(
+            await self._publish_model_catalog_async(
                 "publishing the model catalogue (OpenRouter's live list arrived)"
-            ):
-                self._publish_model_catalog()
+            )
 
     def schedule_litellm_refresh(self, settings: Settings | None = None) -> None:
         """Fetch LiteLLM's price table in the background if it is due (7.97.0).
@@ -804,10 +970,9 @@ class ProviderRuntimeManager:
         logger.info("LiteLLM price table refreshed: {}", path.name)
         # The kind lists and agent catalogues read the map's own words
         # (7.85.0); republish them on the new table, as the live list does.
-        with loop_health().working(
+        await self._publish_model_catalog_async(
             "publishing the model catalogue (the LiteLLM price table arrived)"
-        ):
-            self._publish_model_catalog()
+        )
 
     def _declaration_at(
         self, provider_id: str, model_id: str
@@ -939,10 +1104,9 @@ class ProviderRuntimeManager:
         model_infos: Iterable[ProviderModelInfo],
     ) -> None:
         self._model_cache.cache_model_infos(provider_id, model_infos)
-        with loop_health().working(
+        self._publish_model_catalog(
             "publishing the model catalogue (a provider's models were cached)"
-        ):
-            self._publish_model_catalog()
+        )
 
     async def warm_referenced_model_cache(self) -> ProviderModelRefreshResult:
         """Warm routed provider catalogs before clients perform model discovery."""
@@ -954,10 +1118,9 @@ class ProviderRuntimeManager:
                 self._model_cache,
             )
             result = await discovery.warm_referenced_model_cache()
-            with loop_health().working(
+            await self._ensure_model_catalog_async(
                 "publishing the model catalogue (the referenced model cache was warmed)"
-            ):
-                self._ensure_model_catalog()
+            )
             return result
         finally:
             await lease.release()
@@ -965,10 +1128,12 @@ class ProviderRuntimeManager:
     def _on_models_dev_refreshed(self, _path: Path) -> None:
         if self._closing or self._closed:
             return
-        with loop_health().working(
+        # Fires from the async refresh, on the loop: the request schedules the
+        # walk so the refresh that just landed does not also hold the loop for
+        # a whole catalogue.
+        self._publish_model_catalog(
             "publishing the model catalogue (models.dev revalidated)"
-        ):
-            self._publish_model_catalog()
+        )
 
     def set_discovery_result_listener(
         self, listener: Callable[[ProviderModelRefreshResult], None] | None
@@ -1067,10 +1232,9 @@ class ProviderRuntimeManager:
             if not connected:
                 self._model_cache.remove_provider(provider_id)
                 self._discovery_status.pop(provider_id, None)
-                with loop_health().working(
+                await self._publish_model_catalog_async(
                     "publishing the model catalogue (a provider disconnected)"
-                ):
-                    self._publish_model_catalog()
+                )
                 return ProviderModelRefreshResult()
             self._model_cache.add_provider(provider_id)
             discovery = ProviderModelDiscovery(
@@ -1081,10 +1245,9 @@ class ProviderRuntimeManager:
             )
             result = await discovery.refresh_provider(provider_id)
             self._record_discovery_results(result)
-            with loop_health().working(
+            await self._publish_model_catalog_async(
                 "publishing the model catalogue (a provider connected)"
-            ):
-                self._publish_model_catalog()
+            )
             return result
 
     async def refresh_providers(
@@ -1115,10 +1278,9 @@ class ProviderRuntimeManager:
             result = await discovery._refresh_model_infos(targets)
             self._record_discovery_results(result, notify=False)
             if result.refreshed_provider_ids:
-                with loop_health().working(
+                await self._publish_model_catalog_async(
                     "publishing the model catalogue (a targeted refresh)"
-                ):
-                    self._publish_model_catalog()
+                )
             return result
 
     async def refresh_provider_models(
@@ -1154,10 +1316,9 @@ class ProviderRuntimeManager:
                 if not result.failed_provider_ids:
                     break
             self._record_discovery_results(result)
-            with loop_health().working(
+            await self._publish_model_catalog_async(
                 "publishing the model catalogue (one provider refreshed)"
-            ):
-                self._publish_model_catalog()
+            )
             return result
 
     def _sync_declared_endpoints_snapshot(self) -> None:
@@ -1165,26 +1326,91 @@ class ProviderRuntimeManager:
             self._model_cache.cached_model_infos_by_provider()
         )
 
-    def _ensure_model_catalog(self) -> None:
-        self._sync_declared_endpoints_snapshot()
-        publisher = self._model_catalog_publisher
-        if publisher is None:
-            return
-        self._run_model_catalog_publication(publisher.ensure_exists)
+    async def await_catalogue_publication(self) -> None:
+        """Wait until every scheduled catalogue publication has finished.
 
-    def _publish_model_catalog(self) -> None:
+        The synchronous seams (``cache_model_infos``, the models.dev refresh
+        callback) schedule the walk instead of holding the loop for it, so a
+        caller whose own action depends on the catalogue being current awaits
+        this after them -- the admin Test button does, before answering.
+        """
+
+        await self._catalogue_publications.settled()
+
+    async def _ensure_model_catalog_async(self, reason: str) -> None:
+        """Request a startup publication and wait for the run that includes it."""
+
+        await self._request_catalogue_publication_async(
+            reason,
+            lambda publisher: publisher.ensure_exists_async,
+        )
+
+    def _publish_model_catalog(self, reason: str) -> None:
+        """Request a publication; drains inline when no loop runs."""
+
+        self._request_catalogue_publication(
+            reason,
+            lambda publisher: publisher.publish,
+            lambda publisher: publisher.publish_async,
+        )
+
+    async def _publish_model_catalog_async(self, reason: str) -> None:
+        """Request a publication and wait for the run that includes it."""
+
+        await self._request_catalogue_publication_async(
+            reason,
+            lambda publisher: publisher.publish_async,
+        )
+
+    def _request_catalogue_publication(
+        self,
+        reason: str,
+        inline: Callable[[ModelCatalogPublisher], Callable[[RequestRuntimePort], None]],
+        sliced: Callable[
+            [ModelCatalogPublisher],
+            Callable[[RequestRuntimePort], Awaitable[None]],
+        ],
+    ) -> None:
+        """Schedule the publication, or run it here when there is no loop.
+
+        A caller with no running loop -- the synchronous tests, a worker
+        thread -- keeps the pre-8.86.12 behaviour: the walk runs in the caller
+        and the call returns only once the files are written.
+        """
+
         self._sync_declared_endpoints_snapshot()
         publisher = self._model_catalog_publisher
         if publisher is None:
             return
-        self._run_model_catalog_publication(publisher.publish)
+        if _running_loop():
+            self._catalogue_publications.request(reason, sliced(publisher), self)
+            return
+        self._run_model_catalog_publication(reason, inline(publisher))
+
+    async def _request_catalogue_publication_async(
+        self,
+        reason: str,
+        sliced: Callable[
+            [ModelCatalogPublisher],
+            Callable[[RequestRuntimePort], Awaitable[None]],
+        ],
+    ) -> None:
+        """Coalesce this request and wait for the run that includes it."""
+
+        self._sync_declared_endpoints_snapshot()
+        publisher = self._model_catalog_publisher
+        if publisher is None:
+            return
+        await self._catalogue_publications.request(reason, sliced(publisher), self)
 
     def _run_model_catalog_publication(
         self,
+        reason: str,
         publication: Callable[[RequestRuntimePort], None],
     ) -> None:
         try:
-            publication(self)
+            with loop_health().working(reason):
+                publication(self)
         except Exception as exc:
             logger.warning(
                 "Model catalog publication failed: exc_type={}",
@@ -1454,10 +1680,9 @@ class ProviderRuntimeManager:
             )
             self._model_cache.set_available_providers(available)
             self._prune_discovery_status(available)
-            with loop_health().working(
+            await self._publish_model_catalog_async(
                 "publishing the model catalogue (a settings change)"
-            ):
-                self._publish_model_catalog()
+            )
             previous.retired = True
             self._retired[previous.generation_id] = previous
             self._trace_published(
@@ -1492,6 +1717,7 @@ class ProviderRuntimeManager:
                 await self._cancel_openrouter_live()
                 await self._cancel_litellm()
                 await self._cancel_market_snapshot()
+                await self._cancel_catalogue_publication()
                 current = self._current
                 if not current.retired:
                     current.retired = True
@@ -1581,10 +1807,9 @@ class ProviderRuntimeManager:
             self._last_refresh_at = time.time()
             self._catalogue_from_store = False
             self._record_discovery_results(result, at=self._last_refresh_at)
-            with loop_health().working(
+            await self._publish_model_catalog_async(
                 "publishing the model catalogue (a discovery sweep)"
-            ):
-                self._publish_model_catalog()
+            )
             # On a worker thread: a 1 MB document written under the event loop
             # is a stall on every configured provider's behalf, and nothing
             # waits for this.
@@ -1640,6 +1865,17 @@ class ProviderRuntimeManager:
             return
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+    async def _cancel_catalogue_publication(self) -> None:
+        """Drop the queued follow-up and let the walk in flight finish.
+
+        A walk interrupted between two harness files would leave the set half
+        written, so this waits the run out rather than cancelling it: the
+        queue's follow-up is cancelled, the current publication is finite and
+        lock-free, and the next process republishes at startup anyway.
+        """
+
+        await self._catalogue_publications.close()
 
     async def _cancel_litellm(self) -> None:
         task = self._litellm_task
