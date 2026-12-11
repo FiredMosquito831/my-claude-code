@@ -85,6 +85,12 @@ class RecordingModelCatalogPublisher:
     def publish(self, runtime: RequestRuntimePort) -> None:
         self._record("publish", runtime)
 
+    async def ensure_exists_async(self, runtime: RequestRuntimePort) -> None:
+        self._record("ensure_exists", runtime)
+
+    async def publish_async(self, runtime: RequestRuntimePort) -> None:
+        self._record("publish", runtime)
+
     def _record(self, event: str, runtime: RequestRuntimePort) -> None:
         self.events.append(event)
         self.snapshots.append(
@@ -715,6 +721,9 @@ async def test_catalog_publication_tracks_warm_refresh_and_direct_cache() -> Non
         "nvidia_nim",
         {ProviderModelInfo("tested-model")},
     )
+    # 8.86.12: the sync seam schedules the walk instead of holding the loop
+    # for it; the assertion below is about the same three publications.
+    await manager.await_catalogue_publication()
 
     assert publisher.events == ["ensure_exists", "publish", "publish"]
     assert publisher.snapshots == [
@@ -809,6 +818,8 @@ async def test_catalog_publication_failure_is_warning_only_and_secret_safe() -> 
     publisher = MagicMock()
     publisher.ensure_exists.side_effect = PermissionError(secret)
     publisher.publish.side_effect = PermissionError(secret)
+    publisher.ensure_exists_async = AsyncMock(side_effect=PermissionError(secret))
+    publisher.publish_async = AsyncMock(side_effect=PermissionError(secret))
     manager = ProviderRuntimeManager(
         _catalog_settings("nvidia_nim/one"),
         runtime_factory=factory,
@@ -821,6 +832,7 @@ async def test_catalog_publication_failure_is_warning_only_and_secret_safe() -> 
             "nvidia_nim",
             {ProviderModelInfo("tested-model")},
         )
+        await manager.await_catalogue_publication()
 
     assert warning.call_count == 2
     log_blob = " ".join(
@@ -1066,18 +1078,34 @@ def test_every_catalogue_publication_call_names_itself_for_loop_health() -> None
         encoding="utf-8"
     )
     lines = source.splitlines()
-    calls = [
+    # 8.86.12 moved the gesture from a ``with`` in the trigger's frame to a
+    # reason argument: the walk now runs later, under the coalescer, so the
+    # label has to travel with the request. The name is still spelled at every
+    # call site, and the queue and the inline path both enter it around the
+    # walk itself.
+    requests = [
         index
         for index, line in enumerate(lines)
-        if line.strip()
-        in {"self._publish_model_catalog()", "self._ensure_model_catalog()"}
-    ]
-    assert len(calls) >= 11, "the publication call sites were not found"
-    for index in calls:
-        context = "\n".join(lines[max(0, index - 5) : index])
-        assert "with loop_health().working(" in context, (
-            "a catalogue publication at "
-            f"provider_manager.py:{index + 1} is not wrapped in "
-            "loop_health().working(...)"
+        if any(
+            call in line
+            for call in (
+                "self._publish_model_catalog(",
+                "self._publish_model_catalog_async(",
+                "self._ensure_model_catalog(",
+                "self._ensure_model_catalog_async(",
+            )
         )
-        assert "publishing the model catalogue" in context
+    ]
+    assert len(requests) >= 11, "the publication call sites were not found"
+    for index in requests:
+        context = "\n".join(lines[index : index + 3])
+        assert "publishing the model catalogue" in context, (
+            "a catalogue publication at "
+            f"provider_manager.py:{index + 1} does not name itself"
+        )
+    assert "with loop_health().working(run.reason):" in source, (
+        "the coalesced run no longer names its gesture around the actual walk"
+    )
+    assert "with loop_health().working(reason):" in source, (
+        "the no-loop inline publication no longer names its gesture"
+    )

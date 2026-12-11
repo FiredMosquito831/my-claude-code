@@ -20,7 +20,8 @@ import os
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -99,9 +100,72 @@ def models_dev_cache_generation() -> tuple[int, int] | None:
     not see this move would keep serving the previous catalogue's numbers
     (8.21.0). Resolved through :func:`models_dev_cache_path`, so a caller that
     redirects the path redirects this too.
+
+    Always a real ``stat``, even inside a pinned walk: the snapshot's honesty
+    is exactly the check that notices a refresh landing mid-walk, and a pinned
+    answer there would let the stale tuple be stored under the new inputs.
     """
 
     return _cache_generation(models_dev_cache_path())
+
+
+#: The generation one catalogue walk is reading, as
+#: ``(cache path, st_mtime, (st_mtime_ns, st_size))``. ``None`` outside a walk.
+#:
+#: The ladder asks models.dev a question per field per model -- context length,
+#: output limit, vision, tool calls, five prices, modalities, kind -- and every
+#: one of those lookups used to ``stat`` the index to key its memo. On a
+#: 1 200-model catalogue that is ~10 000 file stats for one publication. Pinning
+#: the generation for the walk turns them into one stat and makes every answer
+#: in one document come from one revision of the index, which is what the
+#: synchronous walk always did by accident: it never yielded, so nobody could
+#: refresh the file underneath it.
+_PINNED_GENERATION: ContextVar[
+    tuple[Path, float | None, tuple[int, int] | None] | None
+] = ContextVar("models_dev_pinned_generation", default=None)
+
+
+@contextlib.contextmanager
+def pinned_models_dev_generation(path: Path | None = None) -> Iterator[None]:
+    """Hold one models.dev generation's answers for the duration of a walk.
+
+    Per walk, never across walks: the pin is entered around one catalogue
+    build and exits with it, so the next publication reads whatever the index
+    says then. Staleness is unchanged -- the snapshot key re-stats the file
+    outside the pin, and a refreshed index still invalidates the stored
+    catalogue.
+
+    A walk that ends without the file (fresh install, offline) pins absence:
+    every lookup answers ``{}`` exactly as it would unpinned.
+    """
+
+    cache_path = path if path is not None else models_dev_cache_path()
+    try:
+        stat = cache_path.stat()
+    except OSError:
+        pinned: tuple[Path, float | None, tuple[int, int] | None] = (
+            cache_path,
+            None,
+            None,
+        )
+    else:
+        pinned = (cache_path, stat.st_mtime, (stat.st_mtime_ns, stat.st_size))
+    token = _PINNED_GENERATION.set(pinned)
+    try:
+        yield
+    finally:
+        _PINNED_GENERATION.reset(token)
+
+
+def _pinned_generation(
+    cache_path: Path,
+) -> tuple[Path, float | None, tuple[int, int] | None] | None:
+    """The pin for this path, or ``None`` when this lookup is unpinned."""
+
+    pinned = _PINNED_GENERATION.get()
+    if pinned is None or pinned[0] != cache_path:
+        return None
+    return pinned
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +207,15 @@ def _cache_generation(cache_path: Path) -> tuple[int, int] | None:
     return (stat.st_mtime_ns, stat.st_size)
 
 
+def _generation_for(cache_path: Path) -> tuple[int, int] | None:
+    """``_cache_generation``, from the pinned walk when there is one."""
+
+    pinned = _pinned_generation(cache_path)
+    if pinned is not None:
+        return pinned[2]
+    return _cache_generation(cache_path)
+
+
 def _read_models_dev_payload(cache_path: Path) -> dict[str, Any] | None:
     """The parsed cache file, parsed once per on-disk generation.
 
@@ -159,7 +232,7 @@ def _read_models_dev_payload(cache_path: Path) -> dict[str, Any] | None:
     what makes one shared parse safe.
     """
 
-    generation = _cache_generation(cache_path)
+    generation = _generation_for(cache_path)
     if generation is None:
         return None
     with _payload_lock:
@@ -174,8 +247,9 @@ def _read_models_dev_payload(cache_path: Path) -> dict[str, Any] | None:
         return None
     # Re-stated after the read, not before: a refresh that lands mid-read would
     # otherwise be filed under the generation it replaced and served stale
-    # until the next write.
-    generation_after = _cache_generation(cache_path)
+    # until the next write. Inside a pinned walk this is the pinned generation
+    # again, by design -- one document answers from one revision.
+    generation_after = _generation_for(cache_path)
     if generation_after is None:
         return payload
     with _payload_lock:
@@ -1225,9 +1299,8 @@ def _cached_reasoning_index(
     path: Path | None,
 ) -> dict[str, dict[str, ModelReasoningCapability]]:
     cache_path = path if path is not None else models_dev_cache_path()
-    try:
-        mtime = cache_path.stat().st_mtime
-    except OSError:
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
         # No on-disk cache yet (fresh install, offline): unknown, not an
         # error. A background refresh (elsewhere) will populate it later.
         return {}
@@ -1690,9 +1763,8 @@ def _cached_cross_provider_index(
     path: Path | None,
 ) -> dict[str, tuple[_CrossProviderRow, ...]]:
     cache_path = path if path is not None else models_dev_cache_path()
-    try:
-        mtime = cache_path.stat().st_mtime
-    except OSError:
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
         return {}
     with _cross_provider_index_lock:
         cached = _cross_provider_index_cache.get(cache_path)
@@ -1858,9 +1930,8 @@ def cross_provider_match(
     of one per request.
     """
     cache_path = path if path is not None else models_dev_cache_path()
-    try:
-        mtime = cache_path.stat().st_mtime
-    except OSError:
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
         return None
     key = (provider_id, model_id)
     with _cross_provider_match_lock:
@@ -1888,9 +1959,8 @@ _raw_index_ids_cache: dict[Path, tuple[float, frozenset[str]]] = {}
 def _cached_raw_index(path: Path | None) -> frozenset[str]:
     """The models.dev provider ids present on disk, memoized per generation."""
     cache_path = path if path is not None else models_dev_cache_path()
-    try:
-        mtime = cache_path.stat().st_mtime
-    except OSError:
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
         return frozenset()
     with _raw_index_ids_lock:
         cached = _raw_index_ids_cache.get(cache_path)
@@ -2008,9 +2078,8 @@ def models_dev_api_hosts(path: Path | None = None) -> Mapping[str, frozenset[str
     """
 
     cache_path = path if path is not None else models_dev_cache_path()
-    try:
-        mtime = cache_path.stat().st_mtime
-    except OSError:
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
         return {}
     with _api_hosts_lock:
         cached = _api_hosts_cache.get(cache_path)
@@ -2090,9 +2159,8 @@ _output_limit_index_cache: dict[Path, tuple[float, dict[str, dict[str, int]]]] =
 
 def _cached_output_limit_index(path: Path | None) -> dict[str, dict[str, int]]:
     cache_path = path if path is not None else models_dev_cache_path()
-    try:
-        mtime = cache_path.stat().st_mtime
-    except OSError:
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
         return {}
     with _output_limit_index_lock:
         cached = _output_limit_index_cache.get(cache_path)
@@ -2548,9 +2616,8 @@ def _cached_field_index[T](
 ) -> dict[str, dict[str, T]]:
     cache_path = path if path is not None else models_dev_cache_path()
     key = (cache_path, field.name)
-    try:
-        mtime = cache_path.stat().st_mtime
-    except OSError:
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
         return {}
     with _field_index_lock:
         cached = _field_index_cache.get(key)
@@ -2568,9 +2635,8 @@ def _cached_field_cross_index[T](
 ) -> dict[str, tuple[T, ...]]:
     cache_path = path if path is not None else models_dev_cache_path()
     key = (cache_path, field.name)
-    try:
-        mtime = cache_path.stat().st_mtime
-    except OSError:
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
         return {}
     with _field_index_lock:
         cached = _field_cross_index_cache.get(key)
@@ -2650,6 +2716,15 @@ def _model_field_tiered[T: Hashable](
 
 
 def _cache_mtime(cache_path: Path) -> float | None:
+    """The index's mtime, from the pinned walk when there is one.
+
+    Every per-lookup memo in this module keys on this value, so honouring the
+    pin here is what turns ~10 000 stats per catalogue walk into one.
+    """
+
+    pinned = _pinned_generation(cache_path)
+    if pinned is not None:
+        return pinned[1]
     try:
         return cache_path.stat().st_mtime
     except OSError:

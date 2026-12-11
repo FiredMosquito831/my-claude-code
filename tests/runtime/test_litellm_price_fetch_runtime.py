@@ -125,9 +125,13 @@ async def test_a_sweep_fetches_the_table_when_the_source_is_on(
     calls = _recording_refresh(monkeypatch)
     manager = ProviderRuntimeManager(_settings(COST_SOURCE_LITELLM_ENABLED="true"))
     published: list[str] = []
-    monkeypatch.setattr(
-        manager, "_publish_model_catalog", lambda: published.append("p")
-    )
+
+    async def record_publication(reason: str) -> None:
+        published.append(reason)
+
+    # 8.86.12: every trigger requests the coalesced publication by name; the
+    # walk itself may run later, under the queue.
+    monkeypatch.setattr(manager, "_publish_model_catalog_async", record_publication)
     try:
         await manager.refresh_model_list_cache()
         swept = len(published)
