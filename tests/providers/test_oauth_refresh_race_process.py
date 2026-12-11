@@ -59,6 +59,14 @@ FOREIGN_ACCOUNT = "acct-race-foreign"
 CODEX_REFRESH_0 = "fake-rt-initial-codex"
 CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth"
 
+#: The ChatGPT store's two accounts (R4): one MCC signed in itself (native,
+#: expired -- the refresh child's) and one imported from Codex (shared, whose
+#: mirror predates Codex's file -- the load child's write).
+CHATGPT_NATIVE = "acct-race-native"
+CHATGPT_SHARED = "acct-race-shared"
+CHATGPT_REFRESH_0 = "fake-rt-chatgpt-native-0"
+CHATGPT_SHARED_REFRESH = "fake-rt-codex-shared-0"
+
 #: The lock budget the MCC children and the fake Claude Code run with. The
 #: real shape -- retries one to two seconds apart, then a liveness window, a
 #: lock stale after a minute without a heartbeat -- shrunk so that a race costs
@@ -126,6 +134,16 @@ def _read_json(path: Path) -> dict[str, Any]:
 def _stamp(path: Path) -> list[int]:
     stat = path.stat()
     return [stat.st_mtime_ns, stat.st_size]
+
+
+def _wait_for(path: Path, seconds: float) -> None:
+    """Bounded wait for a child's marker file."""
+
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            pytest.fail(f"{path} never appeared")
+        time.sleep(0.01)
 
 
 def _is_install_call(node: ast.stmt) -> bool:
@@ -355,6 +373,81 @@ class _World:
         ]
         assert leftovers == []
 
+    # -- MCC's ChatGPT store ------------------------------------------------
+
+    def write_chatgpt_store(self) -> None:
+        """One native (expired) account and one SHARED record mirroring Codex.
+
+        Codex's ``auth.json`` is written afterwards and the shared record's
+        ``sourceStamp`` is set behind it, so resolving the shared account is a
+        store WRITE (it adopts the file's token). The native account is what
+        the refresh child refreshes. Two writers, one store.
+        """
+
+        now = int(time.time())
+        native_claims = {CHATGPT_AUTH_CLAIM: {"chatgpt_account_id": CHATGPT_NATIVE}}
+        native_tokens: dict[str, Any] = {
+            "access_token": _jwt(
+                {"exp": now - 600, "iat": now - 4200, **native_claims}
+            ),
+            "refresh_token": CHATGPT_REFRESH_0,
+            "id_token": _jwt({"exp": now - 600, "iat": now - 4200, **native_claims}),
+            "account_id": CHATGPT_NATIVE,
+            "expires_at": now - 600,
+        }
+        shared_claims = {CHATGPT_AUTH_CLAIM: {"chatgpt_account_id": CHATGPT_SHARED}}
+        shared_tokens: dict[str, Any] = {
+            "access_token": "codex-old-access",
+            "refresh_token": "codex-old-refresh",
+            "id_token": _jwt({"exp": now + 3600, "iat": now, **shared_claims}),
+            "account_id": CHATGPT_SHARED,
+            "expires_at": None,
+        }
+        self.chatgpt_store.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(
+            self.chatgpt_store,
+            {
+                "version": 1,
+                "tokens": native_tokens,
+                "accounts_version": 1,
+                "accounts": [
+                    {
+                        "id": CHATGPT_NATIVE,
+                        "tokens": native_tokens,
+                        "origin": "mcc",
+                        "origin_path": "",
+                        "write_back": False,
+                        "added_at": "2026-09-28T00:00:00Z",
+                        "ordinal": 1,
+                    },
+                    {
+                        "id": CHATGPT_SHARED,
+                        "tokens": shared_tokens,
+                        "origin": "codex",
+                        "origin_path": str(self.auth_json),
+                        "write_back": True,
+                        "added_at": "2026-09-28T00:00:00Z",
+                        "ordinal": 2,
+                        # Behind Codex's file: the stamp will have moved.
+                        "source_stamp": [0, 0],
+                    },
+                ],
+            },
+        )
+        _write_json(
+            self.auth_json,
+            {
+                "OPENAI_API_KEY": None,
+                "tokens": {
+                    "id_token": _jwt({"exp": now + 3600, "iat": now, **shared_claims}),
+                    "access_token": "codex-file-access",
+                    "refresh_token": CHATGPT_SHARED_REFRESH,
+                    "account_id": CHATGPT_SHARED,
+                },
+                "last_refresh": "2026-09-27T00:00:00Z",
+            },
+        )
+
     # -- Codex's file -------------------------------------------------------
 
     def write_codex_login(self) -> dict[str, Any]:
@@ -470,6 +563,9 @@ class _Race:
         mode: str = "claude",
         wait_for: Path | None = None,
         codex_import: bool = False,
+        account_id: str = "",
+        notify: Path | None = None,
+        gate: Path | None = None,
         locks: dict[str, float] = FAST_LOCKS,
     ) -> None:
         args = [
@@ -484,6 +580,12 @@ class _Race:
         ]
         if wait_for is not None:
             args += ["--wait-for", str(wait_for)]
+        if account_id:
+            args += ["--account-id", account_id]
+        if notify is not None:
+            args += ["--notify", str(notify)]
+        if gate is not None:
+            args += ["--gate", str(gate)]
         if codex_import:
             args.append("--codex-import")
         for key, value in locks.items():
@@ -1010,3 +1112,68 @@ def test_codex_without_a_lock_never_writes_an_older_or_foreign_token(
             assert tokens["account_id"] == FOREIGN_ACCOUNT
             assert "shared:identity-changed" in mcc["decisions"], mcc
             assert CODEX_ACCOUNT not in records, "the old identity was kept"
+
+
+def test_a_load_during_a_refresh_never_loses_the_rotated_token(tmp_path: Path) -> None:
+    """R4: the load path writes the store the refresh is writing.
+
+    The refresh child refreshes MCC's native ChatGPT account while the fake
+    endpoint holds its answer. The load child resolves the store's SHARED
+    Codex account, which makes it adopt Codex's moved ``auth.json`` -- a
+    read-modify-write of the same file -- and its write is gated on the
+    refresh's write having landed, so the interleaving is deterministic
+    rather than timing-dependent.
+
+    Without the store write lock the load's list was read before the refresh
+    saved its rotated token, and its save put the native account's old token
+    back: the token OpenAI had just rotated is spent and no longer stored.
+    With the lock the load path finds ``<store>.refresh.lock`` held by the
+    refresh, serves the record it has, and never writes. No live host is
+    contacted; every participant runs MCC's own code against the fake
+    endpoint.
+    """
+
+    world = _World(tmp_path / "world")
+    world.write_chatgpt_store()
+    with _Race(world) as race:
+        race.start_endpoint(
+            mode="codex",
+            valid={CHATGPT_REFRESH_0: CHATGPT_NATIVE},
+            hold_until=world.sync / "release-refresh",
+        )
+        race.mcc("refresh", mode="codex", notify=world.sync / "refresh-saved")
+        race.mcc(
+            "load",
+            mode="codex-load",
+            account_id=CHATGPT_SHARED,
+            wait_for=world.endpoint / "inflight-1",
+            gate=world.sync / "refresh-saved",
+        )
+        race.go()
+        _wait_for(world.sync / "load-start-load", 30.0)
+        # The load has read the store and is at (or past) its write; the
+        # refresh still holds the lock and has not saved yet. Let it finish.
+        time.sleep(0.2)
+        (world.sync / "release-refresh").write_text("1", encoding="utf-8")
+        results = race.finish()
+        posts = race.stop_endpoint()
+
+    spend = _one_spend(posts, presented=CHATGPT_REFRESH_0)
+    load = results["load"]
+    assert load["ok"], load
+    assert load["posts"] == 0, load
+    assert load["torn"] == 0, f"a load saw a torn document: {load}"
+    assert load["documents"] > 0, f"the load never read the store: {load}"
+
+    refresh = results["refresh"]
+    assert refresh["ok"], refresh
+    assert refresh["final_access_fp"] == spend["issued_access_fp"], refresh
+
+    store = _read_json(world.chatgpt_store)
+    native, shared = store["accounts"]
+    assert native["id"] == CHATGPT_NATIVE
+    assert _fp(native["tokens"]["access_token"]) == spend["issued_access_fp"], (
+        "the load path's stale store write overwrote the refresh's rotated token"
+    )
+    assert shared["id"] == CHATGPT_SHARED
+    world.assert_no_lock_left()

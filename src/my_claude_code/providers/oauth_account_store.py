@@ -166,6 +166,37 @@ def has_backup(path: Path) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Atomic replacement
+# ---------------------------------------------------------------------------
+
+#: Claude Code's own save retries three times, ``100 * i`` ms apart (F2).
+#: All three credential stores use the same shape, so a Windows sharing
+#: violation costs one short wait instead of a spent refresh token that was
+#: never stored.
+REPLACE_TRIES = 3
+REPLACE_RETRY_STEP_SECONDS = 0.1
+
+
+def replace_with_retry(source: Path, target: Path) -> None:
+    """``os.replace``, retried briefly while another process has ``target`` open.
+
+    Windows refuses to replace a file another process is reading at that
+    instant (``PermissionError``); the reader is a JSON load that takes
+    microseconds, so three short tries are enough and never a real wait.
+    Every other error propagates exactly as ``os.replace`` would raise it.
+    """
+
+    for attempt in range(REPLACE_TRIES):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(REPLACE_RETRY_STEP_SECONDS * (attempt + 1))
+
+
+# ---------------------------------------------------------------------------
 # Claude Code's credential-write lock
 # ---------------------------------------------------------------------------
 

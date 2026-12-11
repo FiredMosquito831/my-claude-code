@@ -50,6 +50,7 @@ from my_claude_code.providers.oauth_account_store import (
     backup_once,
     normalise_epoch_seconds,
     now_iso,
+    replace_with_retry,
     synthetic_account_id,
 )
 from my_claude_code.providers.oauth_file_lock import (
@@ -307,7 +308,7 @@ def _atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         if os.name != "nt":
             os.chmod(temporary, PRIVATE_FILE_MODE)
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
         if os.name != "nt":
             os.chmod(path, PRIVATE_FILE_MODE)
     finally:

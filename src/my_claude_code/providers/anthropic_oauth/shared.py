@@ -275,9 +275,15 @@ def reset_once_cache() -> None:
 
 
 def _mirror(
-    record: AccountRecord, tokens: OAuthTokens, **changes: Any
+    record: AccountRecord, tokens: OAuthTokens, *, wait: bool = True, **changes: Any
 ) -> AccountRecord:
-    """Update an imported record's copy of the file's token."""
+    """Update an imported record's copy of the file's token.
+
+    ``wait=False`` is the read path's attempt: if another MCC process is
+    writing the store right now the mirror update is skipped rather than
+    queued -- the record returned is still the one this call would serve, and
+    the next resolution mirrors again.
+    """
 
     identified = replace(
         tokens,
@@ -287,7 +293,9 @@ def _mirror(
         source="mcc",
     )
     try:
-        updated = creds.update_account_record(record.id, tokens=identified, **changes)
+        updated = creds.update_account_record(
+            record.id, tokens=identified, wait=wait, **changes
+        )
     except OSError as error:
         # The mirror is a cache (rule 2): Claude Code's file is the truth, so
         # a mirror write that loses a race with another MCC server costs
@@ -323,7 +331,7 @@ def resolve_record(record: AccountRecord, previous: SharedSlot | None) -> Shared
     mirror = record.tokens
     if _same_token(file_tokens, mirror):
         if record.source_stamp != read.stamp:
-            record = _mirror(record, record.tokens, source_stamp=read.stamp)
+            record = _mirror(record, record.tokens, wait=False, source_stamp=read.stamp)
         return SharedSlot(record.id, path, record.tokens, read.stamp, record)
     if record.pending_write_back and fingerprint(file_tokens.refresh_token) == (
         record.pending_posted_fp
@@ -339,7 +347,7 @@ def resolve_record(record: AccountRecord, previous: SharedSlot | None) -> Shared
     if record.source_stamp is None and not _file_is_newer(file_tokens, mirror):
         # A record stored before 7.69.1 has no baseline. Keep MCC's copy (it
         # may be a token MCC rotated) and start watching from here.
-        record = _mirror(record, record.tokens, source_stamp=read.stamp)
+        record = _mirror(record, record.tokens, wait=False, source_stamp=read.stamp)
         return SharedSlot(record.id, path, record.tokens, read.stamp, record)
     return _adopt_changed_file(record, path, file_tokens, read.stamp)
 
@@ -360,6 +368,7 @@ def _adopt_changed_file(
     updated = _mirror(
         record,
         file_tokens,
+        wait=False,
         pending_write_back=False,
         pending_posted_fp="",
         source_stamp=stamp,
@@ -377,7 +386,7 @@ def _identity_changed(
 ) -> SharedSlot:
     """Rule 9: the user switched accounts in Claude Code."""
 
-    creds.remove_account(record.id, keep_name=True)
+    creds.remove_account(record.id, keep_name=True, wait=False)
     native = creds.account_for(identity)
     record_decision(
         PROVIDER,
@@ -403,8 +412,11 @@ def _identity_changed(
         write_back=record.write_back,
         default_email=account.get("emailAddress", ""),
         account_id=identity,
+        wait=False,
     )
-    added = creds.update_account_record(added.id, source_stamp=stamp) or added
+    added = (
+        creds.update_account_record(added.id, wait=False, source_stamp=stamp) or added
+    )
     return SharedSlot(added.id, path, added.tokens, stamp, added, identity)
 
 
