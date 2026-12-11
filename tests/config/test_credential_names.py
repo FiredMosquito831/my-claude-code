@@ -196,7 +196,7 @@ def test_the_store_is_written_atomically_and_an_unchanged_write_is_skipped(
     assert path.read_bytes() == payload
     assert path.stat().st_mtime_ns == first
     # No staging file survives a completed write.
-    assert list(tmp_path.glob("*.fcc-tmp")) == []
+    assert list(tmp_path.glob("*.fcc-tmp*")) == []
 
 
 def test_pool_ids_are_namespaced_so_oauth_needs_no_migration() -> None:

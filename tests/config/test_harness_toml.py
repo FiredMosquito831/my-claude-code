@@ -97,7 +97,7 @@ def test_an_unchanged_document_is_not_rewritten(tmp_path: Path) -> None:
     stamp = path.stat().st_mtime_ns
     assert write_toml_document_atomically_if_changed(path, DOCUMENT) is False
     assert path.stat().st_mtime_ns == stamp
-    assert not list(tmp_path.glob("*.fcc-tmp"))
+    assert not list(tmp_path.glob("*.fcc-tmp*"))
 
 
 def test_a_value_the_emitter_cannot_encode_is_refused_not_guessed() -> None:

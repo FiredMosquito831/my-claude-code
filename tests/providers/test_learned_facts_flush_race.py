@@ -204,3 +204,153 @@ async def test_two_seconds_of_learning_beside_flushing_never_breaks_a_flush(
     assert broken == [], f"a flush broke after {churned} churns: {broken[0]!r}"
     assert churned > 0
     assert _models_on_disk(path) == seeds
+
+
+def _release_after_the_flush_has_had_its_chance(
+    flush_called: threading.Event,
+    flush_returned: threading.Event,
+    release_worker: threading.Event,
+) -> None:
+    """Free the gated worker, never before an unserialized flush wrote first.
+
+    With the serialization the flush cannot return while the worker holds its
+    older snapshot, so this waits out the grace and frees it. Without it the
+    flush returns while the worker is still gated; freeing the worker then
+    makes the older document land last, which is the failure both cases are
+    about.
+    """
+
+    assert flush_called.wait(10.0), "the flush was never called"
+    flush_returned.wait(1.0)
+    release_worker.set()
+
+
+@pytest.mark.asyncio
+async def test_a_flush_during_a_debounced_write_waits_and_installs_the_newest(
+    tmp_path, monkeypatch
+) -> None:
+    """The worker is half-way through its write when the loop flushes.
+
+    The worker is held on its own thread, so an unserialized flush would write
+    its newer document immediately and the worker would then install its older
+    one over it -- exactly the torn-corpus path the fix closes.
+    """
+
+    path = tmp_path / "learned_facts.json"
+    store = LearnedFactStore(path=path, flush_debounce_seconds=0.01)
+    loop_thread = threading.get_ident()
+    worker_inside = threading.Event()
+    release_worker = threading.Event()
+    writes: list[list[str]] = []
+    original_write = store_module.write_json_document_atomically_if_changed
+
+    def gated_write(target: Path, document: dict) -> bool:
+        models = sorted(row["model_id"] for row in document["facts"])
+        writes.append(models)
+        if threading.get_ident() != loop_thread:
+            worker_inside.set()
+            assert release_worker.wait(10.0), "the worker was never released"
+        return original_write(target, document)
+
+    monkeypatch.setattr(
+        store_module, "write_json_document_atomically_if_changed", gated_write
+    )
+
+    store.record("custom_x", "m1", FACT_OUTPUT_CAP, 4096)
+    store.record("custom_x", "m2", FACT_OUTPUT_CAP, 2048)
+    deadline = time.monotonic() + 10.0
+    while not worker_inside.is_set():
+        assert time.monotonic() < deadline, "the debounced write never started"
+        await asyncio.sleep(0.01)
+
+    store.record("custom_x", "m3", FACT_OUTPUT_CAP, 1024)
+    flush_called = threading.Event()
+    flush_returned = threading.Event()
+    helper = threading.Thread(
+        target=_release_after_the_flush_has_had_its_chance,
+        args=(flush_called, flush_returned, release_worker),
+        daemon=True,
+    )
+    helper.start()
+    flush_called.set()
+    try:
+        assert store.flush() is True
+    finally:
+        flush_returned.set()
+        release_worker.set()
+
+    await _settled(store)
+    helper.join(10.0)
+
+    assert writes == [["m1", "m2"], ["m1", "m2", "m3"]]
+    assert _models_on_disk(path) == ["m1", "m2", "m3"]
+    assert list(tmp_path.glob("*fcc-tmp*")) == []
+
+
+@pytest.mark.asyncio
+async def test_a_flush_after_the_snapshot_but_before_the_worker_writes_wins(
+    tmp_path, monkeypatch
+) -> None:
+    """The flush is issued before the worker thread has run at all.
+
+    The debounce task has taken its snapshot without ``m3`` and handed it to
+    the executor; the flush is made on the loop in that gap. A flush that did
+    not wait would write the newest document first and the worker would then
+    replace it with the snapshot taken before ``m3`` was learned.
+    """
+
+    path = tmp_path / "learned_facts.json"
+    store = LearnedFactStore(path=path, flush_debounce_seconds=0.01)
+    loop_thread = threading.get_ident()
+    release_worker = threading.Event()
+    writes: list[list[str]] = []
+    flush_called = threading.Event()
+    flush_returned = threading.Event()
+    original_write = store_module.write_json_document_atomically_if_changed
+    original_start = store._start_write
+
+    def gated_write(target: Path, document: dict) -> bool:
+        models = sorted(row["model_id"] for row in document["facts"])
+        writes.append(models)
+        if threading.get_ident() != loop_thread:
+            assert release_worker.wait(10.0), "the worker was never released"
+        return original_write(target, document)
+
+    def flush_on_the_loop() -> None:
+        flush_called.set()
+        try:
+            store.flush()
+        finally:
+            flush_returned.set()
+
+    def start_then_flush(snapshot_path: Path, facts: tuple[LearnedFact, ...]):
+        store.record("custom_x", "m3", FACT_OUTPUT_CAP, 1024)
+        write = original_start(snapshot_path, facts)
+        # Queued, not called here: the write has been handed to a worker but
+        # the executor has not run it yet. The callback runs on the next loop
+        # pass, before that worker can finish -- the interleaving the case is
+        # about.
+        asyncio.get_running_loop().call_soon(flush_on_the_loop)
+        return write
+
+    monkeypatch.setattr(
+        store_module, "write_json_document_atomically_if_changed", gated_write
+    )
+    monkeypatch.setattr(store, "_start_write", start_then_flush)
+    helper = threading.Thread(
+        target=_release_after_the_flush_has_had_its_chance,
+        args=(flush_called, flush_returned, release_worker),
+        daemon=True,
+    )
+    helper.start()
+
+    store.record("custom_x", "m1", FACT_OUTPUT_CAP, 4096)
+    store.record("custom_x", "m2", FACT_OUTPUT_CAP, 2048)
+    task = await _settled(store)
+    release_worker.set()
+    helper.join(10.0)
+
+    assert task.exception() is None
+    assert writes == [["m1", "m2"], ["m1", "m2", "m3"]]
+    assert _models_on_disk(path) == ["m1", "m2", "m3"]
+    assert list(tmp_path.glob("*fcc-tmp*")) == []
