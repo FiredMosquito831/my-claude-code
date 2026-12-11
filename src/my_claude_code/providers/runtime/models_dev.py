@@ -230,6 +230,10 @@ def _read_models_dev_payload(cache_path: Path) -> dict[str, Any] | None:
     The returned mapping is handed out by reference and must be treated as
     read-only. Every builder walks it and copies out what it needs, which is
     what makes one shared parse safe.
+
+    A parse whose file moves while it is in flight is returned to its caller
+    and not memoized: it describes the generation it was read from, and the
+    next read re-parses under the one that replaced it.
     """
 
     generation = _generation_for(cache_path)
@@ -239,6 +243,11 @@ def _read_models_dev_payload(cache_path: Path) -> dict[str, Any] | None:
         cached = _payload_cache.get(cache_path)
         if cached is not None and cached[0] == generation:
             return cached[1]
+    # The store decision is about the file, never about the walk's pin: inside
+    # a pinned walk a pinned value is the same before and after the parse, so a
+    # refresh landing mid-read could not be noticed. This is a real ``stat``
+    # either way.
+    generation_before = _cache_generation(cache_path)
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
     except OSError, ValueError:
@@ -251,6 +260,12 @@ def _read_models_dev_payload(cache_path: Path) -> dict[str, Any] | None:
     # again, by design -- one document answers from one revision.
     generation_after = _generation_for(cache_path)
     if generation_after is None:
+        return payload
+    # Dropped, not stored, when the file itself moved during the parse: every
+    # later reader would match the new generation and be served this payload
+    # until the next write, a full TTL away. This caller keeps its parse; the
+    # next read re-parses under the new generation.
+    if _cache_generation(cache_path) != generation_before:
         return payload
     with _payload_lock:
         _payload_cache[cache_path] = (generation_after, payload)
