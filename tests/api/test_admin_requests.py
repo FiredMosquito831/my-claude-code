@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from my_claude_code.api.model_admin import request_endpoint_routing
+from my_claude_code.config.logging_config import reset_log_sink_health
 from my_claude_code.core.reasoning import ReasoningAdaptationKind
 from my_claude_code.core.request_log import (
     RequestRecord,
@@ -220,6 +221,7 @@ def test_the_requests_payloads_report_the_writers_health(client, seeded_store) -
     """
 
     reset_request_log_writer_health()
+    reset_log_sink_health()
     listed = client.get("/admin/api/requests", params={"limit": 1}).json()
     assert listed["enabled"] is True
     assert listed["total"] == 5
@@ -231,12 +233,23 @@ def test_the_requests_payloads_report_the_writers_health(client, seeded_store) -
         "dropped_rows",
         "last_error",
         "last_drop_at",
+        # 8.86.13: the file sink's bounded buffer, nested so every key above
+        # keeps its meaning.
+        "log_sink",
     }
     assert health["writer_alive"] is True
     assert health["dropped_batches"] == 0
     assert health["dropped_rows"] == 0
     assert health["last_error"] is None
     assert health["last_drop_at"] is None
+    assert set(health["log_sink"]) == {
+        "records_dropped",
+        "last_drop_at",
+        "last_drop_reason",
+    }
+    assert health["log_sink"]["records_dropped"] == 0
+    assert health["log_sink"]["last_drop_at"] is None
+    assert health["log_sink"]["last_drop_reason"] is None
 
     pulse = client.get("/admin/api/requests/pulse").json()
     assert pulse["enabled"] is True
@@ -245,6 +258,7 @@ def test_the_requests_payloads_report_the_writers_health(client, seeded_store) -
     assert pulse["in_flight"] is None or isinstance(pulse["in_flight"], int)
     assert pulse["request_log"]["writer_alive"] is True
     assert pulse["request_log"]["dropped_rows"] == 0
+    assert pulse["request_log"]["log_sink"]["records_dropped"] == 0
 
 
 def test_pulse_endpoint_rejects_invalid_status(client, seeded_store) -> None:

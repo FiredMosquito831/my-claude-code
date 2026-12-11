@@ -167,6 +167,7 @@ from my_claude_code.config.harnesses import (
     harness_display_name,
     rtk_capable_ids,
 )
+from my_claude_code.config.logging_config import log_sink_health
 from my_claude_code.config.media_request_fields import load_media_request_fields
 from my_claude_code.config.model_overrides import (
     current_model_overrides,
@@ -5268,8 +5269,11 @@ async def list_request_log(
         "key_names": credential_name_index(),
         # Whether the writer thread is alive and how many rows it has lost
         # (8.86.1). Additive: every existing key above is untouched, and the
-        # page shows nothing unless there is something wrong.
-        "request_log": store.writer_health(),
+        # page shows nothing unless there is something wrong. ``log_sink``
+        # (8.86.13) is the file sink's own drop counters -- the bounded buffer
+        # that replaced loguru's blocking queue -- and nests beside the
+        # writer's, so every existing key keeps its meaning.
+        "request_log": {**store.writer_health(), "log_sink": log_sink_health()},
     }
 
 
@@ -6051,8 +6055,9 @@ async def request_log_pulse(
     result["in_flight"] = inflight_count()
     # The writer's own state (8.86.1): a live auto-refreshing page is exactly
     # where a writer that stopped should become visible, and this payload is
-    # already being polled. ``total``/``last_ts`` above are untouched.
-    result["request_log"] = store.writer_health()
+    # already being polled. ``total``/``last_ts`` above are untouched. The
+    # file sink's drop counters ride in the same object (8.86.13).
+    result["request_log"] = {**store.writer_health(), "log_sink": log_sink_health()}
     response.headers.update(_poll_busy_headers())
     return result
 

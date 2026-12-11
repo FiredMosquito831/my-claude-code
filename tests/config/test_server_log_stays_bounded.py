@@ -161,7 +161,8 @@ def test_retention_holds_while_the_server_runs(tmp_path, monkeypatch) -> None:
     assert len(pruned_on) >= 10, pruned_on
     assert len(_rotated(tmp_path)) == 3, _rotated(tmp_path)
     assert "runtime rotation filler 59" in log_path.read_text(encoding="utf-8")
-    # On loguru's writer thread -- never the caller's, so never the event loop.
+    # On the sink's flusher thread -- never the caller's, so never the event
+    # loop (until 8.86.13 it was loguru's writer thread; same guarantee).
     assert threading.current_thread().name not in pruned_on
 
 
