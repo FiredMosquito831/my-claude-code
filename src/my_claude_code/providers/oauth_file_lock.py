@@ -123,6 +123,25 @@ STORAGE_WRITE_LOCK_TIMING = LockTiming(
     liveness_seconds=0.0,
 )
 
+#: The budget for one WRITE of a shared OAuth store, taken on the store's own
+#: ``<store>.refresh.lock`` -- the very directory the refresh path holds.
+#: **The stale window must be the refresh lock's 60 s** (7.69.1 rule 8): two
+#: participants on one directory that disagree about when its owner is dead
+#: break live locks, so the store write reuses :data:`REFRESH_LOCK_TIMING`'s
+#: number. A write is one file write, so it needs no heartbeat inside that
+#: window, and the retry ladder is short on purpose: a write that cannot get
+#: the lock is skipped (the next load or refresh retries) rather than queued
+#: behind somebody's network round trip.
+STORE_WRITE_LOCK_TIMING = LockTiming(
+    stale_seconds=60.0,
+    heartbeat_seconds=0.0,
+    retries=5,
+    retry_min_seconds=0.1,
+    retry_max_seconds=1.0,
+    backoff=True,
+    liveness_seconds=0.0,
+)
+
 
 def lock_dir_for(target: Path) -> Path:
     """The directory ``proper-lockfile`` creates to lock ``target``."""
@@ -348,3 +367,164 @@ def hold_sync(
         if thread is not None:
             thread.join(timeout=1.0)
         _release(held)
+
+
+# ---------------------------------------------------------------------------
+# Reentrant holds and the store-write guard
+# ---------------------------------------------------------------------------
+#
+# A directory lock is not reentrant, and since 7.69.1 the refresh path writes
+# the very store whose lock it holds: the ChatGPT and Anthropic refresh flows
+# take ``<store>.refresh.lock`` before the POST and persist the rotated token
+# before releasing it. A store write that tried to take the same directory
+# again would wait out its whole ladder and skip the write it was asked to
+# make, so the holds below remember -- per thread -- which lock directories it
+# already owns, and a nested hold runs the body under the outer lock.
+
+_LOCK_STATE = threading.local()
+
+
+def _lock_key(lock_path: Path) -> str:
+    """One lock directory's identity within a thread (case-correct on Windows)."""
+
+    return os.path.normcase(os.path.abspath(os.fspath(lock_path)))
+
+
+def _locks_held_here() -> dict[str, HeldLock]:
+    """The lock directories this thread currently holds, by :func:`_lock_key`."""
+
+    held: dict[str, HeldLock] | None = getattr(_LOCK_STATE, "held", None)
+    if held is None:
+        held = {}
+        _LOCK_STATE.held = held
+    return held
+
+
+@contextlib.contextmanager
+def hold_sync_reentrant(
+    lock_path: Path,
+    timing: LockTiming,
+    *,
+    wait: bool = True,
+    sleep: Callable[[float], object] = time.sleep,
+) -> Iterator[HeldLock]:
+    """Hold ``lock_path`` from synchronous code, once per thread.
+
+    A thread already holding the directory runs the body under the held lock
+    instead of taking it again. With ``wait=False`` one attempt is made and
+    :class:`LockBusy` is raised when a live owner has it -- for a read path
+    that must serve what it has rather than queue behind a network round trip.
+    """
+
+    key = _lock_key(lock_path)
+    held = _locks_held_here()
+    already = held.get(key)
+    if already is not None:
+        yield already
+        return
+    if not wait:
+        acquired = try_acquire(lock_path, timing)
+        if acquired is None:
+            raise LockBusy(f"{lock_path} is held by a live owner")
+        held[key] = acquired
+        try:
+            yield acquired
+        finally:
+            held.pop(key, None)
+            acquired.release()
+        return
+    with hold_sync(lock_path, timing, sleep=sleep) as acquired:
+        held[key] = acquired
+        try:
+            yield acquired
+        finally:
+            held.pop(key, None)
+
+
+@contextlib.asynccontextmanager
+async def hold_reentrant(
+    lock_path: Path,
+    timing: LockTiming,
+    *,
+    sleep: Callable[[float], object] = asyncio.sleep,
+) -> AsyncIterator[HeldLock]:
+    """The asynchronous twin of :func:`hold_sync_reentrant`.
+
+    The synchronous store writers a coroutine calls run on the same thread,
+    so a hold taken here is visible to them and they join it rather than
+    blocking the loop on a lock this task already owns.
+    """
+
+    key = _lock_key(lock_path)
+    held = _locks_held_here()
+    already = held.get(key)
+    if already is not None:
+        yield already
+        return
+    async with hold(lock_path, timing, sleep=sleep) as acquired:
+        held[key] = acquired
+        try:
+            yield acquired
+        finally:
+            held.pop(key, None)
+
+
+@contextlib.contextmanager
+def hold_sync_or_skip(
+    lock_path: Path,
+    timing: LockTiming,
+    *,
+    wait: bool = True,
+    label: str = "",
+) -> Iterator[bool]:
+    """Hold a store's write lock for one short write, or skip the write.
+
+    Yields ``True`` when the body may write, ``False`` when a live owner holds
+    the lock -- and **never raises**: a shared store must not turn a busy lock
+    into a failed request. A write path logs the skip; a read path (with
+    ``wait=False``, one attempt) serves the bytes it already has. Reentrant per
+    thread, like :func:`hold_sync_reentrant`: the refresh path writes its
+    store while holding the very lock.
+    """
+
+    key = _lock_key(lock_path)
+    held = _locks_held_here()
+    if key in held:
+        yield True
+        return
+    if wait:
+        context: contextlib.AbstractContextManager[HeldLock] = hold_sync(
+            lock_path, timing
+        )
+        try:
+            acquired = context.__enter__()
+        except LockBusy:
+            logger.warning(
+                "Skipped a write to {}: {} is held by another process.",
+                label or "a shared store",
+                lock_path,
+            )
+            yield False
+            return
+        held[key] = acquired
+        try:
+            yield True
+        finally:
+            held.pop(key, None)
+            context.__exit__(None, None, None)
+        return
+    acquired = try_acquire(lock_path, timing)
+    if acquired is None:
+        logger.debug(
+            "Serving the stored bytes of {}: its lock {} is busy.",
+            label or "a shared store",
+            lock_path,
+        )
+        yield False
+        return
+    held[key] = acquired
+    try:
+        yield True
+    finally:
+        held.pop(key, None)
+        acquired.release()

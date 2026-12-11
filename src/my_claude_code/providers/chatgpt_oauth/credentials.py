@@ -1,6 +1,7 @@
 """FCC-owned ChatGPT/Codex OAuth credential loading and refresh."""
 
 import base64
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -31,12 +32,15 @@ from my_claude_code.providers.oauth_account_store import (
     monotonic_write_allowed,
     normalise_epoch_seconds,
     now_iso,
+    replace_with_retry,
     synthetic_account_id,
 )
 from my_claude_code.providers.oauth_file_lock import (
     REFRESH_LOCK_TIMING,
+    STORE_WRITE_LOCK_TIMING,
     LockBusy,
-    hold_sync,
+    hold_sync_or_skip,
+    hold_sync_reentrant,
 )
 from my_claude_code.providers.oauth_names import (
     forget_account_name,
@@ -502,7 +506,7 @@ def _atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         if os.name != "nt":
             os.chmod(temporary, PRIVATE_FILE_MODE)
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
         if os.name != "nt":
             os.chmod(path, PRIVATE_FILE_MODE)
     finally:
@@ -644,32 +648,63 @@ def load_chatgpt_accounts(
     )
     if migrate:
         backup_once(path)
-        save_chatgpt_accounts([record], auth_path=path)
+        # A load path: if another MCC process is writing the store right now,
+        # serve what this read found and let the next load migrate.
+        save_chatgpt_accounts([record], auth_path=path, wait=False)
     return [record]
 
 
+def _store_write_lock(
+    path: Path, *, wait: bool = True
+) -> contextlib.AbstractContextManager[bool]:
+    """The shared ChatGPT store's write lock: one short hold, or ``False``.
+
+    The lock is ``<store>.refresh.lock`` -- the same directory a refresh holds
+    across its POST -- so a store write can never land inside another
+    process's read-modify-write. ``wait=False`` is the load path's attempt: it
+    must serve the bytes it already has rather than queue behind a refresh.
+    """
+
+    return hold_sync_or_skip(
+        native_refresh_lock_path(path),
+        STORE_WRITE_LOCK_TIMING,
+        wait=wait,
+        label="the ChatGPT credential store",
+    )
+
+
 def save_chatgpt_accounts(
-    records: Sequence[ChatGPTAccountRecord], *, auth_path: Path | None = None
+    records: Sequence[ChatGPTAccountRecord],
+    *,
+    auth_path: Path | None = None,
+    wait: bool = True,
 ) -> Path:
     """Write the account list, mirroring the primary to ``tokens``.
 
     ``version`` stays 1 on purpose: the shipped reader raises on a mismatch,
     so a bump would turn a downgrade into a hard failure rather than a
     degradation to the primary account.
+
+    The write is taken under the store's own refresh lock, so several MCC
+    processes (or a process racing its own refresh) can no longer overwrite a
+    just-rotated token with a stale list. A busy lock is a skipped write.
     """
     path = auth_path or chatgpt_oauth_auth_path()
-    if not records:
-        path.unlink(missing_ok=True)
-        return path
-    _atomic_write_private_json(
-        path,
-        {
-            "version": MANAGED_CREDENTIAL_SCHEMA_VERSION,
-            "tokens": dict(records[0].tokens),
-            ACCOUNTS_VERSION_KEY: ACCOUNTS_VERSION,
-            ACCOUNTS_KEY: [_entry_from_record(record) for record in records],
-        },
-    )
+    with _store_write_lock(path, wait=wait) as allowed:
+        if not allowed:
+            return path
+        if not records:
+            path.unlink(missing_ok=True)
+            return path
+        _atomic_write_private_json(
+            path,
+            {
+                "version": MANAGED_CREDENTIAL_SCHEMA_VERSION,
+                "tokens": dict(records[0].tokens),
+                ACCOUNTS_VERSION_KEY: ACCOUNTS_VERSION,
+                ACCOUNTS_KEY: [_entry_from_record(record) for record in records],
+            },
+        )
     return path
 
 
@@ -705,6 +740,7 @@ def add_or_update_chatgpt_account(
     write_back: bool | None = None,
     auth_path: Path | None = None,
     adopt_origin: bool = False,
+    wait: bool = True,
 ) -> ChatGPTAccountRecord:
     """Add an account, or update in place the one with the same account id.
 
@@ -715,69 +751,83 @@ def add_or_update_chatgpt_account(
     The ChatGPT account id is preserved across refresh by OpenAI itself, so
     unlike the Anthropic side there is never any doubt about which record a
     credential belongs to.
+
+    The read-modify-write runs under the store's own refresh lock. When that
+    lock is busy the change is **not** written (the record this call would
+    have stored is still returned): the next refresh or load retries it.
     """
     path = auth_path or chatgpt_oauth_auth_path()
-    records = list(load_chatgpt_accounts(auth_path=path))
-    account_id = str(tokens.get("account_id") or "")
-    index = next(
-        (i for i, record in enumerate(records) if record.id == account_id), None
-    )
-    if index is None:
-        ordinal = max((record.ordinal for record in records), default=0) + 1
-        record = ChatGPTAccountRecord(
-            id=account_id,
-            tokens=dict(tokens),
-            origin=origin,
-            origin_path=origin_path,
-            write_back=(
-                write_back if write_back is not None else origin == ORIGIN_CODEX
-            ),
-            added_at=now_iso(),
-            ordinal=ordinal,
+    with _store_write_lock(path, wait=wait) as allowed:
+        records = list(load_chatgpt_accounts(auth_path=path))
+        account_id = str(tokens.get("account_id") or "")
+        index = next(
+            (i for i, record in enumerate(records) if record.id == account_id), None
         )
-        records.append(record)
-    else:
-        previous = records[index]
-        if adopt_origin:
-            record = dataclasses.replace(
-                previous,
+        if index is None:
+            ordinal = max((record.ordinal for record in records), default=0) + 1
+            record = ChatGPTAccountRecord(
+                id=account_id,
                 tokens=dict(tokens),
                 origin=origin,
                 origin_path=origin_path,
                 write_back=(
                     write_back if write_back is not None else origin == ORIGIN_CODEX
                 ),
-                pending_write_back=False,
-                pending_posted_fp="",
-                source_stamp=None,
+                added_at=now_iso(),
+                ordinal=ordinal,
             )
+            records.append(record)
         else:
-            record = dataclasses.replace(previous, tokens=dict(tokens))
-        records[index] = record
-    save_chatgpt_accounts(records, auth_path=path)
-    seed_default_name(
-        PROVIDER_ID,
-        record.id,
-        email=stored_chatgpt_account_email(auth_path=path, account_id=record.id),
-        provider_label=PROVIDER_LABEL,
-        ordinal=record.ordinal,
-    )
-    return record
+            previous = records[index]
+            if adopt_origin:
+                record = dataclasses.replace(
+                    previous,
+                    tokens=dict(tokens),
+                    origin=origin,
+                    origin_path=origin_path,
+                    write_back=(
+                        write_back if write_back is not None else origin == ORIGIN_CODEX
+                    ),
+                    pending_write_back=False,
+                    pending_posted_fp="",
+                    source_stamp=None,
+                )
+            else:
+                record = dataclasses.replace(previous, tokens=dict(tokens))
+            records[index] = record
+        if allowed:
+            save_chatgpt_accounts(records, auth_path=path)
+        seed_default_name(
+            PROVIDER_ID,
+            record.id,
+            email=stored_chatgpt_account_email(auth_path=path, account_id=record.id),
+            provider_label=PROVIDER_LABEL,
+            ordinal=record.ordinal,
+        )
+        return record
 
 
 def remove_chatgpt_account(
-    account_id: str, *, auth_path: Path | None = None
+    account_id: str, *, auth_path: Path | None = None, wait: bool = True
 ) -> ChatGPTAccountRecord | None:
-    """Disconnect one ChatGPT account. The file survives while any remain."""
+    """Disconnect one ChatGPT account. The file survives while any remain.
+
+    ``None`` is returned when the account is not stored **or** when another
+    MCC process holds the store's write lock: nothing was changed, and the
+    next attempt can try again.
+    """
     path = auth_path or chatgpt_oauth_auth_path()
-    records = list(load_chatgpt_accounts(auth_path=path))
-    remaining = [record for record in records if record.id != account_id]
-    if len(remaining) == len(records):
-        return None
-    removed = next(record for record in records if record.id == account_id)
-    save_chatgpt_accounts(remaining, auth_path=path)
-    forget_account_name(PROVIDER_ID, account_id)
-    return removed
+    with _store_write_lock(path, wait=wait) as allowed:
+        records = list(load_chatgpt_accounts(auth_path=path))
+        remaining = [record for record in records if record.id != account_id]
+        if len(remaining) == len(records):
+            return None
+        removed = next(record for record in records if record.id == account_id)
+        if not allowed:
+            return None
+        save_chatgpt_accounts(remaining, auth_path=path)
+        forget_account_name(PROVIDER_ID, account_id)
+        return removed
 
 
 WRITE_BACK_ENV = "CHATGPT_OAUTH_WRITE_BACK"
@@ -1072,16 +1122,24 @@ def _codex_file_is_newer(file_tokens: dict[str, Any], mirror: dict[str, Any]) ->
 
 
 def _update_chatgpt_record(
-    path: Path, account_id: str, **changes: Any
+    path: Path, account_id: str, *, wait: bool = True, **changes: Any
 ) -> ChatGPTAccountRecord | None:
-    records = list(load_chatgpt_accounts(auth_path=path))
-    for index, record in enumerate(records):
-        if record.id == account_id:
-            updated = dataclasses.replace(record, **changes)
-            records[index] = updated
-            save_chatgpt_accounts(records, auth_path=path)
-            return updated
-    return None
+    """Patch one record under the store's write lock. ``None`` when not written.
+
+    ``None`` covers both "no such account" and "the lock was busy and the
+    write was skipped" -- every caller already keeps the record it holds.
+    """
+    with _store_write_lock(path, wait=wait) as allowed:
+        records = list(load_chatgpt_accounts(auth_path=path))
+        for index, record in enumerate(records):
+            if record.id == account_id:
+                updated = dataclasses.replace(record, **changes)
+                records[index] = updated
+                if allowed:
+                    save_chatgpt_accounts(records, auth_path=path)
+                    return updated
+                return None
+        return None
 
 
 def _adopt_codex_file(
@@ -1147,7 +1205,13 @@ def _adopt_codex_file(
 def _follow_codex_file(
     store: Path, record: ChatGPTAccountRecord
 ) -> ChatGPTAccountRecord:
-    """Rule 2 for Codex: re-read ``auth.json`` when its stamp moved."""
+    """Rule 2 for Codex: re-read ``auth.json`` when its stamp moved.
+
+    The mirror update is a store write, so it runs under the store's refresh
+    lock. This is the ordinary read path: when another MCC process holds that
+    lock (a refresh in flight), the call **serves what it has** -- the record
+    it was given -- and never fails the request. The next use re-reads.
+    """
     source = Path(record.origin_path)
     stamp = file_stamp(source)
     if stamp is not None and stamp == record.source_stamp:
@@ -1158,18 +1222,30 @@ def _follow_codex_file(
         # the cached token for this call (S4) -- never read as a logout.
         return record
     mirror = record.tokens
-    if _same_codex_tokens(file_tokens, mirror):
-        return _update_chatgpt_record(store, record.id, source_stamp=stamp) or record
-    if (
-        record.pending_write_back
-        and fingerprint(str(file_tokens.get("refresh_token") or ""))
-        == record.pending_posted_fp
-    ):
-        return record
-    if record.source_stamp is None and not _codex_file_is_newer(file_tokens, mirror):
-        # Stored before 7.69.1: no baseline. Keep MCC's copy, watch from here.
-        return _update_chatgpt_record(store, record.id, source_stamp=stamp) or record
-    return _adopt_codex_file(store, record, file_tokens, stamp, "shared:adopted")
+    with _store_write_lock(store, wait=False) as allowed:
+        if not allowed:
+            return record
+        if _same_codex_tokens(file_tokens, mirror):
+            return (
+                _update_chatgpt_record(store, record.id, wait=False, source_stamp=stamp)
+                or record
+            )
+        if (
+            record.pending_write_back
+            and fingerprint(str(file_tokens.get("refresh_token") or ""))
+            == record.pending_posted_fp
+        ):
+            return record
+        if record.source_stamp is None and not _codex_file_is_newer(
+            file_tokens, mirror
+        ):
+            # Stored before 7.69.1: no baseline. Keep MCC's copy, watch from
+            # here.
+            return (
+                _update_chatgpt_record(store, record.id, wait=False, source_stamp=stamp)
+                or record
+            )
+        return _adopt_codex_file(store, record, file_tokens, stamp, "shared:adopted")
 
 
 def _shared_record_for(source: _TokenSource) -> ChatGPTAccountRecord | None:
@@ -1198,7 +1274,9 @@ def _refresh_shared_codex(
     """C2: re-read, POST, re-read, compare-and-swap write -- or adopt."""
     target = Path(record.origin_path)
     try:
-        with hold_sync(native_refresh_lock_path(source.path), REFRESH_LOCK_TIMING):
+        with hold_sync_reentrant(
+            native_refresh_lock_path(source.path), REFRESH_LOCK_TIMING
+        ):
             record = _follow_codex_file(source.path, record)
             current = _reload_source(dataclasses.replace(source, account_id=record.id))
             state, before = _read_codex_tokens(target)
@@ -1464,7 +1542,7 @@ class _NativeLock:
         self._context: Any = None
 
     def __enter__(self) -> bool:
-        self._context = hold_sync(
+        self._context = hold_sync_reentrant(
             native_refresh_lock_path(self._path), REFRESH_LOCK_TIMING
         )
         try:

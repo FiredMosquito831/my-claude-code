@@ -73,13 +73,16 @@ from my_claude_code.providers.oauth_account_store import (
     monotonic_write_allowed,
     normalise_epoch_seconds,
     now_iso,
+    replace_with_retry,
     storage_write_lock,
     synthetic_account_id,
 )
 from my_claude_code.providers.oauth_file_lock import (
     REFRESH_LOCK_TIMING,
+    STORE_WRITE_LOCK_TIMING,
     LockBusy,
-    hold,
+    hold_reentrant,
+    hold_sync_or_skip,
 )
 from my_claude_code.providers.oauth_names import (
     forget_account_name,
@@ -561,25 +564,29 @@ def quarantine_managed_store(*, now: float | None = None) -> Path | None:
     Returns the new path, or ``None`` when there was nothing to move.
     """
     path = managed_store_path()
-    if not path.is_file():
-        return None
-    stamp = int(time.time() if now is None else now)
-    target = path.with_name(f"{path.name}.dead-{stamp}")
-    try:
-        os.replace(path, target)
-    except OSError as error:
+    with _store_write_lock() as allowed:
+        if not allowed:
+            return None
+        if not path.is_file():
+            return None
+        stamp = int(time.time() if now is None else now)
+        target = path.with_name(f"{path.name}.dead-{stamp}")
+        try:
+            os.replace(path, target)
+        except OSError as error:
+            logger.warning(
+                "Could not set aside the rejected Claude subscription credential "
+                "at {}: {}",
+                path,
+                error,
+            )
+            return None
         logger.warning(
-            "Could not set aside the rejected Claude subscription credential at {}: {}",
-            path,
-            error,
+            "Anthropic definitively rejected the stored Claude subscription "
+            "credential; moved it to {} and will fall back to any other source.",
+            target.name,
         )
-        return None
-    logger.warning(
-        "Anthropic definitively rejected the stored Claude subscription "
-        "credential; moved it to {} and will fall back to any other source.",
-        target.name,
-    )
-    return target
+        return target
 
 
 # ---------------------------------------------------------------------------
@@ -600,30 +607,13 @@ def _atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
-        _replace_with_retry(temporary, path)
+        replace_with_retry(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
     # Windows inherits the profile directory's ACL; chmod is a no-op there.
     with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
-
-
-def _replace_with_retry(source: Path, target: Path) -> None:
-    """``os.replace``, retried briefly while another process has ``target`` open.
-
-    Windows refuses to replace a file another process is reading at that
-    instant (``PermissionError``); the reader is a JSON load that takes
-    microseconds, so three short tries are enough and never a real wait.
-    """
-    for attempt in range(3):
-        try:
-            os.replace(source, target)
-            return
-        except PermissionError:
-            if attempt == 2:
-                raise
-            time.sleep(0.01 * (attempt + 1))
 
 
 def _token_document(tokens: OAuthTokens) -> dict[str, Any]:
@@ -809,11 +799,30 @@ def load_accounts(*, migrate: bool = True) -> list[AccountRecord]:
     )
     if migrate:
         backup_once(path)
-        save_accounts([record])
+        # A load path: if another MCC process is writing the store right now,
+        # serve what this read found and let the next load migrate.
+        save_accounts([record], wait=False)
     return [record]
 
 
-def save_accounts(records: Sequence[AccountRecord]) -> None:
+def _store_write_lock(*, wait: bool = True) -> contextlib.AbstractContextManager[bool]:
+    """The MCC store's own write lock: one short hold, or ``False`` when busy.
+
+    The lock is ``<store>.refresh.lock`` -- the same directory a refresh holds
+    across its POST -- so a store write can never land inside another
+    process's read-modify-write. ``wait=False`` is the load path's attempt: it
+    must serve the bytes it already has rather than queue behind a refresh.
+    """
+
+    return hold_sync_or_skip(
+        native_refresh_lock_path(),
+        STORE_WRITE_LOCK_TIMING,
+        wait=wait,
+        label="MCC's Claude credential store",
+    )
+
+
+def save_accounts(records: Sequence[AccountRecord], *, wait: bool = True) -> None:
     """Write the account list, mirroring the primary to the legacy keys.
 
     The mirror is not a convenience: it is the only reason a 7.29.x build can
@@ -822,19 +831,26 @@ def save_accounts(records: Sequence[AccountRecord]) -> None:
     finds. It is read-safe, not write-safe -- an older build's own write
     replaces the whole document and drops the list -- which is what the
     ``.bak-<epoch>`` and the CHANGELOG note are for.
+
+    The write is taken under the store's own refresh lock, so several MCC
+    processes (or a process racing its own refresh) can no longer overwrite a
+    just-rotated token with a stale list. A busy lock is a skipped write.
     """
     path = managed_store_path()
-    if not records:
-        # Nothing left to serve. Keep the promise that a store is renamed and
-        # never silently emptied: the caller that removed the last account has
-        # already written it aside.
-        with contextlib.suppress(OSError):
-            path.unlink()
-        return
-    document = _token_document(records[0].tokens)
-    document[ACCOUNTS_VERSION_KEY] = ACCOUNTS_VERSION
-    document[ACCOUNTS_KEY] = [_entry_from_account(record) for record in records]
-    _atomic_write_private_json(path, document)
+    with _store_write_lock(wait=wait) as allowed:
+        if not allowed:
+            return
+        if not records:
+            # Nothing left to serve. Keep the promise that a store is renamed
+            # and never silently emptied: the caller that removed the last
+            # account has already written it aside.
+            with contextlib.suppress(OSError):
+                path.unlink()
+            return
+        document = _token_document(records[0].tokens)
+        document[ACCOUNTS_VERSION_KEY] = ACCOUNTS_VERSION
+        document[ACCOUNTS_KEY] = [_entry_from_account(record) for record in records]
+        _atomic_write_private_json(path, document)
 
 
 def _match_index(records: Sequence[AccountRecord], tokens: OAuthTokens) -> int | None:
@@ -875,6 +891,7 @@ def add_or_update_account(
     account_id: str | None = None,
     match: OAuthTokens | None = None,
     adopt_origin: bool = False,
+    wait: bool = True,
 ) -> AccountRecord:
     """Add an account, or update the one these tokens already belong to.
 
@@ -895,56 +912,22 @@ def add_or_update_account(
     stored one by token value would fail and silently append a duplicate of
     the account that had just been refreshed.
     """
-    records = list(load_accounts())
-    index: int | None = None
-    if account_id:
-        index = next(
-            (i for i, record in enumerate(records) if record.id == account_id), None
-        )
-    if index is None and match is not None:
-        index = _match_index(records, match)
-    if index is None:
-        index = _match_index(records, tokens)
-    if index is None:
-        ordinal = max((record.ordinal for record in records), default=0) + 1
-        record = AccountRecord(
-            id=tokens.account_uuid or synthetic_account_id(),
-            tokens=tokens,
-            origin=origin,
-            origin_path=origin_path or "",
-            write_back=(
-                write_back
-                if write_back is not None
-                else origin in (ORIGIN_CLAUDE_CODE, ORIGIN_CODEX)
-            ),
-            added_at=now_iso(),
-            ordinal=ordinal,
-        )
-        records.append(record)
-    else:
-        previous = records[index]
-        new_id = previous.id
-        if (
-            tokens.account_uuid
-            and previous.id != tokens.account_uuid
-            and is_synthetic_account_id(previous.id)
-        ):
-            # The id upgrade, and **only** for an id this build minted. An
-            # imported or identity-less account whose first refresh brings the
-            # real ``account.uuid`` back adopts it, and the name moves with it.
-            #
-            # A record whose id is already a real one is never renamed, even
-            # when the response disagrees with it. A response naming a
-            # *different* account is not an upgrade -- it is either a confused
-            # endpoint or a credential that does not belong to this record,
-            # and adopting the new id would give two records the same id and
-            # silently merge two subscriptions into one pool slot. Caught in
-            # the scratch proof for 7.30.0, where exactly that happened.
-            new_id = tokens.account_uuid
-            move_name(PROVIDER_ID, previous.id, new_id)
-        if adopt_origin:
+    with _store_write_lock(wait=wait) as allowed:
+        records = list(load_accounts())
+        index: int | None = None
+        if account_id:
+            index = next(
+                (i for i, record in enumerate(records) if record.id == account_id),
+                None,
+            )
+        if index is None and match is not None:
+            index = _match_index(records, match)
+        if index is None:
+            index = _match_index(records, tokens)
+        if index is None:
+            ordinal = max((record.ordinal for record in records), default=0) + 1
             record = AccountRecord(
-                id=new_id,
+                id=tokens.account_uuid or synthetic_account_id(),
                 tokens=tokens,
                 origin=origin,
                 origin_path=origin_path or "",
@@ -953,74 +936,132 @@ def add_or_update_account(
                     if write_back is not None
                     else origin in (ORIGIN_CLAUDE_CODE, ORIGIN_CODEX)
                 ),
-                added_at=previous.added_at,
-                ordinal=previous.ordinal,
+                added_at=now_iso(),
+                ordinal=ordinal,
             )
+            records.append(record)
         else:
-            record = AccountRecord(
-                id=new_id,
-                tokens=tokens,
-                origin=previous.origin,
-                origin_path=previous.origin_path,
-                write_back=previous.write_back,
-                added_at=previous.added_at,
-                ordinal=previous.ordinal,
-                pending_write_back=previous.pending_write_back,
-                pending_posted_fp=previous.pending_posted_fp,
-                source_stamp=previous.source_stamp,
-            )
-        records[index] = record
-    save_accounts(records)
-    seed_default_name(
-        PROVIDER_ID,
-        record.id,
-        email=tokens.account_email or default_email,
-        provider_label=PROVIDER_LABEL,
-        ordinal=record.ordinal,
-    )
-    return record
-
-
-def update_account_record(account_id: str, **changes: Any) -> AccountRecord | None:
-    """Replace fields of one stored record in place. ``None`` when it is gone."""
-    records = list(load_accounts())
-    for index, record in enumerate(records):
-        if record.id == account_id:
-            updated = replace(record, **changes)
-            records[index] = updated
+            previous = records[index]
+            new_id = previous.id
+            if (
+                tokens.account_uuid
+                and previous.id != tokens.account_uuid
+                and is_synthetic_account_id(previous.id)
+            ):
+                # The id upgrade, and **only** for an id this build minted. An
+                # imported or identity-less account whose first refresh brings
+                # the real ``account.uuid`` back adopts it, and the name moves
+                # with it.
+                #
+                # A record whose id is already a real one is never renamed,
+                # even when the response disagrees with it. A response naming a
+                # *different* account is not an upgrade -- it is either a
+                # confused endpoint or a credential that does not belong to
+                # this record, and adopting the new id would give two records
+                # the same id and silently merge two subscriptions into one
+                # pool slot. Caught in the scratch proof for 7.30.0, where
+                # exactly that happened.
+                new_id = tokens.account_uuid
+                move_name(PROVIDER_ID, previous.id, new_id)
+            if adopt_origin:
+                record = AccountRecord(
+                    id=new_id,
+                    tokens=tokens,
+                    origin=origin,
+                    origin_path=origin_path or "",
+                    write_back=(
+                        write_back
+                        if write_back is not None
+                        else origin in (ORIGIN_CLAUDE_CODE, ORIGIN_CODEX)
+                    ),
+                    added_at=previous.added_at,
+                    ordinal=previous.ordinal,
+                )
+            else:
+                record = AccountRecord(
+                    id=new_id,
+                    tokens=tokens,
+                    origin=previous.origin,
+                    origin_path=previous.origin_path,
+                    write_back=previous.write_back,
+                    added_at=previous.added_at,
+                    ordinal=previous.ordinal,
+                    pending_write_back=previous.pending_write_back,
+                    pending_posted_fp=previous.pending_posted_fp,
+                    source_stamp=previous.source_stamp,
+                )
+            records[index] = record
+        if allowed:
             save_accounts(records)
-            return updated
-    return None
+        seed_default_name(
+            PROVIDER_ID,
+            record.id,
+            email=tokens.account_email or default_email,
+            provider_label=PROVIDER_LABEL,
+            ordinal=record.ordinal,
+        )
+        return record
 
 
-def remove_account(account_id: str, *, keep_name: bool = False) -> AccountRecord | None:
+def update_account_record(
+    account_id: str, *, wait: bool = True, **changes: Any
+) -> AccountRecord | None:
+    """Replace fields of one stored record in place. ``None`` when it is gone.
+
+    The returned record carries the changes even when the store's write lock
+    was busy and nothing was written (``wait=False`` on a load path): the
+    caller serves the record it now knows about, exactly as the mirror's
+    existing ``OSError`` fallback does, and the next call writes.
+    """
+    with _store_write_lock(wait=wait) as allowed:
+        records = list(load_accounts())
+        for index, record in enumerate(records):
+            if record.id == account_id:
+                updated = replace(record, **changes)
+                records[index] = updated
+                if allowed:
+                    save_accounts(records)
+                return updated
+        return None
+
+
+def remove_account(
+    account_id: str, *, keep_name: bool = False, wait: bool = True
+) -> AccountRecord | None:
     """Disconnect one account. The others keep serving.
 
     The removed record is written to ``anthropic_oauth.json.dead-<epoch>``
     rather than dropped, which is the same "renamed, never deleted" promise
     :func:`quarantine_managed_store` has kept for the whole store since 6.43.0
     -- one file per retired account.
+
+    ``None`` is returned when the account is not stored **or** when another
+    MCC process holds the store's write lock: nothing was changed, and the
+    next attempt can try again.
     """
-    records = list(load_accounts())
-    remaining = [record for record in records if record.id != account_id]
-    if len(remaining) == len(records):
-        return None
-    removed = next(record for record in records if record.id == account_id)
-    path = managed_store_path()
-    target = path.with_name(f"{path.name}.dead-{int(time.time())}")
-    try:
-        _atomic_write_private_json(target, _entry_from_account(removed))
-    except OSError as error:  # pragma: no cover - defensive
-        logger.warning("Could not set aside the disconnected account: {}", error)
-    save_accounts(remaining)
-    if not keep_name:
-        forget_account_name(PROVIDER_ID, account_id)
-    logger.info(
-        "Disconnected Claude subscription account {}; {} account(s) still stored.",
-        account_id,
-        len(remaining),
-    )
-    return removed
+    with _store_write_lock(wait=wait) as allowed:
+        records = list(load_accounts())
+        remaining = [record for record in records if record.id != account_id]
+        if len(remaining) == len(records):
+            return None
+        removed = next(record for record in records if record.id == account_id)
+        if not allowed:
+            return None
+        path = managed_store_path()
+        target = path.with_name(f"{path.name}.dead-{int(time.time())}")
+        try:
+            _atomic_write_private_json(target, _entry_from_account(removed))
+        except OSError as error:  # pragma: no cover - defensive
+            logger.warning("Could not set aside the disconnected account: {}", error)
+        save_accounts(remaining)
+        if not keep_name:
+            forget_account_name(PROVIDER_ID, account_id)
+        logger.info(
+            "Disconnected Claude subscription account {}; {} account(s) still stored.",
+            account_id,
+            len(remaining),
+        )
+        return removed
 
 
 def load_tokens_for(account_id: str) -> OAuthTokens | None:
@@ -1471,7 +1512,9 @@ async def refresh_tokens(
 
     async with _refresh_lock(account_id):
         try:
-            async with hold(native_refresh_lock_path(), REFRESH_LOCK_TIMING) as held:
+            async with hold_reentrant(
+                native_refresh_lock_path(), REFRESH_LOCK_TIMING
+            ) as held:
                 return await _refresh_native_locked(
                     tokens, account_id=account_id, waited=held.waited, proxy=proxy
                 )

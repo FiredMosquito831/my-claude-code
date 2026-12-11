@@ -25,6 +25,14 @@ Modes (``--mode``):
 ``codex``
     ``--codex-import`` first imports Codex's ``auth.json`` (which must never
     POST), then ``load_chatgpt_oauth_credentials(purpose="request")``.
+``codex-load``
+    A pure LOAD during somebody else's refresh: waits for ``--wait-for`` (the
+    endpoint's ``inflight-1``), reads MCC's ChatGPT store throughout to prove
+    every document it can see is whole, then resolves one pinned account with
+    ``load_chatgpt_oauth_credentials``. When ``--gate`` is given, the store
+    write it may make waits for that file before landing -- that is how the
+    test proves a stale let-go of the store cannot overwrite a refresh's
+    rotated token without the write lock.
 
 The race starts when ``<sync>/go`` exists; ``--wait-for`` delays this child
 until another marker exists too. Prints one JSON line: the final access
@@ -56,12 +64,16 @@ def main() -> int:
     sys.path.insert(0, str(root / "src"))
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("claude", "codex"), required=True)
+    parser.add_argument(
+        "--mode", choices=("claude", "codex", "codex-load"), required=True
+    )
     parser.add_argument("--name", required=True)
     parser.add_argument("--port-file", required=True)
     parser.add_argument("--sync-dir", required=True)
     parser.add_argument("--account-id", default="")
     parser.add_argument("--wait-for", default="")
+    parser.add_argument("--notify", default="")
+    parser.add_argument("--gate", default="")
     parser.add_argument("--codex-import", action="store_true")
     parser.add_argument("--stale", type=float, required=True)
     parser.add_argument("--heartbeat", type=float, required=True)
@@ -131,8 +143,11 @@ def main() -> int:
 
         patch(creds, "TOKEN_URL", f"{base}/v1/oauth/token")
         patch(creds, "LEGACY_TOKEN_URL", f"{base}/legacy/v1/oauth/token")
-        # Bound by name at import in both modules, so both are patched.
+        # Bound by name at import in both modules, so both are patched. The
+        # store write lock shares the refresh lock's directory, so it gets the
+        # same shrunken budget (and the same stale window).
         patch(creds, "REFRESH_LOCK_TIMING", timing)
+        patch(creds, "STORE_WRITE_LOCK_TIMING", timing)
         patch(shared, "REFRESH_LOCK_TIMING", timing)
         patch(shared, "LEGACY_LOCK_TIMING", timing)
 
@@ -161,6 +176,8 @@ def main() -> int:
 
         patch(creds, "CODEX_OAUTH_TOKEN_URL", f"{base}/oauth/token")
         patch(creds, "REFRESH_LOCK_TIMING", timing)
+        # Store writes share the refresh lock's directory and budget.
+        patch(creds, "STORE_WRITE_LOCK_TIMING", timing)
 
         real_post = creds._refresh_access_token
 
@@ -182,6 +199,98 @@ def main() -> int:
 
         def run() -> None:
             credentials = creds.load_chatgpt_oauth_credentials(purpose="request")
+            result["credential_mode"] = "shared"
+            result["final_access_fp"] = fingerprint(credentials.access_token)
+            result["final_refresh_fp"] = fingerprint(credentials.refresh_token)
+            result["account_id"] = credentials.account_id
+
+        return run
+
+    def codex_load_mode(base: str, timing: object) -> Callable[[], None]:
+        """Load one pinned account while another process refreshes the store."""
+        from my_claude_code.providers.chatgpt_oauth import credentials as creds
+
+        patch(creds, "CODEX_OAUTH_TOKEN_URL", f"{base}/oauth/token")
+        patch(creds, "REFRESH_LOCK_TIMING", timing)
+        patch(creds, "STORE_WRITE_LOCK_TIMING", timing)
+
+        observed = {"documents": 0, "torn": 0}
+        store = creds.chatgpt_oauth_auth_path()
+        gate = Path(args.gate) if args.gate else None
+        real_write = creds._atomic_write_private_json
+
+        def gated_write(path: Path, payload: dict[str, Any]) -> None:
+            # Held a moment open on purpose: the refresh this child races has
+            # saved by the time this returns, so a store write that is not
+            # serialized lands *after* the rotated token it must not lose.
+            if gate is not None and not wait_for(gate, 30.0):
+                raise RuntimeError(f"the store-write gate {gate} never opened")
+            real_write(path, payload)
+
+        patch(creds, "_atomic_write_private_json", gated_write)
+
+        def read_store_text() -> str | None:
+            """One read; a refused open (a rename in flight) is retried.
+
+            Windows can refuse an open while the winner replaces the file.
+            That is not a torn document -- only a readable document that is
+            not whole counts -- so it is retried a bounded number of times.
+            """
+
+            for _ in range(50):
+                try:
+                    return store.read_text(encoding="utf-8")
+                except FileNotFoundError, PermissionError:
+                    time.sleep(0.005)
+            return None
+
+        def read_until_the_refresh_is_in_flight() -> None:
+            marker = Path(args.wait_for)
+            deadline = time.monotonic() + 60.0
+            while True:
+                # Read BEFORE checking the marker, so at least one whole
+                # document is always observed even when the POST is already
+                # in flight when this child starts.
+                text = read_store_text()
+                if text is not None:
+                    try:
+                        document = json.loads(text)
+                    except ValueError:
+                        document = None
+                    accounts = (
+                        document.get("accounts") if isinstance(document, dict) else None
+                    )
+                    if not isinstance(accounts, list) or len(accounts) != 2:
+                        observed["torn"] += 1
+                    else:
+                        observed["documents"] += 1
+                if marker.exists():
+                    return
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"{marker} never appeared")
+                time.sleep(0.005)
+
+        def run() -> None:
+            read_until_the_refresh_is_in_flight()
+            result["documents"] = observed["documents"]
+            result["torn"] = observed["torn"]
+            (sync / f"load-start-{args.name}").write_text("1", encoding="utf-8")
+            # ``_load_json`` reports a refused open as a credential error; a
+            # sharing violation while somebody replaces the file is retried
+            # here rather than read as a failure of the load path.
+            credentials: Any = None
+            for attempt in range(200):
+                try:
+                    credentials = creds.load_chatgpt_oauth_credentials(
+                        pinned_account_id=args.account_id or None,
+                        purpose="request",
+                    )
+                    break
+                except creds.ChatGPTOAuthError as error:
+                    if "Could not read" not in str(error) or attempt == 199:
+                        raise
+                    time.sleep(0.005)
+            assert credentials is not None
             result["credential_mode"] = "shared"
             result["final_access_fp"] = fingerprint(credentials.access_token)
             result["final_refresh_fp"] = fingerprint(credentials.refresh_token)
@@ -252,11 +361,12 @@ def main() -> int:
         if port is None:
             raise RuntimeError("the fake token endpoint never reported its port")
         base = f"http://127.0.0.1:{port}"
-        run = (
-            claude_mode(base, timing)
-            if args.mode == "claude"
-            else codex_mode(base, timing)
-        )
+        if args.mode == "claude":
+            run = claude_mode(base, timing)
+        elif args.mode == "codex-load":
+            run = codex_load_mode(base, timing)
+        else:
+            run = codex_mode(base, timing)
 
         result["posts_before_go"] = result["posts"]
         result["startup_seconds"] = round(time.monotonic() - main_started, 3)
@@ -267,6 +377,10 @@ def main() -> int:
             raise RuntimeError(f"{args.wait_for} never appeared")
         started = time.monotonic()
         run()
+        if args.notify:
+            # Written only after the run returned: for a refresh that means
+            # its store write has landed, which is what the gate waits for.
+            Path(args.notify).write_text("1", encoding="utf-8")
         result["elapsed"] = round(time.monotonic() - started, 3)
         result["ok"] = True
     except BaseException as error:
