@@ -136,17 +136,22 @@ def test_configure_logging_defaults_to_info(tmp_path) -> None:
     assert "info message" in text
 
 
-def test_file_sink_is_a_server_log_sink_not_loguru_rotation(tmp_path) -> None:
-    """7.69.6: loguru's own ``rotation``/``retention`` are gone from this call.
+def test_the_file_sink_buffers_on_the_emitter_and_keeps_its_own_rotation(
+    tmp_path,
+) -> None:
+    """8.86.13: ``enqueue=False``; the bounded buffer is the emitter's contact.
 
-    They used to bound the active file and the archives (``rotation="50 MB"``,
-    ``retention=retain_files``), but loguru's own rotation has no hook for "the
-    rename failed because another process holds the file, keep going anyway"
-    (INVESTIGATION-SELF-INFLICTED-LOAD.md §6: it instead drops every record
-    and prints a traceback per record to stderr). ``_ServerLogSink`` does its
-    own size check and its own rename with that fallback, and
-    ``_sweep_rotated_logs`` -- unrelated to this call -- is the only thing
-    that still reads ``retain_files``.
+    7.69.6 removed loguru's own ``rotation``/``retention`` from this call --
+    loguru's rotation has no hook for "the rename failed because another
+    process holds the file, keep going anyway" (INVESTIGATION-SELF-INFLICTED-
+    LOAD.md §6). ``_ServerLogSink`` does its own size check and rename with
+    that fallback, and ``_sweep_rotated_logs`` reads ``retain_files``.
+
+    8.86.13 also removed ``enqueue=True``: loguru's queue is a few-KB OS pipe,
+    and our per-record flush let a stalled sink block every thread that logs,
+    the event loop included (INVESTIGATION-RACES-AND-LOCKS R1). The sink loguru
+    writes to is a ``_BufferedLogSink`` -- append to memory, return -- and the
+    unchanged ``_ServerLogSink`` is what its flusher thread writes through.
     """
     log_file = tmp_path / "bounded.log"
 
@@ -154,11 +159,13 @@ def test_file_sink_is_a_server_log_sink_not_loguru_rotation(tmp_path) -> None:
         sink_id, sink = logging_config._add_file_sink(log_file, "INFO", retain_files=10)
 
     assert sink_id == 1
-    assert isinstance(sink, logging_config._ServerLogSink)
+    assert isinstance(sink, logging_config._BufferedLogSink)
+    assert isinstance(sink._writer, logging_config._ServerLogSink)
     assert add.call_args.args[0] is sink
     assert "rotation" not in add.call_args.kwargs
     assert "retention" not in add.call_args.kwargs
-    assert add.call_args.kwargs["enqueue"] is True
+    assert add.call_args.kwargs["enqueue"] is False
+    assert add.call_args.kwargs["format"] is logging_config._serialize_with_context
     sink.stop()
 
 
@@ -175,7 +182,7 @@ def test_file_sink_retain_files_zero_still_builds_a_sink(tmp_path) -> None:
         sink_id, sink = logging_config._add_file_sink(log_file, "INFO", retain_files=0)
 
     assert sink_id == 1
-    assert isinstance(sink, logging_config._ServerLogSink)
+    assert isinstance(sink, logging_config._BufferedLogSink)
     sink.stop()
 
 

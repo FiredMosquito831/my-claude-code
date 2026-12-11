@@ -69,13 +69,14 @@ async def _collect(chunks: Any) -> bytes:
 
 
 def _settle() -> None:
-    """Wait for the enqueued raw sink to finish writing.
+    """Wait for the buffered raw sink to finish writing.
 
-    ``configure_raw_diagnostics`` installs its sink with ``enqueue=True`` -- a
-    queue in front of the file is what keeps a slow disk off a request -- so a
-    test that read the file immediately after a write would race the writer
-    thread and see a prefix of what it recorded. ``logger.complete()`` is that
-    queue's own barrier.
+    ``configure_raw_diagnostics`` installs its sink as a bounded in-memory
+    buffer drained by a flusher thread (8.86.13; a queue in front of the file
+    is what keeps a slow disk off a request), so a test that read the file
+    immediately after a write would race that thread and see a prefix of what
+    it recorded. ``logger.complete()`` is the barrier: the file sinks'
+    buffers are drained by it, as loguru's own queue used to be.
     """
 
     from loguru import logger

@@ -37185,6 +37185,11 @@ function noteAnalyticsAsOf(group, payload, requestedAt) {
  * and how many rows it lost; this renders something only when there is
  * something wrong, in the chip the in-flight table already styles, so a
  * healthy page gains no new furniture.
+ *
+ * `log_sink` (8.86.13) is the other half of the same story: the file log's
+ * bounded buffer drops its oldest records rather than blocking the thread that
+ * logs, and the counter says how many. Same chip, same styling, same
+ * hidden-by-default rule -- the drops are named only while they are recent.
  */
 function paintRequestLogHealth(health) {
   const chip = byId("reqLogHealth");
@@ -37193,6 +37198,10 @@ function paintRequestLogHealth(health) {
   const droppedRows = Number(health && health.dropped_rows) || 0;
   const lastDropAt = Number(health && health.last_drop_at) || 0;
   const recentDrop = lastDropAt > 0 && Date.now() / 1000 - lastDropAt <= 3600;
+  const logSink = (health && health.log_sink) || {};
+  const logRecordsDropped = Number(logSink.records_dropped) || 0;
+  const logLastDropAt = Number(logSink.last_drop_at) || 0;
+  const logRecentDrop = logLastDropAt > 0 && Date.now() / 1000 - logLastDropAt <= 3600;
   chip.classList.remove("inflight-phase-backing_off", "inflight-phase-streaming_stopped");
   if (health && health.writer_alive === false) {
     chip.hidden = false;
@@ -37213,6 +37222,17 @@ function paintRequestLogHealth(health) {
       `Log dropping rows — ${droppedRows} row${droppedRows === 1 ? "" : "s"} ` +
       `in ${droppedBatches} batch${droppedBatches === 1 ? "" : "es"} in the last hour`;
     chip.title = health.last_error ? `Last error: ${health.last_error}` : "";
+    return;
+  }
+  if (logRecentDrop && logRecordsDropped > 0) {
+    chip.hidden = false;
+    chip.classList.add("inflight-phase-backing_off");
+    chip.textContent =
+      `Log dropping rows — ${logRecordsDropped} log record` +
+      `${logRecordsDropped === 1 ? "" : "s"} dropped in the last hour`;
+    chip.title = logSink.last_drop_reason
+      ? `The file log buffer dropped records. Last reason: ${logSink.last_drop_reason}`
+      : "The file log buffer dropped records.";
     return;
   }
   chip.hidden = true;

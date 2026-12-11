@@ -18,14 +18,25 @@ settings is on (``configure_raw_diagnostics`` at the bottom of this module).
 It exists because the three things those settings promised to log were written
 at DEBUG -- or, for the Responses reader, to stdout -- and so reached no file
 at all at the default ``LOG_LEVEL=INFO``.
+
+Since 8.86.13 neither file sink is installed with ``enqueue=True``: a stalled
+sink could block every thread that logs -- the event loop included -- after a
+few KB of records (INVESTIGATION-RACES-AND-LOCKS R1). Each file sink is a
+:class:`_BufferedLogSink`: the emitting thread appends to a bounded buffer and
+returns, and a dedicated flusher thread writes, flushes and rotates through the
+same :class:`_ServerLogSink` as before. The console/stderr handler is
+deliberately unchanged.
 """
 
+import atexit
 import contextlib
 import json
 import logging
 import os
 import re
 import threading
+import time
+from collections import deque
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -38,7 +49,7 @@ _current_path: Path | None = None
 _current_level = "INFO"
 _current_verbose: bool | None = None
 _sink_id: int | None = None
-_active_sink: _ServerLogSink | None = None
+_active_sink: _BufferedLogSink | None = None
 # Default number of rotated ``server.*.log`` files to keep. ``0`` keeps them
 # all. Applied both when the file sink rotates and by the startup sweep below.
 _default_retain_files = 10
@@ -63,23 +74,35 @@ _TRACE_PAYLOAD_BINDING = "trace_payload"
 # ``server_log_retain_files`` field's own range.
 _MAX_ROTATED_FILES = 100_000
 
-#: Records this process has written to its server-log sink.
+#: Records this process has accepted for its server-log sink.
 #:
-#: A monotonic counter, incremented where a record actually reaches the file
-#: (on loguru's writer thread, after the flush) rather than where somebody
-#: called ``logger.info``. The loop-hold instrument reads two numbers to say
-#: how many records a hold emitted: 686 records inside a 44.2 s hold is a
-#: synchronous walk on the loop, while 0 is a hard block, and until 8.86.1 the
-#: difference could only be recovered by reading the file afterwards
-#: (INVESTIGATION-LOOP-BLOCKERS §2, §6.4). The lock is held for an increment;
-#: two sinks (server.log and raw-diagnostics.log) have writer threads of their
-#: own, so a bare ``+=`` would not be an increment.
+#: A monotonic counter, incremented on whichever thread emitted the record, at
+#: the point the sink's bounded buffer accepts it. The loop-hold instrument
+#: reads two numbers to say how many records a hold emitted: 686 records inside
+#: a 44.2 s hold is a synchronous walk on the loop, while 0 is a hard block
+#: (INVESTIGATION-LOOP-BLOCKERS §2, §6.4). Until 8.86.13 the increment happened
+#: after the flush on loguru's writer thread; since the sink hands the record to
+#: a buffer and returns (INVESTIGATION-RACES-AND-LOCKS R1), it happens where the
+#: record is accepted. Same traffic, same number; with no drops it equals the
+#: records written. Two sinks (server.log and raw-diagnostics.log) both reach
+#: this, so a bare ``+=`` would not be an increment; the lock is held for it.
 _records_emitted = 0
 _records_lock = threading.Lock()
 
+#: Records this process's file sinks could not keep.
+#:
+#: A record is dropped when the buffer is full (the oldest goes first -- a
+#: freeze's last lines are the interesting ones, so the newest are kept) or
+#: when its write fails. ``last_drop_at`` is epoch seconds, the same convention
+#: ``core/request_log.py``'s writer counters use, and the admin logging-health
+#: payload reports all three.
+_records_dropped = 0
+_last_drop_at: float | None = None
+_last_drop_reason: str | None = None
+
 
 def records_emitted() -> int:
-    """How many records this process has written to its server log so far."""
+    """How many records this process has accepted for its server log so far."""
 
     with _records_lock:
         return _records_emitted
@@ -97,6 +120,50 @@ def _note_record_emitted() -> None:
     global _records_emitted
     with _records_lock:
         _records_emitted += 1
+
+
+def records_dropped() -> int:
+    """How many records this process's file sinks had to drop so far."""
+
+    with _records_lock:
+        return _records_dropped
+
+
+def log_sink_health() -> dict[str, object]:
+    """The file sinks' drop counters, for the admin logging-health payload.
+
+    Additive read (8.86.13). ``records_dropped`` counts records the bounded
+    buffer evicted and records whose write failed; ``last_drop_at`` is epoch
+    seconds so the dashboard can stop calling an old, already-recovered drop
+    "drops in the last hour", exactly as the request-log chip does.
+    """
+
+    with _records_lock:
+        return {
+            "records_dropped": _records_dropped,
+            "last_drop_at": _last_drop_at,
+            "last_drop_reason": _last_drop_reason,
+        }
+
+
+def reset_log_sink_health() -> None:
+    """Forget the counters. Tests, and a second start in one process."""
+
+    global _records_dropped, _last_drop_at, _last_drop_reason
+    with _records_lock:
+        _records_dropped = 0
+        _last_drop_at = None
+        _last_drop_reason = None
+
+
+def _note_records_dropped(count: int, reason: str) -> None:
+    global _records_dropped, _last_drop_at, _last_drop_reason
+    if count <= 0:
+        return
+    with _records_lock:
+        _records_dropped += count
+        _last_drop_at = time.time()
+        _last_drop_reason = reason
 
 
 # Context keys we promote to top-level JSON for traceability / grep
@@ -219,6 +286,40 @@ def set_third_party_verbosity(verbose: bool) -> bool:
 #: check and its own rename so it can fall back instead of breaking.
 _MAX_LOG_BYTES = 50 * 1024 * 1024
 
+#: Records one file sink may hold in memory before the oldest is dropped.
+#:
+#: The buffer is the emitter's only contact with a file sink: ``write`` appends
+#: here and returns, and a dedicated flusher thread does the disk work
+#: (INVESTIGATION-RACES-AND-LOCKS R1). ``enqueue=True`` put a few-KB OS pipe in
+#: the same position; a stalled sink filled it after ~4 records, and the next
+#: ``logger.info`` blocked the caller -- including the event loop. 4 096
+#: records is minutes of headroom at the corpus's normal rate (686 records in
+#: 44 s was the busiest measured hold) and a few MB at ~1 KB a line.
+_LOG_SINK_BUFFER_RECORDS = 4096
+
+#: The second bound, because a record count alone is not a memory bound: one
+#: ``RAW_PAYLOAD`` line can be megabytes (the raw sink measured ≈52 MB per
+#: file, 800 KB/s while the operator's raw settings were on). 8 Mi characters
+#: caps one sink at 8-32 MB depending on the encoding, and an eviction loop
+#: always keeps at least the newest record even when it alone exceeds this.
+_LOG_SINK_BUFFER_CHARS = 8 * 1024 * 1024
+
+#: How long a record may sit in the buffer before the flusher writes it.
+#:
+#: The flusher polls on this cadence. The emitter does not wake it: an extra
+#: shared primitive per record is exactly what this change removes, and 50 ms
+#: is prompt for a file a person reads.
+_LOG_SINK_FLUSH_SECONDS = 0.05
+
+#: The most a sink close waits for its final drain, on the closing thread.
+#:
+#: ``logger.remove()`` runs on the event loop (a settings apply reconfigures
+#: the raw sink), so a stalled disk may cost this much, never a freeze.
+_LOG_SINK_CLOSE_SECONDS = 2.0
+
+#: The default bound for :func:`flush_log_sinks`, the synchronous barrier.
+_LOG_SINK_DRAIN_SECONDS = 5.0
+
 
 def _open_for_append(path: Path):
     """Open a log file for append. A tiny wrapper so a long-lived handle held
@@ -244,11 +345,10 @@ def _manual_log_line(
 ) -> str:
     """One line in the same JSON shape ``_serialize_with_context`` writes.
 
-    Used only from inside :class:`_ServerLogSink`, where calling back into
-    ``logger`` while loguru is in the middle of calling this very sink's
-    ``write`` is the kind of reentrancy that is worth avoiding rather than
-    reasoning carefully about: with ``enqueue=True`` the writer thread would
-    be putting a record on the very queue only it drains.
+    Used only from inside the file sinks, where calling back into ``logger``
+    while loguru is in the middle of calling this very sink's ``write`` -- or
+    while the flusher thread is writing for it -- is the kind of reentrancy
+    that is worth avoiding rather than reasoning carefully about.
     """
 
     payload = {
@@ -272,7 +372,7 @@ _ACTIVE_FALLBACK_NAME = r"{stem}\.\d+{suffix}"
 def _prune_rotated_logs(
     log_path: Path, retain_files: int, *, exclude: Path | None = None
 ) -> None:
-    """Keep at most ``retain_files`` rotated logs; for the logging thread.
+    """Keep at most ``retain_files`` rotated logs; for the flusher thread.
 
     The runtime twin of :func:`_sweep_rotated_logs`, called by
     :class:`_ServerLogSink` after each successful size rotation so a server
@@ -450,23 +550,382 @@ class _ServerLogSink:
             self._fh.close()
 
 
+class _BufferedLogSink:
+    """A loguru sink that never touches the disk on the thread that emits.
+
+    Until 8.86.13 both file sinks were installed with ``enqueue=True``, which
+    gives loguru a ``multiprocessing.SimpleQueue`` -- an OS pipe of a few
+    kilobytes -- and has :meth:`Handler.emit` hold the handler lock across the
+    blocking ``queue.put``. Our writer flushed on **every** record, so a sink
+    thread stalled by a virus scan, a held file or a slow disk filled that pipe
+    after ~4 records (measured: 3.6 KB) and the next ``logger.info`` anywhere
+    in the process blocked its caller -- the event loop included. That was the
+    only unbounded loop-side wait in the server (INVESTIGATION-RACES-AND-LOCKS
+    R1; freeze map L1).
+
+    This class is the replacement, installed with ``enqueue=False`` so loguru
+    has no queue at all:
+
+    * :meth:`write` appends the formatted record to a bounded in-memory buffer
+      (a ``deque`` under one small lock) and returns. No disk, no flush, no
+      rotation, no blocking ``put`` -- the emitter cannot be made to wait for
+      the sink by any amount of disk trouble.
+    * A dedicated daemon thread (``mcc-log-flusher-<label>``) drains it and
+      performs exactly what :class:`_ServerLogSink` did before: write, flush
+      per record, the 50 MB size rotation with the ``os.replace`` held-file
+      fallback and the prune. The bytes are the same because the writer is the
+      same object.
+    * When the buffer is full the **oldest** record is dropped and counted: a
+      hold's last lines are the interesting ones. After a drop episode the
+      flusher writes one summary line, so the loss is never silent and the
+      admin chip can name it.
+    * Nothing here raises into loguru. An exception escaping a sink is printed
+      to stderr by loguru's error interceptor -- another blocking path, and one
+      per record -- so every path catches, counts and returns.
+    """
+
+    def __init__(
+        self,
+        writer: Any,
+        *,
+        label: str,
+        count_records: bool = True,
+        max_records: int | None = None,
+        max_chars: int | None = None,
+    ) -> None:
+        # ``writer`` is the unchanged physical sink: ``_ServerLogSink`` for
+        # ``server.log``, ``_RawDiagnosticsSink`` (which wraps one) for the raw
+        # file. ``count_records`` says whether records accepted here count
+        # towards ``records_emitted``: true for ``server.log`` only, exactly
+        # as ``_ServerLogSink(count_records=...)`` decided it before.
+        self._writer = writer
+        self._count_records = count_records
+        # Read at construction, not bound as default arguments, so a test (or
+        # a future tuning) can set the module constants before a sink exists.
+        self._max_records = max(
+            1,
+            int(max_records) if max_records is not None else _LOG_SINK_BUFFER_RECORDS,
+        )
+        self._max_chars = max(
+            1, int(max_chars) if max_chars is not None else _LOG_SINK_BUFFER_CHARS
+        )
+        self._buffer: deque[tuple[str, int]] = deque()
+        self._buffered_chars = 0
+        self._drops_since_summary = 0
+        # Guards the buffer and its counters. Held for a deque append or pop,
+        # never across a write.
+        self._lock = threading.Lock()
+        # Serialises drains, so the flusher and an explicit barrier can never
+        # hand the writer records out of order (pops must advance the head in
+        # one order only).
+        self._drain_lock = threading.Lock()
+        # Set while the buffer is empty and no write is in flight; the barrier
+        # waits on it.
+        self._idle = threading.Event()
+        self._idle.set()
+        self._wake = threading.Event()
+        self._stopping = False
+        self._thread: threading.Thread | None = threading.Thread(
+            target=self._run, name=f"mcc-log-flusher-{label}", daemon=True
+        )
+        self._thread.start()
+
+    @property
+    def active_path(self) -> Path:
+        return self._writer.active_path
+
+    def write(self, message: object) -> None:
+        """Accept one formatted record and return. Never blocks, never raises.
+
+        loguru catches a sink's exception only to print it to stderr -- once
+        per record, which is another blocking path -- so the whole path is
+        guarded: a failure is counted and the call returns.
+        """
+
+        try:
+            self._accept(message)
+        except Exception:
+            with suppress(Exception):
+                _note_records_dropped(1, "a record could not be accepted")
+
+    def _accept(self, message: object) -> None:
+        try:
+            data = str(message)
+        except Exception:
+            _note_records_dropped(1, "a record could not be formatted")
+            return
+        length = len(data)
+        dropped = 0
+        closing = False
+        with self._lock:
+            if self._stopping:
+                closing = True
+            else:
+                self._buffer.append((data, length))
+                self._buffered_chars += length
+                # Drop from the head until both bounds hold -- but never the
+                # record just appended, so one oversized line (a raw payload)
+                # is still the line that gets written.
+                while len(self._buffer) > 1 and (
+                    len(self._buffer) > self._max_records
+                    or self._buffered_chars > self._max_chars
+                ):
+                    _old, old_length = self._buffer.popleft()
+                    self._buffered_chars -= old_length
+                    dropped += 1
+                if dropped:
+                    self._drops_since_summary += dropped
+                self._idle.clear()
+        if closing:
+            _note_records_dropped(1, "the sink was closing")
+            return
+        if dropped:
+            _note_records_dropped(dropped, "the log buffer was full")
+        if self._count_records:
+            _note_record_emitted()
+
+    def flush(self) -> None:
+        """Deliberately nothing.
+
+        loguru calls this on the emitting thread immediately after every
+        ``write``. The flush this sink owes the file is the flusher's, one per
+        record, exactly as :meth:`_ServerLogSink.write` always did -- doing it
+        here would put the disk back on the emitter and recreate R1. The
+        synchronous barriers are :func:`flush_log_sinks` and :meth:`stop`.
+        """
+
+    def stop(self) -> None:
+        """Drain what can be drained, bounded, then let the flusher close.
+
+        Called by loguru on ``remove()`` (a reconfigure, the admin raw-sink
+        apply, the atexit hook). The wait is bounded: a flusher stuck inside a
+        write keeps the handle and closes it when that write returns, and
+        anything still buffered at that point is counted as dropped rather
+        than lingering in a dead object.
+        """
+
+        with self._lock:
+            self._stopping = True
+            thread = self._thread
+        self._wake.set()
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=_LOG_SINK_CLOSE_SECONDS)
+        if thread is not None and thread.is_alive():
+            leftover = self._discard_buffer()
+            if leftover:
+                _note_records_dropped(
+                    leftover, "the sink closed while the disk was stalled"
+                )
+            return
+        self._thread = None
+
+    def wait_until_drained(self, deadline: float) -> bool:
+        """Wait, bounded, until the buffer has reached the file. Tests/barrier."""
+
+        while True:
+            with self._lock:
+                if not self._buffer and self._idle.is_set():
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            self._idle.wait(min(remaining, _LOG_SINK_FLUSH_SECONDS))
+
+    def _run(self) -> None:
+        while True:
+            self._wake.wait(_LOG_SINK_FLUSH_SECONDS)
+            self._wake.clear()
+            # Nothing in a log path may end this thread: the next pass retries,
+            # and a record that cannot be written is counted.
+            with suppress(BaseException):
+                self._drain(closing=False)
+            with self._lock:
+                if self._stopping:
+                    break
+        with suppress(BaseException):
+            self._drain(closing=True)
+        with suppress(BaseException):
+            self._writer.stop()
+        self._thread = None
+
+    def _drain(self, *, closing: bool) -> None:
+        """Write what is buffered, in order, from this thread only."""
+
+        with self._drain_lock:
+            deadline = time.monotonic() + _LOG_SINK_CLOSE_SECONDS
+            while True:
+                data = self._pop()
+                if data is None:
+                    break
+                self._write_durably(data)
+                if closing and time.monotonic() >= deadline:
+                    break
+            if closing:
+                leftover = self._discard_buffer()
+                if leftover:
+                    with self._lock:
+                        self._drops_since_summary += leftover
+                    _note_records_dropped(
+                        leftover, "the sink closed before the final drain finished"
+                    )
+            self._write_drop_summary()
+            with self._lock:
+                idle = not self._buffer
+            if idle:
+                self._idle.set()
+
+    def _pop(self) -> str | None:
+        with self._lock:
+            if not self._buffer:
+                return None
+            data, length = self._buffer.popleft()
+            self._buffered_chars -= length
+            return data
+
+    def _discard_buffer(self) -> int:
+        with self._lock:
+            count = len(self._buffer)
+            self._buffer.clear()
+            self._buffered_chars = 0
+            return count
+
+    def _write_durably(self, data: str) -> None:
+        try:
+            self._writer.write(data)
+        except Exception as exc:
+            with self._lock:
+                self._drops_since_summary += 1
+            _note_records_dropped(1, f"the write failed ({type(exc).__name__}: {exc})")
+
+    def _write_drop_summary(self) -> None:
+        """One line after a drop episode, so the loss is never silent."""
+
+        with self._lock:
+            count = self._drops_since_summary
+            if count <= 0:
+                return
+            self._drops_since_summary = 0
+        line = _manual_log_line(
+            "WARNING",
+            f"{count} log records dropped",
+            function="_write_drop_summary",
+        )
+        try:
+            self._writer.write(line)
+        except Exception:
+            # The disk is still failing; keep the count so the next pass says
+            # it. One summary per episode, not one per lost record.
+            with self._lock:
+                self._drops_since_summary += count
+
+
+def _buffered_sinks() -> tuple[_BufferedLogSink, ...]:
+    """Every buffered file sink this process currently has installed."""
+
+    return tuple(
+        candidate
+        for candidate in (_active_sink, _raw_sink)
+        if isinstance(candidate, _BufferedLogSink)
+    )
+
+
+def flush_log_sinks(*, timeout: float = _LOG_SINK_DRAIN_SECONDS) -> bool:
+    """Wait, bounded, until every file sink's buffer has reached its file.
+
+    The synchronous barrier for tests and for an explicit flush before reading
+    a log. It never writes on the caller's thread -- the flusher does -- so a
+    stalled disk costs the timeout and never the caller's life. Returns whether
+    every sink drained inside the budget.
+    """
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    drained = True
+    for sink in _buffered_sinks():
+        if not sink.wait_until_drained(deadline):
+            drained = False
+    return drained
+
+
+def _stop_file_sinks_at_exit() -> None:
+    """The last drain: loguru's own atexit removes its handlers, this covers a
+    sink whose handler a reconfigure already detached from."""
+
+    for sink in _buffered_sinks():
+        with suppress(BaseException):
+            sink.stop()
+
+
+def _install_complete_barrier() -> None:
+    """Make ``logger.complete()`` wait for the file sinks, as it always did.
+
+    With ``enqueue=True`` loguru's queue was the barrier: ``complete()`` waited
+    until every queued record had reached the sink. ``cli/commands.py`` depends
+    on exactly that six times -- around the update hand-off, the hard-exit
+    notice and the port-holder refusal -- each followed by ``os.execv``,
+    ``SystemExit`` or a killed process, where a record still in a buffer is a
+    record lost. ``enqueue=False`` leaves loguru nothing to wait for, so the
+    barrier is re-attached here, once, in the module that owns the sinks:
+    loguru's own ``complete`` runs first (other handlers keep their behaviour),
+    then this process's file buffers are drained, bounded. A process with no
+    configured file sink drains nothing and behaves exactly as before.
+    """
+
+    global _complete_barrier_installed
+    if _complete_barrier_installed:
+        return
+    _complete_barrier_installed = True
+    original_complete = logger.complete
+
+    def complete_and_drain(*args: Any, **kwargs: Any) -> Any:
+        result = original_complete(*args, **kwargs)
+        flush_log_sinks()
+        return result
+
+    # An instance attribute shadows the method for every importer of the
+    # ``logger`` singleton; ``Logger`` has a ``__dict__``, so no slots to fight.
+    logger.__dict__["complete"] = complete_and_drain
+
+
+_complete_barrier_installed = False
+
+
 def _add_file_sink(
     log_file: str | Path,
     level: str,
     retain_files: int,
     *,
     nominal_path: Path | None = None,
-) -> tuple[int, _ServerLogSink]:
+) -> tuple[int, _BufferedLogSink]:
     log_path = Path(log_file)
-    sink = _ServerLogSink(
-        log_path, nominal_path=nominal_path, retain_files=retain_files
+    # The physical writer counts nothing: the buffer counts records where it
+    # accepts them, and the raw sink already wraps its writer with
+    # ``count_records=False`` -- one place per sink, so no record counts twice.
+    writer = _ServerLogSink(
+        log_path,
+        nominal_path=nominal_path,
+        retain_files=retain_files,
+        count_records=False,
     )
-    sink_id = logger.add(
-        sink,
-        level=level,
-        format=_serialize_with_context,
-        enqueue=True,
-    )
+    sink = _BufferedLogSink(writer, label="server", count_records=True)
+    try:
+        sink_id = logger.add(
+            sink,
+            level=level,
+            format=_serialize_with_context,
+            # 8.86.13: no loguru queue on the emit path. ``enqueue=True``
+            # gave the emitter a few-KB OS pipe to block on (R1); the bounded
+            # buffer inside ``sink`` is the replacement, and the flusher
+            # thread performs the write/flush/rotation.
+            enqueue=False,
+        )
+    except BaseException:
+        # Never leave a flusher polling for a sink loguru did not install.
+        sink.stop()
+        raise
     return sink_id, sink
 
 
@@ -696,7 +1155,7 @@ def configure_logging(
 
     ``retain_files`` caps the number of rotated ``server.*.log`` files kept;
     ``0`` keeps them all. The cap is applied both after every size rotation
-    (by the sink, on loguru's writer thread) and by a startup sweep, so a
+    (by the sink, on its flusher thread) and by a startup sweep, so a
     directory that already holds more rotated files than the cap is trimmed on
     the next start rather than only as each one rotates past. The current log
     file is never deleted.
@@ -1034,7 +1493,7 @@ class _RawDiagnosticsSink:
 
 #: The installed sink and its loguru id, or ``None`` when no raw setting is on.
 _raw_sink_id: int | None = None
-_raw_sink: _RawDiagnosticsSink | None = None
+_raw_sink: _BufferedLogSink | None = None
 
 
 def raw_diagnostics_log_path() -> Path | None:
@@ -1133,16 +1592,33 @@ def configure_raw_diagnostics(
         return True
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    sink = _RawDiagnosticsSink(path, retain_files=flags[4])
-    _raw_sink_id = logger.add(
-        sink,
-        level="DEBUG",
-        format=_raw_record_format,
-        filter=_is_raw_record,
-        enqueue=True,
-    )
+    writer = _RawDiagnosticsSink(path, retain_files=flags[4])
+    # ``enqueue=False`` for the same reason ``server.log`` uses it: the raw
+    # sink is the one the 800 KB/s measurement ran through, and a stalled
+    # write must fill a counted buffer, not a few-KB pipe (R1).
+    sink = _BufferedLogSink(writer, label="raw-diagnostics", count_records=False)
+    try:
+        _raw_sink_id = logger.add(
+            sink,
+            level="DEBUG",
+            format=_raw_record_format,
+            filter=_is_raw_record,
+            enqueue=False,
+        )
+    except BaseException:
+        sink.stop()
+        raise
     _raw_sink = sink
     # A directory left huge by an earlier install is trimmed on the next
     # start, exactly as ``server.log``'s rotations are.
     _sweep_rotated_logs(path, flags[4], exclude=sink.active_path)
     return True
+
+
+# Installed at import, not at ``configure_logging``: a process that calls
+# ``logger.complete()`` before (or without) configuring logging must keep the
+# behaviour it always had, and the barrier drains nothing when no file sink
+# exists. ``logger.remove`` at interpreter exit is loguru's own atexit; ours
+# runs first and stops a sink whose handler a reconfigure already detached.
+_install_complete_barrier()
+atexit.register(_stop_file_sinks_at_exit)
