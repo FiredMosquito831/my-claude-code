@@ -57,6 +57,7 @@ from my_claude_code.providers.oauth_file_lock import (
     REFRESH_LOCK_TIMING,
     LockBusy,
     hold,
+    writes_allowed,
 )
 
 from .constants import (
@@ -675,7 +676,9 @@ async def refresh_tokens(
 
     async with _refresh_lock(store, account_id):
         try:
-            async with hold(native_refresh_lock_path(store), REFRESH_LOCK_TIMING):
+            async with hold(
+                native_refresh_lock_path(store), REFRESH_LOCK_TIMING
+            ) as held:
                 stored = load_tokens_for(account_id, path=store)
                 if (
                     stored is not None
@@ -706,12 +709,17 @@ async def refresh_tokens(
                             quarantine_managed_store()
                     raise failure
                 refreshed = _tokens_from_refresh(response.json(), previous=tokens)
-                add_or_update_account(
-                    refreshed,
-                    account_id=account_id or None,
-                    match=tokens,
-                    path=store,
-                )
+                # The exchange succeeded, so the token is real; a store write
+                # under a lock another process took from this holder may carry
+                # a token from before the takeover over the one it stored.
+                # Skip the write and serve the token from memory.
+                if writes_allowed(held, label="the Antigravity credential store"):
+                    add_or_update_account(
+                        refreshed,
+                        account_id=account_id or None,
+                        match=tokens,
+                        path=store,
+                    )
                 logger.info(
                     "Refreshed Antigravity OAuth credential (expires_at={})",
                     refreshed.expires_at,

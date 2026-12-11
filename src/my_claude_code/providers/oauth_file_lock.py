@@ -163,6 +163,18 @@ class HeldLock:
     #: under a compromised lock.
     compromised: bool = False
     _last_touch: float = field(default=0.0, repr=False)
+    #: ``(st_dev, st_ino, st_ctime_ns)`` of the directory this holder created,
+    #: captured at acquire and kept current by :meth:`touch`. The directory is
+    #: the lock, and a stale one is *replaced* by whoever breaks it, so
+    #: removing by path alone would delete that holder's lock. Windows and
+    #: every filesystem the clients run on name a directory by its device and
+    #: inode; the creation time is the witness against an inode number reused.
+    _identity: tuple[int, int, int] | None = field(default=None, repr=False)
+    #: Whether the "left a lock that is no longer ours" warning was emitted.
+    _mismatch_logged: bool = field(default=False, repr=False)
+    #: Whether the "refused a write under a compromised lock" warning was
+    #: emitted. One line per hold, not per attempted write.
+    _compromise_logged: bool = field(default=False, repr=False)
 
     def touch(self) -> None:
         """One heartbeat: prove the directory is still ours, then touch it."""
@@ -184,12 +196,91 @@ class HeldLock:
             self.compromised = True
             return
         self._last_touch = now
+        # Our own ``utime`` moves the directory's ctime on POSIX, so the
+        # identity witness is re-read here; a directory recreated under this
+        # holder (a different device or inode) marks the lock compromised the
+        # moment the heartbeat happens to run.
+        current = _stat_identity(self.path)
+        if current is None:
+            self.compromised = True
+            return
+        if self._identity is not None and not _same_inode(self._identity, current):
+            self.compromised = True
+            return
+        self._identity = current
 
     def release(self) -> None:
-        """Remove the lock directory. Safe to call twice."""
+        """Remove the lock directory while it is still the one we created.
 
+        A holder stalled past the stale window has had its directory removed
+        and re-created by whoever broke it. Removing by path would delete that
+        holder's lock and let a third process refresh beside it, so the
+        directory's identity is compared first; on a mismatch it is left in
+        place -- the stale rule retires it if it is ever abandoned. Safe to
+        call twice: a directory that is already gone is not an error.
+        """
+
+        current = _stat_identity(self.path)
+        if current is None:
+            return
+        if self._identity is None or not _same_directory(self._identity, current):
+            if not self._mismatch_logged:
+                self._mismatch_logged = True
+                logger.warning(
+                    "Left the lock at {} in place: it is no longer the directory "
+                    "this holder created (another holder broke a stale lock and "
+                    "made its own), so removing it would let a third writer in.",
+                    self.path,
+                )
+            return
         with contextlib.suppress(OSError):
             self.path.rmdir()
+
+
+def _identity_from(stat_result: os.stat_result) -> tuple[int, int, int]:
+    """The identity of one lock directory: device, inode, creation time."""
+
+    return (stat_result.st_dev, stat_result.st_ino, stat_result.st_ctime_ns)
+
+
+def _stat_identity(path: Path) -> tuple[int, int, int] | None:
+    """The directory's identity, or ``None`` when it cannot be read."""
+
+    try:
+        return _identity_from(path.stat())
+    except OSError:
+        return None
+
+
+def _same_inode(captured: tuple[int, int, int], current: tuple[int, int, int]) -> bool:
+    """Whether both identities name the same device and inode.
+
+    Used by the heartbeat, where this holder's own ``utime`` has just moved
+    the ctime and only the device and inode can still be compared.
+    """
+
+    return (captured[0], captured[1]) == (current[0], current[1])
+
+
+def _same_directory(
+    captured: tuple[int, int, int], current: tuple[int, int, int]
+) -> bool:
+    """Whether ``current`` still describes the directory ``captured`` named."""
+
+    if captured[0] or captured[1]:
+        # Inode data is available (NTFS, ext4, APFS): the device and inode
+        # name the directory, and the ctime -- kept current by ``touch`` --
+        # is the witness against an inode number recycled under a re-created
+        # directory.
+        return (captured[0], captured[1], captured[2]) == (
+            current[0],
+            current[1],
+            current[2],
+        )
+    # A filesystem that reports no inode (some SMB and FAT mounts): the
+    # ctime is the only witness left. It is still marker-free -- nothing is
+    # ever written inside the lock.
+    return captured[2] == current[2]
 
 
 def try_acquire(lock_path: Path, timing: LockTiming) -> HeldLock | None:
@@ -247,9 +338,61 @@ def _release(held: HeldLock) -> None:
 
 
 def _stamp_new(held: HeldLock) -> HeldLock:
-    with contextlib.suppress(OSError):
-        held._last_touch = held.path.stat().st_mtime
+    """Record the directory this acquire just created: mtime and identity.
+
+    Both come from one ``stat``. If it cannot be read the lock still works --
+    the heartbeat recovers the mtime on its first beat -- but without an
+    identity :meth:`HeldLock.release` refuses to remove the directory, which
+    is the safe side of a directory somebody else may already own.
+    """
+
+    try:
+        stat_result = held.path.stat()
+    except OSError:
+        return held
+    held._last_touch = stat_result.st_mtime
+    held._identity = _identity_from(stat_result)
     return held
+
+
+def writes_allowed(*held_locks: HeldLock | None, label: str = "") -> bool:
+    """Whether a store write may proceed under these held locks.
+
+    ``proper-lockfile``'s ``onCompromised`` contract, which this module only
+    recorded and nothing obeyed: once a held lock's directory was taken from
+    us, a write made under it may carry a token from before the takeover and
+    overwrite the token the new holder just stored. The write is refused
+    instead -- the caller keeps serving the record it holds in memory, exactly
+    as it does when a store lock is busy -- and the refusal is logged once per
+    hold, with the path.
+    """
+
+    compromised = [held for held in held_locks if held is not None and held.compromised]
+    if not compromised:
+        return True
+    first = compromised[0]
+    if not first._compromise_logged:
+        first._compromise_logged = True
+        logger.warning(
+            "Not writing {}: the lock at {} was compromised (another process "
+            "took the directory over, so this holder's token may be stale). "
+            "The record is kept in memory and the write is skipped.",
+            label or "a shared store",
+            first.path,
+        )
+    return False
+
+
+def held_lock(lock_path: Path) -> HeldLock | None:
+    """The lock this thread already holds at ``lock_path``, if any.
+
+    Only the reentrant holders (``hold_sync_reentrant``, ``hold_reentrant`` and
+    ``hold_sync_or_skip``) register what they hold; the plain holders hand
+    their :class:`HeldLock` to the caller instead. A nested writer uses this to
+    find the hold whose ``compromised`` flag governs its write.
+    """
+
+    return _locks_held_here().get(_lock_key(lock_path))
 
 
 async def acquire(
@@ -480,17 +623,19 @@ def hold_sync_or_skip(
     """Hold a store's write lock for one short write, or skip the write.
 
     Yields ``True`` when the body may write, ``False`` when a live owner holds
-    the lock -- and **never raises**: a shared store must not turn a busy lock
-    into a failed request. A write path logs the skip; a read path (with
+    the lock or when the hold this write would join was compromised -- and
+    **never raises**: a shared store must not turn a busy or stolen lock into a
+    failed request. A write path logs the skip; a read path (with
     ``wait=False``, one attempt) serves the bytes it already has. Reentrant per
     thread, like :func:`hold_sync_reentrant`: the refresh path writes its
-    store while holding the very lock.
+    store while holding the very lock, so the nested write inherits the outer
+    hold's verdict.
     """
 
     key = _lock_key(lock_path)
     held = _locks_held_here()
     if key in held:
-        yield True
+        yield writes_allowed(held[key], label=label)
         return
     if wait:
         context: contextlib.AbstractContextManager[HeldLock] = hold_sync(

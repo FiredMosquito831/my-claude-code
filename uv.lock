@@ -1449,7 +1449,7 @@ wheels = [
 
 [[package]]
 name = "my-claude-code"
-version = "8.86.18"
+version = "8.86.19"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

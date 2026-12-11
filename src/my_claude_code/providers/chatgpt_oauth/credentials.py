@@ -39,8 +39,10 @@ from my_claude_code.providers.oauth_file_lock import (
     REFRESH_LOCK_TIMING,
     STORE_WRITE_LOCK_TIMING,
     LockBusy,
+    held_lock,
     hold_sync_or_skip,
     hold_sync_reentrant,
+    writes_allowed,
 )
 from my_claude_code.providers.oauth_names import (
     forget_account_name,
@@ -1276,7 +1278,7 @@ def _refresh_shared_codex(
     try:
         with hold_sync_reentrant(
             native_refresh_lock_path(source.path), REFRESH_LOCK_TIMING
-        ):
+        ) as held:
             record = _follow_codex_file(source.path, record)
             current = _reload_source(dataclasses.replace(source, account_id=record.id))
             state, before = _read_codex_tokens(target)
@@ -1350,6 +1352,19 @@ def _refresh_shared_codex(
                 )
             except OSError:
                 wrote = False
+            if not writes_allowed(held, label="the ChatGPT credential store"):
+                # The POST succeeded, so the token this holder holds is real;
+                # only the store write is refused, because the lock was taken
+                # from this holder while it was stalled. Serve the token from
+                # memory, exactly as the shared Claude path does, and leave the
+                # store to the holder that owns the lock now.
+                return dataclasses.replace(
+                    current,
+                    access_token=new_access,
+                    refresh_token=new_refresh or posted,
+                    id_token=new_id_token or current.id_token,
+                    expires_at=expires_at,
+                )
             if wrote:
                 _update_chatgpt_record(
                     source.path,
@@ -1505,13 +1520,17 @@ def _ensure_fresh_source(
             current.refresh_token
         )
         record_decision(PROVIDER_ID, source.account_id or "", "native:refreshed")
-        _persist_refreshed_tokens(
-            current,
-            access_token=new_access,
-            refresh_token=new_refresh,
-            id_token=new_id_token,
-            expires_at=expires_at,
-        )
+        if writes_allowed(
+            held_lock(native_refresh_lock_path(source.path)),
+            label="the ChatGPT credential store",
+        ):
+            _persist_refreshed_tokens(
+                current,
+                access_token=new_access,
+                refresh_token=new_refresh,
+                id_token=new_id_token,
+                expires_at=expires_at,
+            )
         return dataclasses.replace(
             current,
             access_token=new_access,
@@ -1717,24 +1736,40 @@ def force_refresh_managed_chatgpt_oauth_credentials(
                 # while it held one credential and is wrong now: one dead
                 # account must not take every other account's credential with
                 # it. The file survives while any account remains.
+                #
+                # Under a compromised lock the rejection may be about a token
+                # another process has already rotated; the holder that owns the
+                # lock now decides what happens to the store, and a stale
+                # holder must not unlink it (the ``remove`` below cannot take
+                # the store lock, and its fallback deletes the whole file).
                 retired = source.account_id or account_id or ""
-                if retired and remove_chatgpt_account(retired, auth_path=source.path):
-                    pass
-                else:
-                    source.path.unlink(missing_ok=True)
+                if writes_allowed(
+                    held_lock(native_refresh_lock_path()),
+                    label="the ChatGPT credential store",
+                ):
+                    if retired and remove_chatgpt_account(
+                        retired, auth_path=source.path
+                    ):
+                        pass
+                    else:
+                        source.path.unlink(missing_ok=True)
                 raise ChatGPTOAuthError(
                     "ChatGPT OAuth session expired. Reconnect in Admin."
                 ) from exc
             raise
         resolved_id_token = id_token or source.id_token
         record_decision(PROVIDER_ID, source.account_id or "", "native:refreshed")
-        _persist_refreshed_tokens(
-            source,
-            access_token=access,
-            refresh_token=refresh,
-            id_token=resolved_id_token,
-            expires_at=expires_at,
-        )
+        if writes_allowed(
+            held_lock(native_refresh_lock_path()),
+            label="the ChatGPT credential store",
+        ):
+            _persist_refreshed_tokens(
+                source,
+                access_token=access,
+                refresh_token=refresh,
+                id_token=resolved_id_token,
+                expires_at=expires_at,
+            )
         account_id = (
             extract_account_id_from_tokens(
                 access_token=access,

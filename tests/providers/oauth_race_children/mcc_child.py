@@ -65,7 +65,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--mode", choices=("claude", "codex", "codex-load"), required=True
+        "--mode", choices=("claude", "codex", "codex-load", "hold"), required=True
     )
     parser.add_argument("--name", required=True)
     parser.add_argument("--port-file", required=True)
@@ -74,6 +74,7 @@ def main() -> int:
     parser.add_argument("--wait-for", default="")
     parser.add_argument("--notify", default="")
     parser.add_argument("--gate", default="")
+    parser.add_argument("--stall-after-lock", type=float, default=0.0)
     parser.add_argument("--codex-import", action="store_true")
     parser.add_argument("--stale", type=float, required=True)
     parser.add_argument("--heartbeat", type=float, required=True)
@@ -203,6 +204,43 @@ def main() -> int:
             result["final_access_fp"] = fingerprint(credentials.access_token)
             result["final_refresh_fp"] = fingerprint(credentials.refresh_token)
             result["account_id"] = credentials.account_id
+
+        return run
+
+    def hold_mode(timing: Any) -> Callable[[], None]:
+        """Hold MCC's refresh lock, stall past its stale window, release.
+
+        The sleep blocks this process's event loop, so the lock's heartbeat
+        never runs -- the process is descheduled, exactly the >60 s stall the
+        defect needs, shrunk to the test's budget. Another MCC process is then
+        allowed to break the directory and make its own. What this child
+        reports is whether its release removed the *other* holder's lock: it
+        must not. ``--stall-after-lock`` is required for this mode.
+        """
+        import asyncio
+
+        from my_claude_code.providers.anthropic_oauth import credentials as creds
+        from my_claude_code.providers.oauth_file_lock import hold_reentrant
+
+        if args.stall_after_lock <= 0:
+            raise RuntimeError("--mode hold needs --stall-after-lock S")
+        lock = creds.native_refresh_lock_path()
+
+        def run() -> None:
+            async def hold_then_stall() -> None:
+                async with hold_reentrant(lock, timing):
+                    # Tells the breaker the directory is this child's before it
+                    # starts retrying: the break must happen later, on the
+                    # stale directory, not on a first-come mkdir race.
+                    (sync / f"lock-held-{args.name}").write_text("1", encoding="utf-8")
+                    result["stalled"] = True
+                    # Blocking the loop starves the heartbeat task on purpose:
+                    # a suspended process does not get to touch its directory.
+                    time.sleep(args.stall_after_lock)
+
+            asyncio.run(hold_then_stall())
+            result["lock_present_after_release"] = lock.exists()
+            result["own_lock_removed"] = not lock.exists()
 
         return run
 
@@ -365,6 +403,8 @@ def main() -> int:
             run = claude_mode(base, timing)
         elif args.mode == "codex-load":
             run = codex_load_mode(base, timing)
+        elif args.mode == "hold":
+            run = hold_mode(timing)
         else:
             run = codex_mode(base, timing)
 
