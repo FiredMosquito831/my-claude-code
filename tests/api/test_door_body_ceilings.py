@@ -18,7 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.types import Message, Scope
 
-from my_claude_code.api import inbound_body
+from my_claude_code.api import inbound_body, wire_surfaces
 from my_claude_code.config.settings import Settings
 from tests.api.support import create_test_app
 from tests.api.tool_change_bodies import (
@@ -89,14 +89,45 @@ def _openai_ceiling(response: Any, reason: str) -> None:
     )
 
 
+def _gemini_ceiling(response: Any, reason: str) -> None:
+    assert response.status_code == 400
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["request-id"].startswith("req_")
+    assert (
+        response.content
+        == json.dumps(
+            {
+                "error": {
+                    "code": 400,
+                    "message": f"body: {reason}",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+            separators=(",", ":"),
+        ).encode()
+    )
+
+
 ANTHROPIC_DOORS = ("/v1/messages", "/v1/messages/count_tokens")
 OPENAI_DOORS = ("/v1/chat/completions", "/v1/responses")
-ALL_DOORS = ANTHROPIC_DOORS + OPENAI_DOORS
+#: The Gemini surface puts the model and the method in the path, so each
+#: method a model body can arrive on is its own door path. 8.86.2's exact-path
+#: membership did not cover any of them: a 250-deep ``responseSchema`` reached
+#: pydantic's serialiser and answered ``Circular reference detected`` as a 500,
+#: and the depth-20,000 parse error answered FastAPI's generic sentence.
+GEMINI_DOORS = (
+    "/v1beta/models/groq/test-model:generateContent",
+    "/v1beta/models/groq/test-model:streamGenerateContent",
+    "/v1beta/models/groq/test-model:countTokens",
+)
+ALL_DOORS = ANTHROPIC_DOORS + OPENAI_DOORS + GEMINI_DOORS
 
 
 def _assert_ceiling(response: Any, path: str, reason: str) -> None:
     if path in OPENAI_DOORS:
         _openai_ceiling(response, reason)
+    elif path in GEMINI_DOORS:
+        _gemini_ceiling(response, reason)
     else:
         _anthropic_ceiling(response, reason)
 
@@ -156,6 +187,88 @@ def test_depth_64_still_reaches_the_door(client: TestClient) -> None:
     message = response.json()["error"]["message"]
     assert inbound_body._DEPTH_REASON not in message
     assert "Field required" in message
+
+
+def _gemini_schema_body(levels: int) -> bytes:
+    """One ``:countTokens`` body whose ``responseSchema`` nests ``levels`` deep.
+
+    Each level is two JSON containers (the schema object and its
+    ``properties`` map), and the body adds the root plus ``contents``,
+    ``contents[0]``, ``parts`` and ``parts[0]`` before it -- so a body at
+    ``levels`` sits ``3 + 2 * levels`` containers deep, and 30 levels is the
+    deepest one still inside the 64-level ceiling.
+    """
+
+    schema: dict[str, Any] = {"type": "object"}
+    for _ in range(levels):
+        schema = {"type": "object", "properties": {"n": schema}}
+    return json.dumps(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"responseSchema": schema},
+        }
+    ).encode()
+
+
+def test_depth_64_still_reaches_the_gemini_door(client: TestClient) -> None:
+    """A Gemini body inside the ceiling reaches the route, not the refusal."""
+
+    response = _post_raw(
+        client,
+        "/v1beta/models/groq/test-model:countTokens",
+        _gemini_schema_body(30),
+    )
+
+    assert response.status_code == 200
+    assert set(response.json()) == {"totalTokens"}
+    assert response.json()["totalTokens"] > 0
+
+
+def test_a_depth_250_gemini_response_schema_is_a_clean_400(
+    client: TestClient,
+) -> None:
+    """§10.3's shape on the door that had no ceiling: a 500, now the 400."""
+
+    response = _post_raw(
+        client,
+        "/v1beta/models/groq/test-model:generateContent",
+        _gemini_schema_body(250),
+    )
+
+    _gemini_ceiling(response, inbound_body._DEPTH_REASON)
+
+
+def test_the_ceiling_guards_every_documented_model_door() -> None:
+    """The ceiling's door set covers the four exact paths and the Gemini prefix."""
+
+    for path in wire_surfaces.MODEL_DOOR_PATHS:
+        assert inbound_body.is_model_door(path)
+    for path in GEMINI_DOORS:
+        assert inbound_body.is_model_door(path)
+
+
+def test_a_deep_gemini_body_is_refused_by_the_guard_itself() -> None:
+    """The ASGI guard, without a client: the prefix path is a model door."""
+
+    body = _deep_json(65)
+
+    _replay, refusal = asyncio.run(
+        inbound_body.guard_model_door_body(
+            _scope(
+                "/v1beta/models/groq/test-model:generateContent",
+                headers=((b"content-length", str(len(body)).encode()),),
+            ),
+            _receive_of([{"type": "http.request", "body": body, "more_body": False}]),
+            path="/v1beta/models/groq/test-model:generateContent",
+            method="POST",
+            request_id="req_gemini_depth",
+        )
+    )
+
+    assert refusal is not None
+    assert refusal["error"]["code"] == 400
+    assert refusal["error"]["status"] == "INVALID_ARGUMENT"
+    assert inbound_body._DEPTH_REASON in refusal["error"]["message"]
 
 
 def test_a_depth_250_tool_schema_is_a_clean_400(client: TestClient) -> None:

@@ -29,9 +29,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from my_claude_code.core.anthropic import anthropic_error_payload
+from my_claude_code.core.gemini_api import gemini_error_payload
 from my_claude_code.core.openai_common import openai_error_payload
 
-from .wire_surfaces import is_openai_shaped, wire_api_for_path
+from .wire_surfaces import is_gemini_shaped, is_openai_shaped, wire_api_for_path
 
 #: The status Anthropic and OpenAI document for a malformed request body.
 MODEL_DOOR_VALIDATION_STATUS = 400
@@ -97,9 +98,25 @@ def validation_error_message(reasons: Sequence[ValidationReason]) -> str:
 def model_door_validation_payload(
     path: str, reasons: Sequence[ValidationReason], *, request_id: str | None
 ) -> dict[str, Any]:
-    """The 400 body for ``path``, in the envelope of the vendor it speaks for."""
+    """The 400 body for ``path``, in the envelope of the vendor it speaks for.
+
+    Three envelopes, because the product serves three client families: the
+    two OpenAI-shaped doors get OpenAI's object, the Gemini surface gets
+    Google's (``code``/``message``/``status`` -- the SDK reads all three), and
+    the Anthropic doors get theirs. The Gemini arm exists for the body ceiling,
+    which runs on the prefix path the Gemini routes live under; no other
+    caller passes one today (a Gemini *validation* answer keeps the framework's
+    own 422, as it always has).
+    """
+
     message = validation_error_message(reasons)
-    if is_openai_shaped(wire_api_for_path(path)):
+    wire_api = wire_api_for_path(path)
+    if is_gemini_shaped(wire_api):
+        return gemini_error_payload(
+            message=message,
+            code=MODEL_DOOR_VALIDATION_STATUS,
+        )
+    if is_openai_shaped(wire_api):
         return openai_error_payload(
             message=message,
             error_type="invalid_request_error",
