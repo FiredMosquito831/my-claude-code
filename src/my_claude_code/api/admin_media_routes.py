@@ -125,7 +125,7 @@ from my_claude_code.config.model_refs import (
 from my_claude_code.config.provider_catalog import PROVIDER_CATALOG, ProviderDescriptor
 from my_claude_code.config.provider_registry import get_provider_registry
 from my_claude_code.config.settings import Settings
-from my_claude_code.core.request_log import store_from_settings
+from my_claude_code.core.request_log import store_from_settings_off_loop
 from my_claude_code.core.voice_remediation import (
     is_riva_client_installed,
     voice_extra_remediation,
@@ -1566,7 +1566,7 @@ async def analytics_media(
     """
 
     require_loopback_admin(request)
-    store = store_from_settings(settings)
+    store = await store_from_settings_off_loop(settings)
     if store is None:
         return {"enabled": False}
     groups = {operation: rail.value for operation, rail in OPERATION_RAILS.items()}
@@ -1595,7 +1595,7 @@ async def media_file(
     require_loopback_admin(request)
     if not _SHA256.fullmatch(sha):
         raise HTTPException(status_code=400, detail="Not a SHA-256 content address")
-    store = store_from_settings(settings)
+    store = await store_from_settings_off_loop(settings)
     found = (
         await asyncio.to_thread(store.stored_media_file, sha.lower())
         if store is not None

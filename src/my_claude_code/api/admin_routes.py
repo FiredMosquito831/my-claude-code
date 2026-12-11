@@ -266,6 +266,7 @@ from my_claude_code.core.request_log import (
     MatchedRows,
     RequestLogStore,
     store_from_settings,
+    store_from_settings_off_loop,
 )
 from my_claude_code.core.request_tasks import (
     DEFAULT_INFLIGHT_LIMIT,
@@ -1906,7 +1907,7 @@ async def _onboarding_request_log(settings: Settings) -> dict[str, Any]:
     form), so "Check it worked" costs no query of its own. Never raises.
     """
 
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return dict(_NO_REQUEST_LOG)
     try:
@@ -1926,7 +1927,7 @@ async def _onboarding_harness_usage(settings: Settings) -> dict[str, int]:
     logging switched off the step simply falls back to "is it configured".
     """
 
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {}
     try:
@@ -2133,10 +2134,12 @@ def _known_model_providers(services: ApiServices) -> dict[str, str]:
 
 def _models_page_payload(services: ApiServices) -> dict[str, Any]:
     settings = services.requests.current_settings()
-    # Runs on a worker thread (see the two ``to_thread`` call sites), so the
-    # log query never sits on the event loop. An unavailable log is not an
-    # error here: the page renders with no measurement rather than not at all.
-    store = _request_log_store_or_none(settings)
+    # Runs on a worker thread (see the ``to_thread`` call sites), so the log
+    # query never sits on the event loop, and the store it may construct is
+    # built there too -- a genuinely sync caller keeps the direct path. An
+    # unavailable log is not an error here: the page renders with no
+    # measurement rather than not at all.
+    store = store_from_settings(settings)
     measured: dict[str, dict[str, Any]] = {}
     image_estimates: dict[str, dict[str, Any]] = {}
     if store is not None:
@@ -5035,10 +5038,19 @@ async def chatgpt_oauth_account_name(
 # --------------------------------------------------------------------- requests log
 
 
-def _request_log_store_or_none(
+async def _request_log_store_or_none(
     settings: Settings,
 ) -> RequestLogStore | None:
-    return store_from_settings(settings)
+    """Resolve the shared store for a request-log route, off the event loop.
+
+    The first such route of a process is what constructs the store, and
+    ``_init_db`` -- the schema scripts and thirteen migrations -- runs on
+    whichever thread calls ``store_from_settings``. Awaiting the off-loop
+    facade keeps that off the loop, so a dashboard page load that happens to
+    be first does not stall every request in flight (L-06). The sync twin
+    stays for callers already running on a worker thread.
+    """
+    return await store_from_settings_off_loop(settings)
 
 
 def _validate_request_log_status(status: str | None) -> None:
@@ -5165,7 +5177,7 @@ async def list_request_log(
     both cases.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {
             "enabled": False,
@@ -5303,7 +5315,7 @@ async def count_request_log(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False, "total": 0}
     _validate_request_log_status(status)
@@ -5382,7 +5394,7 @@ async def request_search_progress(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False, "searching": False}
     _validate_request_log_status(status)
@@ -5444,7 +5456,7 @@ async def request_log_ttft(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False}
     _validate_request_log_status(status)
@@ -5502,7 +5514,7 @@ async def request_log_no_answer(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False}
     _validate_request_log_status(status)
@@ -5562,7 +5574,7 @@ async def request_log_origin(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False}
     _validate_request_log_status(status)
@@ -5620,7 +5632,7 @@ async def request_log_stats(
     ``window.snapped_since`` / ``window.snapped_until``.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False}
     _validate_request_log_status(status)
@@ -5744,7 +5756,7 @@ async def request_log_cost(
     number because it is summed in SQL rather than added by a caller.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False}
     _validate_request_log_status(status)
@@ -5828,7 +5840,7 @@ async def request_log_lifetime(
     sums stop growing. These come from a separate rollup that is only added to.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False}
     result = await asyncio.to_thread(store.lifetime)
@@ -5862,7 +5874,7 @@ async def request_log_optimization_stats(
     state that produced it.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     specs = [
         {
             "rule": spec.rule,
@@ -5938,7 +5950,7 @@ async def request_log_discover_optimizations(
     response states what the bound actually covered.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False}
     if row_limit > MAX_SCAN_ROW_LIMIT:
@@ -6001,7 +6013,7 @@ async def request_log_pulse(
     breakdowns, or series buckets on every tick.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False}
     _validate_request_log_status(status)
@@ -6170,7 +6182,7 @@ async def request_log_latency(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     window, entry = _latency_window(days, since)
     if store is None:
         return {
@@ -6240,7 +6252,7 @@ async def request_log_in_loop(
         "text_only_turns": 0,
         "unmeasured_turns": 0,
     }
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return result
     rows = await asyncio.to_thread(store.in_loop_text_only_by_model, since=window)
@@ -6273,7 +6285,7 @@ async def request_log_harness_usage(
     """
     require_loopback_admin(request)
     window_days = max(1, min(int(days), 90))
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False, "days": window_days, "counts": {}, "labels": {}}
     since = time.time() - window_days * 86_400
@@ -6300,7 +6312,7 @@ async def request_log_tool_carriers(
     Names and hashes only -- a tool's definition is never part of the answer.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False, "name": name, "rows": []}
     result = await asyncio.to_thread(store.requests_carrying_tool, name, limit=limit)
@@ -6326,7 +6338,7 @@ async def origin_backfill_status(
     read ``origin-backfill`` as a request id.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {"enabled": False, "reason": _ORIGIN_BACKFILL_LOG_OFF}
     if not settings.request_log_capture_folder:
@@ -6350,7 +6362,7 @@ async def start_origin_backfill(
     must keep old rows empty too.
     """
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         raise HTTPException(status_code=409, detail=_ORIGIN_BACKFILL_LOG_OFF)
     if not settings.request_log_capture_folder:
@@ -6458,7 +6470,7 @@ async def search_index_status(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         return {
             "enabled": False,
@@ -6492,7 +6504,7 @@ async def start_search_index_build(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         raise HTTPException(status_code=409, detail=_ORIGIN_BACKFILL_LOG_OFF)
     status = await asyncio.to_thread(store.request_search_index_build)
@@ -6511,7 +6523,7 @@ async def pause_search_index_build(
     """Pause a running build; "Build search index" continues it."""
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         raise HTTPException(status_code=409, detail=_ORIGIN_BACKFILL_LOG_OFF)
     status = await asyncio.to_thread(store.pause_search_index_build)
@@ -6532,7 +6544,7 @@ async def pause_history_conversion(
     """
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         raise HTTPException(status_code=409, detail=_ORIGIN_BACKFILL_LOG_OFF)
     return await asyncio.to_thread(store.pause_history_conversion)
@@ -6546,7 +6558,7 @@ async def continue_history_conversion(
     """Continue a paused history conversion from where it stopped (7.93.0)."""
 
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     if store is None:
         raise HTTPException(status_code=409, detail=_ORIGIN_BACKFILL_LOG_OFF)
     return await asyncio.to_thread(store.continue_history_conversion)
@@ -6560,7 +6572,7 @@ async def get_request_log_entry(
 ):
     """Return one request log row with full (uncapped) bodies."""
     require_loopback_admin(request)
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     row = (
         await asyncio.to_thread(store.get_request, request_id)
         if store is not None
@@ -6583,7 +6595,7 @@ async def clear_request_log(
     require_destructive_admin_confirmation(
         request, confirm, REQUEST_LOG_CLEAR_CONFIRMATION
     )
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     cleared = await asyncio.to_thread(store.clear) if store is not None else 0
     # The minute-old Analytics answers describe rows that no longer exist.
     recent_analytics().clear()
@@ -6612,7 +6624,7 @@ async def clear_image_descriptions(
     require_destructive_admin_confirmation(
         request, confirm, IMAGE_DESCRIPTION_CLEAR_CONFIRMATION
     )
-    store = _request_log_store_or_none(settings)
+    store = await _request_log_store_or_none(settings)
     cleared = (
         await asyncio.to_thread(store.clear_image_descriptions)
         if store is not None

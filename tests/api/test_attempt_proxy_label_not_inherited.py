@@ -132,7 +132,8 @@ def _rate_limited_on_a_chain(capture: RequestCapture, plan: RoutedMessagesPlan) 
 # ------------------------------------------------------------ the regression
 
 
-def test_a_fallback_to_a_provider_with_no_chain_records_no_proxy(store) -> None:
+@pytest.mark.asyncio
+async def test_a_fallback_to_a_provider_with_no_chain_records_no_proxy(store) -> None:
     """The defect: attempt 1 went direct and was stored with attempt 0's exit."""
 
     plan = _plan()
@@ -146,7 +147,7 @@ def test_a_fallback_to_a_provider_with_no_chain_records_no_proxy(store) -> None:
         _result(plan, 0, "failed", error_kind="rate_limit", duration_ms=900.0)
     )
     capture.record_attempt_result(_result(plan, 1, "succeeded", duration_ms=400.0))
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     first, second = _attempts(store, "req_fallback")
@@ -161,7 +162,8 @@ def test_a_fallback_to_a_provider_with_no_chain_records_no_proxy(store) -> None:
     assert "dials" not in second["params"]["ladder"]
 
 
-def test_the_fallback_reads_exactly_as_a_first_attempt_on_that_provider(
+@pytest.mark.asyncio
+async def test_the_fallback_reads_exactly_as_a_first_attempt_on_that_provider(
     store,
 ) -> None:
     """The cleared state is the value a request that started there records."""
@@ -176,7 +178,7 @@ def test_the_fallback_reads_exactly_as_a_first_attempt_on_that_provider(
         _result(plan, 0, "failed", error_kind="rate_limit", duration_ms=900.0)
     )
     fallback.record_attempt_result(_result(plan, 1, "succeeded", duration_ms=400.0))
-    fallback.finish_success("ok")
+    await fallback.finish_success("ok")
     _LADDER.set(None)
     _CURRENT.set(None)
 
@@ -187,7 +189,7 @@ def test_the_fallback_reads_exactly_as_a_first_attempt_on_that_provider(
     alone.set_routing(plan.attempts[1], 1)
     record_upstream_try(key_index=0, key_label="gsk_...0002", upstream_ms=300.0)
     alone.record_attempt_result(_result(plan, 1, "succeeded", duration_ms=400.0))
-    alone.finish_success("ok")
+    await alone.finish_success("ok")
     store.close()
 
     second = _attempts(store, "req_second")[1]
@@ -216,7 +218,8 @@ def test_the_in_flight_view_drops_the_previous_exit(store, logged: bool) -> None
     assert progress.proxy_label is None
 
 
-def test_a_describe_dial_does_not_leak_into_attempt_0(store) -> None:
+@pytest.mark.asyncio
+async def test_a_describe_dial_does_not_leak_into_attempt_0(store) -> None:
     """Describe mode runs before the plan, with the ladder paused, through the
     same slot -- its chain's exit is not the client's attempt 0's."""
 
@@ -231,7 +234,7 @@ def test_a_describe_dial_does_not_leak_into_attempt_0(store) -> None:
     capture.set_routing(plan.attempts[0], 0)
     record_upstream_try(key_index=0, key_label="nvap...0001", upstream_ms=300.0)
     capture.record_attempt_result(_result(plan, 0, "succeeded", duration_ms=400.0))
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     (only,) = _attempts(store, "req_described")
@@ -242,7 +245,8 @@ def test_a_describe_dial_does_not_leak_into_attempt_0(store) -> None:
 # ------------------------------------------------------- what does not change
 
 
-def test_announcing_attempt_0_twice_keeps_what_was_dialled_between(store) -> None:
+@pytest.mark.asyncio
+async def test_announcing_attempt_0_twice_keeps_what_was_dialled_between(store) -> None:
     """The handler and the executor both announce attempt 0; the second is not
     a new attempt, so a dial made between the two stays."""
 
@@ -255,7 +259,7 @@ def test_announcing_attempt_0_twice_keeps_what_was_dialled_between(store) -> Non
     assert capture.watchdog_progress().proxy_label == EXIT_A
     record_upstream_try(key_index=0, key_label="nvap...0001", upstream_ms=300.0)
     capture.record_attempt_result(_result(plan, 0, "succeeded", duration_ms=400.0))
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     (only,) = _attempts(store, "req_twice")
@@ -263,7 +267,8 @@ def test_announcing_attempt_0_twice_keeps_what_was_dialled_between(store) -> Non
     assert _try_proxies(only) == [EXIT_A]
 
 
-def test_a_switch_inside_one_attempt_is_last_write_wins_as_before(store) -> None:
+@pytest.mark.asyncio
+async def test_a_switch_inside_one_attempt_is_last_write_wins_as_before(store) -> None:
     """A chain moving to its next exit, and the attempt re-announced in the
     middle (a widened budget, a retry of the same position), clear nothing."""
 
@@ -278,7 +283,7 @@ def test_a_switch_inside_one_attempt_is_last_write_wins_as_before(store) -> None
     record_upstream_try(key_index=0, key_label="nvap...0001", status=503)
     record_upstream_try(key_index=0, key_label="nvap...0001", upstream_ms=300.0)
     capture.record_attempt_result(_result(plan, 0, "succeeded", duration_ms=400.0))
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     (only,) = _attempts(store, "req_switch")
@@ -291,7 +296,10 @@ def test_a_switch_inside_one_attempt_is_last_write_wins_as_before(store) -> None
     ]
 
 
-def test_a_fallback_between_two_chains_keeps_each_attempts_own_exit(store) -> None:
+@pytest.mark.asyncio
+async def test_a_fallback_between_two_chains_keeps_each_attempts_own_exit(
+    store,
+) -> None:
     """Every provider on the route has a chain: each attempt dials before its
     first try, so every row is what it always was -- Direct included."""
 
@@ -308,7 +316,7 @@ def test_a_fallback_between_two_chains_keeps_each_attempts_own_exit(store) -> No
         _result(plan, 0, "failed", error_kind="rate_limit", duration_ms=900.0)
     )
     capture.record_attempt_result(_result(plan, 1, "succeeded", duration_ms=400.0))
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     first, second = _attempts(store, "req_chains")

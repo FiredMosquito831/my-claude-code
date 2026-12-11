@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -113,7 +114,7 @@ def client_for(monkeypatch):
     @asynccontextmanager
     async def make(store: RequestLogStore) -> AsyncIterator[httpx.AsyncClient]:
         monkeypatch.setattr(
-            admin_routes, "_request_log_store_or_none", lambda settings: store
+            admin_routes, "_request_log_store_or_none", AsyncMock(return_value=store)
         )
         transport = httpx.ASGITransport(
             app=create_test_app(), client=("127.0.0.1", 50000)

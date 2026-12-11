@@ -24,7 +24,7 @@ from my_claude_code.core import request_log
 from my_claude_code.core.request_log import (
     MatchedRows,
     RequestLogStore,
-    store_from_settings,
+    store_from_settings_off_loop,
 )
 from my_claude_code.core.success_reasons import REQUEST_STATUS_FILTER_VALUES
 from my_claude_code.websearch.analytics import WebSearchLogStore
@@ -59,8 +59,9 @@ def _parse_bound(value: str | None, name: str) -> float | None:
     return parsed.timestamp()
 
 
-def _request_store(settings: Settings) -> RequestLogStore | None:
-    return store_from_settings(settings)
+async def _request_store(settings: Settings) -> RequestLogStore | None:
+    """Resolve the store for an export route, off the event loop (L-06)."""
+    return await store_from_settings_off_loop(settings)
 
 
 def _split_csv(value: str | None) -> list[str]:
@@ -286,7 +287,7 @@ async def _request_export(
     exit: str | None,
     settings: Settings,
 ) -> StreamingResponse:
-    store = _request_store(settings)
+    store = await _request_store(settings)
     if store is None:
         return _disabled_response()
     # Same vocabulary as the dashboard's own filter, from the same constant: a
@@ -639,7 +640,7 @@ async def _attempt_export(
     same predicate builder -- an attempt is exported exactly when the request
     it belongs to would have been.
     """
-    store = _request_store(settings)
+    store = await _request_store(settings)
     if store is None:
         return _disabled_response()
     # Same vocabulary as the dashboard's own filter, from the same constant: a

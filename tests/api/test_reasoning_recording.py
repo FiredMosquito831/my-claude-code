@@ -7,6 +7,7 @@ interesting thing happened, so a single column cannot answer "how often did the
 model's capability change what we sent". These tests pin the pair.
 """
 
+import asyncio
 import sqlite3
 from typing import Any
 
@@ -95,7 +96,7 @@ def _recorded(
         params={"max_tokens": 4096},
     )
     capture.set_routing(routed)
-    capture.finish_success("ok")
+    asyncio.run(capture.finish_success("ok"))
     store.close()
     row = store.get_request("req_reasoning")
     assert row is not None
@@ -358,7 +359,8 @@ def test_client_adaptive_is_recorded_without_changing_the_wire() -> None:
         assert body_a["reasoning_effort"] == "high", name
 
 
-def test_a_provider_adaptation_merges_with_the_routing_verdict(store) -> None:
+@pytest.mark.asyncio
+async def test_a_provider_adaptation_merges_with_the_routing_verdict(store) -> None:
     """One row, one verdict: routing's and the provider's are combined.
 
     Routing clamps before the request leaves; the provider strips after the
@@ -389,7 +391,7 @@ def test_a_provider_adaptation_merges_with_the_routing_verdict(store) -> None:
     record_reasoning_adaptation(
         ReasoningAdaptationKind.SUPPRESSED, "XAI rejected 'reasoning_effort' for m"
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_merged")

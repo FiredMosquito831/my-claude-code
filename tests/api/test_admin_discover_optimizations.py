@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -153,7 +154,7 @@ def test_scan_reports_disabled_when_the_request_log_is_off(monkeypatch) -> None:
     from my_claude_code.api import admin_routes
 
     monkeypatch.setattr(
-        admin_routes, "_request_log_store_or_none", lambda _settings: None
+        admin_routes, "_request_log_store_or_none", AsyncMock(return_value=None)
     )
     client = TestClient(create_test_app(), client=("127.0.0.1", 50000))
 

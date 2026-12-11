@@ -83,7 +83,7 @@ from my_claude_code.core.gemini_api import (
 )
 from my_claude_code.core.media_outputs import GeneratedMedia, MediaOutputs
 from my_claude_code.core.media_store import sha256_hex
-from my_claude_code.core.request_log import store_from_settings
+from my_claude_code.core.request_log import store_from_settings_off_loop
 
 from .dependencies import get_services, require_proxy_auth
 from .media_answer_fetch import answer_client, fetch_answer_file
@@ -438,7 +438,8 @@ async def serve_predict_long_running(
     media = services.media
     if (
         media is not None
-        and store_from_settings(services.requests.current_settings()) is None
+        and await store_from_settings_off_loop(services.requests.current_settings())
+        is None
     ):
         return _no_store(GEMINI_WIRE, endpoint=f":{PREDICT_LONG_RUNNING}")
     try:

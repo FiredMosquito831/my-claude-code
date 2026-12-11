@@ -118,7 +118,8 @@ def _stored(request_id: str) -> dict:
 
 
 class TestTheCapture:
-    def test_the_session_is_known_at_capture_and_the_folder_at_finalize(
+    @pytest.mark.asyncio
+    async def test_the_session_is_known_at_capture_and_the_folder_at_finalize(
         self,
     ) -> None:
         capture = _capture(_request(), "req_claude", CLAUDE_HEADERS)
@@ -130,7 +131,7 @@ class TestTheCapture:
         assert record.parent_session_id == SESSION
         # The prompt is not read on the request path.
         assert record.project_dir is None
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
         row = _stored("req_claude")
         assert row["project_dir"] == FOLDER
@@ -154,7 +155,10 @@ class TestTheCapture:
 
         assert _stored("req_stream")["project_dir"] == FOLDER
 
-    def test_claude_code_states_its_folder_in_the_first_user_message(self) -> None:
+    @pytest.mark.asyncio
+    async def test_claude_code_states_its_folder_in_the_first_user_message(
+        self,
+    ) -> None:
         capture = _capture(_claude_code_request(), "req_cc", CLAUDE_HEADERS)
 
         # At capture: the session at once, the folder promised, not yet read.
@@ -163,7 +167,7 @@ class TestTheCapture:
         inflight = inflight_report()
         assert inflight["total"] == 1
         assert inflight["rows"][0]["project_dir_pending"] is True
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
         row = _stored("req_cc")
         assert row["project_dir"] == CC_FOLDER
@@ -187,18 +191,20 @@ class TestTheCapture:
 
         assert _stored("req_cc_stream")["project_dir"] == CC_FOLDER
 
-    def test_the_agent_sdk_never_reads_the_first_user_message(self) -> None:
+    @pytest.mark.asyncio
+    async def test_the_agent_sdk_never_reads_the_first_user_message(self) -> None:
         capture = _capture(_claude_code_request(), "req_sdk_cc", SDK_HEADERS)
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
         row = _stored("req_sdk_cc")
         assert row["harness"] == "claude_agent_sdk"
         assert row["project_dir"] is None
         assert row["origin_source"] == "session_id=header.x-claude-code-session-id"
 
-    def test_the_agent_sdk_gets_a_session_and_no_folder(self) -> None:
+    @pytest.mark.asyncio
+    async def test_the_agent_sdk_gets_a_session_and_no_folder(self) -> None:
         capture = _capture(_request(), "req_sdk", SDK_HEADERS)
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
         row = _stored("req_sdk")
         assert row["harness"] == "claude_agent_sdk"
@@ -206,11 +212,12 @@ class TestTheCapture:
         assert row["project_dir"] is None
         assert row["origin_source"] == "session_id=header.x-claude-code-session-id"
 
-    def test_a_client_that_says_nothing_leaves_every_column_null(self) -> None:
+    @pytest.mark.asyncio
+    async def test_a_client_that_says_nothing_leaves_every_column_null(self) -> None:
         capture = _capture(
             _request(system=None), "req_curl", {"user-agent": "curl/8.9.0"}
         )
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
         row = _stored("req_curl")
         for column in (
@@ -222,19 +229,21 @@ class TestTheCapture:
         ):
             assert row[column] is None
 
-    def test_folder_capture_off(self, monkeypatch) -> None:
+    @pytest.mark.asyncio
+    async def test_folder_capture_off(self, monkeypatch) -> None:
         monkeypatch.setenv("REQUEST_LOG_CAPTURE_FOLDER", "false")
         capture = _capture(_request(), "req_nofolder", CLAUDE_HEADERS, Settings())
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
         row = _stored("req_nofolder")
         assert row["session_id"] == SESSION
         assert row["project_dir"] is None
 
-    def test_session_capture_off(self, monkeypatch) -> None:
+    @pytest.mark.asyncio
+    async def test_session_capture_off(self, monkeypatch) -> None:
         monkeypatch.setenv("REQUEST_LOG_CAPTURE_SESSION", "false")
         capture = _capture(_request(), "req_nosession", CLAUDE_HEADERS, Settings())
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
         row = _stored("req_nosession")
         assert (row["session_id"], row["agent_id"], row["parent_session_id"]) == (
@@ -244,34 +253,36 @@ class TestTheCapture:
         )
         assert row["project_dir"] == FOLDER
 
-    def test_the_headers_column_is_unchanged_by_the_new_capture(self) -> None:
+    @pytest.mark.asyncio
+    async def test_the_headers_column_is_unchanged_by_the_new_capture(self) -> None:
         """The origin values never ride in the ``headers`` JSON; it stores
         exactly what 7.41.0 stored for the same request."""
 
         capture = _capture(_request(), "req_headers", CLAUDE_HEADERS)
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
         row = _stored("req_headers")
         assert row["headers"] == capture_headers(CLAUDE_HEADERS)
         assert SESSION not in str(row["headers"])
         assert AGENT not in str(row["headers"])
 
-    def test_a_logging_off_capture_does_not_extract(self, monkeypatch) -> None:
+    @pytest.mark.asyncio
+    async def test_a_logging_off_capture_does_not_extract(self, monkeypatch) -> None:
         monkeypatch.setenv("REQUEST_LOG_ENABLED", "false")
         capture = _capture(_request(), "req_off", CLAUDE_HEADERS, Settings())
 
         assert capture.enabled is False
         assert capture._record.session_id is None
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
 
 @pytest.fixture
 def seeded():
     for index, headers in enumerate((CLAUDE_HEADERS, SDK_HEADERS)):
         capture = _capture(_request(), f"req_{index}", headers)
-        capture.finish_success("done")
+        asyncio.run(capture.finish_success("done"))
     capture = _capture(_request(system=None), "req_plain", {"user-agent": "curl/8"})
-    capture.finish_success("done")
+    asyncio.run(capture.finish_success("done"))
     store = get_request_log_store()
     assert store is not None
     store.close()

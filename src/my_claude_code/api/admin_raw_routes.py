@@ -28,7 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from my_claude_code.config.settings import Settings
 from my_claude_code.core import export as export_engine
-from my_claude_code.core.request_log import store_from_settings
+from my_claude_code.core.request_log import store_from_settings_off_loop
 
 from . import raw_diagnostics
 from .admin_export_routes import stream_export
@@ -46,7 +46,7 @@ _UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9_-]")
 
 
 async def _request_row(settings: Settings, request_id: str) -> dict[str, Any] | None:
-    store = store_from_settings(settings)
+    store = await store_from_settings_off_loop(settings)
     if store is None:
         return None
     return await asyncio.to_thread(store.get_request, request_id)

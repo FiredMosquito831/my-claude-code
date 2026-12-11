@@ -12,11 +12,11 @@ from my_claude_code.core.request_log import (
     MAX_TEXT_CHARS,
     RequestRecord,
     RequestStatus,
-    store_from_settings,
+    store_from_settings_off_loop,
 )
 
 
-def record_rest_web_tool_call(
+async def record_rest_web_tool_call(
     settings: Settings,
     *,
     request_id: str,
@@ -32,10 +32,16 @@ def record_rest_web_tool_call(
     error_kind: str | None = None,
     error_message: str | None = None,
 ) -> None:
-    """Enqueue a failure-safe local ``requests.db`` row for REST search/fetch."""
+    """Enqueue a failure-safe local ``requests.db`` row for REST search/fetch.
+
+    The store is resolved through the off-loop facade: the first web tool call
+    of a process may be what constructs it, and ``_init_db`` belongs on a
+    worker rather than the loop. Every failure stays swallowed exactly as
+    before, so an unusable store still costs this row and nothing else.
+    """
 
     try:
-        store = store_from_settings(settings)
+        store = await store_from_settings_off_loop(settings)
         if store is None:
             return
         capture_bodies = bool(getattr(settings, "request_log_capture_bodies", True))
