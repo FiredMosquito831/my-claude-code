@@ -27,6 +27,7 @@ runtime turns writing on, and it does so at exactly one place.
 import asyncio
 import contextlib
 import json
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -101,8 +102,13 @@ class LearnedFactStore:
         self._dirty = False
         self._flush_task: asyncio.Task[None] | None = None
         #: The write a debounced flush handed to a worker and is still waiting
-        #: on. ``close`` waits for it rather than racing it to the file.
+        #: on. ``close`` awaits it rather than racing it to the file.
         self._write_in_flight: asyncio.Future[bool | None] | None = None
+        #: Set by that worker's own thread the moment its write is finished.
+        #: A synchronous ``flush`` runs ON the loop, so it cannot await a
+        #: future whose completion is a loop callback: it waits on this
+        #: instead, which is bounded by one local file write.
+        self._write_finished_event: threading.Event | None = None
         self._memories: dict[str, RecoveryMemory] = {}
 
     # -- lifecycle ------------------------------------------------------
@@ -467,7 +473,11 @@ class LearnedFactStore:
     def _start_write(
         self, path: Path, facts: tuple[LearnedFact, ...]
     ) -> asyncio.Future[bool | None]:
-        write = asyncio.ensure_future(asyncio.to_thread(_persist_facts, path, facts))
+        finished = threading.Event()
+        self._write_finished_event = finished
+        write = asyncio.ensure_future(
+            asyncio.to_thread(_persist_facts_when_done, path, facts, finished)
+        )
         self._write_in_flight = write
         write.add_done_callback(self._write_finished)
         return write
@@ -495,6 +505,26 @@ class LearnedFactStore:
         if write.result() is None:
             self._dirty = True
 
+    def _wait_for_the_write_in_flight(self) -> None:
+        """Let a debounced write finish before this flush writes its own.
+
+        The worker holds an OLDER snapshot of the same document. Without this
+        wait the two writes overlap and, whichever replace ran last, the other
+        writer's bytes could be replaced by the older document a moment later
+        -- and the flush would have returned claiming its document was durable.
+        ``close`` awaits :attr:`_write_in_flight`; this is synchronous and
+        runs on the loop, so it waits on the worker's completion event, set on
+        the worker's thread just before the asyncio future can complete. That
+        wait is bounded by one local file write, which is what the flush's own
+        write costs.
+        """
+
+        if self._write_in_flight is None:
+            return
+        finished = self._write_finished_event
+        if finished is not None:
+            finished.wait()
+
     def flush(self) -> bool:
         """Write the document now, if anything changed. Never raises.
 
@@ -503,6 +533,7 @@ class LearnedFactStore:
         rather than the fact being dropped until something else is learned.
         """
 
+        self._wait_for_the_write_in_flight()
         snapshot = self._take_snapshot()
         if snapshot is None:
             return False
@@ -719,6 +750,22 @@ def _persist_facts(path: Path, facts: tuple[LearnedFact, ...]) -> bool | None:
     except (OSError, TypeError, ValueError) as exc:
         logger.warning("LEARNED FACTS: cannot write {}: {}", path, exc)
         return None
+
+
+def _persist_facts_when_done(
+    path: Path, facts: tuple[LearnedFact, ...], finished: threading.Event
+) -> bool | None:
+    """Write one snapshot, then release any synchronous flush waiting on it.
+
+    ``finished`` is set HERE, on the worker thread, in a ``finally``: the
+    asyncio future's completion is a loop callback, and the loop is exactly
+    what the waiting flush is holding.
+    """
+
+    try:
+        return _persist_facts(path, facts)
+    finally:
+        finished.set()
 
 
 def _write_failed(write: asyncio.Future[bool | None]) -> bool:

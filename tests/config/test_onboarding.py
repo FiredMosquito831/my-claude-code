@@ -793,7 +793,7 @@ class TestHiddenCards:
                 b'{"dismissed": true, "visited": ["guide"], "skipped": ["proxying"]}',
             )
         ]
-        assert not list(onboarding_state_path().parent.glob("*.fcc-tmp"))
+        assert not list(onboarding_state_path().parent.glob("*.fcc-tmp*"))
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
     def test_the_file_is_0600_on_posix(self, monkeypatch, tmp_path):

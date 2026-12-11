@@ -79,7 +79,7 @@ def test_the_document_is_written_atomically(tmp_path: Path) -> None:
     assert json.loads(path.read_text(encoding="utf-8")) == {
         "harnesses": {"crush": {"best": {"model": "a/b"}}}
     }
-    assert list(tmp_path.glob("*.fcc-tmp")) == []
+    assert list(tmp_path.glob("*.fcc-tmp*")) == []
 
 
 def test_an_unknown_agent_id_is_dropped_with_a_log_line(tmp_path: Path) -> None:
