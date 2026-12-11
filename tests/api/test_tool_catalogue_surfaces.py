@@ -6,6 +6,7 @@ These tests follow one real request through ``build_capture`` and the admin
 routes that read it back.
 """
 
+import asyncio
 import csv
 import io
 import json
@@ -68,7 +69,8 @@ def _capture(
 
 
 class TestTheCapture:
-    def test_it_holds_the_clients_tools_by_reference(self) -> None:
+    @pytest.mark.asyncio
+    async def test_it_holds_the_clients_tools_by_reference(self) -> None:
         request = _request(_tools())
 
         capture = _capture(request, "req_ref")
@@ -82,26 +84,29 @@ class TestTheCapture:
         # Hashing is the writer's job, never the request's.
         assert record.tool_catalogue is None
         assert record.keep_tool_definitions is True
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
-    def test_body_capture_off_keeps_no_definitions(self, monkeypatch) -> None:
+    @pytest.mark.asyncio
+    async def test_body_capture_off_keeps_no_definitions(self, monkeypatch) -> None:
         monkeypatch.setenv("REQUEST_LOG_CAPTURE_BODIES", "false")
 
         capture = _capture(_request(_tools()), "req_off", Settings())
 
         assert capture._record.keep_tool_definitions is False
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
-    def test_a_request_without_tools_holds_nothing(self) -> None:
+    @pytest.mark.asyncio
+    async def test_a_request_without_tools_holds_nothing(self) -> None:
         capture = _capture(_request(None), "req_none")
 
         assert capture._record.tools == ()
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
-    def test_a_captured_request_is_fingerprinted_by_the_writer(self) -> None:
+    @pytest.mark.asyncio
+    async def test_a_captured_request_is_fingerprinted_by_the_writer(self) -> None:
         request = _request(_tools())
         capture = _capture(request, "req_e2e")
-        capture.finish_success("done")
+        await capture.finish_success("done")
         store = get_request_log_store()
         assert store is not None
         store.close()
@@ -121,9 +126,9 @@ class TestTheCapture:
 def seeded():
     for index in range(3):
         capture = _capture(_request(_tools()), f"req_{index}")
-        capture.finish_success("done")
+        asyncio.run(capture.finish_success("done"))
     capture = _capture(_request(None), "req_plain")
-    capture.finish_success("done")
+    asyncio.run(capture.finish_success("done"))
     store = get_request_log_store()
     assert store is not None
     store.close()

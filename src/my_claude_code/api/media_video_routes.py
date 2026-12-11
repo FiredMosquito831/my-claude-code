@@ -75,7 +75,7 @@ from my_claude_code.core.openai_videos import (
 from my_claude_code.core.request_log import (
     MediaJobRecord,
     RequestLogStore,
-    store_from_settings,
+    store_from_settings_off_loop,
 )
 
 from .dependencies import get_services, require_proxy_auth
@@ -260,7 +260,7 @@ def _video_complete(
             )
         upstream = await asyncio.to_thread(parse_job, first.body)
         routed = capture.routed
-        store = store_from_settings(settings)
+        store = await store_from_settings_off_loop(settings)
         if upstream is None or upstream.id is None or routed is None or store is None:
             # The leaf refuses an answer without a job id, so this is only
             # reachable if the log was switched off mid-request.
@@ -341,7 +341,8 @@ async def _submit_video(
     media = services.media
     if (
         media is not None
-        and store_from_settings(services.requests.current_settings()) is None
+        and await store_from_settings_off_loop(services.requests.current_settings())
+        is None
     ):
         return _no_store()
     cleanup = _nothing_to_clean
@@ -578,7 +579,7 @@ async def _poll(
 async def _load(
     settings: Settings, video_id: str, wire: MediaWire = OPENAI_WIRE
 ) -> tuple[RequestLogStore, dict[str, Any]] | JSONResponse:
-    store = store_from_settings(settings)
+    store = await store_from_settings_off_loop(settings)
     if store is None:
         return _no_store(wire)
     job = await asyncio.to_thread(store.media_job, video_id)
@@ -610,7 +611,7 @@ async def list_videos(
     after = params.get("after") or None
     lease = await services.requests.acquire()
     try:
-        store = store_from_settings(lease.settings)
+        store = await store_from_settings_off_loop(lease.settings)
         if store is None:
             return _no_store()
         rows = await asyncio.to_thread(

@@ -32,7 +32,11 @@ from my_claude_code.core.anthropic.tool_result_media import (
     replace_request_media_with_text,
 )
 from my_claude_code.core.reasoning import ReasoningControl, ReasoningPolicy
-from my_claude_code.core.request_log import RequestLogStore, store_from_settings
+from my_claude_code.core.request_log import (
+    RequestLogStore,
+    store_from_settings,
+    store_from_settings_off_loop,
+)
 from my_claude_code.core.trace import trace_event
 
 ENVELOPE_MEDIA_AND_MESSAGE_KEYS: tuple[str, ...] = (
@@ -57,6 +61,26 @@ def try_store_from_settings(settings: Settings) -> RequestLogStore | None:
     """
     try:
         return store_from_settings(settings)
+    except RuntimeError:
+        return None
+
+
+async def try_store_from_settings_off_loop(
+    settings: Settings,
+) -> RequestLogStore | None:
+    """The same answer as :func:`try_store_from_settings`, off the event loop.
+
+    On a first use the sync helper constructs the store on the calling
+    thread: the schema scripts and thirteen migrations, under the
+    process-wide lock. Handlers are built on the event loop and the first
+    model request of a process would pay for that there (R8), so every async
+    entrypoint resolves the store through this before it builds a handler or
+    a capture. ``RuntimeError`` means the entrypoint did not register a path
+    (a directly constructed handler in a unit test) and is swallowed exactly
+    as the sync twin does.
+    """
+    try:
+        return await store_from_settings_off_loop(settings)
     except RuntimeError:
         return None
 

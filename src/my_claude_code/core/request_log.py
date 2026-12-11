@@ -1,5 +1,6 @@
 """SQLite-backed request log with a non-blocking background writer."""
 
+import asyncio
 import base64
 import contextlib
 import copy
@@ -17061,6 +17062,64 @@ def retune_request_log_store(settings: Any) -> RequestLogStore | None:
         compress_bodies=bool(getattr(settings, "request_log_compress_bodies", True)),
     )
     return store
+
+
+def request_log_store_if_open() -> RequestLogStore | None:
+    """The shared store for the registered path if it is already open.
+
+    Never builds one, and never waits for a construction that is in flight.
+    ``get_request_log_store`` holds ``_store_lock`` across the whole of
+    ``RequestLogStore.__init__`` -- the schema scripts, thirteen migrations and
+    their index checks -- so a caller that blocks on that lock while a
+    construction runs waits for all of it. A non-blocking acquire answers
+    ``None`` in that case, which is exactly what
+    :func:`store_from_settings_off_loop` needs: its caller then does the wait
+    on a worker thread instead of the event loop.
+    """
+
+    path = default_request_log_path()
+    if not _store_lock.acquire(blocking=False):
+        return None
+    try:
+        store = _stores.get(path)
+    finally:
+        _store_lock.release()
+    if store is None or store._closed.is_set():
+        return None
+    return store
+
+
+async def store_from_settings_off_loop(settings: Any) -> RequestLogStore | None:
+    """Resolve the shared store without building it on the event loop.
+
+    ``RequestLogStore._init_db`` runs on whatever thread calls
+    ``get_request_log_store``: the schema scripts, thirteen migrations and
+    their index checks, on a real log seconds of work. (The one-time
+    ``request_totals``/rollup backfills are not in ``_init_db`` here -- they
+    run on the store's own writer thread, which ``__init__`` starts.) On the
+    event loop that construction is a stall for every other request in the
+    process, paid once, by whichever admin page or model request happens to
+    arrive first (INVESTIGATION-LOOP-BLOCKERS L-06,
+    INVESTIGATION-RACES-AND-LOCKS R8).
+
+    The construction is idempotent under ``_store_lock``, so an absent store
+    is built by ``asyncio.to_thread`` on a worker: the same singleton, the
+    same lock, the same order and the same errors as the sync path. The common
+    case -- the store is already open -- takes the lock only for a dictionary
+    lookup and never leaves the loop; the loop's default executor is the pool
+    a dashboard body scan can fill for minutes, and a resolved store must not
+    queue behind one.
+
+    A sync caller that runs outside a loop (a test, the sync payload helpers
+    already driven through ``to_thread``) keeps ``store_from_settings``.
+    """
+
+    if not getattr(settings, "request_log_enabled", True):
+        return None
+    store = request_log_store_if_open()
+    if store is not None:
+        return store
+    return await asyncio.to_thread(store_from_settings, settings)
 
 
 def store_from_settings(settings: Any) -> RequestLogStore | None:

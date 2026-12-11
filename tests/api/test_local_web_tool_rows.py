@@ -341,8 +341,9 @@ def _capture(store: RequestLogStore, rid: str) -> RequestCapture:
     )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "skipped"])
-def test_the_web_tool_mark_never_hides_an_attempt(
+async def test_the_web_tool_mark_never_hides_an_attempt(
     tmp_path: Any, outcome: Literal["succeeded", "failed", "skipped"]
 ) -> None:
     """The guard itself: any attempt at all and the row keeps its model.
@@ -367,7 +368,7 @@ def test_the_web_tool_mark_never_hides_an_attempt(
             duration_ms=12.0,
         )
     )
-    capture.finish_success("answered")
+    await capture.finish_success("answered")
     store.close()
 
     row = store.get_request("req_guard")
@@ -379,8 +380,9 @@ def test_the_web_tool_mark_never_hides_an_attempt(
     assert [attempt["model_ref"] for attempt in row["route_attempts"]] == [BUNNY]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["success", "cancelled"])
-def test_the_web_tool_mark_alone_makes_the_row_local(
+async def test_the_web_tool_mark_alone_makes_the_row_local(
     tmp_path: Any, status: str
 ) -> None:
     store = RequestLogStore(tmp_path / "requests.db")
@@ -393,7 +395,7 @@ def test_the_web_tool_mark_alone_makes_the_row_local(
     assert capture._record.provider == "chatgpt_oauth"  # what routing stamped
     capture.set_local_web_tool("web_search")
     if status == "success":
-        capture.finish_success("Search results")
+        await capture.finish_success("Search results")
     else:
         capture._finalize("cancelled")
     store.close()

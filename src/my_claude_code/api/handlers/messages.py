@@ -276,7 +276,7 @@ class MessagesHandler:
             else:
                 if result.optimization is not None:
                     capture.set_optimization(result.optimization, result.tokens_saved)
-                capture.finish_success_from_message(result.response)
+                await capture.finish_success_from_message(result.response)
             return await self._to_public_response(
                 result,
                 stream=request_data.stream,
@@ -284,14 +284,14 @@ class MessagesHandler:
                 response_model=response_model,
             )
         except ApplicationError as exc:
-            capture.finish_error(exc)
+            await capture.finish_error(exc)
             raise
         except ExecutionFailure as exc:
-            capture.finish_error(exc)
+            await capture.finish_error(exc)
             return self._execution_failure_response(exc, request_id=request_id)
         except Exception as exc:
             failure = find_execution_failure(exc)
-            capture.finish_error(failure if failure is not None else exc)
+            await capture.finish_error(failure if failure is not None else exc)
             if failure is not None:
                 return self._execution_failure_response(failure, request_id=request_id)
             raise unexpected_http_exception(

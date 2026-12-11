@@ -252,7 +252,7 @@ class PushUnsubscribeRequest(BaseModel):
 @admin_rc_router.get("/status")
 async def admin_rc_status(request: Request) -> dict[str, Any]:
     remote = _remote_port(request)
-    snapshot = remote.status_snapshot()
+    snapshot = await remote.status_snapshot()
     snapshot["tunnels"] = await remote.inspect_tunnels()
     return snapshot
 

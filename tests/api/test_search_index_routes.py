@@ -3,6 +3,7 @@
 import sqlite3
 import time
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,7 +26,7 @@ from tests.support.search_log import (
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RequestLogStore:
     built, _times = build_search_log(tmp_path / "requests.db", rows=80, seed=3)
     monkeypatch.setattr(
-        admin_routes, "_request_log_store_or_none", lambda _settings: built
+        admin_routes, "_request_log_store_or_none", AsyncMock(return_value=built)
     )
     return built
 
@@ -274,7 +275,7 @@ def test_a_python_without_the_index_says_why_and_refuses_the_build(
     monkeypatch.setattr(rl, "search_index_support", lambda: (False, reason))
     built, _times = build_search_log(tmp_path / "requests.db", rows=20, seed=5)
     monkeypatch.setattr(
-        admin_routes, "_request_log_store_or_none", lambda _settings: built
+        admin_routes, "_request_log_store_or_none", AsyncMock(return_value=built)
     )
 
     status = client.get("/admin/api/requests/search-index").json()

@@ -71,23 +71,26 @@ def test_building_a_capture_registers_exactly_one_request(store) -> None:
     assert entry.requested_model == "mcc/best"
 
 
-def test_a_request_the_operator_chose_not_to_log_is_still_tracked() -> None:
+@pytest.mark.asyncio
+async def test_a_request_the_operator_chose_not_to_log_is_still_tracked() -> None:
     """A request with the log off can park for 47 minutes just the same."""
 
     capture = _capture(None)
     assert capture.enabled is False
     assert request_tasks.count() == 1
-    capture.finish_success("done")
+    await capture.finish_success("done")
     assert request_tasks.count() == 0
 
 
-def test_finish_success_unregisters(store) -> None:
-    _capture(store).finish_success("hi")
+@pytest.mark.asyncio
+async def test_finish_success_unregisters(store) -> None:
+    await _capture(store).finish_success("hi")
     assert request_tasks.count() == 0
 
 
-def test_finish_error_unregisters(store) -> None:
-    _capture(store).finish_error(
+@pytest.mark.asyncio
+async def test_finish_error_unregisters(store) -> None:
+    await _capture(store).finish_error(
         ExecutionFailure(
             kind=FailureKind.UPSTREAM,
             message="no",
@@ -98,10 +101,11 @@ def test_finish_error_unregisters(store) -> None:
     assert request_tasks.count() == 0
 
 
-def test_a_locally_answered_optimizer_request_unregisters(store) -> None:
+@pytest.mark.asyncio
+async def test_a_locally_answered_optimizer_request_unregisters(store) -> None:
     capture = _capture(store)
     capture.set_optimization("cache_hit", 42)
-    capture.finish_success_from_message(
+    await capture.finish_success_from_message(
         type("Msg", (), {"content": [], "usage": None, "stop_reason": "end_turn"})()
     )
     assert request_tasks.count() == 0
@@ -163,10 +167,11 @@ async def test_a_stream_that_raises_before_any_byte_unregisters(store) -> None:
     assert request_tasks.count() == 0
 
 
-def test_finalizing_twice_is_still_one_unregister(store) -> None:
+@pytest.mark.asyncio
+async def test_finalizing_twice_is_still_one_unregister(store) -> None:
     capture = _capture(store)
-    capture.finish_success("a")
-    capture.finish_success("b")
+    await capture.finish_success("a")
+    await capture.finish_success("b")
     assert request_tasks.count() == 0
 
 

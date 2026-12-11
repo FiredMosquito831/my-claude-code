@@ -207,10 +207,22 @@ class RemoteRuntimeHub:
 
     # ----------------------------------------------------- admin & devices --
 
-    def status_snapshot(self) -> dict[str, Any]:
+    async def status_snapshot(self) -> dict[str, Any]:
+        """The Remote Control page's status, off the event loop.
+
+        The three reads behind it are SQLite and file I/O: ``list_sessions``
+        and ``list_devices`` each open and query the session store, and
+        ``list_sidecars`` reads ``rc_runtime.json`` and may rewrite it when it
+        prunes a dead entry. On the loop they stalled every request in flight
+        for as long as the disk took (L-07). Each read is still the same call
+        in the same order, on a worker thread; the payload is assembled here
+        from the same values, in the same key order.
+        """
         settings = self.current_settings()
-        sessions = self._store.list_sessions()
+        sessions = await asyncio.to_thread(self._store.list_sessions)
         active_count = sum(1 for s in sessions if s.get("status") in _ACTIVE_STATUSES)
+        devices = await asyncio.to_thread(self._store.list_devices)
+        sidecars = await asyncio.to_thread(self.list_sidecars)
         return {
             "enabled": bool(settings.rc_enabled),
             "permission_mode": settings.rc_permission_mode,
@@ -222,8 +234,8 @@ class RemoteRuntimeHub:
             "total_sessions": len(sessions),
             "tunnel_mode": settings.rc_tunnel_mode,
             "active_tunnel_mode": self._tunnels.active_mode(),
-            "device_count": len(self._store.list_devices()),
-            "sidecar_count": len(self.list_sidecars()),
+            "device_count": len(devices),
+            "sidecar_count": len(sidecars),
         }
 
     def list_sidecars(self) -> list[dict[str, Any]]:
@@ -432,7 +444,14 @@ class RemoteRuntimeHub:
         return self._store.list_events(session_id, since_seq=since_seq, limit=limit)
 
     async def _emit(self, session_id: str, kind: str, payload: dict[str, Any]) -> None:
-        event = self._store.append_event(session_id, kind, payload)
+        # ``append_event`` is SQLite: a connect with a 10 s busy timeout, the
+        # schema check, an INSERT and a commit, under the store's lock. On the
+        # loop that is a stall for every other request whenever the disk or
+        # another writer holds it (L-07). One thread hop per event; the row,
+        # its ``seq`` and the queue order are unchanged.
+        event = await asyncio.to_thread(
+            self._store.append_event, session_id, kind, payload
+        )
         for queue in list(self._event_subs.get(session_id, ())):
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(event)

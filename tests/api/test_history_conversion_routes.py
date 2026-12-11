@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,7 +16,7 @@ from tests.api.support import create_test_app
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RequestLogStore]:
     built = RequestLogStore(tmp_path / "requests.db", max_rows=0)
     monkeypatch.setattr(
-        admin_routes, "_request_log_store_or_none", lambda _settings: built
+        admin_routes, "_request_log_store_or_none", AsyncMock(return_value=built)
     )
     yield built
     built.close()
@@ -50,7 +51,9 @@ def test_only_this_machine_may_pause_it(store: RequestLogStore) -> None:
 def test_without_a_request_log_there_is_nothing_to_pause(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(admin_routes, "_request_log_store_or_none", lambda _s: None)
+    monkeypatch.setattr(
+        admin_routes, "_request_log_store_or_none", AsyncMock(return_value=None)
+    )
     client = TestClient(create_test_app(), client=("127.0.0.1", 50000))
 
     for action in ("pause", "continue"):

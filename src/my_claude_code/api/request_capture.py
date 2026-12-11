@@ -1071,23 +1071,41 @@ class RequestCapture:
         record.provider = None
         record.resolved_model = None
 
-    def finish_error(self, exc: BaseException) -> None:
-        """Finalize for an error raised before the stream wrapper takes over."""
+    async def finish_error(self, exc: BaseException) -> None:
+        """Finalize for an error raised before the stream wrapper takes over.
+
+        The arithmetic runs through :meth:`_finalize_off_loop`, exactly as the
+        streaming path's does. Every caller is an ``async def`` handler, and an
+        error path is still a request whose bookkeeping used to run tiktoken,
+        a PIL decode per image and the pricing ladder on the event loop while
+        every other request in flight waited (L-05). Only the thread changed:
+        the capture's state is filled in here, the fields are computed on the
+        finalize pool, and the row is committed by the same
+        ``_commit_finalize`` the sync form calls.
+        """
         failure = find_execution_failure(exc)
         message = (
             failure.message if failure is not None else safe_exception_message(exc)
         )
         self._error = (failure_kind_name(exc), message)
-        self._finalize("error")
+        await self._finalize_off_loop("error")
 
-    def finish_success(self, output_text: str | None = None) -> None:
-        """Finalize a non-streamed (short-circuited) successful response."""
+    async def finish_success(self, output_text: str | None = None) -> None:
+        """Finalize a non-streamed (short-circuited) successful response.
+
+        Off the loop for the same reason as :meth:`finish_error`: a
+        short-circuited answer is one more request whose cost must not be paid
+        by every other request. Sync callers keep :meth:`_finalize`.
+        """
         if output_text:
             self._append_output(output_text)
-        self._finalize("success")
+        await self._finalize_off_loop("success")
 
-    def finish_success_from_message(self, message: Any) -> None:
-        """Finalize from a complete message, keeping its blocks apart."""
+    async def finish_success_from_message(self, message: Any) -> None:
+        """Finalize from a complete message, keeping its blocks apart.
+
+        Off the loop, like the other two short-circuit paths.
+        """
         turn = extract_turn_from_message(message)
         if turn.text:
             self._append_output(turn.text)
@@ -1099,7 +1117,7 @@ class RequestCapture:
                 "name": name if isinstance(name, str) else "(unnamed tool)",
                 "parts": [json.dumps(call.get("input") or {})],
             }
-        self._finalize("success")
+        await self._finalize_off_loop("success")
 
     def wrap(
         self, body: AsyncIterator[str], *, discard_after_terminal: bool = False
@@ -1170,11 +1188,19 @@ class RequestCapture:
             raise
         except asyncio.CancelledError:
             status = self._status_after_consumer_stopped()
-            # Deliberately the synchronous form. This task is already being
-            # cancelled, so a fresh await here is not reliably resumed, and
-            # losing the row is worse than holding the loop for a request
-            # nobody is waiting on any more.
-            self._finalize(status)
+            # Off the loop, with the same shield + done-callback commit the
+            # streaming path uses. A cancelled request used to run the whole
+            # arithmetic -- tiktoken, a PIL decode per image, the price -- on
+            # the loop, deliberately: a fresh await was thought unreliable
+            # here. It is not: ``_begin_finalize`` and the pool submission in
+            # ``_finalize_off_loop`` run before its first suspension, so the
+            # worker is always scheduled, and a cancellation delivered again
+            # during the shielded await hands the commit to
+            # ``_commit_after_cancelled_offload`` and re-raises. The row is
+            # never traded for the loop; only a loop that stops before the
+            # worker finishes (the shutdown drain covers that window) can lose
+            # it, exactly as for the streaming path.
+            await self._finalize_off_loop(status)
             raise
         except BaseException as exc:
             if self._after_terminal_is_discarded(type(exc).__name__):
@@ -1577,10 +1603,12 @@ class RequestCapture:
     def _finalize(self, status: Literal["success", "error", "cancelled"]) -> None:
         """Complete the record and hand it to the store, on this thread.
 
-        The synchronous form, kept for the short-circuit paths that never had
-        a stream: an error raised before the wrapper took over, and a
-        non-streamed answer built from one complete message. The streaming
-        path uses :meth:`_finalize_off_loop` instead.
+        The sync twin, kept for genuinely sync callers -- a test that drives a
+        capture without a loop, and the equality reference the off-loop form is
+        measured against. No async path may reach it since 8.86.14: every
+        ``async def`` caller goes through :meth:`_finalize_off_loop`, so a
+        request's tiktoken pass, image thumbnails and price never run on the
+        event loop.
         """
         record = self._begin_finalize(status)
         if record is None:

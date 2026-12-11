@@ -54,7 +54,8 @@ def _attempt(
     )
 
 
-def test_a_logged_request_stores_every_dial_and_the_switch(store) -> None:
+@pytest.mark.asyncio
+async def test_a_logged_request_stores_every_dial_and_the_switch(store) -> None:
     capture = _make_capture(store, request_id="req_dials")
     record_proxy("173.249.24.121:1080")
     record_proxy_connect(0.05)
@@ -64,7 +65,7 @@ def test_a_logged_request_stores_every_dial_and_the_switch(store) -> None:
     record_upstream_try(key_index=0, key_label="sk-8...Kofx", upstream_ms=900.0)
 
     capture.record_attempt_result(_attempt(0, "succeeded", duration_ms=1200.0))
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     attempt = store.get_request("req_dials")["route_attempts"][0]
@@ -80,7 +81,8 @@ def test_a_logged_request_stores_every_dial_and_the_switch(store) -> None:
     assert attempt["proxy_label"] == "45.77.244.108:1080"
 
 
-def test_a_dial_that_never_completed_is_stored_with_no_try(store) -> None:
+@pytest.mark.asyncio
+async def test_a_dial_that_never_completed_is_stored_with_no_try(store) -> None:
     """The row that used to be missing altogether: no try, so no ladder."""
 
     capture = _make_capture(store, request_id="req_parked")
@@ -89,7 +91,7 @@ def test_a_dial_that_never_completed_is_stored_with_no_try(store) -> None:
     capture.record_attempt_result(
         _attempt(0, "failed", error_kind="interrupted", duration_ms=5000.0)
     )
-    capture.finish_error(RuntimeError("client went away"))
+    await capture.finish_error(RuntimeError("client went away"))
     store.close()
 
     attempt = store.get_request("req_parked")["route_attempts"][0]
@@ -113,7 +115,8 @@ def test_an_unlogged_request_installs_no_observer() -> None:
     assert current_ladder() is None
 
 
-def test_moving_to_the_next_attempt_closes_the_last_one(store) -> None:
+@pytest.mark.asyncio
+async def test_moving_to_the_next_attempt_closes_the_last_one(store) -> None:
     plan = _vision_router().resolve_messages_plan(
         MessagesRequest(
             model="claude-sonnet-4-6",
@@ -141,7 +144,7 @@ def test_moving_to_the_next_attempt_closes_the_last_one(store) -> None:
     capture.set_routing(plan.attempts[1], 1)
     assert ladder.ladders[0].closed_at is not None
     assert ladder.current_attempt == 1
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
 
 
 # ------------------------------------------------------------- 7.54.0 speed
@@ -153,7 +156,8 @@ def _speed(address: str, provider: str = "opencode"):
     return PROXY_SPEED.score(address, provider, failure_cost_ms=5000.0, slow_ms=3000.0)
 
 
-def test_dial_rows_feed_speed_ledger(store) -> None:
+@pytest.mark.asyncio
+async def test_dial_rows_feed_speed_ledger(store) -> None:
     """The stored dial rows are the samples: one failure, one answered dial."""
 
     capture = _make_capture(store, request_id="req_speed")
@@ -167,7 +171,7 @@ def test_dial_rows_feed_speed_ledger(store) -> None:
     record_upstream_try(key_index=0, key_label="sk-8...Kofx", upstream_ms=900.0)
 
     capture.record_attempt_result(_attempt(0, "succeeded", duration_ms=1200.0))
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     failed = _speed("173.249.24.121:1080")
@@ -179,7 +183,8 @@ def test_dial_rows_feed_speed_ledger(store) -> None:
     assert _speed("45.77.244.108:1080", "nvidia_nim").samples == 0
 
 
-def test_no_ledger_write_when_request_log_off(tmp_path) -> None:
+@pytest.mark.asyncio
+async def test_no_ledger_write_when_request_log_off(tmp_path) -> None:
     from my_claude_code.core.proxy_speed import PROXY_SPEED
 
     capture = _make_capture(None, request_id="req_off_speed")
@@ -187,13 +192,14 @@ def test_no_ledger_write_when_request_log_off(tmp_path) -> None:
     capture.record_attempt_result(
         _attempt(0, "succeeded", duration_ms=1200.0, ttft_ms=900.0)
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
 
     assert len(PROXY_SPEED) == 0
     assert not PROXY_SPEED.dirty
 
 
-def test_live_ttft_is_normalised_against_the_models_own_median(store) -> None:
+@pytest.mark.asyncio
+async def test_live_ttft_is_normalised_against_the_models_own_median(store) -> None:
     """Fake upstream timings only: three direct answers set the model's median,
     then a proxied one twice as slow is recorded as a 2.0x first token."""
 
@@ -202,7 +208,7 @@ def test_live_ttft_is_normalised_against_the_models_own_median(store) -> None:
         capture.record_attempt_result(
             _attempt(0, "succeeded", duration_ms=3000.0, ttft_ms=ttft)
         )
-        capture.finish_success("ok")
+        await capture.finish_success("ok")
         _LADDER.set(None)
         _CURRENT.set(None)
     for index in range(3):
@@ -212,7 +218,7 @@ def test_live_ttft_is_normalised_against_the_models_own_median(store) -> None:
         capture.record_attempt_result(
             _attempt(0, "succeeded", duration_ms=3000.0, ttft_ms=2000.0)
         )
-        capture.finish_success("ok")
+        await capture.finish_success("ok")
         _LADDER.set(None)
         _CURRENT.set(None)
 

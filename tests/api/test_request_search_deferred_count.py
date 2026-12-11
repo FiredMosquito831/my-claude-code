@@ -20,6 +20,8 @@ The invariants this file pins:
   counts exactly as it always did.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -61,7 +63,7 @@ def client(monkeypatch, store, tmp_path) -> TestClient:
     from my_claude_code.api import admin_routes
 
     monkeypatch.setattr(
-        admin_routes, "_request_log_store_or_none", lambda settings: store
+        admin_routes, "_request_log_store_or_none", AsyncMock(return_value=store)
     )
     return TestClient(create_test_app(), client=("127.0.0.1", 50000))
 
@@ -177,7 +179,7 @@ class TestTheRoute:
         from my_claude_code.api import admin_routes
 
         monkeypatch.setattr(
-            admin_routes, "_request_log_store_or_none", lambda settings: None
+            admin_routes, "_request_log_store_or_none", AsyncMock(return_value=None)
         )
         off = TestClient(create_test_app(), client=("127.0.0.1", 50000))
         with off:
@@ -191,7 +193,7 @@ class TestTheRoute:
         from my_claude_code.api import admin_routes
 
         monkeypatch.setattr(
-            admin_routes, "_request_log_store_or_none", lambda settings: store
+            admin_routes, "_request_log_store_or_none", AsyncMock(return_value=store)
         )
         remote = TestClient(create_test_app(), client=("10.0.0.9", 50000))
         with remote:

@@ -1,5 +1,6 @@
 """E7 (7.109.0): ``params.marketplace`` on a marketplace attempt, and nowhere else."""
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,7 @@ def _stored(folder: Path, request_id: str, *, marketplace: bool) -> dict[str, An
             outcome="succeeded",
         )
     )
-    capture.finish_success("ok")
+    asyncio.run(capture.finish_success("ok"))
     store.close()
     row = store.get_request(request_id)
     assert row is not None

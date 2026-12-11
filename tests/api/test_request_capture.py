@@ -479,7 +479,7 @@ async def test_an_uncancelled_offload_commits_exactly_once(
 @pytest.mark.asyncio
 async def test_pre_start_error_via_finish_error(store: RequestLogStore) -> None:
     capture = _make_capture(store)
-    capture.finish_error(
+    await capture.finish_error(
         ExecutionFailure(
             kind=FailureKind.AUTHENTICATION,
             status_code=401,
@@ -501,7 +501,7 @@ async def test_finish_is_single_shot(store: RequestLogStore) -> None:
 
     capture = _make_capture(store)
     await _collect(capture.wrap(body()))
-    capture.finish_error(RuntimeError("late error"))
+    await capture.finish_error(RuntimeError("late error"))
     store.close()
 
     row = _final_row(store)
@@ -547,7 +547,8 @@ async def test_disabled_capture_passes_stream_through() -> None:
     assert chunks == ["chunk"]
 
 
-def test_build_capture_from_messages_request(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_build_capture_from_messages_request(store: RequestLogStore) -> None:
     settings = Settings()
     request = MessagesRequest(
         model="nvidia_nim/test-model",
@@ -569,7 +570,7 @@ def test_build_capture_from_messages_request(store: RequestLogStore) -> None:
     params = extract_request_params(request)
     assert params["max_tokens"] == 100
     assert params["temperature"] == 0.5
-    capture.finish_success("done")
+    await capture.finish_success("done")
     store_from = get_request_log_store()
     assert store_from is not None
     store_from.close()
@@ -579,7 +580,8 @@ def test_build_capture_from_messages_request(store: RequestLogStore) -> None:
     assert rows[0]["output_text"] == "done"
 
 
-def test_build_capture_disabled_by_settings(monkeypatch) -> None:
+@pytest.mark.asyncio
+async def test_build_capture_disabled_by_settings(monkeypatch) -> None:
     monkeypatch.setenv("REQUEST_LOG_ENABLED", "false")
     settings = Settings()
     request = MessagesRequest(
@@ -594,7 +596,7 @@ def test_build_capture_disabled_by_settings(monkeypatch) -> None:
         protocol="anthropic",
     )
     assert capture.enabled is False
-    capture.finish_success("done")
+    await capture.finish_success("done")
 
 
 def test_records_exactly_once_for_non_stream_aggregate(store: RequestLogStore) -> None:
@@ -886,7 +888,8 @@ def _image_request() -> MessagesRequest:
     )
 
 
-def test_capture_records_a_vision_diversion(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_capture_records_a_vision_diversion(store: RequestLogStore) -> None:
     """The only trace that the adapter did anything at all."""
     plan = _vision_router().resolve_messages_plan(_image_request())
     capture = RequestCapture(
@@ -901,7 +904,7 @@ def test_capture_records_a_vision_diversion(store: RequestLogStore) -> None:
     )
     capture.set_plan(plan)
     capture.set_routing(plan.primary, 0)
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_vision")
@@ -914,7 +917,8 @@ def test_capture_records_a_vision_diversion(store: RequestLogStore) -> None:
     assert row["resolved_model"] == "eyes"
 
 
-def test_capture_records_the_chain_even_when_the_primary_answers(
+@pytest.mark.asyncio
+async def test_capture_records_the_chain_even_when_the_primary_answers(
     store: RequestLogStore,
 ) -> None:
     """ "A chain existed and was not needed" is not the same as "no chain"."""
@@ -937,7 +941,7 @@ def test_capture_records_the_chain_even_when_the_primary_answers(
     )
     capture.set_plan(plan)
     capture.set_routing(plan.primary, 0)
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_plain")
@@ -947,7 +951,8 @@ def test_capture_records_the_chain_even_when_the_primary_answers(
     assert row["route_attempt"] == 0
 
 
-def test_route_attempt_indexes_the_recorded_chain(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_route_attempt_indexes_the_recorded_chain(store: RequestLogStore) -> None:
     """The dashboard highlights ``route_chain[route_attempt]``, so it must fit.
 
     These two columns are written by different calls -- ``set_plan`` once and
@@ -973,7 +978,7 @@ def test_route_attempt_indexes_the_recorded_chain(store: RequestLogStore) -> Non
     capture.set_plan(plan)
     for index, attempt in enumerate(plan.attempts):
         capture.set_routing(attempt, index)
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_chain")
@@ -1025,7 +1030,8 @@ def _image_request() -> MessagesRequest:
     )
 
 
-def test_capture_stores_a_tool_delivered_image(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_capture_stores_a_tool_delivered_image(store: RequestLogStore) -> None:
     """The end the user sees: a screenshot a tool returned reaches the row."""
     capture = _make_capture(
         store,
@@ -1033,7 +1039,7 @@ def test_capture_stores_a_tool_delivered_image(store: RequestLogStore) -> None:
         images=request_image_inputs(_image_request()),
         capture_images_pixels=512,
     )
-    capture.finish_success("done")
+    await capture.finish_success("done")
     store.close()
 
     reader = RequestLogStore(store.db_path)
@@ -1049,7 +1055,8 @@ def test_capture_stores_a_tool_delivered_image(store: RequestLogStore) -> None:
         reader.close()
 
 
-def test_capture_records_the_image_without_pixels_when_disabled(
+@pytest.mark.asyncio
+async def test_capture_records_the_image_without_pixels_when_disabled(
     store: RequestLogStore,
 ) -> None:
     capture = _make_capture(
@@ -1058,7 +1065,7 @@ def test_capture_records_the_image_without_pixels_when_disabled(
         images=request_image_inputs(_image_request()),
         capture_images_pixels=0,
     )
-    capture.finish_success("done")
+    await capture.finish_success("done")
     store.close()
 
     reader = RequestLogStore(store.db_path)
@@ -1079,7 +1086,8 @@ def test_the_thumbnail_setting_decides_whether_pixels_are_kept(monkeypatch) -> N
     assert _image_pixels(Settings()) == 0
 
 
-def test_local_optimization_row_names_no_provider(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_local_optimization_row_names_no_provider(store: RequestLogStore) -> None:
     """A request no provider served must not be attributed to one.
 
     ``set_routing`` runs before the intercepts, so without this the row claims
@@ -1099,7 +1107,7 @@ def test_local_optimization_row_names_no_provider(store: RequestLogStore) -> Non
     # Whatever routing decided is now overridden by the local answer.
     assert capture._record.provider is not None
     capture.set_optimization("title_generation_skip", 4931)
-    capture.finish_success("Conversation")
+    await capture.finish_success("Conversation")
     store.close()
 
     row = store.get_request("req_opt")
@@ -1116,11 +1124,12 @@ def test_local_optimization_row_names_no_provider(store: RequestLogStore) -> Non
     assert row["route_chain"]
 
 
-def test_ordinary_row_leaves_the_optimization_columns_null(
+@pytest.mark.asyncio
+async def test_ordinary_row_leaves_the_optimization_columns_null(
     store: RequestLogStore,
 ) -> None:
     capture = _make_capture(store, request_id="req_plain")
-    capture.finish_success("hello")
+    await capture.finish_success("hello")
     store.close()
 
     row = store.get_request("req_plain")
@@ -1129,7 +1138,8 @@ def test_ordinary_row_leaves_the_optimization_columns_null(
     assert row["optimization_tokens_saved"] is None
 
 
-def test_a_benched_attempt_stores_why_it_was_benched(
+@pytest.mark.asyncio
+async def test_a_benched_attempt_stores_why_it_was_benched(
     store: RequestLogStore,
 ) -> None:
     """The registry's account rides on the row, not only in its prose.
@@ -1162,7 +1172,7 @@ def test_a_benched_attempt_stores_why_it_was_benched(
             },
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_bench")
@@ -1178,7 +1188,8 @@ def test_a_benched_attempt_stores_why_it_was_benched(
     assert attempt["params"]["bench"]["remaining_seconds"] == 22.0
 
 
-def test_an_ordinary_attempt_stores_no_bench_key(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_an_ordinary_attempt_stores_no_bench_key(store: RequestLogStore) -> None:
     """Only a skipped-by-bench row carries it; everything else stays as it was."""
     capture = _make_capture(store, request_id="req_nobench")
     capture.record_attempt_result(
@@ -1189,7 +1200,7 @@ def test_an_ordinary_attempt_stores_no_bench_key(store: RequestLogStore) -> None
             outcome="succeeded",
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_nobench")
@@ -1198,7 +1209,8 @@ def test_an_ordinary_attempt_stores_no_bench_key(store: RequestLogStore) -> None
     assert attempt["params"] is None
 
 
-def test_recovery_counters_land_on_their_own_attempt_row(
+@pytest.mark.asyncio
+async def test_recovery_counters_land_on_their_own_attempt_row(
     store: RequestLogStore,
 ) -> None:
     """Events recorded between attempt boundaries attach to that attempt."""
@@ -1235,7 +1247,7 @@ def test_recovery_counters_land_on_their_own_attempt_row(
             outcome="succeeded",
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
     _RECOVERY_TRACE.set(None)
 
@@ -1252,19 +1264,21 @@ def test_recovery_counters_land_on_their_own_attempt_row(
     }
 
 
-def test_a_disabled_capture_installs_no_recovery_trace() -> None:
+@pytest.mark.asyncio
+async def test_a_disabled_capture_installs_no_recovery_trace() -> None:
     """Providers run unrecorded when logging is off."""
     _RECOVERY_TRACE.set(None)
     capture = _make_capture(None, request_id="req_off")
     assert capture.enabled is False
 
     record_recovery_event("early_retries")
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
 
     assert _RECOVERY_TRACE.get() is None
 
 
-def test_the_capture_records_the_wire_body_not_the_clients_ask(
+@pytest.mark.asyncio
+async def test_the_capture_records_the_wire_body_not_the_clients_ask(
     store: RequestLogStore,
 ) -> None:
     """The defect, end to end: 64,000 asked for, 16,384 sent, 16,384 recorded.
@@ -1302,7 +1316,7 @@ def test_the_capture_records_the_wire_body_not_the_clients_ask(
             outcome="succeeded",
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
     _WIRE_TRACE.set(None)
 
@@ -1316,7 +1330,10 @@ def test_the_capture_records_the_wire_body_not_the_clients_ask(
     assert attempt["wire_body"]["max_tokens"] == 16384
 
 
-def test_wire_bodies_land_on_their_own_attempt_row(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_wire_bodies_land_on_their_own_attempt_row(
+    store: RequestLogStore,
+) -> None:
     """Each attempt's body attaches to that attempt, not to the whole request."""
     plan = _vision_router().resolve_messages_plan(
         MessagesRequest(
@@ -1342,7 +1359,7 @@ def test_wire_bodies_land_on_their_own_attempt_row(store: RequestLogStore) -> No
             attempt=1, provider_id="groq", model_ref="y", outcome="succeeded"
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
     _WIRE_TRACE.set(None)
 
@@ -1367,7 +1384,8 @@ def test_an_untracked_capture_installs_no_wire_trace(store: RequestLogStore) -> 
 # --------------------------------------------------------- the retry ladder --
 
 
-def test_attempt_params_nests_ladder_beside_wire(store) -> None:
+@pytest.mark.asyncio
+async def test_attempt_params_nests_ladder_beside_wire(store) -> None:
     """Both are per-attempt facts of variable shape; ``params`` holds both."""
     capture = _make_capture(store, request_id="req_ladder")
     record_wire_request({"model": "m", "max_tokens": 100})
@@ -1389,7 +1407,7 @@ def test_attempt_params_nests_ladder_beside_wire(store) -> None:
             duration_ms=9_000.0,
         )
     )
-    capture.finish_error(RuntimeError("boom"))
+    await capture.finish_error(RuntimeError("boom"))
     store.close()
     _RECOVERY_TRACE.set(None)
     _WIRE_TRACE.set(None)
@@ -1405,7 +1423,8 @@ def test_attempt_params_nests_ladder_beside_wire(store) -> None:
     assert attempt["ladder_tries"] == 2
 
 
-def test_a_single_try_attempt_stores_no_root_cause_sentence(store) -> None:
+@pytest.mark.asyncio
+async def test_a_single_try_attempt_stores_no_root_cause_sentence(store) -> None:
     """Nothing was hidden, so nothing is added to the reason already there."""
     capture = _make_capture(store, request_id="req_one")
     record_upstream_try(key_index=0, status=400)
@@ -1419,7 +1438,7 @@ def test_a_single_try_attempt_stores_no_root_cause_sentence(store) -> None:
             error_kind="invalid_request",
         )
     )
-    capture.finish_error(RuntimeError("boom"))
+    await capture.finish_error(RuntimeError("boom"))
     store.close()
     _LADDER.set(None)
 
@@ -1428,7 +1447,8 @@ def test_a_single_try_attempt_stores_no_root_cause_sentence(store) -> None:
     assert attempt["ladder_tries"] == 1
 
 
-def test_attempt_key_index_is_the_key_that_attempt_used(store) -> None:
+@pytest.mark.asyncio
+async def test_attempt_key_index_is_the_key_that_attempt_used(store) -> None:
     """The credential regression: every row used to carry the chain's LAST key.
 
     ``record_attempt_result`` fires once per attempt, but the ledger publishes
@@ -1462,7 +1482,7 @@ def test_attempt_key_index_is_the_key_that_attempt_used(store) -> None:
             outcome="succeeded",
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
     _LADDER.set(None)
 
@@ -1471,7 +1491,10 @@ def test_attempt_key_index_is_the_key_that_attempt_used(store) -> None:
     assert (second["key_index"], second["key_label"]) == (3, "zz...zz")
 
 
-def test_an_attempt_with_no_ladder_falls_back_to_the_attribution_slot(store) -> None:
+@pytest.mark.asyncio
+async def test_an_attempt_with_no_ladder_falls_back_to_the_attribution_slot(
+    store,
+) -> None:
     """A skipped attempt records no try, and the old behaviour still applies."""
     capture = _make_capture(store, request_id="req_skip")
     record_credential(2, "cc...cc")
@@ -1485,7 +1508,7 @@ def test_an_attempt_with_no_ladder_falls_back_to_the_attribution_slot(store) -> 
             error_message="never reached",
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
     _LADDER.set(None)
 
@@ -1494,7 +1517,8 @@ def test_an_attempt_with_no_ladder_falls_back_to_the_attribution_slot(store) -> 
     assert attempt["ladder_tries"] is None
 
 
-def test_image_delivery_marker_records_how_the_picture_travelled(
+@pytest.mark.asyncio
+async def test_image_delivery_marker_records_how_the_picture_travelled(
     store: RequestLogStore,
 ) -> None:
     """The only way to see the 6.49.0 fix working in production.
@@ -1516,7 +1540,7 @@ def test_image_delivery_marker_records_how_the_picture_travelled(
     )
     capture.set_plan(plan)
     capture.set_routing(plan.primary, 0)
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_delivery")
@@ -1524,7 +1548,8 @@ def test_image_delivery_marker_records_how_the_picture_travelled(
     assert row["image_delivery"] == "image"
 
 
-def test_image_delivery_marker_says_stripped_for_a_blind_model(
+@pytest.mark.asyncio
+async def test_image_delivery_marker_says_stripped_for_a_blind_model(
     store: RequestLogStore,
 ) -> None:
     """No vision adapter to divert to, so the blind model keeps the request."""
@@ -1554,7 +1579,7 @@ def test_image_delivery_marker_says_stripped_for_a_blind_model(
     )
     capture.set_plan(plan)
     capture.set_routing(plan.primary, 0)
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_stripped")
@@ -1566,7 +1591,8 @@ def test_image_delivery_marker_says_stripped_for_a_blind_model(
     assert "does not accept images" in str(content)
 
 
-def test_image_delivery_marker_says_none_without_a_picture(
+@pytest.mark.asyncio
+async def test_image_delivery_marker_says_none_without_a_picture(
     store: RequestLogStore,
 ) -> None:
     """A text-only request must not claim a delivery it never made."""
@@ -1591,7 +1617,7 @@ def test_image_delivery_marker_says_none_without_a_picture(
     )
     capture.set_plan(plan)
     capture.set_routing(plan.primary, 0)
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_plain")
@@ -1607,7 +1633,8 @@ def test_image_delivery_marker_says_none_without_a_picture(
 # never instead of -- the one the client actually waited.
 
 
-def test_attempt_result_carries_ttft_and_first_reasoning(
+@pytest.mark.asyncio
+async def test_attempt_result_carries_ttft_and_first_reasoning(
     store: RequestLogStore,
 ) -> None:
     capture = _make_capture(store, request_id="req_attempt_latency")
@@ -1622,7 +1649,7 @@ def test_attempt_result_carries_ttft_and_first_reasoning(
             first_reasoning_ms=40.0,
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_attempt_latency")
@@ -1632,7 +1659,10 @@ def test_attempt_result_carries_ttft_and_first_reasoning(
     assert attempt["first_reasoning_ms"] == 40.0
 
 
-def test_a_failed_attempt_keeps_the_ttft_it_measured(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_a_failed_attempt_keeps_the_ttft_it_measured(
+    store: RequestLogStore,
+) -> None:
     """The row that burns the time is the one that had no first-token number."""
     capture = _make_capture(store, request_id="req_failed_latency")
     capture.record_attempt_result(
@@ -1656,7 +1686,7 @@ def test_a_failed_attempt_keeps_the_ttft_it_measured(store: RequestLogStore) -> 
             ttft_ms=180.0,
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_failed_latency")
@@ -1666,7 +1696,10 @@ def test_a_failed_attempt_keeps_the_ttft_it_measured(store: RequestLogStore) -> 
     assert second["ttft_ms"] == 180.0
 
 
-def test_ttft_winner_ms_matches_the_succeeded_attempt(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_ttft_winner_ms_matches_the_succeeded_attempt(
+    store: RequestLogStore,
+) -> None:
     """The request row gains the winner's clock; its own ``ttft_ms`` is untouched."""
     capture = _make_capture(store, request_id="req_winner")
     capture.record_attempt_result(
@@ -1689,7 +1722,7 @@ def test_ttft_winner_ms_matches_the_succeeded_attempt(store: RequestLogStore) ->
             ttft_ms=195.0,
         )
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_winner")
@@ -1697,7 +1730,8 @@ def test_ttft_winner_ms_matches_the_succeeded_attempt(store: RequestLogStore) ->
     assert row["ttft_winner_ms"] == 195.0
 
 
-def test_no_winner_leaves_ttft_winner_null(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_no_winner_leaves_ttft_winner_null(store: RequestLogStore) -> None:
     """A chain where nothing answered has no winner latency, and says so."""
     capture = _make_capture(store, request_id="req_nowinner")
     capture.record_attempt_result(
@@ -1709,7 +1743,7 @@ def test_no_winner_leaves_ttft_winner_null(store: RequestLogStore) -> None:
             error_kind="upstream",
         )
     )
-    capture.finish_error(RuntimeError("everything failed"))
+    await capture.finish_error(RuntimeError("everything failed"))
     store.close()
 
     row = store.get_request("req_nowinner")
@@ -1834,7 +1868,8 @@ async def test_the_winners_usage_is_never_priced_onto_its_attempt_row(
     assert winner["cost_source"] is None
 
 
-def test_describe_attempt_carries_its_own_ttft(store: RequestLogStore) -> None:
+@pytest.mark.asyncio
+async def test_describe_attempt_carries_its_own_ttft(store: RequestLogStore) -> None:
     """A describe hop is a real upstream call with a real first token."""
     capture = _make_capture(store, request_id="req_describe_latency")
     capture.record_describe_attempt(
@@ -1851,7 +1886,7 @@ def test_describe_attempt_carries_its_own_ttft(store: RequestLogStore) -> None:
         image_index=0,
         usage={"input_tokens": 5, "output_tokens": 9},
     )
-    capture.finish_success("ok")
+    await capture.finish_success("ok")
     store.close()
 
     row = store.get_request("req_describe_latency")

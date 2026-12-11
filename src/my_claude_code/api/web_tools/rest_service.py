@@ -37,6 +37,7 @@ from my_claude_code.core.client_fingerprint import harness_from_headers
 from my_claude_code.core.diagnostics import safe_exception_message
 from my_claude_code.core.failures import FailureKind, find_execution_failure
 from my_claude_code.core.openai_common import openai_error_type_for_failure
+from my_claude_code.core.request_log import store_from_settings_off_loop
 from my_claude_code.core.websearch.dialects import BatchFetchOutcome
 from my_claude_code.core.websearch.rest_models import (
     WebFetchRestRequest,
@@ -457,6 +458,11 @@ async def _run_grounded_synthesis(
             system=_SYNTHESIS_SYSTEM_PROMPT,
             stream=False,
         )
+        # Resolve the request log off the loop before ``build_capture`` does:
+        # the first synthesized web answer of a process may be what constructs
+        # the store, and ``_init_db`` belongs on a worker (L-06/R8). The same
+        # errors surface here as they did inside ``build_capture``.
+        await store_from_settings_off_loop(lease.settings)
         capture = build_capture(
             lease.settings,
             synth_request,
@@ -541,7 +547,7 @@ async def _run_grounded_synthesis(
     except Exception as exc:
         if capture is not None:
             failure = find_execution_failure(exc)
-            capture.finish_error(failure if failure is not None else exc)
+            await capture.finish_error(failure if failure is not None else exc)
         raise _map_synthesis_exception(exc) from exc
     finally:
         if lease is not None:
@@ -770,7 +776,7 @@ async def execute_websearch(
         # When synthesize=true reaches the LLM step, RequestCapture owns the one
         # is_local=0 row in requests.db; never emit a second local:web_search row.
         if not (request_data.synthesize and search_phase_finished):
-            record_rest_web_tool_call(
+            await record_rest_web_tool_call(
                 settings,
                 request_id=request_id,
                 endpoint=request.url.path,
@@ -873,7 +879,7 @@ async def execute_webfetch(
         raise mapped from exc
     finally:
         duration_ms = _elapsed_ms(started)
-        record_rest_web_tool_call(
+        await record_rest_web_tool_call(
             settings,
             request_id=request_id,
             endpoint=request.url.path,
@@ -1010,7 +1016,7 @@ async def execute_batch_webfetch(
             code="web_tools_disabled",
             error_kind="config",
         )
-        record_rest_web_tool_call(
+        await record_rest_web_tool_call(
             settings,
             request_id=request_id,
             endpoint=request.url.path,
@@ -1105,7 +1111,7 @@ async def execute_batch_webfetch(
     succeeded = sum(1 for o in outcomes if o.error is None)
     failed = len(outcomes) - succeeded
     first_error = next((o.error for o in outcomes if o.error is not None), None)
-    record_rest_web_tool_call(
+    await record_rest_web_tool_call(
         settings,
         request_id=request_id,
         endpoint=request.url.path,

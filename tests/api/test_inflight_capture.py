@@ -239,10 +239,11 @@ class TestPhasesThroughTheCapture:
             assert talking["phase_since"] > opened["phase_since"]
         await try_close_async_iterator(body)
         if not logged:
-            capture.finish_success(None)
+            await capture.finish_success(None)
         assert request_tasks.count() == 0
 
-    def test_the_ladder_tries_are_counted_only_while_it_is_installed(
+    @pytest.mark.asyncio
+    async def test_the_ladder_tries_are_counted_only_while_it_is_installed(
         self, store, logged
     ) -> None:
         capture = _capture(store if logged else None)
@@ -256,7 +257,7 @@ class TestPhasesThroughTheCapture:
         else:
             assert row["attempt_tries"] is None
             assert row["last_try_status"] is None
-        capture.finish_success("x")
+        await capture.finish_success("x")
 
 
 def _request(system: str | None = SYSTEM) -> MessagesRequest:
@@ -270,7 +271,8 @@ def _request(system: str | None = SYSTEM) -> MessagesRequest:
 
 
 class TestOrigin:
-    def test_the_session_shows_at_once_and_the_folder_is_pending(self) -> None:
+    @pytest.mark.asyncio
+    async def test_the_session_shows_at_once_and_the_folder_is_pending(self) -> None:
         capture = build_capture(
             Settings(),
             _request(),
@@ -287,10 +289,11 @@ class TestOrigin:
         # finalize -- the view says so instead of guessing.
         assert row["project_dir"] is None
         assert row["project_dir_pending"] is True
-        capture.finish_success("done")
+        await capture.finish_success("done")
         assert request_tasks.count() == 0
 
-    def test_the_capture_settings_govern_memory_too(self) -> None:
+    @pytest.mark.asyncio
+    async def test_the_capture_settings_govern_memory_too(self) -> None:
         settings = Settings()
         settings.request_log_capture_session = False
         settings.request_log_capture_folder = False
@@ -306,9 +309,10 @@ class TestOrigin:
         assert row["session_id"] is None
         assert row["project_dir"] is None
         assert row["project_dir_pending"] is False
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
-    def test_with_the_log_off_the_session_still_shows_and_no_folder_is_promised(
+    @pytest.mark.asyncio
+    async def test_with_the_log_off_the_session_still_shows_and_no_folder_is_promised(
         self,
     ) -> None:
         settings = Settings()
@@ -327,10 +331,11 @@ class TestOrigin:
         assert row["project_dir_pending"] is False
         assert row["tools_count"] == 0
         assert row["input_chars"] and row["input_chars"] > len(PROMPT_WORDS)
-        capture.finish_success("done")
+        await capture.finish_success("done")
         assert request_tasks.count() == 0
 
-    def test_nothing_the_client_wrote_reaches_the_report(self) -> None:
+    @pytest.mark.asyncio
+    async def test_nothing_the_client_wrote_reaches_the_report(self) -> None:
         capture = build_capture(
             Settings(),
             _request(system=SYSTEM + f"\napi key {SECRET}"),
@@ -345,7 +350,7 @@ class TestOrigin:
         assert PROMPT_WORDS not in text
         assert "Primary working directory" not in text
         assert "claude-cli" not in text
-        capture.finish_success("done")
+        await capture.finish_success("done")
 
 
 EXIT_PATHS = [
@@ -373,9 +378,9 @@ async def test_inflight_unregisters_on_every_exit_path(store, logged, path) -> N
     capture = _capture(store if logged else None)
     assert request_tasks.count() == 1
     if path == "success":
-        capture.finish_success("hi")
+        await capture.finish_success("hi")
     elif path == "error":
-        capture.finish_error(
+        await capture.finish_error(
             ExecutionFailure(
                 kind=FailureKind.UPSTREAM,
                 message="no",
@@ -385,13 +390,13 @@ async def test_inflight_unregisters_on_every_exit_path(store, logged, path) -> N
         )
     elif path == "optimizer":
         capture.set_optimization("cache_hit", 42)
-        capture.finish_success_from_message(
+        await capture.finish_success_from_message(
             type("Msg", (), {"content": [], "usage": None, "stop_reason": "end_turn"})()
         )
     elif not logged:
         # No observer exists with the log off: the stream is the provider's own
         # and the handler finalizes on its terminal call, exactly as before.
-        capture.finish_success(None)
+        await capture.finish_success(None)
     elif path == "generator_exit":
         body = capture.wrap(_feed(_frames("message_start", "content_block_start")))
         await anext(body)

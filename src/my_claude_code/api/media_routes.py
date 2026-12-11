@@ -112,6 +112,7 @@ from my_claude_code.core.openai_transcriptions import (
     parse_transcription_stream,
     wav_file_seconds,
 )
+from my_claude_code.core.request_log import store_from_settings_off_loop
 
 from .dependencies import (
     get_services,
@@ -365,6 +366,10 @@ async def _serve(
     try:
         lease = await services.requests.acquire()
         settings = lease.settings
+        # Resolve the request log before ``MediaCapture`` does: the first
+        # media request of a process constructs the store, and that
+        # construction belongs on a worker, not the loop (L-06/R8).
+        await store_from_settings_off_loop(settings)
         capture = MediaCapture(
             settings,
             request_id=request_id,

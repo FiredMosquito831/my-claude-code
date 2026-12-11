@@ -279,16 +279,16 @@ class GeminiHandler:
             raise InvalidRequestError(str(exc)) from exc
         except ApplicationError as exc:
             if capture is not None:
-                capture.finish_error(exc)
+                await capture.finish_error(exc)
             raise
         except ExecutionFailure as exc:
             if capture is not None:
-                capture.finish_error(exc)
+                await capture.finish_error(exc)
             return self._execution_failure_response(exc, request_id=request_id)
         except Exception as exc:
             failure = find_execution_failure(exc)
             if capture is not None:
-                capture.finish_error(failure if failure is not None else exc)
+                await capture.finish_error(failure if failure is not None else exc)
             if failure is not None:
                 return self._execution_failure_response(failure, request_id=request_id)
             log_unexpected_api_exception(

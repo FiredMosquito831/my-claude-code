@@ -10,6 +10,7 @@ The corpus is every 4xx body shape the live request log held in the 60 days to
 and model names, plus the 429/5xx/benched/cancelled messages attempts carry.
 """
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -399,7 +400,7 @@ def _stored_attempt(
             truncated=truncated,
         )
     )
-    capture.finish_success("ok")
+    asyncio.run(capture.finish_success("ok"))
     store.close()
     row = store.get_request(request_id)
     assert row is not None

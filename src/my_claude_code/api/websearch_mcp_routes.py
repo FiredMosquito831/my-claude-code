@@ -370,7 +370,7 @@ async def _execute_mcp_tool(
                 "Web search is disabled on this MCC server "
                 "(ENABLE_WEB_SERVER_TOOLS=false or WEB_SEARCH_ENABLED=false)."
             )
-            record_rest_web_tool_call(
+            await record_rest_web_tool_call(
                 settings,
                 request_id=request_id,
                 endpoint=WEBSEARCH_MCP_HTTP_PATH,
@@ -408,7 +408,7 @@ async def _execute_mcp_tool(
             summary = outbound._web_tool_client_error_summary(
                 "web_search", exc, verbose=bool(settings.log_api_error_tracebacks)
             )
-            record_rest_web_tool_call(
+            await record_rest_web_tool_call(
                 settings,
                 request_id=request_id,
                 endpoint=WEBSEARCH_MCP_HTTP_PATH,
@@ -430,7 +430,7 @@ async def _execute_mcp_tool(
             "answer": response.answer if response is not None else None,
             "results": items,
         }
-        record_rest_web_tool_call(
+        await record_rest_web_tool_call(
             settings,
             request_id=request_id,
             endpoint=WEBSEARCH_MCP_HTTP_PATH,
@@ -492,7 +492,7 @@ async def _execute_mcp_tool(
             proxy_url=outbound.websearch_proxy_url(),
             door="mcp",
         )
-        record_rest_web_tool_call(
+        await record_rest_web_tool_call(
             settings,
             request_id=request_id,
             endpoint=WEBSEARCH_MCP_HTTP_PATH,
@@ -525,7 +525,7 @@ async def _execute_mcp_tool(
         proxy_url=outbound.websearch_proxy_url(),
         door="mcp",
     )
-    record_rest_web_tool_call(
+    await record_rest_web_tool_call(
         settings,
         request_id=request_id,
         endpoint=WEBSEARCH_MCP_HTTP_PATH,

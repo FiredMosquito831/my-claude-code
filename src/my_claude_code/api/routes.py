@@ -27,6 +27,7 @@ from .dependencies import (
     require_proxy_auth,
     resolve_provider,
 )
+from .handler_policies import try_store_from_settings_off_loop
 from .handlers import (
     ChatCompletionsHandler,
     MessagesHandler,
@@ -76,6 +77,13 @@ async def _create_messages_response(
     lease: RequestRuntimeLease | None = None
     try:
         lease = await services.requests.acquire()
+        # Resolve the request log before anything below can build it: the
+        # first request of a process constructs the store (the schema scripts
+        # and thirteen migrations), and that construction belongs on a
+        # worker, not the loop (L-06/R8). With the store open, the handler's
+        # describe adapter and ``build_capture`` find the same singleton
+        # without constructing anything.
+        await try_store_from_settings_off_loop(lease.settings)
         handler = MessagesHandler(
             lease.settings,
             provider_resolver=_provider_resolver(lease),
@@ -112,6 +120,9 @@ async def _create_responses_response(
     lease: RequestRuntimeLease | None = None
     try:
         lease = await services.requests.acquire()
+        # Resolve the request log off the loop, as ``_create_messages_response``
+        # does: the first request constructs the store and must not do it here.
+        await try_store_from_settings_off_loop(lease.settings)
         handler = ResponsesHandler(
             lease.settings,
             provider_resolver=_provider_resolver(lease),
@@ -147,6 +158,9 @@ async def _create_chat_completion_response(
     lease: RequestRuntimeLease | None = None
     try:
         lease = await services.requests.acquire()
+        # Resolve the request log off the loop, as ``_create_messages_response``
+        # does: the first request constructs the store and must not do it here.
+        await try_store_from_settings_off_loop(lease.settings)
         handler = ChatCompletionsHandler(
             lease.settings,
             provider_resolver=_provider_resolver(lease),

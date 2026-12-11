@@ -202,7 +202,8 @@ def test_unlisted_only_request_still_records_names() -> None:
 # ------------------------------------------------------------- leak test
 
 
-def test_no_secret_value_reaches_the_stored_row(store, monkeypatch) -> None:
+@pytest.mark.asyncio
+async def test_no_secret_value_reaches_the_stored_row(store, monkeypatch) -> None:
     """THE LEAK TEST: assert on the whole row, not on remembered fields."""
     monkeypatch.setattr(
         "my_claude_code.api.request_capture.store_from_settings", lambda _s: store
@@ -219,7 +220,7 @@ def test_no_secret_value_reaches_the_stored_row(store, monkeypatch) -> None:
             "anthropic-version": "2023-06-01",
         },
     )
-    capture.finish_success("done")
+    await capture.finish_success("done")
     store.close()
 
     row = store.get_request("req_leak")
@@ -233,7 +234,8 @@ def test_no_secret_value_reaches_the_stored_row(store, monkeypatch) -> None:
     assert row["headers"]["user-agent"] == "claude-cli/2.0.0"
 
 
-def test_round_trip_through_the_real_store(store, monkeypatch) -> None:
+@pytest.mark.asyncio
+async def test_round_trip_through_the_real_store(store, monkeypatch) -> None:
     monkeypatch.setattr(
         "my_claude_code.api.request_capture.store_from_settings", lambda _s: store
     )
@@ -251,7 +253,7 @@ def test_round_trip_through_the_real_store(store, monkeypatch) -> None:
         protocol="anthropic",
         headers=headers,
     )
-    capture.finish_success("done")
+    await capture.finish_success("done")
     store.close()
 
     row = store.get_request("req_round")
@@ -262,7 +264,10 @@ def test_round_trip_through_the_real_store(store, monkeypatch) -> None:
     assert "ignored-value" not in _serialised_row(row)
 
 
-def test_capture_without_headers_leaves_the_column_null(store, monkeypatch) -> None:
+@pytest.mark.asyncio
+async def test_capture_without_headers_leaves_the_column_null(
+    store, monkeypatch
+) -> None:
     monkeypatch.setattr(
         "my_claude_code.api.request_capture.store_from_settings", lambda _s: store
     )
@@ -273,7 +278,7 @@ def test_capture_without_headers_leaves_the_column_null(store, monkeypatch) -> N
         endpoint="/v1/messages",
         protocol="anthropic",
     )
-    capture.finish_success("done")
+    await capture.finish_success("done")
     store.close()
     row = store.get_request("req_none")
     assert row is not None
@@ -283,6 +288,7 @@ def test_capture_without_headers_leaves_the_column_null(store, monkeypatch) -> N
 # --------------------------------------------------- write-time attribution
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "expected"),
     [
@@ -295,7 +301,7 @@ def test_capture_without_headers_leaves_the_column_null(store, monkeypatch) -> N
         ({}, "unknown"),
     ],
 )
-def test_a_new_row_is_attributed_to_a_harness_at_write_time(
+async def test_a_new_row_is_attributed_to_a_harness_at_write_time(
     store, monkeypatch, headers, expected
 ) -> None:
     """Every row written from here on carries a harness, so NULL keeps meaning
@@ -311,7 +317,7 @@ def test_a_new_row_is_attributed_to_a_harness_at_write_time(
         protocol="anthropic",
         headers=headers,
     )
-    capture.finish_success("done")
+    await capture.finish_success("done")
     store.close()
 
     row = store.get_request("req_harness")

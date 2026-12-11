@@ -14,13 +14,14 @@ inside its bound.
 
 import asyncio
 import contextvars
+import dataclasses
 import json
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -57,7 +58,9 @@ def _enqueued(store: RequestLogStore, monkeypatch: pytest.MonkeyPatch) -> list[A
     return rows
 
 
-def _capture(store: RequestLogStore) -> RequestCapture:
+def _capture(
+    store: RequestLogStore, *, request_id: str = "req_finalize_pool"
+) -> RequestCapture:
     request = MessagesRequest.model_validate(
         {
             "model": "claude-sonnet-4-5",
@@ -67,7 +70,7 @@ def _capture(store: RequestLogStore) -> RequestCapture:
     )
     capture = RequestCapture(
         store,
-        request_id="req_finalize_pool",
+        request_id=request_id,
         endpoint="/v1/messages",
         protocol="anthropic",
         stream=True,
@@ -231,3 +234,113 @@ async def test_a_stop_with_four_parked_finalize_jobs_finishes_within_its_budget(
     assert closed is True
     assert took < budget
     assert took < finalize_pool.FINALIZE_DRAIN_SECONDS + 1.0
+
+
+# ---- 8.86.14: the error and cancelled paths finalize off the loop (L-05/R11)
+
+
+def _observed_compute(monkeypatch: pytest.MonkeyPatch, seen: list[str]) -> None:
+    """Record the thread ``_compute_finalize_fields`` ran on, then run it."""
+
+    real = RequestCapture._compute_finalize_fields
+
+    def spying(self: RequestCapture, record: RequestRecord) -> None:
+        seen.append(threading.current_thread().name)
+        real(self, record)
+
+    monkeypatch.setattr(RequestCapture, "_compute_finalize_fields", spying)
+
+
+#: Fields that legitimately differ between two otherwise identical rows: the
+#: request id, and the two clocks (``ts_epoch`` at construction, ``duration_ms``
+#: at finalize). Everything else must be identical.
+_CLOCK_FIELDS = frozenset({"id", "ts_epoch", "duration_ms"})
+
+
+def _row_values(record: RequestRecord) -> dict[str, Any]:
+    return {
+        field.name: getattr(record, field.name)
+        for field in dataclasses.fields(record)
+        if field.name not in _CLOCK_FIELDS
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_error_finalize_computes_on_the_pool_and_stores_the_sync_row(
+    store: RequestLogStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L-05: the error path leaves the loop; its row is the sync twin's row."""
+
+    rows = _enqueued(store, monkeypatch)
+    seen: list[str] = []
+    _observed_compute(monkeypatch, seen)
+    loop_thread = threading.current_thread().name
+    error = RuntimeError("the provider refused before the stream began")
+
+    off_loop = _capture(store, request_id="req_error_off_loop")
+    await off_loop.finish_error(error)
+
+    assert len(seen) == 1
+    assert seen[0].startswith("mcc-finalize")
+    assert seen[0] != loop_thread
+    assert len(rows) == 1
+    assert rows[0].status == "error"
+
+    # The sync twin -- the pre-8.86.14 body, `_finalize` on the calling thread
+    # -- still exists for genuinely sync callers, and produces the same row.
+    async def sync_twin(
+        capture: RequestCapture, status: Literal["success", "error", "cancelled"]
+    ) -> None:
+        capture._finalize(status)
+
+    monkeypatch.setattr(RequestCapture, "_finalize_off_loop", sync_twin)
+    twin = _capture(store, request_id="req_error_sync_twin")
+    await twin.finish_error(error)
+
+    assert len(rows) == 2
+    assert rows[1].status == "error"
+    assert _row_values(rows[1]) == _row_values(rows[0])
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_stream_finalizes_on_the_pool_and_keeps_its_row(
+    store: RequestLogStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R11: cancelling at the stream's await no longer computes on the loop."""
+
+    rows = _enqueued(store, monkeypatch)
+    seen: list[str] = []
+    _observed_compute(monkeypatch, seen)
+    loop_thread = threading.current_thread().name
+
+    in_body = asyncio.Event()
+
+    async def stalled() -> AsyncIterator[str]:
+        yield (
+            "event: message_start\ndata: "
+            '{"type":"message_start","message":{"usage":{"input_tokens":2}}}\n\n'
+        )
+        in_body.set()
+        # Held here until the task is cancelled, so the cancellation is
+        # delivered inside `_observe`'s `async for` -- its CancelledError
+        # branch, the one that used to run `_finalize` on the loop.
+        await asyncio.Event().wait()
+        yield "event: message_stop\ndata: {}\n\n"
+
+    capture = _capture(store, request_id="req_cancelled")
+
+    async def consume() -> None:
+        async for _chunk in capture.wrap(stalled()):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(in_body.wait(), 5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(seen) == 1
+    assert seen[0].startswith("mcc-finalize")
+    assert seen[0] != loop_thread
+    assert len(rows) == 1
+    assert rows[0].status == "cancelled"

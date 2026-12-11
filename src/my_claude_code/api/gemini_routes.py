@@ -62,6 +62,7 @@ from .gemini_model_catalog import (
     build_gemini_models_payload_from_records,
     find_gemini_model_entry_from_records,
 )
+from .handler_policies import try_store_from_settings_off_loop
 from .handlers import GeminiHandler
 from .ports import ApiServices
 from .request_errors import ordinary_application_error_response
@@ -117,6 +118,10 @@ async def _create_gemini_response(
     lease: RequestRuntimeLease | None = None
     try:
         lease = await services.requests.acquire()
+        # Resolve the request log off the loop, as the Anthropic surfaces do:
+        # the first request of a process constructs the store and must not do
+        # it on the event loop (L-06/R8).
+        await try_store_from_settings_off_loop(lease.settings)
         handler = GeminiHandler(
             lease.settings,
             provider_resolver=_provider_resolver(lease),

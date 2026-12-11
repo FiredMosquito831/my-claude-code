@@ -243,7 +243,7 @@ async def test_turn_without_tools_or_thinking_records_nothing_extra(
 @pytest.mark.asyncio
 async def test_complete_message_splits_its_blocks(store: RequestLogStore) -> None:
     capture = _make_capture(store, stream=False)
-    capture.finish_success_from_message(
+    await capture.finish_success_from_message(
         {
             "content": [
                 {"type": "thinking", "thinking": "hmm"},
