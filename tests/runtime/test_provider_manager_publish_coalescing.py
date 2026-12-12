@@ -16,9 +16,12 @@ two at once -- and a caller's own request is answered by the run that includes
 it, so no update is lost.
 
 **Sliced.** The walk hands the event loop back every
-``CATALOGUE_BUILD_YIELD_EVERY`` models. A synthetic 500-model catalogue with a
-half-millisecond of work per model would hold the loop for ~250 ms unyielded;
-the heartbeat below asserts no single hold exceeds 150 ms.
+``CATALOGUE_BUILD_YIELD_EVERY`` models. A loop task running beside a synthetic
+500-model catalogue (half a millisecond of work per model) must get turns while
+the ladder is still being priced; unyielded, the whole ~250 ms walk would run
+before that task was ever scheduled. The assertion is structural -- loop turns
+observed mid-walk -- not a wall or CPU-time bound, which measure the runner's
+scheduler as much as this code.
 
 The published bytes are the same as serial execution's, which is the whole
 point: coalescing may change *when* the ladder runs, never *what* it writes.
@@ -219,16 +222,20 @@ def test_a_no_loop_publication_still_drains_inline() -> None:
 async def test_the_walk_hands_the_loop_back_between_slices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """500 models, 0.5 ms each: unyielded that is one ~250 ms hold.
+    """The loop runs a sibling task while the walk is still pricing models.
 
-    The gap is measured in **process CPU time**, not wall time. Wall time
-    measures the operating system's scheduler as much as this code: under the
-    full gate's eight xdist workers this same test saw one 587 ms wall gap with
-    every other gap at 23-34 ms -- a descheduled process, not a held loop, and
-    a wall-clock bound would either flake there or be too loose to catch the
-    mutation. CPU time is exactly what "held the loop" means: how much work
-    this process did between two turns of the loop. Unyielded, the 500 models
-    are ~250 ms of uninterrupted CPU; sliced, every gap is one slice (~8 ms).
+    500 models at half a millisecond each is ~250 ms of work. Unyielded, the
+    walk would run to completion before a task created beside it got its first
+    turn; sliced, that task runs after every 16-model slice, while the ladder
+    is still being priced. The ticker takes its first turn mid-walk and counts
+    how many models had been priced at that moment.
+
+    Process CPU time (the old 150 ms bound) is not the proof: it counts every
+    thread of the process, so a busy executor thread on a loaded runner
+    manufactures a "gap" while the loop is answering (398/435/438 ms measured
+    on the 8.86.24 push, 203 ms on the 8.86.23 Windows suite). The ticker
+    cannot take a turn without a real hand-back: with ``await asyncio.sleep(0)``
+    removed from the walk's driver it sees nothing until the walk has returned.
     """
 
     manager = _manager(None)
@@ -237,8 +244,11 @@ async def test_the_walk_hands_the_loop_back_between_slices(
         frozenset(ProviderModelInfo(f"model-{index}") for index in range(500)),
     )
     original_prices = ProviderRuntimeManager.model_prices_tiered
+    priced = 0
 
     def slow_prices(self: ProviderRuntimeManager, provider_id: str, model_id: str):
+        nonlocal priced
+        priced += 1
         deadline = time.perf_counter() + 0.0005
         while time.perf_counter() < deadline:
             pass
@@ -249,28 +259,32 @@ async def test_the_walk_hands_the_loop_back_between_slices(
     publisher = HarnessCatalogueFanoutPublisher(
         catalogue_paths={"opencode": tmp_path / "opencode-config.json"}
     )
-    gaps: list[float] = []
-    stop = asyncio.Event()
+    walk_done = False
+    ticks_during_walk: list[int] = []
+    handed_back = asyncio.Event()
 
-    async def heartbeat() -> None:
-        last = time.process_time()
-        while not stop.is_set():
+    async def ticker() -> None:
+        while not walk_done:
             await asyncio.sleep(0)
-            now = time.process_time()
-            gaps.append(now - last)
-            last = now
+            if walk_done:
+                return
+            ticks_during_walk.append(priced)
+            handed_back.set()
 
-    ticker = asyncio.create_task(heartbeat())
+    beat = asyncio.create_task(ticker())
     try:
-        await publisher.publish_async(manager)
+        await asyncio.wait_for(publisher.publish_async(manager), timeout=30.0)
     finally:
-        stop.set()
-        await ticker
+        walk_done = True
+    await asyncio.wait_for(beat, timeout=5.0)
 
-    assert len(gaps) > 5, "the loop never ran while the walk was in progress"
-    assert max(gaps) < 0.150, (
-        f"the walk held the loop for {max(gaps) * 1000:.0f} ms of CPU; "
+    assert handed_back.is_set(), (
+        "the event loop never ran while the walk was in progress; "
         "the slice yield is gone"
+    )
+    assert ticks_during_walk[0] < priced, (
+        f"the first loop turn came only after all {priced} models were priced; "
+        "the per-slice yield is gone"
     )
 
 
