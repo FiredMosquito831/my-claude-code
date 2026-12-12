@@ -5871,7 +5871,9 @@ async def request_log_optimization_stats(
     and the two are not the same claim.
 
     ``enabled`` is the rule's live setting, so the state beside a number is the
-    state that produced it.
+    state that produced it. The figures themselves may be up to a minute old --
+    the same limit the other Analytics panels carry -- and ``computed_at`` says
+    when they were computed.
     """
     require_loopback_admin(request)
     store = await _request_log_store_or_none(settings)
@@ -5888,7 +5890,19 @@ async def request_log_optimization_stats(
     ]
     if store is None:
         return {"enabled": False, "rules": specs}
-    result = await asyncio.to_thread(store.optimization_stats, since=since, until=until)
+    # An all-time answer costs 2.0-3.3 s of SQLite, and the Token Optimizer
+    # page asks for it on every open. Served through the same minute-long
+    # in-memory cache as the stats, cost and origin panels, so a repeat is
+    # answered from memory and says when it was computed. A different window
+    # is a different question and runs its own query.
+    filters: dict[str, Any] = {"since": since, "until": until}
+    result = await _recent_analytics_answer(
+        request,
+        store,
+        "optimization-stats",
+        filters,
+        lambda _matched: store.optimization_stats(since=since, until=until),
+    )
     measured = {row["rule"]: row for row in result.get("rules", [])}
     merged: list[dict[str, Any]] = []
     for spec in specs:

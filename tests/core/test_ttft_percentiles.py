@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from my_claude_code.core import request_log as request_log_module
 from my_claude_code.core.request_log import RequestLogStore, RequestRecord
 
 BASE_TS = 1_760_000_000.0
@@ -209,6 +210,67 @@ class TestTheCache:
         ours = [key for key in keys if key and key[0] == "ttft_percentiles"]
         assert len(ours) == 1
         assert all(key[0] != "ttft_percentiles" or key is ours[0] for key in keys)
+
+    def test_a_repeat_after_a_slow_measurement_is_still_a_hit(
+        self, store, monkeypatch
+    ) -> None:
+        """The entry is stamped when the answer exists, not when the scan began.
+
+        This scan measures 0.7-3.3 s on a real log. Stamped at entry, the
+        entry was already that old the instant it was stored, so a repeat two
+        seconds after the answer re-ran the whole scan.
+        """
+
+        store.enqueue(_record("s1", ttft_ms=123.0))
+        store.close()
+
+        clock = {"now": 1_000.0}
+        calls = {"percentiles": 0}
+        real = RequestLogStore._percentiles
+
+        def slow(self, *args: Any, **kwargs: Any):
+            calls["percentiles"] += 1
+            # ``_percentiles`` is a staticmethod: the patched attribute takes
+            # the bound method's ``self``, the real one does not.
+            answer = real(*args, **kwargs)
+            clock["now"] += 3.3  # the measured cost of the all-time scan
+            return answer
+
+        monkeypatch.setattr(request_log_module.time, "monotonic", lambda: clock["now"])
+        monkeypatch.setattr(RequestLogStore, "_percentiles", slow)
+
+        first = store.ttft_percentiles()
+        # Two seconds after the ANSWER, inside the five the cache promises.
+        clock["now"] += 2.0
+        second = store.ttft_percentiles()
+
+        assert second == first
+        assert calls["percentiles"] == 1
+
+    def test_the_entry_expires_five_seconds_after_the_answer(
+        self, store, monkeypatch
+    ) -> None:
+        """Stamping at completion must not turn the TTL into "forever"."""
+
+        store.enqueue(_record("s2", ttft_ms=50.0))
+        store.close()
+
+        clock = {"now": 500.0}
+        calls = {"percentiles": 0}
+        real = RequestLogStore._percentiles
+
+        def counting(self, *args: Any, **kwargs: Any):
+            calls["percentiles"] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(request_log_module.time, "monotonic", lambda: clock["now"])
+        monkeypatch.setattr(RequestLogStore, "_percentiles", counting)
+
+        store.ttft_percentiles()
+        clock["now"] += 5.1
+        store.ttft_percentiles()
+
+        assert calls["percentiles"] == 2
 
     def test_a_different_filter_is_a_different_entry(self, store) -> None:
         store.enqueue(_record("c2", provider="alpha", ttft_ms=1.0))

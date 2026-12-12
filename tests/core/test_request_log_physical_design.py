@@ -279,6 +279,31 @@ def test_the_rule_filter_without_web_tools_still_uses_the_partial_index(
         store.close()
 
 
+def test_the_split_rule_totals_use_the_partial_index(tmp_path) -> None:
+    """The totals were split into a count and these sums so these could reach it."""
+
+    store = _seeded(tmp_path / "requests.db")
+    try:
+        store.close()
+        _wait_for_indexes(store.db_path)
+        conn = store._connect()
+        try:
+            plan = " | ".join(
+                str(row[3])
+                for row in conn.execute(
+                    "EXPLAIN QUERY PLAN"
+                    " SELECT COUNT(*), COALESCE(SUM(optimization_tokens_saved), 0)"
+                    " FROM requests"
+                    f" WHERE {request_log_module._OPTIMIZATION_RULE_SQL}"
+                )
+            )
+        finally:
+            conn.close()
+        assert "idx_requests_optimization_v1" in plan, plan
+    finally:
+        store.close()
+
+
 def test_the_optimization_totals_are_unchanged_by_the_index(tmp_path) -> None:
     """Equality oracle for the panel the index serves."""
     store = _seeded(tmp_path / "requests.db")
