@@ -12,6 +12,7 @@ Two things have to stay true: the row is byte-for-byte what it was
 
 import asyncio
 import json
+import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import fields
@@ -131,40 +132,54 @@ async def test_finalize_record_fields_unchanged(
 async def test_a_slow_finalize_does_not_stall_the_loop(
     store: RequestLogStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The proof: a deliberately slow finalize, and a heartbeat that survives.
+    """The proof: a loop task keeps running while a slow finalize blocks.
 
-    ``capture_images`` is made to take 400 ms of blocking CPU -- the shape of
+    ``capture_images`` is made to take 400 ms of blocking work -- the shape of
     a real PIL pass over several screenshots. On the event loop that is a
-    400 ms freeze for every other request in the process. On a worker thread
-    it is not.
+    400 ms freeze for every other request in the process; on a worker thread
+    it is not. The ticker counts the turns it gets while the worker is inside
+    that 400 ms: unyielded it gets none until the finalize has returned.
+
+    A wall-gap bound used to stand here (150 ms); on a loaded runner it
+    measured 303 ms while the work was correctly off the loop (PR 7e-2). The
+    turns observed while the worker is blocked are the same claim, structurally.
     """
 
     _enqueued(store, monkeypatch)
+    worker_started = threading.Event()
 
     def slow_capture_images(*args: Any, **kwargs: Any) -> tuple[Any, ...]:
+        worker_started.set()
         time.sleep(0.4)
         return ()
 
     monkeypatch.setattr(capture_module, "capture_images", slow_capture_images)
 
-    gaps: list[float] = []
-    stop = asyncio.Event()
+    finalize_done = False
+    ticks_while_blocked = 0
 
-    async def heartbeat() -> None:
-        last = time.perf_counter()
-        while not stop.is_set():
+    async def ticker() -> None:
+        nonlocal ticks_while_blocked
+        while not finalize_done:
             await asyncio.sleep(0.01)
-            now = time.perf_counter()
-            gaps.append((now - last - 0.01) * 1000.0)
-            last = now
+            if worker_started.is_set() and not finalize_done:
+                ticks_while_blocked += 1
 
-    beat = asyncio.create_task(heartbeat())
-    await asyncio.sleep(0.05)
-    await _capture(store)._finalize_off_loop("success")
-    stop.set()
-    await beat
+    beat = asyncio.create_task(ticker())
+    try:
+        await asyncio.wait_for(
+            _capture(store)._finalize_off_loop("success"), timeout=30.0
+        )
+    finally:
+        finalize_done = True
+    await asyncio.wait_for(beat, timeout=5.0)
 
-    assert max(gaps) < 150.0, f"loop held for {max(gaps):.0f}ms"
+    # ~40 turns are expected in 400 ms; the assertion is that the loop ran
+    # while the work was in progress, not how fast the runner is.
+    assert ticks_while_blocked >= 2, (
+        f"the loop ran {ticks_while_blocked} time(s) while the finalize's "
+        "400 ms of work was in progress; the work is back on the loop"
+    )
 
 
 @pytest.mark.asyncio

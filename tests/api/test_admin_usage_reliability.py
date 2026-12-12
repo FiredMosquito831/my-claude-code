@@ -158,20 +158,24 @@ async def test_usage_parallel_read_all_isolated(
 
     app = create_test_app(_settings(tmp_path))
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
-    started = time.monotonic()
     async with httpx.AsyncClient(
         transport=transport, base_url="http://127.0.0.1:8082"
     ) as client:
         response = await client.post(
             "/admin/api/usage/read-all", headers=LOCAL_ORIGIN, json={}
         )
-    elapsed = time.monotonic() - started
 
     assert response.status_code == 200
     payload = response.json()
+    # The concurrency is proved by the two counters, not a clock. Each fast
+    # read waits until the slow one is in flight (``entered_slow``), so a
+    # serialized walk cannot pass by running them first; the slow read records
+    # how many had completed while it was still in flight, so running it first
+    # fails too. A 0.75 s wall bound used to stand here; under xdist it
+    # measured 0.79-0.87 s while this code was correct (PR 7e-2) -- it timed
+    # the runner, not the overlap.
     assert fast_completed == 3
     assert saw_fast_while_slow == 3
-    assert elapsed < 0.75
     attempted = {item["provider_id"]: item for item in payload["attempted"]}
     assert set(attempted) == {"deepseek", "open_router", "kimi", "opencode_go"}
     assert all(item["state"] == "measured" for item in attempted.values())
