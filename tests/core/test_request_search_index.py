@@ -13,6 +13,7 @@ import hashlib
 import json
 import queue
 import random
+import shutil
 import sqlite3
 import sys
 import threading
@@ -1430,6 +1431,9 @@ def _sweep_store(path: Path) -> RequestLogStore:
     store._search_sweep_due = True
     store._search_sweep_from = None
     store._chunk_sweep_due = False
+    store._search_sweep_passes = 0
+    store._search_sweep_entries = 0
+    store._search_sweep_bytes = 0
     store._queue = queue.Queue()
     store._search_lock = threading.Lock()
     store._search_active = 0
@@ -1974,3 +1978,330 @@ def test_a_large_log_is_counted_from_sets_not_a_read_per_row(
         assert not any("FROM requests q" in sql for sql in statements), statements
     assert best is not None
     assert best < 2.0, f"counting 100,000 requests took {best:.2f}s"
+
+
+# ------------------------------- retention drops its own entries (8.86.23)
+#
+# Until 8.86.23 every prune that deleted a request owed the index's whole-file
+# sweep, so a capped log walked the 176.7 MB index every hundred requests
+# (INVESTIGATION-INDEX-LIFECYCLE §5.3/Q1). The pass knows the addresses it
+# deleted; these tests hold its incremental removal to the sweep's own answer
+# on identical copies, and the status counters to the work they describe.
+
+_SWEEP_BLOB_ENTRY = "SELECT COUNT(*) FROM blobs"
+_SWEEP_LOG_ROWS = "SELECT COUNT(*) FROM body_blobs"
+
+
+def _index_tables(path: Path) -> dict[str, list[tuple[Any, ...]]]:
+    """Everything a retention pass may change in the index, row for row."""
+
+    conn = sqlite3.connect(rs.search_index_path(path))
+    try:
+        return {
+            "blobs": conn.execute(
+                "SELECT key, hex(sha), fields FROM blobs ORDER BY key"
+            ).fetchall(),
+            "units": conn.execute(
+                "SELECT key, field, hex(manifest) FROM units ORDER BY key, field"
+            ).fetchall(),
+            "links": conn.execute(
+                "SELECT chunk, key, field FROM links ORDER BY chunk, key, field"
+            ).fetchall(),
+            "meta": conn.execute("SELECT key, value FROM meta ORDER BY key").fetchall(),
+        }
+    finally:
+        conn.close()
+
+
+def _log_tables(path: Path) -> dict[str, list[tuple[Any, ...]]]:
+    """The log's own tables a prune touches; the incremental removal must not."""
+
+    conn = sqlite3.connect(path)
+    try:
+        return {
+            table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in ("requests", "request_bodies", "body_blobs")
+        }
+    finally:
+        conn.close()
+
+
+def _orphans(path: Path) -> tuple[int, int, int]:
+    """``(units without a blob, links without a blob, blobs the log lacks)``."""
+
+    index = sqlite3.connect(rs.search_index_path(path))
+    log = sqlite3.connect(path)
+    try:
+        units = int(
+            index.execute(
+                "SELECT COUNT(*) FROM units u LEFT JOIN blobs b ON b.key = u.key"
+                " WHERE b.key IS NULL"
+            ).fetchone()[0]
+        )
+        links = int(
+            index.execute(
+                "SELECT COUNT(*) FROM links l LEFT JOIN blobs b ON b.key = l.key"
+                " WHERE b.key IS NULL"
+            ).fetchone()[0]
+        )
+        stale = len(
+            {bytes(row[0]).hex() for row in index.execute("SELECT sha FROM blobs")}
+            - {str(row[0]) for row in log.execute("SELECT sha FROM body_blobs")}
+        )
+        return units, links, stale
+    finally:
+        log.close()
+        index.close()
+
+
+def _scalar(path: Path, sql: str) -> int:
+    conn = sqlite3.connect(path)
+    try:
+        return int(conn.execute(sql).fetchone()[0])
+    finally:
+        conn.close()
+
+
+def _full_sweep(store: RequestLogStore) -> None:
+    """Run the index's whole-file sweep, from its start, to completion."""
+
+    assert store._search is not None
+    log = sqlite3.connect(store.db_path)
+    index = sqlite3.connect(store._search.path)
+    try:
+        store._search_sweep_from = None
+        store._search_sweep_due = True
+        assert store._search_sweep(log, index, time.monotonic() + 120.0)
+    finally:
+        index.close()
+        log.close()
+
+
+def _shared_records() -> list[RequestRecord]:
+    """Records whose bodies are both unique and shared across the prune cut."""
+
+    records = []
+    for n in range(48):
+        # Every fifth request reuses one of four prompt bodies; the rest have
+        # one of their own, so a prune keeps some entries and drops others.
+        if n % 5 == 0:
+            input_text = f"shared prompt {n % 4} " * 40
+        else:
+            input_text = f"unique prompt {n} " * 20
+        records.append(_record(n, 1_000.0 + n, input_text=input_text))
+    return records
+
+
+def _settled_store(path: Path, records: list[RequestRecord] | None = None) -> None:
+    """Write ``records`` and wait until nothing background is left to move."""
+
+    stored = len(records or [])
+    store = RequestLogStore(path, max_rows=0, queue_max_size=stored + 10)
+    try:
+        for record in records or []:
+            store.enqueue(record)
+        _wait(lambda: store._queue.empty())
+        _wait(lambda: store._history_done)
+        _wait(lambda: _indexed_keys(store) == _log_blobs(store))
+        _wait(lambda: not store._search_catchup_due)
+    finally:
+        store.close()
+
+
+def test_a_prune_on_the_writer_drops_its_entries_without_owing_the_sweep(
+    tmp_path: Path,
+) -> None:
+    """The production path: the writer's own prune, then its idle ticks.
+
+    The prune knows the addresses it deleted, so their entries go with it and
+    the whole-index walk stays unowed -- and a re-owed sweep would run on the
+    writer's very next idle tick and move ``sweep.passes``.
+    """
+
+    path = tmp_path / "requests.db"
+    store = RequestLogStore(path, max_rows=5, queue_max_size=300)
+    try:
+        _wait(lambda: not store._search_sweep_due)  # the start sweep finished
+        before = store.search_index_status()
+        assert before["sweep"]["passes"] == 1
+        assert before["prune_removed"] == 0
+        for n in range(105):
+            store.enqueue(_record(n, 1_000.0 + n, input_text=f"prompt {n} " * 20))
+        # The writer's pass runs once a hundred rows are in; the removal it
+        # does is what moves the prune counter, and the index catches up with
+        # the rows written after it between requests.
+        _wait(lambda: store.search_index_status()["prune_removed"] > 0)
+        _wait(lambda: store._queue.empty())
+        _wait(lambda: _indexed_keys(store) == _log_blobs(store))
+        assert len(_log_blobs(store)) == 5
+        status = store.search_index_status()
+        assert store._search_sweep_due is False, "the prune owed the whole walk"
+        assert status["sweep"] == before["sweep"]
+        assert status["prune_removed"] > 0
+        # A second's worth of idle ticks changes nothing: no pass is due.
+        time.sleep(0.5)
+        settled = store.search_index_status()
+        assert settled["sweep"] == before["sweep"]
+        assert settled["prune_removed"] == status["prune_removed"]
+    finally:
+        store.close()
+
+
+def test_a_pruned_index_equals_the_one_the_full_sweep_leaves(
+    tmp_path: Path,
+) -> None:
+    """Two identical copies: the old path (prune + full sweep) and the new one.
+
+    The reference copy re-owes the sweep after its prune, exactly what every
+    prune did before 8.86.23; the new copy's prune removes its own entries.
+    The tables must agree row for row, the log must be untouched, and a
+    search must answer the same rows from either.
+    """
+
+    template = tmp_path / "template" / "requests.db"
+    template.parent.mkdir()
+    _settled_store(template, _shared_records())
+
+    copies: dict[str, Path] = {}
+    for side in ("reference", "new"):
+        (tmp_path / side).mkdir()
+        target = tmp_path / side / "requests.db"
+        shutil.copyfile(template, target)
+        shutil.copyfile(rs.search_index_path(template), rs.search_index_path(target))
+        copies[side] = target
+    reference, new = copies["reference"], copies["new"]
+    assert _index_tables(reference) == _index_tables(new), "the copies must be twins"
+
+    reference_store = RequestLogStore(reference, max_rows=0)
+    new_store = RequestLogStore(new, max_rows=0)
+    reference_store.close()
+    new_store.close()
+    # Both start from the same table -- the start sweep each process owes.
+    _full_sweep(reference_store)
+    _full_sweep(new_store)
+    assert _index_tables(reference) == _index_tables(new)
+
+    reference_store._max_rows = 32
+    new_store._max_rows = 32
+    assert reference_store.prune() == 16
+    assert new_store.prune() == 16
+    # The old path: a prune that removed rows owed the whole-index walk.
+    reference_store._search_sweep_due = True
+    _full_sweep(reference_store)
+    assert new_store._search_sweep_due is False
+
+    assert _log_tables(reference) == _log_tables(new)
+    assert _index_tables(reference) == _index_tables(new)
+    assert _orphans(new) == (0, 0, 0)
+    assert new_store.search_index_status()["prune_removed"] > 0
+
+    for q in ("shared", "unique", "prompt", "zqxjvkw"):
+        expected = index_rows(reference_store, q, local="all")
+        assert index_rows(new_store, q, local="all") == expected, q
+        assert scan_rows(new_store, q, local="all") == expected, q
+    _assert_identical(new_store, ("shared", "unique"))
+
+
+def test_the_status_counts_the_sweep_and_the_prune_removals(tmp_path: Path) -> None:
+    """The counters follow the work: one pass, its entries and bytes, removals.
+
+    On this index one slice covers every entry, so the pass's estimate is
+    exactly the entries it read and the body rows its address range covered.
+    """
+
+    path = tmp_path / "requests.db"
+    _settled_store(
+        path,
+        [
+            _record(n, 1_000.0 + n, input_text=f"unique prompt {n} " * 20)
+            for n in range(60)
+        ],
+    )
+    store = RequestLogStore(path, max_rows=0)
+    store.close()
+    before = store.search_index_status()
+    assert before["prune_removed"] == 0
+    entries = _scalar(rs.search_index_path(path), _SWEEP_BLOB_ENTRY)
+    rows = _scalar(path, _SWEEP_LOG_ROWS)
+    assert entries and rows
+
+    _full_sweep(store)
+    swept = store.search_index_status()
+    assert swept["sweep"]["passes"] == before["sweep"]["passes"] + 1
+    assert swept["sweep"]["entries"] == before["sweep"]["entries"] + entries
+    assert swept["sweep"]["bytes"] == (
+        before["sweep"]["bytes"]
+        + entries * rl._SEARCH_SWEEP_ENTRY_BYTES
+        + rows * rl._SEARCH_SWEEP_ROW_BYTES
+    )
+
+    # A prune with removals moves the prune counter only; a second one moves
+    # it again and still leaves the sweep counter where the pass left it.
+    store._max_rows = 30
+    assert store.prune() == 30
+    first = store.search_index_status()
+    assert store._search_sweep_due is False, "the prune owed the whole walk"
+    assert first["sweep"] == swept["sweep"], "the prune re-owed the whole walk"
+    assert first["prune_removed"] == rows - _scalar(path, _SWEEP_LOG_ROWS)
+    assert first["prune_removed"] > 0
+
+    store._max_rows = 20
+    assert store.prune() == 10
+    second = store.search_index_status()
+    assert second["sweep"] == swept["sweep"]
+    assert second["prune_removed"] > first["prune_removed"]
+    assert _orphans(path) == (0, 0, 0)
+
+
+def test_a_start_still_runs_the_full_sweep(tmp_path: Path) -> None:
+    """The sweep the brief keeps: every process start walks the whole index."""
+
+    path = tmp_path / "requests.db"
+    _settled_store(
+        path,
+        [
+            _record(n, 1_000.0 + n, input_text=f"unique prompt {n} " * 20)
+            for n in range(40)
+        ],
+    )
+    entries = _scalar(rs.search_index_path(path), _SWEEP_BLOB_ENTRY)
+    store = RequestLogStore(path, max_rows=0)
+    try:
+        _wait(lambda: store.search_index_status()["sweep"]["passes"] == 1)
+        status = store.search_index_status()
+        assert status["sweep"]["entries"] == entries
+        assert status["sweep"]["bytes"] > 0
+        assert status["prune_removed"] == 0
+    finally:
+        store.close()
+
+
+def test_a_pass_too_large_to_name_its_rows_still_owes_the_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Above the targeted bound the pass names nothing: the walk stays owed."""
+
+    path = tmp_path / "requests.db"
+    _settled_store(
+        path,
+        [
+            _record(n, 1_000.0 + n, input_text=f"unique prompt {n} " * 20)
+            for n in range(40)
+        ],
+    )
+    store = RequestLogStore(path, max_rows=0)
+    store.close()
+    _full_sweep(store)
+    passes = store.search_index_status()["sweep"]["passes"]
+
+    monkeypatch.setattr(rl, "_TARGETED_SWEEP_MAX_ROWS", 5)
+    store._max_rows = 20
+    assert store.prune() == 20
+    assert store._search_sweep_due is True
+    assert store.search_index_status()["prune_removed"] == 0
+    assert store.search_index_status()["sweep"]["passes"] == passes
+
+    # The owed walk cleans up exactly as it did before 8.86.23.
+    _full_sweep(store)
+    assert _orphans(path) == (0, 0, 0)
+    assert store.search_index_status()["sweep"]["passes"] == passes + 1

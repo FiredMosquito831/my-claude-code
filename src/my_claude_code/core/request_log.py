@@ -347,6 +347,14 @@ _SEARCH_DECODE_BATCH = 16
 # the index's addresses are.
 _SEARCH_SWEEP_ROWS = 1_000
 _SEARCH_SWEEP_RANGE_ROWS = 4_096
+# What one sweep slice reads a row, for the status payload's estimate
+# (8.86.23): the measured full pass read 48.64 MB of ``blobs`` entries
+# (1,111,028 of them) and 176.69 MB of ``body_blobs`` rows (1,606,630) --
+# about 44 and 110 bytes each. It is an estimate by construction: SQLite
+# reports no read counters, and reporting how far a pass has gone is the
+# point (INVESTIGATION-INDEX-LIFECYCLE §5.3, Q8).
+_SEARCH_SWEEP_ENTRY_BYTES = 44
+_SEARCH_SWEEP_ROW_BYTES = 110
 # A failed index step waits this long before the next try.
 _SEARCH_RETRY_SECONDS = 60.0
 # A build waits while the index file's WAL is over this size and a reader in
@@ -3802,6 +3810,10 @@ class RequestLogStore:
         # Writer thread only: its connection to the index file, the clear it
         # last saw, and the index work due between requests.
         self._search_conn: sqlite3.Connection | None = None
+        # The thread that opened ``_search_conn``. A prune runs there in
+        # production and uses it; one called from another thread (tests, an
+        # admin tool) opens its own short connection instead (8.86.23).
+        self._search_conn_thread: int | None = None
         self._search_seen_generation = 0
         self._search_retry_at = 0.0
         self._search_catchup_due = True
@@ -3821,6 +3833,14 @@ class RequestLogStore:
         self._search_active = 0
         # New bodies indexed as they were written: blobs, seconds.
         self._search_written = [0, 0.0]
+        # What the index's own maintenance has cost this process, for the
+        # status payload (8.86.23; INVESTIGATION-INDEX-LIFECYCLE Q8, §5.3):
+        # completed full sweeps, index entries walked, an estimate of the
+        # bytes they read, and the entries prune removals dropped.
+        self._search_sweep_passes = 0
+        self._search_sweep_entries = 0
+        self._search_sweep_bytes = 0
+        self._search_prune_removed = 0
         # Orders every index write against ``clear`` (7.122.4). A step that
         # reads bodies before a Clear log must not put them into the index
         # after it; see ``_index_write_allowed`` and ``clear``. Held by the
@@ -8048,6 +8068,7 @@ class RequestLogStore:
         finally:
             conn.close()
             search_conn, self._search_conn = self._search_conn, None
+            self._search_conn_thread = None
             if search_conn is not None:
                 search_conn.close()
 
@@ -13247,6 +13268,9 @@ class RequestLogStore:
     # 7.92.0; the index itself is ``core/request_search.py``. Everything here
     # that writes the index runs on the writer thread, after the log's own
     # commit and never inside it; everything here that reads it is a search.
+    # The one removal outside the idle branch -- a prune's, 8.86.23 -- runs on
+    # whichever thread ran the pass (the writer in production), after that
+    # pass committed, on the writer's own index connection or one of its own.
 
     def _search_enter(self) -> None:
         with self._search_lock:
@@ -13272,6 +13296,7 @@ class RequestLogStore:
             return
         sconn = search.open_writer()
         self._search_conn = sconn
+        self._search_conn_thread = threading.get_ident()
         if sconn is None:
             return
         self._search_seen_generation = search.generation
@@ -13438,10 +13463,11 @@ class RequestLogStore:
 
         In order: save a build state another thread changed; index new bodies
         the writer did not index itself (an older version wrote them, or a
-        write failed); drop entries for bodies the log no longer holds (a
-        prune); train the chunk dictionary once; then, only when asked, one
-        slice of the build. Each step commits the index file on its own and
-        none starts while a request is queued or a search is running.
+        write failed); drop entries for bodies the log no longer holds (a pass
+        too large to name its rows, an older index, another process); train the
+        chunk dictionary once; then, only when asked, one slice of the build.
+        Each step commits the index file on its own and none starts while a
+        request is queued or a search is running.
         """
 
         search, sconn = self._search, self._search_conn
@@ -13597,7 +13623,9 @@ class RequestLogStore:
 
         A body pruned with its requests, or erased by another process: its text
         leaves the index with it, so retention applies to the index as it does
-        to the log.
+        to the log. A prune whose pass knows the addresses it deleted drops
+        their entries itself, so this walk is owed at a start, after a pass too
+        large to name its rows, and when such a removal failed (8.86.23).
 
         One slice reads the next ``_SEARCH_SWEEP_ROWS`` entries in content-
         address order and then one address range of ``body_blobs`` -- the range
@@ -13620,6 +13648,10 @@ class RequestLogStore:
         addresses span most of the log (a fresh index on an old log): the
         alternative -- comparing the whole slice against the whole range --
         would read the primary-key index once per sparse slice.
+
+        Every slice adds what it read to ``sweep_entries`` and ``sweep_bytes``,
+        and a pass that reaches the end counts one ``sweep_passes``; the three
+        are the status payload's per-process readout (8.86.23).
         """
 
         search = self._search
@@ -13645,6 +13677,7 @@ class RequestLogStore:
             if not entries:
                 self._search_sweep_due = False
                 self._search_sweep_from = None
+                self._search_sweep_passes += 1
                 return True
             addresses = [sha.hex() for _key, sha in entries]
             # min/max rather than first/last: the bracketing must hold for an
@@ -13663,6 +13696,11 @@ class RequestLogStore:
                     ),
                 )
             ]
+            self._search_sweep_entries += len(entries)
+            self._search_sweep_bytes += (
+                len(entries) * _SEARCH_SWEEP_ENTRY_BYTES
+                + len(rows) * _SEARCH_SWEEP_ROW_BYTES
+            )
             # Every body at or below the last row of an address-ordered scan
             # has been seen, so the entries at or below it are decided even
             # when the range was cut short; the harder addresses wait for the
@@ -13685,6 +13723,56 @@ class RequestLogStore:
             # always gets past this slice.
             self._search_sweep_from = decided[-1][1]
         return False
+
+    def _remove_pruned_index_entries(self, shas: set[str], epoch: int) -> None:
+        """Drop the index's entries for the bodies a prune pass deleted (8.86.23).
+
+        The pass knows the content addresses it removed from ``body_blobs``,
+        so the index's own walk is not owed for them: their units and links go
+        through the same ``remove`` the sweep has always used, looked up by
+        address. Runs after the log's transaction committed, on the thread
+        that ran the pass -- the writer in production -- reusing its index
+        connection there and opening a short one of its own anywhere else.
+
+        ``epoch`` is the index's generation when the pass read its rows: a
+        Clear log after that has erased the index, and whatever it holds now
+        is not what this pass reasoned about.
+
+        A failure leaves the entries in the index and owes the sweep again,
+        which is what every prune did before this release -- it never costs
+        the pass or its rows.
+        """
+
+        search = self._search
+        if search is None or search.unusable is not None or not search.path.exists():
+            return
+        addresses = sorted(
+            address for sha in shas if (address := _sha_bytes(sha)) is not None
+        )
+        if not addresses:
+            return
+        conn = self._search_conn
+        own = conn is None or threading.get_ident() != self._search_conn_thread
+        if own:
+            conn = sqlite3.connect(search.path, timeout=10)
+        try:
+            with self._search_clear_lock:
+                if search.generation != epoch:
+                    return
+                with conn:
+                    removed = search.remove_shas(conn, addresses)
+            self._search_prune_removed += removed
+            if removed:
+                # Their chunks go by mark and sweep, never here (7.93.0).
+                self._chunk_sweep_due = True
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Request log search index: pruned bodies not removed: {}", exc
+            )
+            self._search_sweep_due = True
+        finally:
+            if own:
+                conn.close()
 
     def _search_wal_pinned(self, sconn: sqlite3.Connection) -> bool:
         """Whether the build must wait: the index's WAL is large and a reader holds it.
@@ -13866,7 +13954,11 @@ class RequestLogStore:
         """The index's state for the Requests page. No database walk.
 
         ``percent`` and ``eta_seconds`` describe a build; ``written`` what
-        indexing new requests has cost so far in this process.
+        indexing new requests has cost so far in this process. ``sweep`` and
+        ``prune_removed`` (8.86.23) are the maintenance readout: completed
+        full sweeps, the entries they walked, an estimate of the bytes those
+        read, and the entries prune removals dropped -- so the sweep cadence
+        can be read here instead of measured again.
         """
 
         search = self._search
@@ -13915,6 +14007,13 @@ class RequestLogStore:
             "finished_at": state.get("finished_at"),
             "bytes": size,
             "written": {"blobs": written, "seconds": round(seconds, 6)},
+            # Additive (8.86.23): the index's own maintenance, per process.
+            "sweep": {
+                "passes": self._search_sweep_passes,
+                "entries": self._search_sweep_entries,
+                "bytes": self._search_sweep_bytes,
+            },
+            "prune_removed": self._search_prune_removed,
         }
 
     def search_index_coverage(self) -> dict[str, int] | None:
@@ -14882,9 +14981,18 @@ class RequestLogStore:
         (``_owe_full_sweeps``), and since 8.86.5 it is paid by the writer's
         idle sweep job in bounded chunks (``_run_orphan_sweep``) rather than
         inside this transaction.
+
+        The search index follows the same rule since 8.86.23: the entries of
+        the bodies this pass deleted go in the pass itself
+        (``_remove_pruned_index_entries``), so a capped log no longer owes the
+        index's whole-file walk every hundred requests.
         """
         if self._max_rows <= 0:
             return 0
+        # The index's generation when this pass reads the log's rows: a Clear
+        # log after this point erases that index, and the pass must not drop
+        # entries in whatever the index has become (8.86.23).
+        search_epoch = self._search.generation if self._search is not None else 0
         with self._sweep_lock:
             owed = self._startup_sweeps_owed | self._full_sweeps_owed
             self._startup_sweeps_owed.clear()
@@ -14904,7 +15012,7 @@ class RequestLogStore:
                     ).fetchall()
                 ]
                 removed = len(removed_ids)
-                self._sweep_orphans(conn, removed_ids)
+                pruned_body_shas = self._sweep_orphans(conn, removed_ids)
                 # A video job goes with its request row, after the grace: the
                 # job is written the moment it is accepted, its row only when
                 # the writer next flushes.
@@ -14925,9 +15033,15 @@ class RequestLogStore:
                     self._sweep_skip_sets(conn)
             committed = True
             if removed:
-                # The search index drops what the removed bodies left in it
-                # between requests (7.92.0): retention applies to it too.
-                self._search_sweep_due = True
+                # Retention applies to the search index too (7.92.0): this
+                # pass knows the addresses it deleted, so their entries go
+                # here, through the sweep's own ``remove``, instead of owing
+                # the whole-index walk (8.86.23). Only a pass too large to
+                # name its rows still owes that walk.
+                if pruned_body_shas is not None:
+                    self._remove_pruned_index_entries(pruned_body_shas, search_epoch)
+                else:
+                    self._search_sweep_due = True
                 # Return the freed pages to the filesystem instead of leaving
                 # them on the freelist, where they would grow the file forever.
                 with contextlib.suppress(sqlite3.Error):
@@ -14987,7 +15101,9 @@ class RequestLogStore:
                     deadline, self._sweep_not_before.get(table, 0.0)
                 )
 
-    def _sweep_orphans(self, conn: sqlite3.Connection, removed_ids: list[str]) -> None:
+    def _sweep_orphans(
+        self, conn: sqlite3.Connection, removed_ids: list[str]
+    ) -> set[str] | None:
         """Remove what the requests a prune pass deleted leave behind.
 
         Links (bodies, pictures, attempts, media) are keyed by request id with
@@ -15002,6 +15118,11 @@ class RequestLogStore:
         reading the tables, and it stays inside the pass's transaction because
         the rows it removes were made orphans by it.
 
+        Returns the content addresses it deleted from ``body_blobs`` -- they
+        are what the search index drops its own entries for (8.86.23) -- or
+        ``None`` when it handed the work to the whole-table sweep instead, in
+        which case the addresses are not known to this pass.
+
         A table owed for another reason -- a re-write, a description, a video
         file -- is swept whole by the writer's idle job instead (8.86.5), one
         bounded key range at a time; a pass that removed more than
@@ -15010,7 +15131,7 @@ class RequestLogStore:
         """
         if len(removed_ids) > _TARGETED_SWEEP_MAX_ROWS:
             self._owe_full_sweeps(*_ORPHAN_SWEEP_TABLES)
-            return
+            return None
         id_chunks = [
             removed_ids[start : start + _SWEEP_CHUNK]
             for start in range(0, len(removed_ids), _SWEEP_CHUNK)
@@ -15037,17 +15158,24 @@ class RequestLogStore:
             ]
 
         body_shas = follow("request_bodies", " RETURNING sha, input_sha")
+        removed_body_shas: set[str] = set()
         # Two NOT EXISTS, one per indexed column: the same test as the whole
-        # sweep's OR, each answered by an index lookup.
+        # sweep's OR, each answered by an index lookup. ``RETURNING`` names
+        # what actually went, so the search index drops exactly those entries
+        # instead of being swept whole (8.86.23).
         for chunk in blob_chunks(body_shas):
-            conn.execute(
-                "DELETE FROM body_blobs WHERE sha IN"
-                f" ({', '.join('?' * len(chunk))})"
-                " AND NOT EXISTS (SELECT 1 FROM request_bodies"
-                " WHERE request_bodies.sha = body_blobs.sha)"
-                " AND NOT EXISTS (SELECT 1 FROM request_bodies"
-                " WHERE request_bodies.input_sha = body_blobs.sha)",
-                chunk,
+            removed_body_shas.update(
+                str(row[0])
+                for row in conn.execute(
+                    "DELETE FROM body_blobs WHERE sha IN"
+                    f" ({', '.join('?' * len(chunk))})"
+                    " AND NOT EXISTS (SELECT 1 FROM request_bodies"
+                    " WHERE request_bodies.sha = body_blobs.sha)"
+                    " AND NOT EXISTS (SELECT 1 FROM request_bodies"
+                    " WHERE request_bodies.input_sha = body_blobs.sha)"
+                    " RETURNING sha",
+                    chunk,
+                )
             )
         # Images follow the same rule as bodies: the link goes when its
         # request does, and the picture itself only once no surviving
@@ -15108,6 +15236,7 @@ class RequestLogStore:
             conn.execute(f"DELETE FROM media_blobs WHERE {unnamed}", chunk)
         if orphaned_media:
             delete_media_files(media_root(self._db_path), orphaned_media)
+        return removed_body_shas
 
     # ------------------------------------------------- whole-table sweep job
     #
