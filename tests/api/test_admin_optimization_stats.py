@@ -6,12 +6,19 @@ whole claim is that it distinguishes them instead of printing zeros over all
 three.
 """
 
+import time
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
 
 from my_claude_code.api.optimization_handlers import OPTIMIZATION_RULE_SPECS
 from my_claude_code.config.settings import Settings
-from my_claude_code.core.request_log import RequestRecord, get_request_log_store
+from my_claude_code.core.request_log import (
+    RequestLogStore,
+    RequestRecord,
+    get_request_log_store,
+)
 from tests.api.support import create_test_app
 
 ENDPOINT = "/admin/api/requests/optimization-stats"
@@ -170,6 +177,65 @@ def test_a_rule_no_longer_in_the_registry_is_reported_not_dropped(
     # asserting that a live rule carries a marker it has no reason to.
     assert rules["title_generation_skip"].get("retired") is not True
     assert rules["title_generation_skip"]["enabled"] is True
+
+
+@pytest.fixture
+def stats_calls(monkeypatch) -> dict[str, int]:
+    """How many times the store query really ran."""
+
+    counts = {"optimization_stats": 0}
+    real = RequestLogStore.optimization_stats
+
+    def counting(self, *args: Any, **kwargs: Any):
+        counts["optimization_stats"] += 1
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(RequestLogStore, "optimization_stats", counting)
+    return counts
+
+
+def test_a_second_ask_inside_the_minute_does_not_run_the_query_again(
+    client, seeded_store, stats_calls
+) -> None:
+    """The page asks on every open; the answer may lag by up to a minute."""
+
+    first = client.get(ENDPOINT)
+    second = client.get(ENDPOINT)
+
+    assert stats_calls["optimization_stats"] == 1
+    one, two = first.json(), second.json()
+    assert one["enabled"] is True
+    assert isinstance(one["computed_at"], float)
+    assert one["computed_at"] == two["computed_at"]
+    assert abs(one["computed_at"] - time.time()) < 60
+    # The same numbers, apart from nothing -- including the merged registry.
+    assert one == two
+
+
+def test_a_different_window_is_a_different_question(
+    client, seeded_store, stats_calls
+) -> None:
+    client.get(ENDPOINT)
+    client.get(ENDPOINT, params={"since": BASE + 1})
+
+    assert stats_calls["optimization_stats"] == 2
+
+
+def test_an_answer_older_than_the_minute_is_computed_again(
+    client, seeded_store, stats_calls, monkeypatch
+) -> None:
+    from my_claude_code.application import derived_payloads
+
+    client.get(ENDPOINT)
+    real = time.monotonic
+    monkeypatch.setattr(
+        derived_payloads.time,
+        "monotonic",
+        lambda: real() + derived_payloads.ANALYTICS_MAX_AGE_SECONDS + 1.0,
+    )
+    client.get(ENDPOINT)
+
+    assert stats_calls["optimization_stats"] == 2
 
 
 def test_the_window_is_passed_through(client, seeded_store) -> None:

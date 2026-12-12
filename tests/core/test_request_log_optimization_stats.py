@@ -7,8 +7,11 @@ and would keep passing after the layout changed -- the double wins in CI and
 loses in production.
 """
 
+from typing import Any
+
 import pytest
 
+from my_claude_code.core import request_log as request_log_module
 from my_claude_code.core.request_log import (
     LOCAL_PROVIDER_PREFIX,
     UNKNOWN_PROVIDER_KEY,
@@ -171,6 +174,90 @@ def test_an_empty_log_reports_zero_rules_rather_than_inventing_any(tmp_path) -> 
         assert result["rules"] == []
     finally:
         store.close(timeout=60.0)
+
+
+# ------------------------------------------------------- the split totals
+
+
+def _totals_as_one_statement(
+    store: RequestLogStore, **window: Any
+) -> tuple[Any, Any, Any]:
+    """The totals exactly as the single statement that shipped before the split.
+
+    Deliberately a second implementation rather than a re-read of the store's
+    own two statements: an oracle that shares the code under test proves only
+    that the code agrees with itself.
+    """
+
+    where, args = store._where(**window)
+    conn = store._connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*),"
+            f" SUM(CASE WHEN {request_log_module._OPTIMIZATION_RULE_SQL}"
+            " THEN 1 ELSE 0 END),"
+            " COALESCE(SUM(optimization_tokens_saved), 0)"
+            f" FROM requests{where}",
+            args,
+        ).fetchone()
+    finally:
+        conn.close()
+    return row[0], row[1], row[2]
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {},
+        {"since": BASE + DAY},
+        {"since": BASE + DAY, "until": BASE + DAY + 1},
+        {"since": BASE - DAY, "until": BASE + 2 * DAY},
+    ],
+)
+def test_the_split_totals_answer_exactly_the_single_statement(
+    seeded, window: dict[str, Any]
+) -> None:
+    """The count runs alone and the rule sums run over the partial index.
+
+    Two statements instead of one, and the same three numbers out of both.
+    """
+
+    old_total, old_locally, old_saved = _totals_as_one_statement(seeded, **window)
+    result = seeded.optimization_stats(**window)
+
+    assert result["total_requests"] == int(old_total or 0)
+    assert result["answered_locally"] == int(old_locally or 0)
+    assert result["tokens_saved"] == int(old_saved or 0)
+
+
+def test_the_count_is_the_retained_rows_and_never_the_rollup(seeded) -> None:
+    """The rollup outlives retention, so it runs ahead of the rows (spec §1.2).
+
+    A total taken from it would count requests the Requests table cannot show,
+    which is the one thing this page must not do.
+    """
+
+    conn = seeded._connect()
+    try:
+        conn.execute(
+            "INSERT INTO request_stats_rollup"
+            " (hour_epoch, is_local, provider, resolved_model, requested_model,"
+            " status, endpoint, key_label, optimization, harness, requests)"
+            " VALUES (?, 0, '', '', '', 'success', '', '', '', '', 99)",
+            (int(BASE // 3600) * 3600,),
+        )
+        conn.commit()
+        rollup_total = conn.execute(
+            "SELECT COALESCE(SUM(requests), 0) FROM request_stats_rollup"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    result = seeded.optimization_stats()
+
+    # The divergence is real: the rollup claims more than the table holds.
+    assert int(rollup_total) == 99 + 15
+    assert result["total_requests"] == 15
 
 
 # ------------------------------------------------- the provider grouping key

@@ -12561,7 +12561,15 @@ class RequestLogStore:
             # Shares ``stats()``'s cache and its 5 s TTL. The key starts with a
             # string and has its own arity, so it can never collide with the
             # filter tuple ``stats()`` uses.
-            self._stats_cache[cache_key] = (now, payload)
+            #
+            # Stamped at COMPLETION, not at entry. ``now`` was read before the
+            # scan, so stamping with it made the entry already as old as the
+            # measurement: this scan is 0.7-3.3 s on a real log, which left
+            # under two seconds of TTL and a repeat a moment after the answer
+            # still re-ran it. The TTL now runs from the moment the answer
+            # exists, which is what "cached for five seconds" has to mean.
+            # Only the freshness changes; the payload is untouched.
+            self._stats_cache[cache_key] = (time.monotonic(), payload)
             self._stats_cache.move_to_end(cache_key)
             while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
                 self._stats_cache.popitem(last=False)
@@ -13132,18 +13140,43 @@ class RequestLogStore:
 
         MCC's own web tools (``LOCAL_WEB_TOOL_ANSWERS``) are local answers but
         not rules, and are left out of every figure here.
+
+        The totals are one count and one pair of rule sums issued as two
+        statements rather than one: the count is a fact about the retained
+        ``requests`` rows (never the rollup) and the sums are a fact about the
+        rows a rule answered, and each has an index of its own.
         """
         days = max(1, days)
         where, args = self._where(since=since, until=until)
         connector = " AND" if where else " WHERE"
         with self._connection() as conn:
-            totals = conn.execute(
-                f"SELECT COUNT(*),"
-                f" SUM(CASE WHEN {_OPTIMIZATION_RULE_SQL} THEN 1 ELSE 0 END),"
-                # A web-tool row never carries a saving (NULL), so this sum
-                # needs no exclusion of its own.
-                " COALESCE(SUM(optimization_tokens_saved), 0)"
-                f" FROM requests{where}",
+            # The retained-row count is its own statement, so SQLite can answer
+            # it from an index (``idx_requests_ts`` for a window, else any
+            # covering one) instead of walking the base table beside the rule
+            # sums. It counts rows of ``requests`` -- never
+            # ``request_stats_rollup``, which outlives retention and runs ahead
+            # of the retained log (the request-log performance investigation,
+            # section 1.2): a count from there would name requests this table
+            # cannot show.
+            total_requests = int(
+                conn.execute(f"SELECT COUNT(*) FROM requests{where}", args).fetchone()[
+                    0
+                ]
+                or 0
+            )
+            # The rule sums run separately, with ``_OPTIMIZATION_RULE_SQL`` in
+            # the WHERE rather than as a CASE over every row: that is the
+            # predicate ``idx_requests_optimization_v1`` is partial on, so the
+            # narrow index answers both sums without touching the table.
+            # ``COUNT(*)`` over those rows is the same number the old
+            # ``SUM(CASE WHEN rule THEN 1 ELSE 0 END)`` produced over all of
+            # them, and a row outside the rule predicate never carries a
+            # saving -- ``set_optimization`` writes the rule and its saving
+            # together, and a local web-tool row writes NULL -- so the sum is
+            # the same number too.
+            rule_totals = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(optimization_tokens_saved), 0)"
+                f" FROM requests{where}{connector} {_OPTIMIZATION_RULE_SQL}",
                 args,
             ).fetchone()
             rule_rows = conn.execute(
@@ -13187,9 +13220,9 @@ class RequestLogStore:
         return {
             "window": {"since": since, "until": until},
             "series_days": days,
-            "total_requests": int(totals[0] or 0),
-            "answered_locally": int(totals[1] or 0),
-            "tokens_saved": int(totals[2] or 0),
+            "total_requests": total_requests,
+            "answered_locally": int(rule_totals[0] or 0),
+            "tokens_saved": int(rule_totals[1] or 0),
             "rules": [
                 {
                     "rule": row["rule"],
