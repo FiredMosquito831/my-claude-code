@@ -290,8 +290,9 @@ _CLEAN_SHUTDOWN_KEY = "clean_shutdown_v1"
 # How recent another store's session heartbeat must be, at start, to count as
 # a store still writing this log -- its writes are not covered by any clean
 # stop of ours, so the sweep is not skipped. Four writer heartbeats (one every
-# 30 s). At close the claim uses this store's own session start instead, where
-# it knows exactly which writes its sweep covers.
+# 30 s). Kept as the fallback for a caller with no reference instant; both
+# shipped callers pass ``since`` (the claim's own ``at`` less the write-safety
+# margin, 8.86.24; this store's session start at close).
 _SWEEP_FOREIGN_SESSION_SECONDS = 120.0
 # A sweep that kept a picture described inside the grace owes ``image_blobs``
 # again, because the row can only go once the grace has passed. Without a
@@ -2004,6 +2005,33 @@ _TOTALS_BACKFILL_KEY = "totals_backfilled_at"
 # How often the writer thread refreshes its session row. Small enough that a
 # hard kill leaves at most this much uncertainty about when the server stopped.
 _SESSION_HEARTBEAT_SECONDS = 30.0
+# How long a live writer can go without a heartbeat and still commit a write,
+# which is what a clean-shutdown claim has to out-wait before it may ignore a
+# foreign session (8.86.24). Two code facts bound it:
+#
+# * the writer checks the heartbeat at the top of every loop iteration, so a
+#   store that is running beats at most ``_SESSION_HEARTBEAT_SECONDS`` apart;
+# * at a stop it drains its queue and commits BEFORE the closing session touch
+#   (writer loop, 8.86.5), and the store's own close bound is
+#   ``_CLOSE_TIMEOUT_SECONDS`` -- the one wait ``close()`` never goes below.
+#
+# A store whose last recorded heartbeat is older than this margin relative to
+# the moment a claim was written was therefore already gone before the claim,
+# so it cannot have written after it. It is not the old
+# ``now - _SWEEP_FOREIGN_SESSION_SECONDS`` window: that judged a beat against
+# the START of the next process, so a store that went quiet shortly before a
+# clean stop still disqualified a perfectly good claim.
+#
+# ``close()`` extends its wait past that floor by ``_CLOSE_SECONDS_PER_RECORD``
+# a queued record -- 0.01 s, its own estimate of the drain's work -- so the
+# margin only under-covers a writer stopped with more than a thousand records
+# still queued (a writer a hundred records a second behind, which the request
+# rates this log sees never produce). A commit such a killed drain lands is an
+# ordinary row: the next owed sweep removes any orphan it leaves, and orphans
+# are waste, never read (audit Q2).
+_CLEAN_SHUTDOWN_CLAIM_MARGIN_SECONDS = (
+    _SESSION_HEARTBEAT_SECONDS + _CLOSE_TIMEOUT_SECONDS
+)
 # Bounds ``server_sessions`` growth; one row per server start, so this is years
 # of restarts on any normal machine.
 _SESSION_HISTORY_LIMIT = 1_000
@@ -15526,7 +15554,9 @@ class RequestLogStore:
 
         Anything that weakens the claim keeps the startup sweep owed: a sweep
         marker still present, a session newer than the marker's, another store
-        heartbeating this log, or a high-water key that moved since.
+        that beat since the claim was written, or a high-water key that moved
+        since. A store that went quiet before the claim cannot have written
+        after it, so it no longer disqualifies the claim (8.86.24).
         """
         if self._sweep_plan is not None:
             # The writer session was restarted inside this process: its plan
@@ -15567,7 +15597,19 @@ class RequestLogStore:
 
         session = state.get("session")
         marks = state.get("watermarks")
+        claimed_at = state.get("at")
         if not isinstance(session, int) or not isinstance(marks, dict):
+            return False
+        if not isinstance(claimed_at, (int, float)) or isinstance(claimed_at, bool):
+            return False
+        try:
+            claimed_at_value = float(claimed_at)
+        except OverflowError:
+            # A JSON integer too large to be a time: as unreadable as text.
+            return False
+        if not math.isfinite(claimed_at_value):
+            # Without the moment the claim was written there is no cutoff to
+            # judge a foreign heartbeat against: unreadable, so refused.
             return False
         if state.get("v") != 1:
             return False
@@ -15582,7 +15624,16 @@ class RequestLogStore:
             # Another store opened after the clean stop: its writes are not
             # covered by it.
             return False
-        if self._foreign_session_active(conn, session):
+        # A foreign beat BEFORE the claim cannot disqualify it: since
+        # ``_SESSION_HEARTBEAT_SECONDS + _CLOSE_TIMEOUT_SECONDS`` before the
+        # claim the store cannot have written after it (see the constant). The
+        # claim's own session is excluded; a store that beat at or after the
+        # margin may have written behind the claim's back, so it still does.
+        if self._foreign_session_active(
+            conn,
+            session,
+            since=claimed_at_value - _CLEAN_SHUTDOWN_CLAIM_MARGIN_SECONDS,
+        ):
             return False
         return self._sweep_watermarks(conn) == marks
 
@@ -15654,10 +15705,12 @@ class RequestLogStore:
         """Whether another store may be writing this log.
 
         ``since`` is the moment writes before which this store's own claim
-        already covers: its session's ``started_at`` at close (a store that
-        went quiet before this one started is dead, and whatever it left was
-        swept at this start), or None at consume, where the marker was written
-        seconds or hours ago and the heartbeat window is the only safe read.
+        already covers: at consume, the marker's ``at`` less the write-safety
+        margin (a store quiet before that cannot have written after the claim),
+        and at close this store's session ``started_at`` (a store that went
+        quiet before this one started is dead, and whatever it left was swept
+        at this start). ``None`` -- no reference instant known -- keeps the old
+        heartbeat window as the conservative fallback.
         """
 
         cutoff = (
