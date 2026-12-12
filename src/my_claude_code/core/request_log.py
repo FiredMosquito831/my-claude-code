@@ -2874,78 +2874,9 @@ _ATTEMPT_PARAMS_TS_INDEX_RETRY_SECONDS = (5.0, 30.0, 120.0, 600.0)
 # has not taken the write lock yet.
 _ATTEMPT_PARAMS_TS_INDEX_CLOSE_SECONDS = 0.5
 
-# POSTPONED (owner, 2026-12-11): the all-time count/pulse partial index and
-# its background builder are kept here, fully disabled. The owner's
-# instruction was to keep the code but launch no indexing:
-# ``_LOCAL_TS_INDEX_POSTPONED`` makes ``_start_local_ts_index_build`` return
-# before its catalog read, so no thread starts and no ``CREATE INDEX`` ever
-# runs, and ``_local_ts_hint`` never names an index. Nothing below creates
-# schema, storage or background work while the switch is True. Revisit only
-# with a fresh measurement and the owner's go.
-#
-# The measurements the design rested on (a 927,165-row copy of the live log,
-# released schema): count 588-678 ms -> 69-100 ms and pulse 700-804 ms ->
-# 182-239 ms with ``INDEXED BY``; the planner does not choose a partial index
-# here without it; the index is 15.3 MB and its one build took 5.1 s warm /
-# 44.7 s cold on a D: copy.
-_LOCAL_TS_INDEX_POSTPONED = True
-_LOCAL_TS_INDEX_NAME = "idx_requests_local_ts_v1"
-_LOCAL_TS_INDEX = (
-    f"CREATE INDEX IF NOT EXISTS {_LOCAL_TS_INDEX_NAME}"
-    " ON requests(ts_epoch) WHERE is_local = 0"
-)
-_LOCAL_TS_INDEX_BUSY_MS = 5_000
-_LOCAL_TS_INDEX_RETRY_SECONDS = (5.0, 30.0, 120.0, 600.0)
-_LOCAL_TS_INDEX_CLOSE_SECONDS = 0.5
-_LOCAL_TS_INDEX_HINT = f" INDEXED BY {_LOCAL_TS_INDEX_NAME}"
 # Returned by ``_cached_all_time_answer`` when the cache has nothing live.
 # A sentinel rather than ``None``: a cached answer can legitimately be zero.
 _CACHE_MISS = object()
-
-
-def _is_all_time_local_count(
-    *,
-    provider: str | None,
-    model: str | None,
-    status: str | None,
-    endpoint: str | None,
-    key: str | None,
-    since: float | None,
-    until: float | None,
-    q: str | None,
-    local: str | None,
-    harness: str | None,
-    session: str | None,
-    folder: str | None,
-    exit: str | None,
-    matched: MatchedRows | None,
-) -> bool:
-    """Whether this is the dashboard's default all-time ``local=hide`` shape.
-
-    Used only by the postponed index's hint (``_local_ts_hint``), which is
-    inert while ``_LOCAL_TS_INDEX_POSTPONED`` is True. It is kept beside the
-    other index code so re-enabling the index is a one-constant change.
-    """
-    return (
-        local == "hide"
-        and matched is None
-        and not (q or "").strip()
-        and since is None
-        and until is None
-        and not any(
-            (
-                provider,
-                model,
-                status,
-                endpoint,
-                key,
-                harness,
-                session,
-                folder,
-                exit,
-            )
-        )
-    )
 
 
 def pack_fields(values: dict[str, Any], fields: tuple[tuple[str, str], ...]) -> bytes:
@@ -3984,12 +3915,6 @@ class RequestLogStore:
         # ``_init_db`` and left ``None`` when the index is already there, so a
         # restart never spawns a thread for a build that has nothing to do.
         self._params_index_thread: threading.Thread | None = None
-        # The all-time count/pulse index (POSTPONED, owner 2026-12-11): the
-        # code is kept and disabled by ``_LOCAL_TS_INDEX_POSTPONED``. While the
-        # switch is on, no thread is ever started -- this stays ``None`` -- and
-        # the hint is never emitted.
-        self._local_ts_index_thread: threading.Thread | None = None
-        self._local_ts_index_ready = False
         self._stats_lock = threading.Lock()
         # OrderedDict as an LRU: ``move_to_end`` on every hit/insert keeps the
         # least recently used entry at the front for eviction.
@@ -4442,11 +4367,6 @@ class RequestLogStore:
         # returns the same answer; a failed build is logged and retried on
         # this thread or, failing that, on the next store open.
         self._start_attempt_params_index_build()
-        # POSTPONED (owner 2026-12-11): a no-op while
-        # ``_LOCAL_TS_INDEX_POSTPONED`` is True -- no catalog read, no thread,
-        # no ``CREATE INDEX``. Wired here only so a later revisit starts from
-        # the measured lifecycle instead of re-deriving it.
-        self._start_local_ts_index_build()
 
     @staticmethod
     def _drop_superseded_rollup_tables(conn: sqlite3.Connection) -> None:
@@ -5444,116 +5364,6 @@ class RequestLogStore:
                 logger.info(
                     "Request log built {} in {:.1f}s",
                     _ATTEMPT_PARAMS_TS_INDEX_NAME,
-                    took,
-                )
-            return
-
-    # --------------------------- POSTPONED: all-time count/pulse index build
-
-    def _start_local_ts_index_build(self) -> None:
-        """Start the one-shot builder for the all-time count/pulse index.
-
-        POSTPONED (owner 2026-12-11): while ``_LOCAL_TS_INDEX_POSTPONED`` is
-        True this returns before the catalog read, so no thread starts, no
-        connection is opened here and no ``CREATE INDEX`` can run. The rest of
-        the lifecycle is kept below for a later revisit.
-
-        When the switch is off it would run on the thread that opens the
-        store: one ``CREATE INDEX`` holding SQLite's single write lock for its
-        whole duration, so it gets a daemon thread and a connection of its own
-        rather than the opener or the writer.
-        """
-
-        if _LOCAL_TS_INDEX_POSTPONED:
-            return
-        try:
-            with self._connection() as conn:
-                if self._local_ts_index_present(conn):
-                    self._local_ts_index_ready = True
-                    return
-        except sqlite3.Error as exc:
-            # A catalog that cannot be read now is not a reason to skip the
-            # build -- the builder will meet the same error, log it and retry.
-            logger.debug("Request log index check failed: {}", exc)
-        self._local_ts_index_thread = threading.Thread(
-            target=self._local_ts_index_thread_body,
-            name="mcc-request-log-local-ts-index",
-            daemon=True,
-        )
-        self._local_ts_index_thread.start()
-
-    @staticmethod
-    def _local_ts_index_present(conn: sqlite3.Connection) -> bool:
-        return (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
-                (_LOCAL_TS_INDEX_NAME,),
-            ).fetchone()
-            is not None
-        )
-
-    def _build_local_ts_index(self) -> float | None:
-        """Build the all-time count/pulse index on this thread's connection.
-
-        Returns the seconds the build took when this call created the index,
-        and ``None`` when it was already there. Raises ``sqlite3.Error`` when
-        this attempt could not run; the caller logs and retries later, and the
-        count and the pulse keep their old plan -- and their exact answer --
-        either way. Unreachable while ``_LOCAL_TS_INDEX_POSTPONED`` is True.
-        """
-
-        with self._connection() as conn:
-            if self._local_ts_index_present(conn):
-                self._local_ts_index_ready = True
-                return None
-            conn.execute(f"PRAGMA busy_timeout={_LOCAL_TS_INDEX_BUSY_MS}")
-            started = time.perf_counter()
-            conn.execute(_LOCAL_TS_INDEX)
-        # The connection committed the CREATE on exit; only now may a reader
-        # name the index in ``INDEXED BY``.
-        self._local_ts_index_ready = True
-        return time.perf_counter() - started
-
-    def _local_ts_index_thread_body(self) -> None:
-        """Daemon body: one build, then bounded retries, then give up.
-
-        Kept for the postponed index; nothing starts this thread while
-        ``_LOCAL_TS_INDEX_POSTPONED`` is True. A failed attempt is logged and
-        leaves the query correct on its old plan, and retries stop the moment
-        the store closes.
-        """
-
-        retries = iter(_LOCAL_TS_INDEX_RETRY_SECONDS)
-        while not self._closed.is_set():
-            try:
-                took = self._build_local_ts_index()
-            except Exception as exc:
-                # Deliberately Exception: this is a daemon thread carrying an
-                # optimisation, and anything it did not expect (a database
-                # that went away, a test's injected failure) must end in a log
-                # line and a retry, never in a silent dead thread.
-                delay = next(retries, None)
-                if delay is None:
-                    logger.warning(
-                        "Request log could not build {} ({}); the next start"
-                        " will retry",
-                        _LOCAL_TS_INDEX_NAME,
-                        exc,
-                    )
-                    return
-                logger.warning(
-                    "Request log could not build {} ({}); retrying in {:.0f}s",
-                    _LOCAL_TS_INDEX_NAME,
-                    exc,
-                    delay,
-                )
-                if self._closed.wait(delay):
-                    return
-                continue
-            if took is not None:
-                logger.info(
-                    "Request log built {} in {:.1f}s",
-                    _LOCAL_TS_INDEX_NAME,
                     took,
                 )
             return
@@ -9891,12 +9701,6 @@ class RequestLogStore:
         builder = self._params_index_thread
         if builder is not None:
             builder.join(timeout=_ATTEMPT_PARAMS_TS_INDEX_CLOSE_SECONDS)
-        # POSTPONED (owner 2026-12-11): the all-time count/pulse builder never
-        # starts while its switch is on, so this is normally ``None``; kept so
-        # a later re-enable has the same bounded shutdown.
-        builder = self._local_ts_index_thread
-        if builder is not None:
-            builder.join(timeout=_LOCAL_TS_INDEX_CLOSE_SECONDS)
         # Chunked prompts read since are read through these; a reader that
         # starts after the close opens nothing (7.93.0).
         self._chunk_reader.close()
@@ -10190,21 +9994,6 @@ class RequestLogStore:
             while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
                 self._stats_cache.popitem(last=False)
 
-    def _local_ts_hint(self, all_time_local: bool) -> str:
-        """``INDEXED BY`` for the all-time count/pulse -- empty while postponed.
-
-        POSTPONED (owner 2026-12-11): while ``_LOCAL_TS_INDEX_POSTPONED`` is
-        True this always returns the empty string, so the two statements' SQL
-        is byte-identical to 8.86.19. With the switch off the hint would ride
-        on ``_local_ts_index_ready`` as well: ``INDEXED BY`` naming a missing
-        index is a prepare-time error.
-        """
-        if _LOCAL_TS_INDEX_POSTPONED:
-            return ""
-        if all_time_local and self._local_ts_index_ready:
-            return _LOCAL_TS_INDEX_HINT
-        return ""
-
     def list_requests(
         self,
         *,
@@ -10344,22 +10133,6 @@ class RequestLogStore:
         # freshness changes. A search's count (a body scan per row) and a
         # search's matched rows are left out -- the search machinery already
         # owns those answers and hands them to the page incrementally.
-        all_time_local = _is_all_time_local_count(
-            provider=provider,
-            model=model,
-            status=status,
-            endpoint=endpoint,
-            key=key,
-            since=since,
-            until=until,
-            q=q,
-            local=local,
-            harness=harness,
-            session=session,
-            folder=folder,
-            exit=exit,
-            matched=matched,
-        )
         cacheable = include_total and matched is None and not (q or "").strip()
         count_key: str | None = None
         total: int | None = None
@@ -10371,9 +10144,7 @@ class RequestLogStore:
         with self._connection() as conn:
             if include_total and total is None:
                 total = conn.execute(
-                    f"SELECT COUNT(*) FROM requests"
-                    f"{self._local_ts_hint(all_time_local)}{where}",
-                    args,
+                    f"SELECT COUNT(*) FROM requests{where}", args
                 ).fetchone()[0]
                 if count_key is not None:
                     self._remember_all_time_answer(count_key, total)
@@ -10459,22 +10230,6 @@ class RequestLogStore:
         # predicate as the page's inline count, so it shares that count's
         # cache entry (the same key below) and answers with the same number.
         # A search's count is left to the search machinery.
-        all_time_local = _is_all_time_local_count(
-            provider=provider,
-            model=model,
-            status=status,
-            endpoint=endpoint,
-            key=key,
-            since=since,
-            until=until,
-            q=q,
-            local=local,
-            harness=harness,
-            session=session,
-            folder=folder,
-            exit=exit,
-            matched=matched,
-        )
         cacheable = matched is None and not (q or "").strip()
         count_key: str | None = None
         if cacheable:
@@ -10484,11 +10239,9 @@ class RequestLogStore:
                 return int(cached_total)
         with self._connection() as conn:
             total = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM requests"
-                    f"{self._local_ts_hint(all_time_local)}{where}",
-                    args,
-                ).fetchone()[0]
+                conn.execute(f"SELECT COUNT(*) FROM requests{where}", args).fetchone()[
+                    0
+                ]
             )
         if count_key is not None:
             self._remember_all_time_answer(count_key, total)
@@ -14746,22 +14499,6 @@ class RequestLogStore:
         # tick. The cached value is the exact payload the query produced, so
         # only its freshness changes. A search's pulse is left to the search
         # machinery, which hands it the new rows incrementally.
-        all_time_local = _is_all_time_local_count(
-            provider=provider,
-            model=model,
-            status=status,
-            endpoint=endpoint,
-            key=key,
-            since=since,
-            until=until,
-            q=q,
-            local=local,
-            harness=harness,
-            session=session,
-            folder=folder,
-            exit=exit,
-            matched=matched,
-        )
         cacheable = matched is None and not (q or "").strip()
         pulse_key: str | None = None
         if cacheable:
@@ -14771,9 +14508,7 @@ class RequestLogStore:
                 return cached_pulse
         with self._connection() as conn:
             total, last_ts = conn.execute(
-                f"SELECT COUNT(*), MAX(ts_epoch) FROM requests"
-                f"{self._local_ts_hint(all_time_local)}{where}",
-                args,
+                f"SELECT COUNT(*), MAX(ts_epoch) FROM requests{where}", args
             ).fetchone()
         answer = {"total": total or 0, "last_ts": last_ts}
         if pulse_key is not None:
