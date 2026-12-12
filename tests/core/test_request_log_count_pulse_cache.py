@@ -1,4 +1,4 @@
-"""The count/pulse five-second cache, and the postponement of the index.
+"""The count/pulse five-second cache.
 
 The dashboard's Requests page counts the whole log on every load and pulses it
 on every auto-refresh tick. Since 8.86.20 both answers join the existing
@@ -7,22 +7,18 @@ produced, so only its freshness changes. The cache keys are plain strings, so
 they can never collide with the statistics methods' thirteen-element filter
 tuples.
 
-The all-time partial index that was designed beside this cache is **postponed
-and fully disabled** (owner, 2026-12-11): its code is kept in the module behind
-``_LOCAL_TS_INDEX_POSTPONED``, but no store opens a catalog read for it, starts
-a thread for it, or emits its ``INDEXED BY`` hint. These tests pin both halves:
-the cache works, and the index does nothing.
+The all-time partial index that was designed beside this cache was removed
+outright in 8.86.21 (owner, 2026-12-11/12): no index is created, no statement
+can name one and no background builder exists. ``test_the_removed_index_code_
+never_returns`` pins that.
 """
 
-import inspect
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 from my_claude_code.core import request_log as request_log_module
 from my_claude_code.core.request_log import RequestLogStore, RequestRecord
-
-_INDEX = request_log_module._LOCAL_TS_INDEX_NAME
 
 
 def _record(request_id: str, index: int, **overrides: Any) -> RequestRecord:
@@ -73,27 +69,6 @@ def _open(db_path: Path) -> RequestLogStore:
     return store
 
 
-def _index_row(db_path: Path) -> object | None:
-    conn = sqlite3.connect(db_path)
-    try:
-        return conn.execute(
-            "SELECT name FROM pragma_index_list('requests') WHERE name = ?",
-            (_INDEX,),
-        ).fetchone()
-    finally:
-        conn.close()
-
-
-def _plan(db_path: Path, sql: str) -> str:
-    conn = sqlite3.connect(db_path)
-    try:
-        return " | ".join(
-            str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql)
-        )
-    finally:
-        conn.close()
-
-
 def _traced(store: RequestLogStore, monkeypatch, call) -> list[str]:
     """Every statement ``call`` executes through this store's connections."""
     seen: list[str] = []
@@ -112,62 +87,41 @@ def _traced(store: RequestLogStore, monkeypatch, call) -> list[str]:
     return seen
 
 
-# ------------------------------------------------ the postponed index (inert)
+# ------------------------------------------------------- the removed index
 
 
-def test_the_index_is_postponed_and_never_built(tmp_path: Path) -> None:
-    db_path = tmp_path / "requests.db"
-    store = _open(db_path)
-    try:
-        assert request_log_module._LOCAL_TS_INDEX_POSTPONED is True
-        assert store._local_ts_index_thread is None
-        assert store._local_ts_index_ready is False
-        assert _index_row(db_path) is None
-    finally:
-        store.close()
+# Fragments, so this file itself never spells a name it forbids.
+_REMOVED_NAMES = (
+    "idx_requests_" + "local_ts_v1",
+    "_LOCAL_" + "TS_INDEX",
+    "_local_" + "ts_hint",
+    "_start_local_" + "ts_index_build",
+    "_is_all_time_" + "local_count",
+    "_build_local_" + "ts_index",
+    "_local" + "_ts_index_" + "thread_body",
+    "_local" + "_ts_index_" + "present",
+)
 
 
-def test_no_statement_names_the_postponed_index(tmp_path: Path, monkeypatch) -> None:
-    db_path = tmp_path / "requests.db"
-    store = _open(db_path)
-    try:
-        _seed(store)
-        store._stats_cache.clear()
-        count_sql = _traced(
-            store, monkeypatch, lambda: store.count_requests(local="hide")
-        )
-        store._stats_cache.clear()
-        pulse_sql = _traced(store, monkeypatch, lambda: store.pulse(local="hide"))
-        for statements in (count_sql, pulse_sql):
-            assert statements, "the call must have run its statement"
-            for sql in statements:
-                assert "INDEXED BY" not in sql, sql
-                assert _INDEX not in sql, sql
-        plan = _plan(db_path, "SELECT COUNT(*) FROM requests WHERE is_local = 0")
-        assert _INDEX not in plan, plan
-    finally:
-        store.close()
+def test_the_removed_index_code_never_returns() -> None:
+    """8.86.21 deleted the postponed count/pulse index code outright.
 
-
-def test_the_hint_and_start_helpers_are_inert(tmp_path: Path) -> None:
-    db_path = tmp_path / "requests.db"
-    store = _open(db_path)
-    try:
-        assert store._local_ts_hint(True) == ""
-        store._start_local_ts_index_build()
-        assert store._local_ts_index_thread is None
-        assert _index_row(db_path) is None
-    finally:
-        store.close()
-
-
-def test_the_postponed_code_is_kept() -> None:
-    """The owner asked for the code to stay, disabled -- not for deletion."""
-    source = inspect.getsource(request_log_module)
-    assert "_LOCAL_TS_INDEX_POSTPONED = True" in source
-    assert "CREATE INDEX" in request_log_module._LOCAL_TS_INDEX
-    assert _INDEX in request_log_module._LOCAL_TS_INDEX
-    assert "_start_local_ts_index_build" in inspect.getsource(RequestLogStore._init_db)
+    The owner ordered the index removed, not kept disabled: no ``CREATE
+    INDEX``, no hint and no background builder may be named anywhere in the
+    tree again. Re-adding any of these names -- even as an inert constant --
+    fails this test.
+    """
+    root = Path(__file__).resolve().parents[2]
+    offenders: list[str] = []
+    for base in (root / "src", root / "tests"):
+        for path in base.rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            offenders.extend(
+                f"{path.relative_to(root)}: {name}"
+                for name in _REMOVED_NAMES
+                if name in text
+            )
+    assert not offenders, offenders
 
 
 # ------------------------------------------------------------- the 5 s cache

@@ -40,7 +40,7 @@ resolve_mcc_config = _MCC_ENV.resolve_mcc_config
 
 configure_utf8_stdio()
 
-SKILL_VERSION = "8.86.20"
+SKILL_VERSION = "8.86.21"
 DEFAULT_APP_ID = "mcc_media_skill"
 INLINE_IMAGES_HEADER = "X-MCC-Inline-Images"
 HARNESS_HEADER = "X-MCC-Harness"
