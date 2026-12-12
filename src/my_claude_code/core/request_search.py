@@ -722,6 +722,31 @@ class SearchIndex:
             removed += conn.execute("DELETE FROM blobs WHERE key = ?", (key,)).rowcount
         return removed
 
+    def remove_shas(self, conn: sqlite3.Connection, shas: Iterable[bytes]) -> int:
+        """Drop the entries of these content addresses; ``remove`` by address (8.86.23).
+
+        A retention pass deletes bodies from the log and knows exactly which
+        addresses they carried; ``blobs_sha`` is unique, so resolving each one
+        is a single index read, and the units and links of the keys found go
+        through the same ``remove`` the sweep has always used. An address the
+        index does not hold is simply not there to delete -- a body it never
+        indexed, or one a Clear log already erased. Runs inside the caller's
+        transaction, never deleting a chunk (see ``remove``).
+        """
+
+        wanted = sorted(set(shas))
+        keys: list[int] = []
+        for start in range(0, len(wanted), _LOOKUP_CHUNK):
+            part = wanted[start : start + _LOOKUP_CHUNK]
+            keys.extend(
+                int(row[0])
+                for row in conn.execute(
+                    f"SELECT key FROM blobs WHERE sha IN ({', '.join('?' * len(part))})",
+                    part,
+                )
+            )
+        return self.remove(conn, keys)
+
     # ------------------------------------------------- prompt chunk store (7.93.0)
 
     def unit_chunk_ids(

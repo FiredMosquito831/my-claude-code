@@ -51,6 +51,40 @@ def test_status_says_what_the_index_covers(
     assert body["bytes"] > 0
 
 
+def test_the_status_carries_the_maintenance_counters(
+    client: TestClient, store: RequestLogStore
+) -> None:
+    """Additive (8.86.23): the sweep/prune readout, beside every key the page reads."""
+
+    body = client.get("/admin/api/requests/search-index").json()
+
+    for key in (
+        "enabled",
+        "available",
+        "state",
+        "percent",
+        "eta_seconds",
+        "done",
+        "total",
+        "indexed",
+        "started_at",
+        "finished_at",
+        "bytes",
+        "written",
+        "coverage",
+    ):
+        assert key in body, key
+    assert set(body["written"]) == {"blobs", "seconds"}
+    sweep = body["sweep"]
+    assert set(sweep) == {"passes", "entries", "bytes"}
+    assert isinstance(sweep["passes"], int)
+    assert sweep["passes"] >= 0
+    assert sweep["entries"] >= 0
+    assert sweep["bytes"] >= 0
+    # Nothing was pruned in this store: no retention cap, no removal.
+    assert body["prune_removed"] == 0
+
+
 class _FakeClock:
     """``admin_routes``' view of ``time``: a clock only the test moves.
 
