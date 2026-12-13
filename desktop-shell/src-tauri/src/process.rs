@@ -862,11 +862,19 @@ pub fn run_install_within(
             }
         }
     };
-    let mut child = Command::new(&command.program)
+    // The installer is a console-subsystem child. Started from this
+    // windows-subsystem binary without CREATE_NO_WINDOW it allocates a console
+    // of its own and draws it over the user's window for the whole install.
+    // The flag is the only change: program, arguments, environment, working
+    // directory and the wait below are exactly as they were.
+    let mut child_command = Command::new(&command.program);
+    child_command
         .args(&command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_console(&mut child_command);
+    let mut child = child_command
         .spawn()
         .map_err(|error| format!("{} could not be started: {error}", command.program))?;
 
@@ -1417,6 +1425,39 @@ mod tests {
             said.iter().any(|line| line.contains("still installing")),
             "a silent installer must still say something: {said:?}"
         );
+    }
+
+    #[test]
+    fn every_console_capable_spawn_asks_for_no_window() {
+        // The shell is built as a windows-subsystem binary, so a child of the
+        // console subsystem started without CREATE_NO_WINDOW allocates a
+        // visible console over whatever the user is doing. The flag is a
+        // `Command` builder call with no runtime trace to assert on, so the
+        // source is the contract: every spawn in this file must go through
+        // `hide_console` first. The test module below is excluded because it
+        // spawns its own scratch children on purpose.
+        let source = include_str!("process.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the production half of this file");
+        for function in [
+            "fn run_for_stdout(",
+            "pub fn spawn_server(",
+            "pub fn run_install_within(",
+        ] {
+            let start = production
+                .find(function)
+                .unwrap_or_else(|| panic!("{function} is gone"));
+            let rest = &production[start..];
+            let spawn = rest
+                .find(".spawn()")
+                .expect("a spawn in the function that starts a child");
+            assert!(
+                rest[..spawn].contains("hide_console("),
+                "{function} starts a console-capable child without CREATE_NO_WINDOW"
+            );
+        }
     }
 
     #[test]

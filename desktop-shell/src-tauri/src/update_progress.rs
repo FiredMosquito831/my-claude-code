@@ -386,23 +386,13 @@ fn pid_is_running(pid: i64) -> Option<bool> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // No `windows-sys` dependency for one question asked a few times a
-        // minute at most, and only while an update is in flight.
-        // CREATE_NO_WINDOW so the check never flashes a console over the
-        // user's window.
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        // A filter that matched nothing still exits zero and prints a sentence,
-        // so the pid has to be looked for in the row tasklist would print.
-        let text = String::from_utf8_lossy(&output.stdout);
-        Some(text.contains(&format!("\"{pid}\"")))
+        // The kernel itself, not a `tasklist` child. This question is asked on
+        // the controller thread every tick while a non-terminal update receipt
+        // exists, and `Command::output()` has no wall: a `tasklist` held up by
+        // an antivirus scanner or an image lock stopped the window probing at
+        // all. These calls are non-blocking lookups with no child, no console
+        // and no PATH resolution, so there is nothing left to bound.
+        Some(win32::process_is_running(pid as u32))
     }
     #[cfg(not(windows))]
     {
@@ -414,6 +404,64 @@ fn pid_is_running(pid: i64) -> Option<bool> {
         } else {
             None
         }
+    }
+}
+
+/// The `kernel32` subset this module needs, declared raw rather than pulled in
+/// through the `windows` crate: one question does not justify two Cargo
+/// features on a dependency Tauri already compiles for its own WinRT needs.
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    /// The least right that still answers "has it exited?"; `PROCESS_QUERY`
+    /// alone would ask a question this module does not need.
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    /// What a process that has not exited reports from `GetExitCodeProcess`.
+    const STILL_ACTIVE: u32 = 259;
+
+    /// `OpenProcess`'s error for a pid nothing owns.
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    /// The answer `tasklist` used to give, without the child process: a pid
+    /// that is dead or never existed is `false`, and everything else -- alive,
+    /// or alive and unreadable by this user (`ERROR_ACCESS_DENIED`) -- is
+    /// `true`, because "cannot tell" is not a licence to start a second
+    /// installer. The module document's rule at the top of this function is
+    /// unchanged; only the way the fact is obtained is.
+    pub(super) fn process_is_running(pid: u32) -> bool {
+        // SAFETY: kernel32 allocates nothing here; the handle this returns is
+        // owned by this function when it is non-null.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // SAFETY: `GetLastError` reads this thread's last-error slot and
+            // has no preconditions.
+            let error = unsafe { GetLastError() };
+            return error != ERROR_INVALID_PARAMETER;
+        }
+        let mut code: u32 = 0;
+        // SAFETY: `handle` is a live handle from `OpenProcess` and `code` is a
+        // valid out-parameter for the duration of the call.
+        let queried = unsafe { GetExitCodeProcess(handle, &mut code) };
+        // SAFETY: the handle came from `OpenProcess` and is closed exactly
+        // once, after its last use.
+        let _ = unsafe { CloseHandle(handle) };
+        if queried == 0 {
+            // "Cannot tell" is alive, exactly as it was when `tasklist` could
+            // not be read: reading an unknown answer as "gone" is what starts
+            // the second installer this module exists to prevent.
+            return true;
+        }
+        code == STILL_ACTIVE
     }
 }
 
@@ -1071,6 +1119,62 @@ mod tests {
         assert_ne!(pid_is_running(mine), Some(false));
         assert_eq!(pid_is_running(0), Some(false));
         assert_eq!(pid_is_running(-1), Some(false));
+    }
+
+    /// The implementation the kernel calls replaced, kept only as the oracle
+    /// the replacement has to equal. It is deliberately the exact old code,
+    /// `tasklist` child and all.
+    #[cfg(windows)]
+    fn tasklist_pid_is_running(pid: i64) -> Option<bool> {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Some(text.contains(&format!("\"{pid}\"")))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_kernel_answer_is_the_one_tasklist_gave() {
+        // Every answer the update-progress state machine distinguishes: a live
+        // pid, a pid that has exited, a pid nothing owns, and a process that
+        // exists but this user cannot open (PID 4, System). The `tasklist`
+        // child is gone from the product; it survives here as the oracle, so a
+        // later change to the mapping has to disagree with the old path out
+        // loud rather than in a user's update.
+        fn exited_child() -> i64 {
+            let mut child = std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("a short-lived child");
+            let pid = i64::from(child.id());
+            let _ = child.wait();
+            pid
+        }
+
+        for (what, pid) in [
+            ("this process", i64::from(std::process::id())),
+            ("an exited process", exited_child()),
+            ("a pid nothing owns", 999_999),
+            ("an unopenable process", 4),
+        ] {
+            let direct = pid_is_running(pid);
+            let through_tasklist = tasklist_pid_is_running(pid);
+            assert_eq!(
+                direct, through_tasklist,
+                "{what} ({pid}): the kernel answer must equal the tasklist answer"
+            );
+            assert_ne!(direct, None, "{what} ({pid}): the kernel always answers");
+        }
     }
 
     // -- 6.71.0: the timeline and the live transcript -----------------------

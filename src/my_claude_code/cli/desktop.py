@@ -703,8 +703,16 @@ class DesktopController:
             # only cooperative stop is uvicorn's, and uvicorn's Windows handler
             # is on SIGBREAK. A console control event can only be sent to a
             # process GROUP, so the child has to be the leader of its own.
+            #
+            # CREATE_NO_WINDOW keeps the console that group is attached to off
+            # the user's screen: this is a background tray process, and a
+            # console-subsystem child started without it draws a window over
+            # whatever the user is doing. Group, command, environment and
+            # everything else about the spawn are unchanged.
             creationflags = (
-                subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+                if os.name == "nt"
+                else 0
             )
             self._process = subprocess.Popen(
                 command,
