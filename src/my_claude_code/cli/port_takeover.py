@@ -34,12 +34,12 @@ name and command line answer it without a request.
 """
 
 import platform
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from loguru import logger
 
+from my_claude_code.core import win32_process
 from my_claude_code.core.mcc_processes import (
     MCC_COMMAND_SUBSTRINGS,
     MCC_IMAGE_NAMES,
@@ -48,6 +48,10 @@ from my_claude_code.core.mcc_processes import (
 )
 
 from .port_diagnostics import PortOwner, diagnose_port_owner, wait_for_port_free
+
+#: The platform this module's Windows branch is built for. A module attribute
+#: so a test can pin it, exactly as ``core.mcc_processes`` does with its own.
+_WINDOWS = platform.system() == "Windows"
 
 # The two name lists this module matches on live in ``core.mcc_processes``, so
 # there is exactly one place that says what an MCC process is called. They stay
@@ -114,50 +118,6 @@ class TakeoverOutcome:
         return f"{self.action} {self.identity.describe()}"
 
 
-def _windows_image(pid: int, *, timeout: float) -> str | None:
-    try:
-        completed = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except OSError, subprocess.SubprocessError:
-        return None
-    if completed.returncode != 0:
-        return None
-    for line in completed.stdout.splitlines():
-        parts = line.split('",')
-        if parts and parts[0].strip('"').strip():
-            return parts[0].strip('"').strip()
-    return None
-
-
-def _windows_command(pid: int, *, timeout: float) -> str | None:
-    """The command line of ``pid``, via CIM.
-
-    Only reached when the image name is a bare interpreter, because starting a
-    PowerShell costs about a second and the image name settles the question for
-    every shim.
-    """
-
-    script = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
-    try:
-        completed = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except OSError, subprocess.SubprocessError:
-        return None
-    if completed.returncode != 0:
-        return None
-    return completed.stdout.strip() or None
-
-
 def _posix_identity(pid: int) -> ProcessIdentity:
     command = None
     image = None
@@ -175,16 +135,31 @@ def _posix_identity(pid: int) -> ProcessIdentity:
 
 
 def identify_process(pid: int, *, timeout: float = 5.0) -> ProcessIdentity:
-    """Best-effort image name and command line for ``pid``. Read-only."""
+    """Best-effort image name and command line for ``pid``. Read-only.
 
-    if platform.system() != "Windows":
+    On Windows one ``OpenProcess`` handle answers both questions
+    (``core.win32_process.process_identity``, 8.86.26): ``tasklist`` plus a
+    five-second PowerShell CIM query became one class-60 read, so the old
+    "only ask for the command line when the image is a bare interpreter"
+    escalation is gone -- it existed to avoid a second spawn, and the native
+    read costs microseconds. ``timeout`` stays in the signature for the
+    callers; nothing on the Windows path has a subprocess to bound.
+
+    Q7: there is no WMI fallback. A pid that cannot be opened keeps the image
+    name its Toolhelp row carries (the name ``tasklist`` printed) with no
+    command; a pid that is not on the machine at all gets neither. Every
+    decision already reads that as "not ours" (the conservative rule; the
+    ``unknown`` holder kind is W5, not this PR).
+    """
+
+    if not _WINDOWS:
         return _posix_identity(pid)
-    image = _windows_image(pid, timeout=timeout)
-    command = None
-    stem = Path((image or "").lower()).stem
-    if not stem or stem in {"python", "pythonw", "py", "uv", "cmd", "powershell"}:
-        command = _windows_command(pid, timeout=timeout)
-    return ProcessIdentity(pid=pid, image=image, command=command)
+    native = (
+        win32_process.process_identity(pid) if win32_process._NATIVE_AVAILABLE else None
+    )
+    if native is None:
+        return ProcessIdentity(pid=pid, image=None, command=None)
+    return ProcessIdentity(pid=pid, image=native.image, command=native.command)
 
 
 def identity_for_owner(
