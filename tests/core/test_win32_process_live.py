@@ -149,10 +149,27 @@ def _old_command(pid: int, timeout: float = 5.0) -> str | None:
     return _normalise(completed.stdout) or None
 
 
+def _wmi_reference() -> dict[int, dict]:
+    """The old WMI sweep, or a skip where this environment cannot answer.
+
+    A runner without a working WMI (or without PowerShell at all) has no
+    comparable reference; that is an environment fact, not a regression. An
+    answer -- even a partial one -- is still diffed by the test below.
+    """
+
+    try:
+        rows = _old_scan()
+    except (OSError, subprocess.SubprocessError, AssertionError) as exc:
+        pytest.skip(f"the WMI reference could not answer here: {exc}")
+    if not rows:
+        pytest.skip("the WMI reference returned an empty table here")
+    return rows
+
+
 @pytest.fixture(scope="module")
 def old_table() -> dict[int, dict]:
     started = time.perf_counter()
-    rows = _old_scan()
+    rows = _wmi_reference()
     _summary(
         "old_table",
         rows=len(rows),
@@ -279,11 +296,18 @@ def test_the_native_table_agrees_with_the_wmi_table_it_replaces(old_table) -> No
 
 def test_the_native_listeners_agree_with_netstat() -> None:
     started = time.perf_counter()
-    completed = subprocess.run(
-        ["netstat", "-ano"], capture_output=True, text=True, timeout=5, check=False
-    )
+    try:
+        completed = subprocess.run(
+            ["netstat", "-ano"], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"netstat could not be run here: {exc}")
     netstat_ms = round((time.perf_counter() - started) * 1000, 1)
+    if completed.returncode != 0:
+        pytest.skip(f"netstat exited with status {completed.returncode} here")
     old = mcc_processes._listening_endpoints_from(completed.stdout)
+    if not old:
+        pytest.skip("netstat returned no parseable listening rows here")
     started = time.perf_counter()
     new = mcc_processes.listening_endpoints()
     new_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -306,8 +330,16 @@ def test_the_native_listeners_agree_with_netstat() -> None:
 
 def test_the_one_pid_identity_agrees_with_tasklist_and_cim(old_table) -> None:
     pid = os.getpid()
-    old_image = _old_image(pid)
-    old_command = _old_command(pid)
+    try:
+        old_image = _old_image(pid)
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"tasklist could not be run here: {exc}")
+    if old_image is None:
+        pytest.skip("tasklist did not answer for the test process here")
+    try:
+        old_command = _old_command(pid)
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"the CIM reference could not be run here: {exc}")
     new = identify_process(pid)
 
     _summary(
@@ -365,19 +397,119 @@ def test_liveness_agrees_except_the_documented_pid_zero() -> None:
     assert mcc_processes.process_is_alive(4) is True
     assert mcc_processes.process_is_alive(0) is False
     assert mcc_processes.process_is_alive(0x7FFFFFF0) is False
+    try:
+        listed = _tasklist(0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"tasklist could not be run here: {exc}")
+    if listed.returncode != 0:
+        pytest.skip(f"tasklist exited with status {listed.returncode} here")
+    if not listed.stdout.strip():
+        pytest.skip("tasklist returned an empty table here")
     _summary(
         "liveness",
-        tasklist_pid0=str(0) in _tasklist_output(0),
+        tasklist_pid0=str(0) in listed.stdout,
         native_pid0=mcc_processes.process_is_alive(0),
     )
 
 
-def _tasklist_output(pid: int) -> str:
-    completed = subprocess.run(
+def _tasklist(pid: int) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
         capture_output=True,
         text=True,
         timeout=5,
         check=False,
     )
-    return completed.stdout
+
+
+def _completed(
+    stdout: str = "", returncode: int = 0
+) -> subprocess.CompletedProcess[str]:
+    """A stand-in answer for a reference command the proof switches off."""
+
+    return subprocess.CompletedProcess(["reference"], returncode, stdout, "")
+
+
+@pytest.mark.parametrize("failure", ["raises", "non_zero", "empty"])
+def test_the_wmi_reference_guard_skips_an_unavailable_scan(
+    monkeypatch, failure
+) -> None:
+    """The old failure: an empty or absent WMI arm must skip, never fail."""
+
+    def unavailable(timeout: float = 20.0) -> dict[int, dict]:
+        if failure == "raises":
+            raise OSError("powershell is not installed here")
+        if failure == "non_zero":
+            raise AssertionError("the WMI sweep exited with status 1")
+        return {}
+
+    monkeypatch.setattr(sys.modules[__name__], "_old_scan", unavailable)
+    with pytest.raises(pytest.skip.Exception):
+        _wmi_reference()
+
+
+@pytest.mark.parametrize("failure", ["raises", "non_zero", "empty"])
+def test_the_netstat_reference_guard_skips_an_unavailable_command(
+    monkeypatch, failure
+) -> None:
+    """A netstat that cannot run or lists nothing is not an empty machine."""
+
+    def run(command, *args, **kwargs):
+        if failure == "raises":
+            raise FileNotFoundError(2, "No such file or directory", command[0])
+        if failure == "non_zero":
+            return _completed(returncode=1)
+        return _completed()
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(pytest.skip.Exception):
+        test_the_native_listeners_agree_with_netstat()
+
+
+@pytest.mark.parametrize("failure", ["raises", "non_zero", "empty"])
+def test_the_tasklist_identity_guard_skips_an_unavailable_reference(
+    monkeypatch, failure
+) -> None:
+    """tasklist cannot answer: the identity comparison is not meaningful."""
+
+    def run(command, *args, **kwargs):
+        if failure == "raises":
+            raise FileNotFoundError(2, "No such file or directory", command[0])
+        if failure == "non_zero":
+            return _completed(returncode=1)
+        return _completed()
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(pytest.skip.Exception):
+        test_the_one_pid_identity_agrees_with_tasklist_and_cim({})
+
+
+def test_the_cim_identity_guard_skips_an_unavailable_reference(monkeypatch) -> None:
+    """A CIM command that cannot run at all skips; a CIM ``None`` is allowed."""
+
+    def run(command, *args, **kwargs):
+        if command[0] == "tasklist":
+            return _completed('"python.exe","1234","Console","1","1 K"\n')
+        raise FileNotFoundError(2, "No such file or directory", command[0])
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(pytest.skip.Exception):
+        test_the_one_pid_identity_agrees_with_tasklist_and_cim({})
+
+
+@pytest.mark.parametrize("failure", ["raises", "non_zero", "empty"])
+def test_the_liveness_tasklist_guard_skips_an_unavailable_reference(
+    monkeypatch, failure
+) -> None:
+    """The kernel assertions stand; an absent tasklist must not fail the diff."""
+
+    def run(command, *args, **kwargs):
+        if failure == "raises":
+            raise FileNotFoundError(2, "No such file or directory", command[0])
+        if failure == "non_zero":
+            return _completed(returncode=1)
+        return _completed()
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(pytest.skip.Exception):
+        test_liveness_agrees_except_the_documented_pid_zero()

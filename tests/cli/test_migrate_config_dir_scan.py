@@ -22,27 +22,41 @@ from my_claude_code.core import win32_process
 
 
 def _reference_tasklist_scan() -> list[str]:
-    """The exact Windows scan on v8.86.26, frozen here for the differential."""
+    """The exact Windows scan on v8.86.26, frozen here for the differential.
 
-    completed = subprocess.run(
-        ["tasklist", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr[-300:]
+    ``tasklist`` that cannot run, exits non-zero or prints no parseable rows
+    is an environment without the reference, so the differential skips. An
+    empty *filtered* list is different: no MCC process running is a real
+    answer and is compared as one.
+    """
+
+    try:
+        completed = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"tasklist could not be run here: {exc}")
+    if completed.returncode != 0:
+        pytest.skip(f"tasklist exited with status {completed.returncode} here")
     hints: list[str] = []
+    parsed_rows = 0
     for line in completed.stdout.splitlines():
         if not line.strip():
             continue
         parts = line.split('",')
-        if not parts:
+        if len(parts) < 2:
             continue
+        parsed_rows += 1
         image = parts[0].strip('"').lower()
-        pid = parts[1].strip('"').strip() if len(parts) > 1 else "?"
+        pid = parts[1].strip('"').strip()
         if image.startswith(migrate_config_dir._MCC_PROCESS_PREFIXES):
             hints.append(f"{image} (PID {pid})")
+    if not parsed_rows:
+        pytest.skip("tasklist returned no parseable table here")
     return hints
 
 
@@ -96,3 +110,42 @@ def test_the_live_scan_equals_the_tasklist_scan_it_replaced() -> None:
     new = migrate_config_dir._running_mcc_processes_windows()
 
     assert sorted(new) == sorted(old)
+
+
+def _completed(
+    stdout: str = "", returncode: int = 0
+) -> subprocess.CompletedProcess[str]:
+    """A stand-in answer for the reference command the proof switches off."""
+
+    return subprocess.CompletedProcess(["reference"], returncode, stdout, "")
+
+
+@pytest.mark.parametrize("failure", ["raises", "non_zero", "empty", "unparseable"])
+def test_the_tasklist_reference_guard_skips_an_unavailable_scan(
+    monkeypatch, failure
+) -> None:
+    """A tasklist that cannot answer must skip, not fail the live equality."""
+
+    def run(command, *args, **kwargs):
+        if failure == "raises":
+            raise FileNotFoundError(2, "No such file or directory", command[0])
+        if failure == "non_zero":
+            return _completed(returncode=1)
+        if failure == "empty":
+            return _completed()
+        return _completed("not a process table\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(pytest.skip.Exception):
+        _reference_tasklist_scan()
+
+
+def test_an_empty_filtered_list_is_an_answer_not_a_skip(monkeypatch) -> None:
+    """No MCC process running is a legitimate empty list; it is compared."""
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: _completed('"python.exe","1234","Console","1","1 K"\n'),
+    )
+    assert _reference_tasklist_scan() == []
