@@ -208,23 +208,30 @@ class _SyntheticClass60:
         self, handle, info_class, buffer, size, written
     ) -> int:
         self.calls += 1
-        encoded = self.text.encode("utf-16-le")
-        needed = win32_process._POINTER_OFFSET + win32_process._POINTER_SIZE
-        needed += len(encoded) + 2
+        # ``wstring_at`` reads ``c_wchar`` units: two bytes on Windows (the
+        # real class-60 encoding), four on the Linux CI host. Writing the
+        # payload in the host's own unit keeps this test the same parsing
+        # everywhere; ``Length`` stays "two bytes per character", which is
+        # what ``_query_command`` divides by two.
+        units = (ctypes.c_wchar * len(self.text))(*self.text)
+        payload = ctypes.string_at(ctypes.addressof(units), ctypes.sizeof(units))
+        pointer_offset = win32_process._POINTER_OFFSET
+        pointer_size = win32_process._POINTER_SIZE
+        text_offset = pointer_offset + pointer_size
+        needed = text_offset + len(payload) + ctypes.sizeof(ctypes.c_wchar)
         if buffer is None:
             written._obj.value = needed
             # A refusal has no size to ask for: it arrives on the size query.
             return self.status or (0xC0000004 - (1 << 32))
         if self.status:
             return self.status
-        pointer_offset = win32_process._POINTER_OFFSET
-        text_offset = pointer_offset + win32_process._POINTER_SIZE
-        buffer[0:2] = len(encoded).to_bytes(2, "little")
-        buffer[2:4] = (len(encoded) + 2).to_bytes(2, "little")
+        length = 2 * len(self.text)
+        buffer[0:2] = length.to_bytes(2, "little")
+        buffer[2:4] = (length + 2).to_bytes(2, "little")
         buffer[pointer_offset:text_offset] = (
             ctypes.addressof(buffer) + text_offset
-        ).to_bytes(win32_process._POINTER_SIZE, "little")
-        buffer[text_offset : text_offset + len(encoded)] = encoded
+        ).to_bytes(pointer_size, "little")
+        buffer[text_offset : text_offset + len(payload)] = payload
         written._obj.value = needed
         return 0
 
