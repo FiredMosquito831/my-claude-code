@@ -79,6 +79,14 @@ class ProcessIdentity:
     pid: int
     image: str | None
     command: str | None
+    #: Whether ``command`` is the answer to a read (including "read and
+    #: empty") rather than the absence of one. ``True`` by default, mirroring
+    #: W1's ``NativeProcess.command_unreadable = False``: every constructor
+    #: that predates this field passed a command it had read. ``False`` when
+    #: the process exists and the command line could not be read -- a class-60
+    #: refusal, a handle this process may not open, or a pid the OS did not
+    #: describe at all -- which is "cannot tell", not "not ours".
+    command_readable: bool = True
 
     @property
     def is_mcc(self) -> bool:
@@ -86,7 +94,9 @@ class ProcessIdentity:
 
         False for "cannot tell": a process this module cannot identify is
         treated as a stranger, so ``mcc-only`` never kills something it merely
-        failed to read.
+        failed to read. ``command_readable`` deliberately plays no part here
+        (W5): "unknown" changes the *kind* the window is told, never this
+        conservative stop decision.
         """
 
         image = (self.image or "").lower()
@@ -123,15 +133,24 @@ def _posix_identity(pid: int) -> ProcessIdentity:
     image = None
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        command_readable = True
     except OSError:
+        # No ``/proc`` entry, no permission, or not Linux at all: the process
+        # may exist, but its command line was not read.
         raw = b""
+        command_readable = False
     if raw:
         command = raw.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
     try:
         image = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip() or None
     except OSError:
         image = None
-    return ProcessIdentity(pid=pid, image=image, command=command)
+    return ProcessIdentity(
+        pid=pid,
+        image=image,
+        command=command,
+        command_readable=command_readable,
+    )
 
 
 def identify_process(pid: int, *, timeout: float = 5.0) -> ProcessIdentity:
@@ -147,9 +166,10 @@ def identify_process(pid: int, *, timeout: float = 5.0) -> ProcessIdentity:
 
     Q7: there is no WMI fallback. A pid that cannot be opened keeps the image
     name its Toolhelp row carries (the name ``tasklist`` printed) with no
-    command; a pid that is not on the machine at all gets neither. Every
-    decision already reads that as "not ours" (the conservative rule; the
-    ``unknown`` holder kind is W5, not this PR).
+    command; a pid that is not on the machine at all gets neither. Both are
+    reported as ``command_readable=False``. Every decision still reads that as
+    "not ours" (the conservative rule); what W5 adds is the *reported kind*,
+    ``unknown``, so the window no longer calls such a holder a stranger.
     """
 
     if not _WINDOWS:
@@ -158,8 +178,42 @@ def identify_process(pid: int, *, timeout: float = 5.0) -> ProcessIdentity:
         win32_process.process_identity(pid) if win32_process._NATIVE_AVAILABLE else None
     )
     if native is None:
-        return ProcessIdentity(pid=pid, image=None, command=None)
-    return ProcessIdentity(pid=pid, image=native.image, command=native.command)
+        return ProcessIdentity(
+            pid=pid, image=None, command=None, command_readable=False
+        )
+    return ProcessIdentity(
+        pid=pid,
+        image=native.image,
+        command=native.command,
+        command_readable=_command_line_was_read(native),
+    )
+
+
+def _command_line_was_read(native: win32_process.NativeProcess) -> bool:
+    """Whether W1's record says the command line was actually read.
+
+    ``NativeProcess.command_unreadable`` is true only when a handle was opened
+    and the read failed, so its complement is not "readable": W1's
+    ``process_identity`` also returns a record for a pid it could not open at
+    all -- an elevated server, ``System`` -- with the Toolhelp image, no
+    command, and ``command_unreadable=False`` ("there was no read to fail").
+
+    The two records are told apart by the shape W1 gives them: the opened path
+    sets ``parent_pid=None`` and fills at least one enrichment field; the
+    could-not-open path fills ``parent_pid`` from the Toolhelp row and leaves
+    every opened-only field ``None``. A read that returned nothing (including
+    an empty string) is readable; a read that never happened is not.
+    """
+
+    if native.command_unreadable:
+        return False
+    if native.command is not None:
+        return True
+    return (
+        native.parent_pid is None
+        or native.executable is not None
+        or native.started_at is not None
+    )
 
 
 def identity_for_owner(
@@ -176,8 +230,13 @@ def identity_for_owner(
         return None
     identity = identify_process(owner.pid, timeout=timeout)
     if identity.image is None and owner.name:
+        # The listener's own rung named the image. That is still not a read of
+        # the command line, so the readability fact travels with it unchanged.
         identity = ProcessIdentity(
-            pid=owner.pid, image=owner.name, command=identity.command
+            pid=owner.pid,
+            image=owner.name,
+            command=identity.command,
+            command_readable=identity.command_readable,
         )
     return identity
 

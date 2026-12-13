@@ -140,6 +140,31 @@ def test_an_unidentifiable_holder_is_waited_out_rather_than_killed(
     assert killed == []
 
 
+def test_an_unreadable_command_line_is_not_trusted_as_mcc(monkeypatch) -> None:
+    """W5: "cannot tell" is still not "ours" for the stop decision.
+
+    The holder *kind* becomes ``unknown`` so the window stops accusing MCC's
+    own silent server; ``is_mcc`` is deliberately unchanged, so ``mcc-only``
+    must still refuse to stop a process whose command line could not be read.
+    """
+
+    unreadable = ProcessIdentity(
+        pid=99, image="python.exe", command=None, command_readable=False
+    )
+    assert unreadable.is_mcc is False
+    killed: list[int] = []
+    monkeypatch.setattr(
+        port_takeover, "identify_port_holder", lambda *a, **k: unreadable
+    )
+    monkeypatch.setattr(port_takeover, "_kill", lambda pid: killed.append(pid))
+
+    outcome = take_port("127.0.0.1", 8391, "mcc-only")
+
+    assert outcome.action == "refused"
+    assert outcome.free is False
+    assert killed == []
+
+
 def test_the_setting_refuses_an_unknown_policy(monkeypatch) -> None:
     """The one choice field that would rather not start than guess.
 

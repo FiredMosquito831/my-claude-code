@@ -524,6 +524,95 @@ def test_identify_process_stands_down_without_spawning(monkeypatch) -> None:
     assert identity.is_mcc is False
 
 
+# ---------------------- command_readable: read / failed read / could not open
+
+
+def _native_identity(monkeypatch, answer) -> None:
+    monkeypatch.setattr(port_takeover, "_WINDOWS", True)
+    monkeypatch.setattr(win32_process, "_NATIVE_AVAILABLE", True)
+    monkeypatch.setattr(win32_process, "process_identity", lambda pid: answer)
+
+
+def test_identify_process_reports_a_read_command_line_as_readable(monkeypatch) -> None:
+    _native_identity(
+        monkeypatch,
+        NativeProcess(
+            pid=1234,
+            parent_pid=None,
+            image="python.exe",
+            executable=r"C:\x\python.exe",
+            command='"C:\\x\\python.exe" -m my_claude_code.cli.entrypoints',
+        ),
+    )
+
+    identity = port_takeover.identify_process(1234)
+
+    assert identity.command_readable is True
+    assert identity.is_mcc is True
+
+
+def test_identify_process_reads_an_empty_command_line_as_readable(monkeypatch) -> None:
+    """Read and empty is a read, not "cannot tell" (W1's opened-path shape)."""
+
+    _native_identity(
+        monkeypatch, NativeProcess(pid=1234, parent_pid=None, image="python.exe")
+    )
+
+    identity = port_takeover.identify_process(1234)
+
+    assert identity.command is None
+    assert identity.command_readable is True
+
+
+def test_identify_process_marks_a_failed_read_unreadable(monkeypatch) -> None:
+    """The process was opened and the class-60 read failed."""
+
+    _native_identity(
+        monkeypatch,
+        NativeProcess(
+            pid=1234,
+            parent_pid=None,
+            image="python.exe",
+            executable=r"C:\x\python.exe",
+            command_unreadable=True,
+        ),
+    )
+
+    identity = port_takeover.identify_process(1234)
+
+    assert identity.command is None
+    assert identity.command_readable is False
+    # The conservative stop decision does not change: unknown is not ours.
+    assert identity.is_mcc is False
+
+
+def test_identify_process_marks_an_unopenable_process_unreadable(monkeypatch) -> None:
+    """Handle denial: the process exists (Toolhelp names it) but no read ran.
+
+    W1's ``command_unreadable`` is deliberately false here ("there was no read
+    to fail"), so the mapping must not treat its complement as "readable".
+    """
+
+    _native_identity(
+        monkeypatch,
+        NativeProcess(pid=1234, parent_pid=4, image="python.exe"),
+    )
+
+    identity = port_takeover.identify_process(1234)
+
+    assert identity.image == "python.exe"
+    assert identity.command_readable is False
+
+
+def test_identify_process_marks_a_missing_pid_unreadable(monkeypatch) -> None:
+    _native_identity(monkeypatch, None)
+
+    identity = port_takeover.identify_process(1234)
+
+    assert (identity.image, identity.command) == (None, None)
+    assert identity.command_readable is False
+
+
 # ------------------------------------------------------- live, Windows only
 
 

@@ -115,10 +115,10 @@ def test_the_holder_says_whether_it_was_identified(config_dir, monkeypatch) -> N
     }
 
 
-def test_a_holder_that_could_not_be_identified_is_still_foreign_but_says_so(
+def test_a_holder_that_could_not_be_identified_is_unknown_and_says_so(
     monkeypatch,
 ) -> None:
-    """The kind an old shell reads is unchanged; the new key tells the truth."""
+    """W5: the kind itself now says "cannot tell", not "not ours"."""
 
     import my_claude_code.cli.port_takeover as takeover
 
@@ -133,14 +133,20 @@ def test_a_holder_that_could_not_be_identified_is_still_foreign_but_says_so(
 
     holder = classify_port_holder(settings, ServerState("foreign"))
 
-    assert holder.kind == "foreign"
+    assert holder.kind == "unknown"
     assert holder.identified is False
     assert holder.as_dict()["identified"] is False
 
 
-def test_an_unreadable_process_is_unidentified_and_a_named_one_is_not(
+def test_an_unreadable_command_line_is_unidentified_and_a_read_one_is_not(
     monkeypatch,
 ) -> None:
+    """An image name alone is not an identification (W5).
+
+    An unopenable elevated process still gets its image from Toolhelp; calling
+    that "identified" is what let a WMI timeout read as a positive "not ours".
+    """
+
     import my_claude_code.cli.port_takeover as takeover
 
     settings = Settings.model_construct(host="127.0.0.1", port=8099)
@@ -153,18 +159,35 @@ def test_an_unreadable_process_is_unidentified_and_a_named_one_is_not(
     monkeypatch.setattr(
         takeover,
         "identity_for_owner",
-        lambda *a, **k: ProcessIdentity(pid=31, image=None, command=None),
+        lambda *a, **k: ProcessIdentity(
+            pid=31, image=None, command=None, command_readable=False
+        ),
     )
-    assert classify_port_holder(settings, ServerState("foreign")).identified is False
+    nameless = classify_port_holder(settings, ServerState("foreign"))
+    assert nameless.identified is False
+    assert nameless.kind == "unknown"
 
     monkeypatch.setattr(
         takeover,
         "identity_for_owner",
-        lambda *a, **k: ProcessIdentity(pid=31, image="nginx.exe", command=None),
+        lambda *a, **k: ProcessIdentity(
+            pid=31, image="nginx.exe", command=None, command_readable=False
+        ),
     )
-    named = classify_port_holder(settings, ServerState("foreign"))
-    assert named.kind == "foreign"
-    assert named.identified is True
+    named_but_unreadable = classify_port_holder(settings, ServerState("foreign"))
+    assert named_but_unreadable.kind == "unknown"
+    assert named_but_unreadable.identified is False
+
+    monkeypatch.setattr(
+        takeover,
+        "identity_for_owner",
+        lambda *a, **k: ProcessIdentity(
+            pid=31, image="nginx.exe", command="nginx -g daemon off"
+        ),
+    )
+    read = classify_port_holder(settings, ServerState("foreign"))
+    assert read.kind == "foreign"
+    assert read.identified is True
 
 
 def test_the_holder_kinds_an_old_shell_reads_are_unchanged() -> None:
@@ -176,6 +199,8 @@ def test_the_holder_kinds_an_old_shell_reads_are_unchanged() -> None:
         "ours_draining",
         "ours_stale",
         "foreign",
+        # W5's additive kind; every shell's `_ =>` arm reads it as Unknown.
+        "unknown",
     }
 
 
