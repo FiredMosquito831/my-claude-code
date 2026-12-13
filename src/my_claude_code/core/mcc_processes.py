@@ -44,6 +44,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from loguru import logger
 
+from my_claude_code.core import win32_process
+
 _WINDOWS = platform.system() == "Windows"
 
 #: The console scripts ``pyproject.toml`` maps to ``cli.entrypoints:serve``.
@@ -292,76 +294,35 @@ def _basename_is_server(path: str | None) -> bool:
 
 # ------------------------------------------------------------------- scanning
 
-_WINDOWS_SCAN_SCRIPT = (
-    "Get-CimInstance Win32_Process | ForEach-Object { "
-    "$created = ''; "
-    "if ($_.CreationDate) "
-    "{ $created = $_.CreationDate.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } "
-    "$fields = @($_.ProcessId, $_.ParentProcessId, $_.Name, $created, "
-    "$_.ExecutablePath, $_.CommandLine) | ForEach-Object "
-    "{ ([string]$_) -replace '[\\r\\n\\t]', ' ' }; "
-    "[string]::Join([char]9, $fields) }"
-)
 
+def _scan_windows() -> list[ProcessFacts]:
+    """The native Windows table, or ``[]`` when it cannot be read.
 
-def _parse_windows_scan(output: str) -> list[ProcessFacts]:
-    facts: list[ProcessFacts] = []
-    for line in output.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 6:
-            continue
-        try:
-            pid = int(parts[0].strip())
-        except ValueError:
-            continue
-        parent: int | None = None
-        with suppress(ValueError):
-            parent = int(parts[1].strip())
-        facts.append(
-            ProcessFacts(
-                pid=pid,
-                parent_pid=parent,
-                image=parts[2].strip() or None,
-                started_at=_parse_utc_stamp(parts[3].strip()),
-                executable=parts[4].strip() or None,
-                command=parts[5].strip() or None,
-            )
+    Until 8.86.26 this asked WMI (``Get-CimInstance Win32_Process``) through a
+    bounded ``powershell.exe``. A provider stall turned one sweep into a 20 s
+    wait on the admin page, the start survey and the rescue path. The kernel
+    answers the same question in ~44 ms, so the subprocess, the script and its
+    parser are gone; Q7's rule is that there is no WMI fallback: a table that
+    cannot be read is ``[]`` and one log line, exactly today's failure answer.
+    """
+
+    table = win32_process.process_table() if win32_process._NATIVE_AVAILABLE else None
+    if table is None:
+        logger.warning(
+            "The Windows process table could not be read; no process sweep is possible."
         )
-    return facts
-
-
-def _parse_utc_stamp(value: str) -> float | None:
-    if not value:
-        return None
-    try:
-        parsed = time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
-        return None
-    import calendar
-
-    return float(calendar.timegm(parsed))
-
-
-def _scan_windows(timeout: float) -> list[ProcessFacts]:
-    try:
-        completed = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                _WINDOWS_SCAN_SCRIPT,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
+        return []
+    return [
+        ProcessFacts(
+            pid=row.pid,
+            parent_pid=row.parent_pid,
+            image=row.image,
+            executable=row.executable,
+            command=row.command,
+            started_at=row.started_at,
         )
-    except OSError, subprocess.SubprocessError:
-        return []
-    if completed.returncode != 0:
-        return []
-    return _parse_windows_scan(completed.stdout)
+        for row in table
+    ]
 
 
 def _scan_posix() -> list[ProcessFacts]:
@@ -436,13 +397,16 @@ def _posix_start_time(ticks_after_boot: float) -> float | None:
 def scan_processes(*, timeout: float = SCAN_TIMEOUT_SECONDS) -> list[ProcessFacts]:
     """Every process this user can see, in one pass. Never signals anyone.
 
-    One call, not one per pid: the per-pid ``tasklist``/``Get-CimInstance``
-    pair that :mod:`cli.port_takeover` uses costs about a second each, which is
-    fine for the one holder of one port and unaffordable for a sweep.
+    One call, not one per pid: before 8.86.26 the per-pid ``tasklist``/
+    ``Get-CimInstance`` pair cost about a second each, which was fine for the
+    one holder of one port and unaffordable for a sweep. On Windows the sweep
+    is one kernel snapshot plus one handle per process and the port takeover
+    reads one handle; ``timeout`` remains part of the signature for the callers
+    that pass it and has nothing to bound there.
     """
 
     if _WINDOWS:
-        return _scan_windows(timeout)
+        return _scan_windows()
     return _scan_posix()
 
 
@@ -507,6 +471,11 @@ def mcc_server_chains(
 
 # ------------------------------------------------------------ listening ports
 
+#: Set once per process when the native Windows socket table could not be read
+#: and the single ``netstat`` fallback was used. The status path asks every
+#: ten seconds; a broken table must not become a line every tick.
+_NETSTAT_FALLBACK_LOGGED = False
+
 
 def listening_endpoints(*, timeout: float = 5.0) -> frozenset[tuple[int, int]]:
     """Every ``(port, pid)`` a listening TCP socket on this machine reports.
@@ -521,8 +490,16 @@ def listening_endpoints(*, timeout: float = 5.0) -> frozenset[tuple[int, int]]:
     Returns an empty set when neither tool can be run, and an empty set is
     deliberately indistinguishable from "nothing is listening": a caller that
     cannot enumerate sockets must not conclude anything about a process.
+
+    On Windows the kernel's own listener table answers first (8.86.26). The
+    only fallback is one bounded ``netstat -ano``, and only when that table
+    could not be read as a whole; ``ss`` is not tried there because it can
+    never exist on Windows and costing a failed spawn to prove it changes
+    nothing.
     """
 
+    if _WINDOWS:
+        return _listening_endpoints_windows(timeout)
     for command in (("ss", "-ltnp"), ("netstat", "-ano")):
         try:
             completed = subprocess.run(
@@ -540,6 +517,38 @@ def listening_endpoints(*, timeout: float = 5.0) -> frozenset[tuple[int, int]]:
         if found:
             return found
     return frozenset()
+
+
+def _listening_endpoints_windows(timeout: float) -> frozenset[tuple[int, int]]:
+    """The native table, or one ``netstat -ano`` when it cannot be read (Q7)."""
+
+    global _NETSTAT_FALLBACK_LOGGED
+
+    if win32_process._NATIVE_AVAILABLE:
+        found = win32_process.listening_endpoints()
+        if found is not None:
+            return found
+        if not _NETSTAT_FALLBACK_LOGGED:
+            # Once per process: this branch is on the ten-second status path,
+            # and a broken socket table must not become a line every tick.
+            _NETSTAT_FALLBACK_LOGGED = True
+            logger.warning(
+                "The Windows socket table could not be read; falling back to "
+                "one netstat -ano run."
+            )
+    try:
+        completed = subprocess.run(
+            ["netstat", "-ano"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return frozenset()
+    if completed.returncode != 0:
+        return frozenset()
+    return _listening_endpoints_from(completed.stdout)
 
 
 def listening_pids(*, timeout: float = 5.0) -> frozenset[int]:
@@ -605,22 +614,18 @@ def _listening_pids_from(output: str) -> frozenset[int]:
 
 
 def process_is_alive(pid: int) -> bool:
-    """Whether ``pid`` currently exists. Never signals it with anything real."""
+    """Whether ``pid`` currently exists. Never signals it with anything real.
+
+    On Windows ``OpenProcess`` + ``GetExitCodeProcess`` (8.86.26): exact, and
+    about a microsecond, where ``tasklist`` cost a second and answered a
+    substring test. ``None`` -- cannot tell -- still means alive, because
+    "gone" is what licenses a caller to act.
+    """
 
     if _WINDOWS:
-        try:
-            completed = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except OSError, subprocess.SubprocessError:
-            # Unknown means alive: refusing to answer must never be read as
-            # "gone", because "gone" is what licenses a caller to act.
+        if not win32_process._NATIVE_AVAILABLE:
             return True
-        return str(pid) in completed.stdout
+        return win32_process.process_alive(pid) is not False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

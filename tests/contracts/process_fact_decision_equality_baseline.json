@@ -1,0 +1,2315 @@
+{
+  "base_commit": "f855cc7e6a03e0ed711300157f85349061a95f81",
+  "cases": {
+    "desktop_shell": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 1234
+        },
+        "foreign": {
+          "identified": true,
+          "image": "mcc-desktop.exe",
+          "kind": "ours_stale",
+          "pid": 1234
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 1234
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "mcc-desktop.exe",
+          "kind": "ours_stale",
+          "pid": 1234
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 1234
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 1234,
+          "message": "The My Claude Code server on port 8082 is not answering: process 1234 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 1234,
+          "message": "The My Claude Code server on port 8082 is not answering: process 1234 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "mcc-desktop.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 1234,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "mcc-desktop.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 1234,
+          "known_alive": null,
+          "known_pid": 1234,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "mcc-desktop.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 1234,
+          "known_alive": null,
+          "known_pid": 1234,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "empty_command": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 4245
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "foreign",
+          "pid": 4245
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 4245
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "foreign",
+          "pid": 4245
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 4245
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 4245,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4245 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 4245,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4245 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4245,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by python.exe (pid 4245), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4245,
+          "known_alive": null,
+          "known_pid": 4245,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4245,
+          "known_alive": null,
+          "known_pid": 4245,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "fcc_server": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 802
+        },
+        "foreign": {
+          "identified": true,
+          "image": "fcc-server.exe",
+          "kind": "ours_stale",
+          "pid": 802
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 802
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "fcc-server.exe",
+          "kind": "ours_stale",
+          "pid": 802
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 802
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 802,
+          "message": "The My Claude Code server on port 8082 is not answering: process 802 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 802,
+          "message": "The My Claude Code server on port 8082 is not answering: process 802 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "fcc-server.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 802,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "fcc-server.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 802,
+          "known_alive": null,
+          "known_pid": 802,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "fcc-server.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 802,
+          "known_alive": null,
+          "known_pid": 802,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "foreign_claude": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 779
+        },
+        "foreign": {
+          "identified": true,
+          "image": "claude.exe",
+          "kind": "foreign",
+          "pid": 779
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 779
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "claude.exe",
+          "kind": "foreign",
+          "pid": 779
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 779
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 779,
+          "message": "The My Claude Code server on port 8082 is not answering: process 779 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 779,
+          "message": "The My Claude Code server on port 8082 is not answering: process 779 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "claude.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 779,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by claude.exe (pid 779), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "claude.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 779,
+          "known_alive": null,
+          "known_pid": 779,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "claude.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 779,
+          "known_alive": null,
+          "known_pid": 779,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "foreign_http_server": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 778
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "foreign",
+          "pid": 778
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 778
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "foreign",
+          "pid": 778
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 778
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 778,
+          "message": "The My Claude Code server on port 8082 is not answering: process 778 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 778,
+          "message": "The My Claude Code server on port 8082 is not answering: process 778 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 778,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by python.exe (pid 778), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 778,
+          "known_alive": null,
+          "known_pid": 778,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 778,
+          "known_alive": null,
+          "known_pid": 778,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "foreign_node": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 777
+        },
+        "foreign": {
+          "identified": true,
+          "image": "node.exe",
+          "kind": "foreign",
+          "pid": 777
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 777
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "node.exe",
+          "kind": "foreign",
+          "pid": 777
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 777
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 777,
+          "message": "The My Claude Code server on port 8082 is not answering: process 777 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 777,
+          "message": "The My Claude Code server on port 8082 is not answering: process 777 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "node.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 777,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by node.exe (pid 777), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "node.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 777,
+          "known_alive": null,
+          "known_pid": 777,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "node.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 777,
+          "known_alive": null,
+          "known_pid": 777,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "junction_resolved_path": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 4246
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 4246
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 4246
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 4246
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 4246
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 4246,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4246 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 4246,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4246 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 4246,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 4246,
+          "known_alive": null,
+          "known_pid": 4246,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 4246,
+          "known_alive": null,
+          "known_pid": 4246,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "launcher_in_the_uv_directory": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 59780
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 59780
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 59780
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 59780
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 59780
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 59780,
+          "message": "The My Claude Code server on port 8082 is not answering: process 59780 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 59780,
+          "message": "The My Claude Code server on port 8082 is not answering: process 59780 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 59780,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 59780,
+          "known_alive": null,
+          "known_pid": 59780,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 59780,
+          "known_alive": null,
+          "known_pid": 59780,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "launcher_trampoline": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 59781
+        },
+        "foreign": {
+          "identified": true,
+          "image": "mcc-claude.exe",
+          "kind": "foreign",
+          "pid": 59781
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 59781
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "mcc-claude.exe",
+          "kind": "foreign",
+          "pid": 59781
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 59781
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 59781,
+          "message": "The My Claude Code server on port 8082 is not answering: process 59781 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 59781,
+          "message": "The My Claude Code server on port 8082 is not answering: process 59781 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "mcc-claude.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 59781,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by mcc-claude.exe (pid 59781), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "mcc-claude.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 59781,
+          "known_alive": null,
+          "known_pid": 59781,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "mcc-claude.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 59781,
+          "known_alive": null,
+          "known_pid": 59781,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "my_claude_code_image": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 803
+        },
+        "foreign": {
+          "identified": true,
+          "image": "my-claude-code.exe",
+          "kind": "ours_stale",
+          "pid": 803
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 803
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "my-claude-code.exe",
+          "kind": "ours_stale",
+          "pid": 803
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 803
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 803,
+          "message": "The My Claude Code server on port 8082 is not answering: process 803 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 803,
+          "message": "The My Claude Code server on port 8082 is not answering: process 803 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "my-claude-code.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 803,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "my-claude-code.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 803,
+          "known_alive": null,
+          "known_pid": 803,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "my-claude-code.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 803,
+          "known_alive": null,
+          "known_pid": 803,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "nothing_readable": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 4244
+        },
+        "foreign": {
+          "identified": false,
+          "image": null,
+          "kind": "foreign",
+          "pid": 4244
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 4244
+        },
+        "mcc-stale": {
+          "identified": false,
+          "image": null,
+          "kind": "foreign",
+          "pid": 4244
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 4244
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 4244,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4244 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 4244,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4244 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": 4244,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "unknown"
+        },
+        "held_slow": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": 4244,
+          "known_alive": null,
+          "known_pid": 4244,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": 4244,
+          "known_alive": null,
+          "known_pid": 4244,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "pid_zero": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 0
+        },
+        "foreign": {
+          "identified": true,
+          "image": "[System Process]",
+          "kind": "foreign",
+          "pid": 0
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 0
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "[System Process]",
+          "kind": "foreign",
+          "pid": 0
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 0
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 0,
+          "message": "The My Claude Code server on port 8082 is not answering: process 0 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 0,
+          "message": "The My Claude Code server on port 8082 is not answering: process 0 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "[System Process]",
+          "holder_is_mcc": false,
+          "holder_pid": 0,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by [System Process] (pid 0), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "[System Process]",
+          "holder_is_mcc": false,
+          "holder_pid": 0,
+          "known_alive": null,
+          "known_pid": 0,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "[System Process]",
+          "holder_is_mcc": false,
+          "holder_pid": 0,
+          "known_alive": null,
+          "known_pid": 0,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "posix_module": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 801
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python3",
+          "kind": "ours_stale",
+          "pid": 801
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 801
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python3",
+          "kind": "ours_stale",
+          "pid": 801
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 801
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 801,
+          "message": "The My Claude Code server on port 8082 is not answering: process 801 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 801,
+          "message": "The My Claude Code server on port 8082 is not answering: process 801 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python3",
+          "holder_is_mcc": true,
+          "holder_pid": 801,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "python3",
+          "holder_is_mcc": true,
+          "holder_pid": 801,
+          "known_alive": null,
+          "known_pid": 801,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python3",
+          "holder_is_mcc": true,
+          "holder_pid": 801,
+          "known_alive": null,
+          "known_pid": 801,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "posix_server": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 800
+        },
+        "foreign": {
+          "identified": true,
+          "image": "mcc-server",
+          "kind": "ours_stale",
+          "pid": 800
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 800
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "mcc-server",
+          "kind": "ours_stale",
+          "pid": 800
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 800
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 800,
+          "message": "The My Claude Code server on port 8082 is not answering: process 800 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 800,
+          "message": "The My Claude Code server on port 8082 is not answering: process 800 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "mcc-server",
+          "holder_is_mcc": true,
+          "holder_pid": 800,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "mcc-server",
+          "holder_is_mcc": true,
+          "holder_pid": 800,
+          "known_alive": null,
+          "known_pid": 800,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "mcc-server",
+          "holder_is_mcc": true,
+          "holder_pid": 800,
+          "known_alive": null,
+          "known_pid": 800,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "pythonw_no_command": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 804
+        },
+        "foreign": {
+          "identified": true,
+          "image": "pythonw.exe",
+          "kind": "foreign",
+          "pid": 804
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 804
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "pythonw.exe",
+          "kind": "foreign",
+          "pid": 804
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 804
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 804,
+          "message": "The My Claude Code server on port 8082 is not answering: process 804 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 804,
+          "message": "The My Claude Code server on port 8082 is not answering: process 804 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "pythonw.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 804,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by pythonw.exe (pid 804), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "pythonw.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 804,
+          "known_alive": null,
+          "known_pid": 804,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "pythonw.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 804,
+          "known_alive": null,
+          "known_pid": 804,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "server_managed_python_child": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 63484
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 63484
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 63484
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 63484
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 63484
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 63484,
+          "message": "The My Claude Code server on port 8082 is not answering: process 63484 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 63484,
+          "message": "The My Claude Code server on port 8082 is not answering: process 63484 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 63484,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 63484,
+          "known_alive": null,
+          "known_pid": 63484,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 63484,
+          "known_alive": null,
+          "known_pid": 63484,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "server_module_entrypoint": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 5001
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 5001
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 5001
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 5001
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 5001
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 5001,
+          "message": "The My Claude Code server on port 8082 is not answering: process 5001 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 5001,
+          "message": "The My Claude Code server on port 8082 is not answering: process 5001 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 5001,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 5001,
+          "known_alive": null,
+          "known_pid": 5001,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 5001,
+          "known_alive": null,
+          "known_pid": 5001,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "server_tool_python_child": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 36856
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 36856
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 36856
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "ours_stale",
+          "pid": 36856
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 36856
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 36856,
+          "message": "The My Claude Code server on port 8082 is not answering: process 36856 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 36856,
+          "message": "The My Claude Code server on port 8082 is not answering: process 36856 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 36856,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 36856,
+          "known_alive": null,
+          "known_pid": 36856,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 36856,
+          "known_alive": null,
+          "known_pid": 36856,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "server_trampoline": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 6764
+        },
+        "foreign": {
+          "identified": true,
+          "image": "mcc-server.exe",
+          "kind": "ours_stale",
+          "pid": 6764
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 6764
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "mcc-server.exe",
+          "kind": "ours_stale",
+          "pid": 6764
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 6764
+        }
+      },
+      "is_mcc": true,
+      "is_mcc_server": true,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 6764,
+          "message": "The My Claude Code server on port 8082 is not answering: process 6764 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 6764,
+          "message": "The My Claude Code server on port 8082 is not answering: process 6764 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "mcc-server.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 6764,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "held_slow": {
+          "holder_image": "mcc-server.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 6764,
+          "known_alive": null,
+          "known_pid": 6764,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "mcc-server.exe",
+          "holder_is_mcc": true,
+          "holder_pid": 6764,
+          "known_alive": null,
+          "known_pid": 6764,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "wmi_stall_python": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 4242
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "foreign",
+          "pid": 4242
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 4242
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "foreign",
+          "pid": 4242
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 4242
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 4242,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4242 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 4242,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4242 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4242,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by python.exe (pid 4242), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4242,
+          "known_alive": null,
+          "known_pid": 4242,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4242,
+          "known_alive": null,
+          "known_pid": 4242,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    },
+    "wmi_stall_with_path": {
+      "holder": {
+        "draining": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_draining",
+          "pid": 4243
+        },
+        "foreign": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "foreign",
+          "pid": 4243
+        },
+        "free": {
+          "identified": true,
+          "image": null,
+          "kind": "absent",
+          "pid": null
+        },
+        "healthy": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_healthy",
+          "pid": 4243
+        },
+        "mcc-stale": {
+          "identified": true,
+          "image": "python.exe",
+          "kind": "foreign",
+          "pid": 4243
+        },
+        "starting": {
+          "identified": true,
+          "image": null,
+          "kind": "ours_starting",
+          "pid": 4243
+        }
+      },
+      "is_mcc": false,
+      "is_mcc_server": false,
+      "outage": {
+        "free_alive": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": true,
+          "known_pid": 4243,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4243 is still running but no longer holds the port, so it cannot take new requests. Nothing was stopped; start a new server with mcc-server once it has exited.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "listener_lost"
+        },
+        "free_dead": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": false,
+          "known_pid": 4243,
+          "message": "The My Claude Code server on port 8082 is not answering: process 4243 has exited. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "process_gone"
+        },
+        "free_unknown": {
+          "holder_image": null,
+          "holder_is_mcc": null,
+          "holder_pid": null,
+          "known_alive": null,
+          "known_pid": null,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": true,
+          "updating": false,
+          "verdict": "not_listening"
+        },
+        "held_other": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4243,
+          "known_alive": null,
+          "known_pid": 999999,
+          "message": "The My Claude Code server on port 8082 is not answering: the port is now held by python.exe (pid 4243), which is not My Claude Code. Nothing was stopped.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "foreign"
+        },
+        "held_slow": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4243,
+          "known_alive": null,
+          "known_pid": 4243,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": false,
+          "verdict": "slow"
+        },
+        "updating": {
+          "holder_image": "python.exe",
+          "holder_is_mcc": false,
+          "holder_pid": 4243,
+          "known_alive": null,
+          "known_pid": 4243,
+          "message": "The My Claude Code server on port 8082 is not answering: nothing is listening on the port. Start it again with mcc-server.",
+          "port_free": false,
+          "updating": true,
+          "verdict": "updating"
+        }
+      }
+    }
+  }
+}
