@@ -17,6 +17,7 @@ and any difference fails this module.
 
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -47,16 +48,25 @@ def _reference_pid_is_running(pid: int) -> bool | None:
 
 
 def _live_pids(limit: int = 25) -> list[int]:
-    """Pids ``tasklist`` just listed -- live by construction (one spawn)."""
+    """Pids ``tasklist`` just listed -- live by construction (one spawn).
 
-    completed = subprocess.run(
-        ["tasklist", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr[-300:]
+    A tasklist that cannot run, exits non-zero or returns no parseable rows
+    is an environment without the reference, so the comparison skips: there
+    is nothing to compare against, and that is not a regression.
+    """
+
+    try:
+        completed = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"tasklist could not be run here: {exc}")
+    if completed.returncode != 0:
+        pytest.skip(f"tasklist exited with status {completed.returncode} here")
     pids: list[int] = []
     for line in completed.stdout.splitlines():
         parts = line.split('",')
@@ -68,7 +78,10 @@ def _live_pids(limit: int = 25) -> list[int]:
             continue
         if len(pids) >= limit:
             break
-    assert len(pids) >= 20, f"only {len(pids)} pids were listed"
+    if not pids:
+        pytest.skip("tasklist returned no parseable table here")
+    if len(pids) < 20:
+        pytest.skip(f"tasklist listed only {len(pids)} pids here")
     return pids
 
 
@@ -105,6 +118,8 @@ def test_live_pids_answer_exactly_as_the_tasklist_parser_did() -> None:
     checked = 0
     for pid in _live_pids():
         old = _reference_pid_is_running(pid)
+        if old is None:
+            pytest.skip(f"the tasklist reference could not answer for pid {pid} here")
         new = update_progress._pid_is_running(pid)
         checked += 1
         if old == new:
@@ -136,6 +151,8 @@ def test_dead_absent_and_unopenable_pids_answer_exactly_as_before() -> None:
     differences = []
     for pid, kind in cases:
         old = _reference_pid_is_running(pid)
+        if old is None:
+            pytest.skip(f"the tasklist reference could not answer for pid {pid} here")
         new = update_progress._pid_is_running(pid)
         if old == new:
             continue
@@ -262,3 +279,52 @@ def test_the_gate_reads_the_same_three_answers(monkeypatch) -> None:
     assert not update_progress.helper_is_alive(
         {"stage": "installing", "helper_pid": 10}
     )
+
+
+def _completed(
+    stdout: str = "", returncode: int = 0
+) -> subprocess.CompletedProcess[str]:
+    """A stand-in answer for the reference command the proof switches off."""
+
+    return subprocess.CompletedProcess(["reference"], returncode, stdout, "")
+
+
+@pytest.mark.parametrize("failure", ["raises", "non_zero", "empty", "unparseable"])
+def test_the_live_pid_reference_guard_skips_an_unavailable_tasklist(
+    monkeypatch, failure
+) -> None:
+    """A tasklist that cannot answer must skip, not fail the equality test."""
+
+    def run(command, *args, **kwargs):
+        if failure == "raises":
+            raise FileNotFoundError(2, "No such file or directory", command[0])
+        if failure == "non_zero":
+            return _completed(returncode=1)
+        if failure == "empty":
+            return _completed()
+        return _completed("not a process table\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(pytest.skip.Exception):
+        _live_pids()
+
+
+def test_the_live_answer_guard_skips_when_tasklist_stops(monkeypatch) -> None:
+    """A reference that stops answering mid-run is not a mapping difference."""
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "_live_pids", lambda limit=25: [os.getpid()])
+    monkeypatch.setattr(module, "_reference_pid_is_running", lambda pid: None)
+    with pytest.raises(pytest.skip.Exception):
+        test_live_pids_answer_exactly_as_the_tasklist_parser_did()
+
+
+def test_the_dead_and_absent_guard_skips_when_tasklist_stops(monkeypatch) -> None:
+    """The same guard covers the dead/absent/unopenable comparison."""
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "_dead_pids", lambda count=3: [1234])
+    monkeypatch.setattr(module, "_absent_pids", lambda count=2: [2345])
+    monkeypatch.setattr(module, "_reference_pid_is_running", lambda pid: None)
+    with pytest.raises(pytest.skip.Exception):
+        test_dead_absent_and_unopenable_pids_answer_exactly_as_before()
