@@ -13,6 +13,8 @@ pin the other half of "one window" too: raising the shell is a second launch its
 own single-instance guard answers, never a second window.
 """
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -119,6 +121,44 @@ class TestBrowserSuppression:
 
         alias = Settings.model_fields["open_admin_browser"].validation_alias
         assert OPEN_BROWSER_ENV in alias.choices
+
+
+class TestNoConsoleWindow:
+    """The tray spawns the server in the background; it must stay invisible.
+
+    A console-subsystem child started without ``CREATE_NO_WINDOW`` allocates a
+    console of its own, and the tray is precisely the process a user never sees
+    a window from. The process group the graceful stop needs is unchanged.
+    """
+
+    def test_the_spawn_source_asks_for_no_console_window(self) -> None:
+        """Static, so it runs on the Linux CI runner too.
+
+        ``creationflags`` is 0 off Windows, and the console only exists on
+        Windows, so the source itself is the only place the contract can be
+        checked on every platform.
+        """
+
+        source = Path(desktop_module.__file__).read_text(encoding="utf-8")
+        start = source.index("    def _spawn_server(")
+        end = source.index("self._process = subprocess.Popen", start)
+        spawn = source[start:end]
+        assert "CREATE_NO_WINDOW" in spawn
+        # The flag it joins: dropping it would end graceful stops on Windows.
+        assert "CREATE_NEW_PROCESS_GROUP" in spawn
+
+    @pytest.mark.skipif(
+        os.name != "nt", reason="CREATE_NO_WINDOW exists on Windows only"
+    )
+    def test_the_spawned_server_is_started_without_a_console(self, spawn) -> None:
+        controller = DesktopController.__new__(DesktopController)
+        controller._process = None
+
+        controller._spawn_server(_Settings())
+
+        flags = spawn["kwargs"]["creationflags"]
+        assert flags & subprocess.CREATE_NO_WINDOW
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
 
 
 class TestOneWindow:
