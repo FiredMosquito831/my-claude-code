@@ -396,7 +396,12 @@ def _query_command(handle: int) -> tuple[str | None, bool]:
     )
     if not pointer:
         return None, True
-    return _normalise(ctypes.wstring_at(pointer, length // 2)), False
+    # A command line is a C string: WMI's ``CommandLine`` ends at the first
+    # NUL. Class 60 can answer a longer ``UNICODE_STRING`` (measured on the
+    # release runner: ``wmiprvse.exe\0-secured\0-Embedding``); that tail is
+    # past the terminator and is not part of the command.
+    text = ctypes.wstring_at(pointer, length // 2).split("\x00", 1)[0]
+    return _normalise(text), False
 
 
 def _listener_rows(
