@@ -20,8 +20,22 @@ import subprocess
 import pytest
 
 from my_claude_code.cli import installer_support, port_diagnostics
+from my_claude_code.core import win32_process
 
 PORT = 18887
+
+
+@pytest.fixture(autouse=True)
+def _native_rung_stands_down(monkeypatch):
+    """These tests drive the *command* ladder, with only subprocess.run faked.
+
+    The native Windows rung (8.86.27) answers before it in production; leaving
+    it up here would read this machine's real listener table instead of the
+    recorded netstat, so it is stood down (the same module-level flag W1's
+    callers read).
+    """
+
+    monkeypatch.setattr(win32_process, "_NATIVE_AVAILABLE", False)
 
 
 @pytest.fixture

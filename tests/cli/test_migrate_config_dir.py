@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from my_claude_code.cli import migrate_config_dir
+from my_claude_code.core import win32_process
 
 
 def _redirected_home(tmp_home: Path) -> dict[str, str]:
@@ -344,24 +345,22 @@ def test_windows_holders_are_mcc_processes_not_every_interpreter(monkeypatch) ->
     """A list a user is told to close must not name unrelated work.
 
     6.40.0 matched ``python``, ``pythonw`` and ``uv``, so the refusal named
-    every interpreter on the machine.
+    every interpreter on the machine. Since 8.86.27 the scan reads the
+    kernel's process table instead of ``tasklist``; the match and the rendered
+    list are the same.
     """
     if os.name != "nt":
         return
 
-    class _Completed:
-        returncode = 0
-        stdout = (
-            '"mcc-server.exe","22576","Console","1","120,000 K"\n'
-            '"python.exe","4242","Console","1","90,000 K"\n'
-            '"uv.exe","4243","Console","1","10,000 K"\n'
-            '"fcc-desktop.exe","4244","Console","1","80,000 K"\n'
-            '"chrome.exe","4245","Console","1","800,000 K"\n'
-        )
+    table = [
+        win32_process.NativeProcess(pid=22576, image="mcc-server.exe"),
+        win32_process.NativeProcess(pid=4242, image="python.exe"),
+        win32_process.NativeProcess(pid=4243, image="uv.exe"),
+        win32_process.NativeProcess(pid=4244, image="fcc-desktop.exe"),
+        win32_process.NativeProcess(pid=4245, image="chrome.exe"),
+    ]
 
-    monkeypatch.setattr(
-        migrate_config_dir.subprocess, "run", lambda *a, **k: _Completed()
-    )
+    monkeypatch.setattr(win32_process, "process_table", lambda: table)
     hints = migrate_config_dir._running_mcc_processes_windows()
 
     assert hints == ["mcc-server.exe (PID 22576)", "fcc-desktop.exe (PID 4244)"]

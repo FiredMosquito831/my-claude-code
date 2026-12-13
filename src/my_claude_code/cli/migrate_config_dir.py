@@ -25,14 +25,14 @@ freshly recreated legacy home:
   if *any* file inside the directory is held open by *any* process, and we
   report which MCC processes those are instead of moving anything.
 
-The module is a thin, dependency-free command so it can run before the rest of
-the application is composed; ``cli.entrypoints`` delegates to it.
+The module is a thin command that imports the standard library plus the
+stdlib-only ``core.win32_process`` leaf, so it can run before the rest of the
+application is composed; ``cli.entrypoints`` delegates to it.
 """
 
 import datetime
 import os
 import platform
-import subprocess
 import sys
 import textwrap
 import urllib.error
@@ -50,6 +50,7 @@ from my_claude_code.config.paths import (
     new_config_dir_path,
     retired_config_dir_path,
 )
+from my_claude_code.core import win32_process
 
 #: Seconds allowed for the ``/health`` liveness probe. The server is on
 #: loopback, so anything that has not answered by now is not answering.
@@ -66,10 +67,13 @@ HEALTH_PROBE_TIMEOUT_SECONDS = 2.0
 # refusal name every unrelated interpreter on the machine -- and a list a user
 # is told to "close and re-run" is a list they may act on, so it has to be
 # right. A bare interpreter running MCC in-process is still matched by
-# ``my_claude_code`` on POSIX (where we see the full command line); on Windows
-# ``tasklist`` gives only the image name, so such a process goes unnamed rather
-# than being wrongly accused. The rename's own refusal is the guarantee; this
-# list is only the explanation of it.
+# ``my_claude_code`` on POSIX (where we see the full command line); the Windows
+# scan matches the image name only, exactly as the ``tasklist`` scan it
+# replaced did (8.86.27 -- the kernel table it now reads does carry command
+# lines, but widening the match would change the list a user is asked to act
+# on, so such a process still goes unnamed rather than being wrongly accused).
+# The rename's own refusal is the guarantee; this list is only the explanation
+# of it.
 _MCC_PROCESS_PREFIXES = ("mcc-", "fcc-", "my-claude-code", "free-claude-code")
 _MCC_PROCESS_SUBSTRINGS = (
     "mcc-",
@@ -146,9 +150,10 @@ def _restore_text(
 def _running_mcc_processes() -> list[str]:
     """Best-effort list of MCC processes that may hold the legacy home.
 
-    Windows: ``tasklist`` gives us image names and PIDs; ``netstat -ano`` would
-    tell us which PID holds a port but not which holds a file, and ``handle.exe``
-    is not installed on this machine (the spec confirmed it). POSIX: we avoid
+    Windows: the kernel's process table gives us image names and PIDs, so the
+    scan creates no process at all (8.86.27); ``netstat -ano`` would tell us
+    which PID holds a port but not which holds a file, and ``handle.exe`` is
+    not installed on this machine (the spec confirmed it). POSIX: we avoid
     ``lsof`` (not guaranteed present) and reason from ``/proc``-style process
     names instead. Either way this is a hint for the user, never a kill target.
     """
@@ -159,30 +164,24 @@ def _running_mcc_processes() -> list[str]:
 
 
 def _running_mcc_processes_windows() -> list[str]:
-    try:
-        completed = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [f"(could not list processes: {exc})"]
-    if completed.returncode != 0:
-        return [f"(tasklist exited {completed.returncode})"]
+    """The same list the ``tasklist`` scan produced, read from the kernel.
+
+    The match is unchanged -- the image name, lowercased, against the prefixes
+    above, rendered ``image (PID n)`` -- so the list a user is asked to close
+    is the list they saw before. The failure answer is unchanged in meaning
+    too: ``None`` from the table is "could not list processes", which is what
+    a missing or failing ``tasklist`` used to be. There is deliberately no
+    fallback command (Q7): a fallback that can stall defeats the point.
+    """
+
+    table = win32_process.process_table()
+    if table is None:
+        return ["(could not list processes: the process table could not be read)"]
     hints: list[str] = []
-    for line in completed.stdout.splitlines():
-        if not line.strip():
-            continue
-        # CSV: "image","pid","session","session#","mem"
-        parts = line.split('",')
-        if not parts:
-            continue
-        image = parts[0].strip('"').lower()
-        pid = parts[1].strip('"').strip() if len(parts) > 1 else "?"
+    for process in table:
+        image = (process.image or "").lower()
         if image.startswith(_MCC_PROCESS_PREFIXES):
-            hints.append(f"{image} (PID {pid})")
+            hints.append(f"{image} (PID {process.pid})")
     return hints
 
 

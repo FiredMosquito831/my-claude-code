@@ -22,11 +22,26 @@ used to own, so nothing outside had to learn a new import.
 The receipt is JSON *lines*, appended by a detached process that may be killed
 at any point, so the last parseable line wins and a torn trailing line costs
 one stale record rather than the whole file.
+
+**Liveness without a child process (8.86.27).** Until 8.86.27 the Windows arm
+of :func:`_pid_is_running` ran ``tasklist /FI "PID eq N"`` with a 10 s bound.
+That call sits on the readiness path -- ``runtime/asgi.py`` reads
+:func:`active_update` on the event loop right after ``mark_ready()`` -- so a
+stalled ``tasklist`` (a loaded machine, an image lock, a scanner) held the loop
+for up to ten seconds for a question the kernel answers in microseconds. It is
+now ``OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`` + ``GetExitCodeProcess``
+through ``ctypes``, with **provably identical answers**: the same
+True/False/None for a live, a dead, an absent and an unopenable pid, pinned by
+a differential against a captured copy of the old parser
+(``tests/config/test_update_progress_liveness.py``). The primitive is
+duplicated here rather than imported from ``core.win32_process`` because
+``config`` is a leaf: it may import nothing first-party
+(``tests/contracts/test_import_boundaries.py``).
 """
 
+import ctypes
 import json
 import os
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -395,34 +410,103 @@ def read_update_progress() -> dict[str, Any] | None:
     return None
 
 
+#: ``PROCESS_QUERY_LIMITED_INFORMATION``: enough to ask whether a process
+#: exists, and no right to read its memory (``PROCESS_VM_READ`` is never asked
+#: for). The same access mask ``core.win32_process.process_alive`` opens with.
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+#: ``OpenProcess``'s answer for a pid that does not exist (measured, and the
+#: same error pid 0 gives). ``tasklist``'s filter printed "no tasks" for it.
+_ERROR_INVALID_PARAMETER = 87
+
+#: The process exists and this caller may not open it (``System``, a protected
+#: process). ``tasklist`` still listed such a pid, so it is alive.
+_ERROR_ACCESS_DENIED = 5
+
+#: ``GetExitCodeProcess``'s answer while the process is still running.
+_STILL_ACTIVE = 259
+
+
+def _bind_kernel32() -> Any:
+    """``kernel32`` with the three signatures this module needs, or ``None``.
+
+    ``None`` off Windows and when the library cannot be loaded -- the same
+    ``None`` ("cannot tell") the old arm answered when ``tasklist`` could not
+    be started.
+    """
+
+    if os.name != "nt":
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except OSError:
+        return None
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.GetExitCodeProcess.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    )
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    return kernel32
+
+
+_KERNEL32: Any = _bind_kernel32()
+
+
+def _windows_pid_is_running(pid: int) -> bool | None:
+    """The kernel's answer, for the same pids the old ``tasklist`` parser saw.
+
+    The mapping is the old one, case for case:
+
+    * a running process -> ``True`` (the pid appeared in the tasklist row);
+    * a dead or never-used pid -> ``False`` (``ERROR_INVALID_PARAMETER`` is
+      what ``OpenProcess`` answers; tasklist printed "no tasks");
+    * a process that exists but cannot be opened -> ``True``
+      (``ERROR_ACCESS_DENIED``; tasklist still listed it);
+    * anything else, including a failed exit-code read -> ``None``, the old
+      arm's answer when ``tasklist`` could not run or exited non-zero. Every
+      caller already reads ``None`` as alive.
+    """
+
+    kernel32 = _KERNEL32
+    if kernel32 is None:
+        return None
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == _ERROR_INVALID_PARAMETER:
+            return False
+        if error == _ERROR_ACCESS_DENIED:
+            return True
+        return None
+    try:
+        code = ctypes.c_uint32(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return None
+        return code.value == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _pid_is_running(pid: int) -> bool | None:
     """Whether ``pid`` names a live process. ``None`` when it cannot be told.
 
     ``None`` is a real answer and not a failure: an unknown pid must never be
     read as "the helper is gone", because that is the reading that starts a
     second installer.
+
+    On Windows this is a kernel call, not a ``tasklist`` child (8.86.27); see
+    :func:`_windows_pid_is_running` for the case-for-case mapping onto the
+    parser it replaced.
     """
 
     if pid <= 0:
         return False
     if os.name == "nt":
-        try:
-            completed = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=0x08000000,  # CREATE_NO_WINDOW
-                check=False,
-            )
-        except OSError, subprocess.SubprocessError:
-            return None
-        if completed.returncode != 0:
-            return None
-        # tasklist answers a filter that matched nothing with a sentence on
-        # stdout ("INFO: No tasks are running...") rather than a non-zero
-        # status, so the pid has to be looked for in the row it would print.
-        return f'"{pid}"' in completed.stdout
+        return _windows_pid_is_running(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

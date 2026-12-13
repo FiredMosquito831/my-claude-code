@@ -35,6 +35,21 @@ from my_claude_code.cli.port_diagnostics import (
     lookup_port_owner,
     undetermined_raises,
 )
+from my_claude_code.core import win32_process
+
+
+@pytest.fixture(autouse=True)
+def _native_rung_stands_down(monkeypatch):
+    """Replay the command ladder only.
+
+    The native Windows rung (8.86.27) precedes it in production and is pinned
+    by ``tests/cli/test_port_diagnostics_native.py``; every recorded output
+    here is a command world, so the rung is stood down (the same module-level
+    flag W1's callers read).
+    """
+
+    monkeypatch.setattr(win32_process, "_NATIVE_AVAILABLE", False)
+
 
 LSOF_HEADER = "COMMAND     PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME"
 

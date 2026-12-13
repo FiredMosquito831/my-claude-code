@@ -9,12 +9,21 @@ answer two questions without ever disturbing a running process:
 Both are read-only. They never send data to a peer and never kill or signal
 the owner they discover; reporting is the entire job.
 
-The owner is asked of a ladder, in order: ``ss -ltnp``, ``netstat -ano``,
-then (7.111.3) ``lsof -nP -iTCP:<port> -sTCP:LISTEN`` everywhere but Windows,
-then ``/proc/net/tcp`` + ``tcp6`` on Linux. The first rung that names an owner
-answers, so wherever ``ss`` or ``netstat`` name one the answer is exactly what
-it was before the new rungs existed. A minimal Linux or macOS with neither
-command now still finds the holder.
+The owner is asked of a ladder. On Windows (8.86.27) the FIRST rung is the
+kernel's own listener table (``core.win32_process.listening_endpoints``, a
+``GetExtendedTcpTable`` call that spawns nothing and answers in about half a
+millisecond), so the ordinary diagnosis no longer creates a ``netstat``
+process at all. It is present only where it can answer -- Windows, with the
+native module available -- and the two original commands stay behind it in
+their original order as the bounded fallback the spec requires (Q7: ``netstat``
+only when the native socket table cannot be read; never WMI).
+
+Then, for every platform and as the fallback above: ``ss -ltnp``, ``netstat
+-ano``, then (7.111.3) ``lsof -nP -iTCP:<port> -sTCP:LISTEN`` everywhere but
+Windows, then ``/proc/net/tcp`` + ``tcp6`` on Linux. The first rung that names
+an owner answers, so wherever ``ss`` or ``netstat`` name one the answer is
+exactly what it was before the new rungs existed. A minimal Linux or macOS
+with neither command now still finds the holder.
 
 "Nothing is listening" and "could not tell" are different answers
 (:func:`lookup_port_owner`): a lookup in which no rung could produce a listing
@@ -38,6 +47,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+
+from my_claude_code.core import win32_process
 
 _PORT_TOKEN = re.compile(r"(?<=[:\s])(\d+)(?=\s|$)")
 _PROCESS_TOKEN = re.compile(r'users?:\(\("([^"]*)",pid=(\d+)')
@@ -214,6 +225,11 @@ class _RungAnswer:
     failure: str | None = None
     #: A listener on the port was seen whose process could not be named.
     unresolved: str | None = None
+    #: This rung read the whole truth: no later rung may be consulted, and no
+    #: owner means there is none. Only the native Windows table sets it, and
+    #: only when it could answer; every command rung keeps the old behaviour of
+    #: contributing what it saw to the rest of the walk.
+    final: bool = False
 
 
 def _seconds(timeout: float) -> str:
@@ -256,6 +272,38 @@ def _listing_rung(command: tuple[str, ...], port: int, timeout: float) -> _RungA
         if owner is not None:
             return _RungAnswer(owner=owner, listed=True)
     return _RungAnswer(listed=True)
+
+
+def _native_rung(port: int, timeout: float) -> _RungAnswer:
+    """Windows' kernel listener table: the rung that creates no process.
+
+    ``timeout`` is part of the rung signature and is deliberately unused: the
+    ``GetExtendedTcpTable`` call has no child to wait on and no console to
+    schedule, so there is nothing to bound -- the spawn was the unbounded part
+    of the old rungs and this removes it.
+
+    ``name`` stays ``None``, exactly as the ``netstat`` rung answers on
+    Windows: ``netstat`` has no image column, and filling one here would change
+    ``port_takeover.identity_for_owner``'s fallback from "no image" to "an
+    image" -- a decision change dressed as a speedup. When several rows share
+    the port (in practice one process owns both families) the lowest pid is
+    picked deterministically; the delivered ``frozenset`` has no row order to
+    keep.
+    """
+
+    endpoints = win32_process.listening_endpoints()
+    if endpoints is None:
+        # The table could not be read as a whole. The command rungs stay the
+        # bounded fallback (Q7: netstat, never WMI).
+        return _RungAnswer(failure="the native socket table could not be read")
+    pids = sorted(pid for bound_port, pid in endpoints if bound_port == port)
+    if pids:
+        return _RungAnswer(
+            owner=PortOwner(pid=pids[0], name=None, command=None),
+            listed=True,
+            final=True,
+        )
+    return _RungAnswer(listed=True, final=True)
 
 
 def _ss_rung(port: int, timeout: float) -> _RungAnswer:
@@ -470,9 +518,19 @@ def _proc_rung(port: int, timeout: float) -> _RungAnswer:
 
 
 def _ladder() -> list[Callable[[int, float], _RungAnswer]]:
-    """The rungs, in order: the two original commands first, always."""
+    """The rungs, in order.
 
-    rungs: list[Callable[[int, float], _RungAnswer]] = [_ss_rung, _netstat_rung]
+    The native rung is FIRST on Windows and only where it can answer, so with
+    it stood down the list is byte-identical to what it was before 8.86.27 --
+    which is what the recorded-answer contract replays. It is looked up through
+    ``win32_process._NATIVE_AVAILABLE`` at call time (the seam), so a test can
+    stand it down without touching this machine's kernel tables.
+    """
+
+    rungs: list[Callable[[int, float], _RungAnswer]] = []
+    if _PLATFORM.startswith("win") and win32_process._NATIVE_AVAILABLE:
+        rungs.append(_native_rung)
+    rungs.extend((_ss_rung, _netstat_rung))
     if not _PLATFORM.startswith("win"):
         rungs.append(_lsof_rung)
     if _PLATFORM.startswith("linux"):
@@ -487,6 +545,11 @@ def lookup_port_owner(host: str, port: int, *, timeout: float = 2.0) -> PortOwne
     only if some rung produced a listing and no rung saw an unnameable
     listener on it; every other outcome is undetermined, with the reason.
     ``timeout`` bounds each rung, as it bounded each command before.
+
+    On Windows the first rung is the kernel's listener table, and a table it
+    could read ends the walk (``_RungAnswer.final``): the ordinary diagnosis
+    creates no process and answers in microseconds. Only when that table
+    cannot be read does the walk fall through to the commands.
     """
 
     listed = False
@@ -497,6 +560,10 @@ def lookup_port_owner(host: str, port: int, *, timeout: float = 2.0) -> PortOwne
         if answer.owner is not None:
             return PortOwnerLookup(owner=answer.owner)
         listed = listed or answer.listed
+        if answer.final:
+            # The native table read the whole truth: "no owner" is a fact, not
+            # an absence, and nothing later may name a second one.
+            return PortOwnerLookup(owner=None)
         if answer.failure:
             failures.append(answer.failure)
         if answer.unresolved:
@@ -519,7 +586,9 @@ def diagnose_port_owner(
 ) -> PortOwner | None:
     """Best-effort identify the process holding ``host:port``.
 
-    Tries ``ss`` first, then ``netstat``, then (7.111.3) ``lsof`` and Linux's
+    On Windows (8.86.27) the kernel's listener table is asked first and
+    answers the ordinary case without spawning anything; otherwise the walk
+    is ``ss``, then ``netstat``, then (7.111.3) ``lsof`` and Linux's
     ``/proc``. Any command may be missing, so failures are swallowed and the
     next probe is tried. Returns ``None`` when no owner can be determined;
     this never kills or signals the process. Inside

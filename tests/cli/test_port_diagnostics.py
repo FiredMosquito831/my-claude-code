@@ -12,6 +12,19 @@ from my_claude_code.cli.port_diagnostics import (
     probe_port_available,
     wait_for_port_free,
 )
+from my_claude_code.core import win32_process
+
+
+@pytest.fixture(autouse=True)
+def _native_rung_stands_down(monkeypatch):
+    """These tests replay command output, never this machine's kernel tables.
+
+    The native Windows rung (8.86.27) is the production first rung; every test
+    here supplies the *commands* instead, so the rung is stood down to keep the
+    replay world closed (the same module-level flag W1's callers read).
+    """
+
+    monkeypatch.setattr(win32_process, "_NATIVE_AVAILABLE", False)
 
 
 def _free_port() -> int:
