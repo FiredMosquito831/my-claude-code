@@ -14,9 +14,15 @@ the code before the change (``fork/main`` = the commit named in the file), with
 ``MCC_PROCESS_FACT_BASELINE_WRITE`` set to the baseline's path. The corpus
 includes the WMI-stall shape the change exists to fix -- an established
 ``python.exe`` whose command line could not be read -- because W1 makes that
-shape rarer, not because it changes what it means: an unreadable command line
-still reads as "not ours" (the conservative rule; the separate ``unknown``
-holder kind is W5, not this PR).
+shape rarer, not because it changes what it means.
+
+**W5 (8.87.0)** extends the corpus with the fact W1 left to it: a process whose
+command line was NOT read. The rows whose line is genuinely unreadable carry
+``command_readable: False`` and pin the new answer -- holder kind ``unknown``,
+``identified: false``, ``holder_is_mcc: None`` -- while every readable row is
+byte-identical to the W1 baseline above. The conservative half is unchanged:
+``is_mcc``/``is_mcc_server`` still say false for an unreadable process, so a
+``mcc-only`` takeover still refuses to stop it.
 
 To refresh: copy this file to a base checkout and run it there with
 ``MCC_PROCESS_FACT_BASELINE_WRITE=<path to the baseline>``.
@@ -64,15 +70,15 @@ _LAUNCHER = r"C:\Users\x\.local\bin\mcc-claude.exe"
 #: because they key the baseline; the values are the process facts, verbatim
 #: shapes from the recorded machine and from the tests that already pin them.
 CASES: dict[str, dict[str, Any]] = {
-    # The WMI-stall shape: tasklist gave the image, WMI timed out on the
-    # command line. W1 reads the command natively; when it cannot, this is
-    # still the answer.
+    # The WMI-stall shape: the image was named, the command line was not read.
+    # W1 reads the command natively; W5 is what to say when it still cannot.
     "wmi_stall_python": {
         "pid": 4242,
         "parent_pid": 10,
         "image": "python.exe",
         "executable": None,
         "command": None,
+        "command_readable": False,
     },
     # The same stall with the full path already known (W1's table always has
     # the image; WMI could fail before returning the path).
@@ -82,6 +88,18 @@ CASES: dict[str, dict[str, Any]] = {
         "image": "python.exe",
         "executable": _TOOL_PYTHON,
         "command": None,
+        "command_readable": False,
+    },
+    # W5's new shape, stated explicitly: a process that exists, is named by
+    # the OS, and whose command line could not be read (handle denial or a
+    # class-60 refusal). This is "cannot tell", not "not ours".
+    "command_unreadable_python": {
+        "pid": 4247,
+        "parent_pid": 10,
+        "image": "python.exe",
+        "executable": _TOOL_PYTHON,
+        "command": None,
+        "command_readable": False,
     },
     "server_trampoline": {
         "pid": 6764,
@@ -159,6 +177,7 @@ CASES: dict[str, dict[str, Any]] = {
         "image": None,
         "executable": None,
         "command": None,
+        "command_readable": False,
     },
     "empty_command": {
         "pid": 4245,
@@ -176,6 +195,7 @@ CASES: dict[str, dict[str, Any]] = {
         "image": "[System Process]",
         "executable": None,
         "command": None,
+        "command_readable": False,
     },
     # A resolved path where the command line names a junction (the measured
     # 13-path divergence in the investigation): basenames are equal.
@@ -324,6 +344,7 @@ def _decisions(monkeypatch) -> dict[str, Any]:
                 pid=int(case["pid"]),
                 image=case["image"],
                 command=case["command"],
+                command_readable=case.get("command_readable", True),
             ),
         )
         monkeypatch.setattr(

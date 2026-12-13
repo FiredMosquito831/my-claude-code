@@ -121,24 +121,65 @@ def test_a_genuinely_foreign_holder_is_named(settings, monkeypatch):
     assert server_pid_of(holder) is None
 
 
-def test_a_holder_that_cannot_be_identified_is_foreign_and_the_shell_waits(
+def test_a_holder_that_cannot_be_identified_is_unknown_and_the_shell_waits(
     settings, monkeypatch
 ):
-    """Unidentifiable is ``foreign`` here, and a *grace window* in the shell.
+    """Unidentifiable is ``unknown``: "cannot tell" is not "not ours" (W5).
 
-    The two halves have to be read together. Python says what it can see;
-    ``foreign_grace_seconds`` in the status document is what stops the window
-    acting on an unidentifiable holder during our own startup, when the holder
-    is overwhelmingly us.
+    The kind is what the shell's holder axis reads; every shell maps an
+    unrecognised kind to ``Holder::Unknown`` (``_ =>``), so this is additive
+    and an old window keeps its patient behaviour.
     """
 
     _free(monkeypatch, False)
     _owner(monkeypatch, PortOwner(pid=None, name=None, command=None))
     _identity(monkeypatch, None)
     holder = classify_port_holder(settings, ServerState("foreign"))
-    assert holder.kind == "foreign"
-    # 7.70.0: still ``foreign`` for an old reader, and now honest about it.
+    assert holder.kind == "unknown"
     assert holder.identified is False
+
+
+@pytest.mark.parametrize(
+    ("identity", "kind", "identified"),
+    [
+        (
+            ProcessIdentity(pid=99, image="nginx.exe", command="nginx -g daemon off"),
+            "foreign",
+            True,
+        ),
+        (
+            ProcessIdentity(pid=17, image="python.exe", command="python -m mcc_server"),
+            "ours_stale",
+            True,
+        ),
+        (
+            ProcessIdentity(
+                pid=99, image="python.exe", command=None, command_readable=False
+            ),
+            "unknown",
+            False,
+        ),
+    ],
+    ids=["readable-stranger", "readable-mcc", "unreadable"],
+)
+def test_the_kind_follows_the_readable_command_line(
+    settings, monkeypatch, identity, kind, identified
+):
+    """W5's whole matrix: a readable line keeps today's answer; an unreadable
+    one is ``unknown`` rather than a false accusation; ``is_mcc`` -- the stop
+    decision -- is unchanged in every row."""
+
+    _free(monkeypatch, False)
+    _owner(monkeypatch, PortOwner(pid=identity.pid, name=None, command=None))
+    _identity(monkeypatch, identity)
+
+    holder = classify_port_holder(settings, ServerState("foreign"))
+
+    assert holder.kind == kind
+    assert holder.identified is identified
+    assert holder.pid == identity.pid
+    assert holder.image == identity.image
+    assert identity.is_mcc is (kind == "ours_stale")
 
 
 def test_every_kind_is_declared(settings):
@@ -151,6 +192,7 @@ def test_every_kind_is_declared(settings):
         "ours_draining",
         "ours_stale",
         "foreign",
+        "unknown",
     }
     # And the shell branches on exactly these strings.
     shell = desktop_module.__file__.replace("cli/desktop.py", "").replace(

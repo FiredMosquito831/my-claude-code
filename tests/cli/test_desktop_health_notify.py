@@ -25,6 +25,8 @@ from my_claude_code.cli.desktop import (
 )
 from my_claude_code.cli.desktop_window import ShellWindow
 from my_claude_code.cli.launchers.common import PreflightResult
+from my_claude_code.cli.port_diagnostics import PortOwner
+from my_claude_code.cli.port_takeover import ProcessIdentity
 from my_claude_code.config.settings import Settings
 from my_claude_code.core.interprocess_lock import InterprocessFileLock
 from my_claude_code.core.server_pid import SERVER_PID_HEADER
@@ -178,6 +180,69 @@ def test_a_server_that_holds_its_port_is_never_announced(monkeypatch, tmp_path) 
     )
 
     assert dead == []
+
+
+# --------------------------------------------- _outage_facts: True/None/False
+
+
+@pytest.mark.parametrize(
+    ("identity", "expected"),
+    [
+        (
+            ProcessIdentity(
+                pid=4242, image="python.exe", command="python -m mcc_server"
+            ),
+            True,
+        ),
+        (
+            ProcessIdentity(
+                pid=4242, image="mcc-server.exe", command=None, command_readable=False
+            ),
+            True,
+        ),
+        (
+            ProcessIdentity(
+                pid=4242, image="nginx.exe", command="nginx", command_readable=True
+            ),
+            False,
+        ),
+        (
+            ProcessIdentity(
+                pid=4242, image="python.exe", command=None, command_readable=False
+            ),
+            None,
+        ),
+    ],
+    ids=[
+        "readable-ours",
+        "unreadable-image-is-ours",
+        "readable-stranger",
+        "unreadable",
+    ],
+)
+def test_outage_facts_answers_holder_is_mcc_only_from_a_positive_reading(
+    monkeypatch, identity, expected
+) -> None:
+    """W5: a readable command line keeps today's answer; an unreadable one is
+    ``None`` ("could not tell") instead of a positive "not ours" -- the shape
+    that notified users their own silent server was a stranger."""
+
+    import my_claude_code.cli.port_takeover as takeover
+
+    monkeypatch.setattr(desktop_module, "probe_port_available", lambda *a, **k: False)
+    monkeypatch.setattr(desktop_module, "active_update", lambda: None)
+    monkeypatch.setattr(
+        desktop_module,
+        "diagnose_port_owner",
+        lambda *a, **k: PortOwner(pid=4242, name=None, command=None),
+    )
+    monkeypatch.setattr(takeover, "identity_for_owner", lambda *a, **k: identity)
+
+    facts = DesktopController._outage_facts(_settings(), None)
+
+    assert facts.holder_is_mcc is expected
+    assert facts.holder_pid == identity.pid
+    assert facts.holder_image == identity.image
 
 
 def test_a_listener_loss_is_announced_after_its_confirmation(

@@ -321,6 +321,7 @@ type HolderKind = Literal[
     "ours_draining",
     "ours_stale",
     "foreign",
+    "unknown",
 ]
 
 HOLDER_KINDS: tuple[HolderKind, ...] = (
@@ -330,6 +331,7 @@ HOLDER_KINDS: tuple[HolderKind, ...] = (
     "ours_draining",
     "ours_stale",
     "foreign",
+    "unknown",
 )
 
 
@@ -345,10 +347,11 @@ class PortHolder:
     pid: int | None = None
     image: str | None = None
     #: Whether ``kind`` is a fact rather than a fallback (7.70.0, rescue spec
-    #: fact M). False only for a holder that could not be identified -- the
-    #: lookup failed or timed out -- which is still reported as ``foreign`` so
-    #: a reader that predates this key behaves exactly as before, while a new
-    #: reader can treat "could not tell" as "alive, be patient" instead.
+    #: fact M). False only for a holder that could not be identified: the
+    #: process could not be found, or its command line could not be read
+    #: (W5). Such a holder is reported with kind ``unknown`` so a reader can
+    #: treat "could not tell" as "alive, be patient"; ``identified`` remains
+    #: for the readers that understand only the kind they were written for.
     identified: bool = True
 
     def as_dict(self) -> dict[str, Any]:
@@ -373,10 +376,11 @@ def classify_port_holder(settings: Any, state: ServerState) -> PortHolder:
     the case the old bind test got wrong.
 
     The order is the audit's (§5.1): the pid we can see, then the image, then
-    the reply. A holder that cannot be identified is **not** called foreign
-    here -- it is called foreign, and the shell then holds that answer against
-    a grace window (``foreign_grace_seconds``) before acting on it, because an
-    unidentifiable holder during our own startup is overwhelmingly us.
+    the reply. A holder we could not identify -- no pid at all, or a process
+    whose command line could not be read (W5) -- is **not** called foreign: it
+    is ``unknown``, which every shell maps to ``Holder::Unknown``. An image
+    name alone does not identify a process; only ``is_mcc`` or a read command
+    line does, and "cannot tell" must not be reported as "not ours".
     """
 
     host = (settings.host or "127.0.0.1").strip()
@@ -396,17 +400,23 @@ def classify_port_holder(settings: Any, state: ServerState) -> PortHolder:
     identity = identity_for_owner(owner)
     if identity is None:
         return PortHolder(
-            "foreign",
+            "unknown",
             pid=owner.pid if owner else None,
             image=owner.name if owner else None,
             identified=False,
         )
-    kind: HolderKind = "ours_stale" if identity.is_mcc else "foreign"
+    identified = identity.is_mcc or identity.command_readable
+    if identity.is_mcc:
+        kind: HolderKind = "ours_stale"
+    elif identified:
+        kind = "foreign"
+    else:
+        kind = "unknown"
     return PortHolder(
         kind,
         pid=identity.pid,
         image=identity.image,
-        identified=bool(identity.is_mcc or identity.image or identity.command),
+        identified=identified,
     )
 
 
@@ -1020,11 +1030,18 @@ class DesktopController:
                 known_pid=known_pid,
                 updating=updating,
             )
-        known = bool(identity.is_mcc or identity.image or identity.command)
+        # A positive identification says True; anything else with an unread
+        # command line says None ("could not tell"). An image name is not an
+        # identification -- that equivalence is what made a failed read
+        # notify the user that MCC's own server was a stranger (W5).
         return PortFacts(
             port_free=False,
             holder_pid=identity.pid,
-            holder_is_mcc=identity.is_mcc if known else None,
+            holder_is_mcc=(
+                identity.is_mcc
+                if identity.is_mcc or identity.command_readable
+                else None
+            ),
             holder_image=identity.image,
             known_pid=known_pid,
             updating=updating,
