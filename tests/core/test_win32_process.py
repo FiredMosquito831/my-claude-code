@@ -185,6 +185,106 @@ def test_an_empty_command_is_readable_not_unreadable(monkeypatch) -> None:
     assert identity.command_unreadable is False
 
 
+# --------------------------------------- class 60 is a C string (synthetic)
+
+
+class _SyntheticClass60:
+    """A fake ``ntdll`` that answers class 60 with one ``UNICODE_STRING``.
+
+    The real call is two-step: a size query, then a buffer holding the
+    ``UNICODE_STRING`` followed by the string its ``Buffer`` points at. This
+    writes that exact layout into the caller's buffer, so ``_query_command``'s
+    own parsing is what is under test -- no kernel, no WMI, no Windows.
+    """
+
+    def __init__(self, text: str, status: int = 0) -> None:
+        self.text = text
+        # ``NTSTATUS`` is a C ``int32``: values at or above 0x80000000 arrive
+        # negative, and the module compares the size query as unsigned.
+        self.status = status - (1 << 32) if status >= (1 << 31) else status
+        self.calls = 0
+
+    def NtQueryInformationProcess(
+        self, handle, info_class, buffer, size, written
+    ) -> int:
+        self.calls += 1
+        # ``wstring_at`` reads ``c_wchar`` units: two bytes on Windows (the
+        # real class-60 encoding), four on the Linux CI host. Writing the
+        # payload in the host's own unit keeps this test the same parsing
+        # everywhere; ``Length`` stays "two bytes per character", which is
+        # what ``_query_command`` divides by two.
+        units = (ctypes.c_wchar * len(self.text))(*self.text)
+        payload = ctypes.string_at(ctypes.addressof(units), ctypes.sizeof(units))
+        pointer_offset = win32_process._POINTER_OFFSET
+        pointer_size = win32_process._POINTER_SIZE
+        text_offset = pointer_offset + pointer_size
+        needed = text_offset + len(payload) + ctypes.sizeof(ctypes.c_wchar)
+        if buffer is None:
+            written._obj.value = needed
+            # A refusal has no size to ask for: it arrives on the size query.
+            return self.status or (0xC0000004 - (1 << 32))
+        if self.status:
+            return self.status
+        length = 2 * len(self.text)
+        buffer[0:2] = length.to_bytes(2, "little")
+        buffer[2:4] = (length + 2).to_bytes(2, "little")
+        buffer[pointer_offset:text_offset] = (
+            ctypes.addressof(buffer) + text_offset
+        ).to_bytes(pointer_size, "little")
+        buffer[text_offset : text_offset + len(payload)] = payload
+        written._obj.value = needed
+        return 0
+
+
+def test_a_class_60_command_is_cut_at_the_first_nul(monkeypatch) -> None:
+    """The release-runner shape: a service command line carries NUL separators.
+
+    WMI's ``CommandLine`` is a C string, so the tail past the first NUL is not
+    part of the command. Measured verbatim on the Windows suite runner.
+    """
+
+    monkeypatch.setattr(
+        win32_process,
+        "_ntdll",
+        _SyntheticClass60(
+            "C:\\Windows\\system32\\wbem\\wmiprvse.exe\x00-secured\x00-Embedding"
+        ),
+    )
+
+    assert win32_process._query_command(1234) == (
+        "C:\\Windows\\system32\\wbem\\wmiprvse.exe",
+        False,
+    )
+
+
+def test_a_class_60_command_without_a_nul_is_unchanged(monkeypatch) -> None:
+    command = '"C:\\x\\python.exe" -m my_claude_code.cli.entrypoints'
+    monkeypatch.setattr(win32_process, "_ntdll", _SyntheticClass60(command))
+
+    assert win32_process._query_command(1234) == (command, False)
+
+
+def test_a_class_60_command_still_gets_the_p1_normalisation(monkeypatch) -> None:
+    monkeypatch.setattr(win32_process, "_ntdll", _SyntheticClass60("  a\r\nb\tc  "))
+
+    assert win32_process._query_command(1234) == ("a  b c", False)
+
+
+def test_an_empty_class_60_payload_is_a_read_empty_command(monkeypatch) -> None:
+    monkeypatch.setattr(win32_process, "_ntdll", _SyntheticClass60(""))
+
+    assert win32_process._query_command(1234) == (None, False)
+
+
+def test_a_refused_class_60_read_is_unreadable(monkeypatch) -> None:
+    fake = _SyntheticClass60("never read", status=0xC000010A)
+    monkeypatch.setattr(win32_process, "_ntdll", fake)
+
+    assert win32_process._query_command(1234) == (None, True)
+    # A refusal has no size to ask for: the refusal itself is the answer.
+    assert fake.calls == 1
+
+
 # --------------------------------------------------------------- the listeners
 
 #: A recorded ``netstat -ano`` block: two IPv4 listeners, the same two on IPv6,
