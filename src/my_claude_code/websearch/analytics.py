@@ -270,6 +270,15 @@ _TOOL_KIND_POSITION = _INSERT_COLUMNS.index("tool_kind")
 _SKIPPED_ROWS_KEY = "chain_skipped_rows_v1"
 #: Set in ``search_log_meta`` when any ``web_fetch`` row exists in ``search_log``.
 _WEBFETCH_ROWS_KEY = "webfetch_rows_v1"
+#: Set in ``search_log_meta`` when a scan of ``search_log`` found no
+#: ``web_fetch`` row. The scan costs 1.155 s and 32.5 MB on a populated
+#: database, and until 8.86.25 its negative result was not recorded, so every
+#: reader connection paid it again (``_initialize_schema``). Recording it is
+#: safe because a later ``web_fetch`` row sets ``_WEBFETCH_ROWS_KEY`` in the
+#: same transaction as the insert (``_insert_rows``), and that positive marker
+#: is tested first -- this one only suppresses a repeat of a probe that already
+#: proved nothing was there.
+_WEBFETCH_PROBE_KEY = "webfetch_probe_v1"
 _MARK_SKIPPED_ROWS_SQL = (
     "INSERT OR IGNORE INTO search_log_meta (key, value) VALUES (?, '1')"
 )
@@ -1851,6 +1860,22 @@ def _may_hold_webfetch_rows(connection: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _webfetch_probe_recorded(connection: sqlite3.Connection) -> bool:
+    """Whether a scan already proved ``search_log`` holds no ``web_fetch`` row.
+
+    One primary-key lookup, taken only when ``_WEBFETCH_ROWS_KEY`` is absent.
+    Without it a populated database with no ``web_fetch`` rows re-ran the scan
+    (1.155 s / 32.5 MB) on every reader connection.
+    """
+    try:
+        row = connection.execute(
+            "SELECT 1 FROM search_log_meta WHERE key = ?", (_WEBFETCH_PROBE_KEY,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return row is not None
+
+
 def _attempt_filter_where(
     *,
     provider: str | None,
@@ -2880,14 +2905,23 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
             column,
             f"ALTER TABLE search_route_log ADD COLUMN {column} {column_def}",
         )
-    if (
-        not _may_hold_webfetch_rows(connection)
-        and connection.execute(
+    if not _may_hold_webfetch_rows(connection) and not _webfetch_probe_recorded(
+        connection
+    ):
+        # The probe is a full scan of ``search_log``; its result is recorded
+        # either way. A positive result has always marked itself, and a
+        # negative one now does too -- otherwise the next reader connection
+        # (``_connect_reader`` runs this function) paid the scan again. The
+        # positive marker keeps the ``has_webfetch`` default clause on
+        # databases that hold fetch rows exactly as before; a database with
+        # none keeps the SQL, and so the plan, it ran before this marker.
+        if connection.execute(
             "SELECT 1 FROM search_log"
             " WHERE provider = 'web_fetch' OR tool_kind = 'web_fetch' LIMIT 1"
-        ).fetchone()
-    ):
-        connection.execute(_MARK_SKIPPED_ROWS_SQL, (_WEBFETCH_ROWS_KEY,))
+        ).fetchone():
+            connection.execute(_MARK_SKIPPED_ROWS_SQL, (_WEBFETCH_ROWS_KEY,))
+        else:
+            connection.execute(_MARK_SKIPPED_ROWS_SQL, (_WEBFETCH_PROBE_KEY,))
     connection.executescript(_POST_MIGRATION_SCHEMA)
     connection.commit()
 
