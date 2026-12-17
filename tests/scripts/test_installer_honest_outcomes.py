@@ -815,6 +815,7 @@ def test_the_ps1_main_flow_exits_1_for_an_untakeable_lock_and_returns_for_a_live
 
 
 PS_CONFIRM_FUNCTIONS = (
+    "Get-MccProcessTable",
     "Get-HealthAnswerPid",
     "Test-AnswerIsFromStartedServer",
     "Get-ChildFailureDetail",
