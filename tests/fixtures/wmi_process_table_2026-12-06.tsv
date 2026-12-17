@@ -1,0 +1,424 @@
+0	0	System Idle Process	2026-12-06T13:19:53Z	
+4	0	System	2026-12-06T13:19:53Z	
+236	4	Secure System	2026-12-06T13:19:49Z	
+280	4	Registry	2026-12-06T13:19:49Z	
+852	4	smss.exe	2026-12-06T13:19:53Z	
+1392	1304	csrss.exe	2026-12-06T13:20:00Z	
+1556	1304	wininit.exe	2026-12-06T13:20:03Z	
+1568	1548	csrss.exe	2026-12-06T13:20:03Z	
+1628	1548	winlogon.exe	2026-12-06T13:20:04Z	
+1704	1556	services.exe	2026-12-06T13:20:04Z	
+1748	1556	LsaIso.exe	2026-12-06T13:20:04Z	
+1756	1556	lsass.exe	2026-12-06T13:20:04Z	
+1852	1556	fontdrvhost.exe	2026-12-06T13:20:05Z	
+1848	1628	fontdrvhost.exe	2026-12-06T13:20:05Z	
+1960	1704	svchost.exe	2026-12-06T13:20:06Z	
+2032	1704	WUDFHost.exe	2026-12-06T13:20:08Z	
+1032	1704	svchost.exe	2026-12-06T13:20:08Z	
+1160	1704	WUDFHost.exe	2026-12-06T13:20:08Z	
+1140	1628	dwm.exe	2026-12-06T13:20:08Z	
+2176	1704	svchost.exe	2026-12-06T13:20:08Z	
+2192	1704	svchost.exe	2026-12-06T13:20:08Z	
+2200	1704	svchost.exe	2026-12-06T13:20:08Z	
+2208	1704	svchost.exe	2026-12-06T13:20:08Z	
+2216	1704	svchost.exe	2026-12-06T13:20:08Z	
+2224	1704	svchost.exe	2026-12-06T13:20:08Z	
+2428	1704	svchost.exe	2026-12-06T13:20:08Z	
+2532	1704	svchost.exe	2026-12-06T13:20:08Z	
+2652	1704	svchost.exe	2026-12-06T13:20:08Z	
+2760	1704	svchost.exe	2026-12-06T13:20:08Z	
+2800	1704	svchost.exe	2026-12-06T13:20:08Z	
+2996	1704	svchost.exe	2026-12-06T13:20:08Z	
+3200	1704	vmms.exe	2026-12-06T13:20:09Z	
+3292	1704	svchost.exe	2026-12-06T13:20:09Z	
+3412	1704	svchost.exe	2026-12-06T13:20:09Z	
+3424	1704	WUDFHost.exe	2026-12-06T13:20:09Z	
+3464	1704	NVDisplay.Container.exe	2026-12-06T13:20:09Z	
+3496	1704	svchost.exe	2026-12-06T13:20:09Z	
+3612	1704	atiesrxx.exe	2026-12-06T13:20:09Z	
+3624	1704	amdfendrsr.exe	2026-12-06T13:20:09Z	
+3660	1704	svchost.exe	2026-12-06T13:20:09Z	
+3768	2192	powershell.exe	2026-12-06T13:20:09Z	
+4036	1704	svchost.exe	2026-12-06T13:20:10Z	
+4224	3464	NVDisplay.Container.exe	2026-12-06T13:20:11Z	
+4316	2176	dasHost.exe	2026-12-06T13:20:11Z	
+4432	1704	svchost.exe	2026-12-06T13:20:11Z	
+4440	3612	atieclxx.exe	2026-12-06T13:20:11Z	
+4496	4	Memory Compression	2026-12-06T13:20:11Z	
+4580	1704	svchost.exe	2026-12-06T13:20:11Z	
+4720	1704	svchost.exe	2026-12-06T13:20:12Z	
+4804	1704	svchost.exe	2026-12-06T13:20:12Z	
+4904	1704	spoolsv.exe	2026-12-06T13:20:12Z	
+5060	3768	conhost.exe	2026-12-06T13:20:12Z	
+5116	1704	svchost.exe	2026-12-06T13:20:12Z	
+5192	1704	AsusPTPService.exe	2026-12-06T13:20:12Z	
+5224	1704	AnyDesk.exe	2026-12-06T13:20:12Z	
+5236	1704	svchost.exe	2026-12-06T13:20:12Z	
+5268	1704	DAX3API.exe	2026-12-06T13:20:12Z	
+5304	1704	vmcompute.exe	2026-12-06T13:20:12Z	
+5328	1704	OfficeClickToRun.exe	2026-12-06T13:20:12Z	
+5348	1704	svchost.exe	2026-12-06T13:20:12Z	
+5356	1704	svchost.exe	2026-12-06T13:20:12Z	
+5376	1704	MpDefenderCoreService.exe	2026-12-06T13:20:12Z	
+5396	1704	ProtonVPNService.exe	2026-12-06T13:20:12Z	
+5404	1704	RtkAudUService64.exe	2026-12-06T13:20:12Z	
+5420	1704	svchost.exe	2026-12-06T13:20:12Z	
+5428	1704	ss_conn_service2.exe	2026-12-06T13:20:12Z	
+5440	1704	pservice.exe	2026-12-06T13:20:12Z	
+5448	1704	ss_conn_service.exe	2026-12-06T13:20:12Z	
+5484	1704	nvcontainer.exe	2026-12-06T13:20:12Z	
+5504	1704	sunshinesvc.exe	2026-12-06T13:20:12Z	
+5572	1704	launcher-x64.exe	2026-12-06T13:20:12Z	
+5584	1704	vds.exe	2026-12-06T13:20:12Z	
+5604	1704	wslservice.exe	2026-12-06T13:20:12Z	
+5620	1704	MsMpEng.exe	2026-12-06T13:20:12Z	
+5644	1704	tailscaled.exe	2026-12-06T13:20:12Z	
+5948	5572	conhost.exe	2026-12-06T13:20:12Z	
+6004	1704	svchost.exe	2026-12-06T13:20:12Z	
+7996	5644	tailscaled.exe	2026-12-06T13:20:13Z	
+4872	2208	NgcIso.exe	2026-12-06T13:20:14Z	
+8156	5504	sunshine.exe	2026-12-06T13:20:15Z	
+7444	8156	conhost.exe	2026-12-06T13:20:15Z	
+7468	1704	svchost.exe	2026-12-06T13:20:15Z	
+8288	1704	svchost.exe	2026-12-06T13:20:15Z	
+8328	1704	cowork-svc.exe	2026-12-06T13:20:15Z	
+8336	1704	codex-windows-sandbox-service.exe	2026-12-06T13:20:15Z	
+8700	4804	wlanext.exe	2026-12-06T13:20:15Z	
+8896	5396	ProtonVPN.NrptWatchdog.exe	2026-12-06T13:20:16Z	
+8904	8896	conhost.exe	2026-12-06T13:20:16Z	
+9152	1704	svchost.exe	2026-12-06T13:20:17Z	
+6352	5376	DefenderAiPlatformHost.exe	2026-12-06T13:20:18Z	
+9588	5268	DAX3API.exe	2026-12-06T13:20:22Z	
+9652	5620	DefenderSessionHelper.exe	2026-12-06T13:20:22Z	
+9812	2192	sihost.exe	2026-12-06T13:20:23Z	C:\Windows\system32\sihost.exe
+9864	1704	svchost.exe	2026-12-06T13:20:23Z	C:\Windows\system32\svchost.exe
+9872	1704	svchost.exe	2026-12-06T13:20:23Z	C:\Windows\system32\svchost.exe
+9880	1704	svchost.exe	2026-12-06T13:20:23Z	C:\Windows\system32\svchost.exe
+9968	1704	svchost.exe	2026-12-06T13:20:23Z	C:\Windows\system32\svchost.exe
+3700	2192	taskhostw.exe	2026-12-06T13:20:23Z	C:\Windows\system32\taskhostw.exe
+10372	10304	explorer.exe	2026-12-06T13:20:24Z	C:\Windows\Explorer.EXE
+10796	2192	GHelper.exe	2026-12-06T13:20:25Z	
+10980	2192	PowerToys.exe	2026-12-06T13:20:27Z	C:\Users\demo\AppData\Local\PowerToys\PowerToys.exe
+11036	1704	svchost.exe	2026-12-06T13:20:27Z	C:\Windows\system32\svchost.exe
+10172	1960	WmiPrvSE.exe	2026-12-06T13:20:32Z	
+9300	1704	com.docker.service	2026-12-06T13:20:32Z	
+11600	1960	SearchHost.exe	2026-12-06T13:20:33Z	C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe
+11608	1960	StartMenuExperienceHost.exe	2026-12-06T13:20:33Z	C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe
+11884	1960	WidgetBoard.exe	2026-12-06T13:20:33Z	C:\Program Files\WindowsApps\MicrosoftWindows.Client.WebExperience_526.28801.60.0_x64__cw5n1h2txyewy\WidgetBoard.exe
+12284	1960	RuntimeBroker.exe	2026-12-06T13:20:34Z	C:\Windows\System32\RuntimeBroker.exe
+6976	1704	svchost.exe	2026-12-06T13:20:34Z	C:\Windows\system32\svchost.exe
+12736	5484	nvcontainer.exe	2026-12-06T13:20:35Z	
+12796	5484	nvcontainer.exe	2026-12-06T13:20:35Z	C:\Program Files\NVIDIA Corporation\NvContainer\nvcontainer.exe
+11944	11600	msedgewebview2.exe	2026-12-06T13:20:36Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+13440	11944	msedgewebview2.exe	2026-12-06T13:20:36Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+13980	10372	SecurityHealthSystray.exe	2026-12-06T13:20:38Z	C:\Windows\System32\SecurityHealthSystray.exe
+14024	11944	msedgewebview2.exe	2026-12-06T13:20:38Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+14048	11944	msedgewebview2.exe	2026-12-06T13:20:38Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+14068	1704	SecurityHealthService.exe	2026-12-06T13:20:38Z	
+14168	11944	msedgewebview2.exe	2026-12-06T13:20:38Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+13452	11944	msedgewebview2.exe	2026-12-06T13:20:38Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+7348	10372	SetPoint.exe	2026-12-06T13:20:38Z	C:\Program Files\Logitech\SetPointP\SetPoint.exe
+8512	7348	KHALMNPR.exe	2026-12-06T13:20:39Z	C:\Program Files\Common Files\LogiShrd\KHAL3\KHALMNPR.EXE
+14788	1704	svchost.exe	2026-12-06T13:20:39Z	
+15100	10372	screenshotreader.exe	2026-12-06T13:20:39Z	C:\Program Files (x86)\ABBYY FineReader 16\screenshotreader.exe
+14980	2176	ctfmon.exe	2026-12-06T13:20:41Z	
+14676	5440	parsecd.exe	2026-12-06T13:20:43Z	
+5384	1960	TextInputHost.exe	2026-12-06T13:20:43Z	C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe
+7684	14676	parsecd.exe	2026-12-06T13:20:44Z	C:\Program Files\Parsec\parsecd.exe
+8184	10372	Rclone UI.exe	2026-12-06T13:20:51Z	C:\Program Files\Rclone UI\Rclone UI.exe
+14464	8184	Rclone UI.exe	2026-12-06T13:20:51Z	C:\Program Files\Rclone UI\Rclone UI.exe
+15936	8184	msedgewebview2.exe	2026-12-06T13:20:51Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+15980	15936	msedgewebview2.exe	2026-12-06T13:20:51Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+12568	15936	msedgewebview2.exe	2026-12-06T13:20:52Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+3792	15936	msedgewebview2.exe	2026-12-06T13:20:52Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+16912	15936	msedgewebview2.exe	2026-12-06T13:20:52Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+17244	15936	msedgewebview2.exe	2026-12-06T13:20:52Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+15048	17188	powershell.exe	2026-12-06T13:20:52Z	C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+15248	15048	conhost.exe	2026-12-06T13:20:52Z	C:\Windows\system32\conhost.exe
+17076	15936	msedgewebview2.exe	2026-12-06T13:20:52Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+18120	1960	ShellExperienceHost.exe	2026-12-06T13:20:53Z	C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe
+18392	15048	rclone.exe	2026-12-06T13:20:53Z	C:\rclone-v1.70.2-windows-amd64\rclone.exe
+18604	1960	RuntimeBroker.exe	2026-12-06T13:20:53Z	C:\Windows\System32\RuntimeBroker.exe
+18648	18508	GeminiAppLauncher.exe	2026-12-06T13:20:53Z	C:\Users\demo\AppData\Local\Google\Gemini\app-1.24.1\GeminiAppLauncher.exe
+18972	18648	GeminiCrashpadHandler.exe	2026-12-06T13:20:53Z	C:\Users\demo\AppData\Local\Google\Gemini\app-1.24.1\GeminiCrashpadHandler.exe
+19176	10372	AnyDesk.exe	2026-12-06T13:20:53Z	C:\Program Files (x86)\AnyDesk\AnyDesk.exe
+18276	18936	Lightshot.exe	2026-12-06T13:20:54Z	C:\Program Files (x86)\Skillbrains\lightshot\5.5.0.7\Lightshot.exe
+19120	2192	RtkAudUService64.exe	2026-12-06T13:20:54Z	C:\Windows\System32\DriverStore\FileRepository\realtekservice.inf_amd64_719a4f3eb3c3c65a\RtkAudUService64.exe
+19008	8184	rclone.exe	2026-12-06T13:20:54Z	C:\rclone-v1.70.2-windows-amd64\rclone.exe
+19040	19008	conhost.exe	2026-12-06T13:20:54Z	C:\Windows\system32\conhost.exe
+17468	19288	Taskmgr.exe	2026-12-06T13:20:54Z	
+19292	10372	tailscale-ipn.exe	2026-12-06T13:20:55Z	C:\Program Files\Tailscale\tailscale-ipn.exe
+20252	10980	PowerToys.AlwaysOnTop.exe	2026-12-06T13:21:00Z	C:\Users\demo\AppData\Local\PowerToys\PowerToys.AlwaysOnTop.exe
+18012	10980	PowerToys.Awake.exe	2026-12-06T13:21:00Z	C:\Users\demo\AppData\Local\PowerToys\PowerToys.Awake.exe
+17936	10980	PowerToys.ColorPickerUI.exe	2026-12-06T13:21:00Z	C:\Users\demo\AppData\Local\PowerToys\PowerToys.ColorPickerUI.exe
+17912	10980	PowerToys.CropAndLock.exe	2026-12-06T13:21:00Z	C:\Users\demo\AppData\Local\PowerToys\PowerToys.CropAndLock.exe
+19632	10980	PowerToys.FancyZones.exe	2026-12-06T13:21:00Z	C:\Users\demo\AppData\Local\PowerToys\PowerToys.FancyZones.exe
+5900	14748	Microsoft.CmdPal.UI.exe	2026-12-06T13:21:00Z	C:\Program Files\WindowsApps\Microsoft.CommandPalette_0.6.2963.0_x64__8wekyb3d8bbwe\Microsoft.CmdPal.UI.exe
+21024	10980	PowerToys.KeyboardManagerEngine.exe	2026-12-06T13:21:03Z	C:\Users\demo\AppData\Local\PowerToys\KeyboardManagerEngine\PowerToys.KeyboardManagerEngine.exe
+21132	10980	PowerToys.Peek.UI.exe	2026-12-06T13:21:03Z	C:\Users\demo\AppData\Local\PowerToys\WinUI3Apps\PowerToys.Peek.UI.exe
+21296	10980	PowerToys.PowerLauncher.exe	2026-12-06T13:21:04Z	C:\Users\demo\AppData\Local\PowerToys\PowerToys.PowerLauncher.exe
+16552	1960	WindowsPackageManagerServer.exe	2026-12-06T13:21:07Z	C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.29.380.0_x64__8wekyb3d8bbwe\WindowsPackageManagerServer.exe
+8208	10372	cmd.exe	2026-12-06T13:21:26Z	C:\Windows\system32\cmd.exe
+8504	8208	conhost.exe	2026-12-06T13:21:26Z	C:\Windows\system32\conhost.exe
+2752	1960	OpenConsole.exe	2026-12-06T13:21:26Z	C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\OpenConsole.exe
+16124	1960	WindowsTerminal.exe	2026-12-06T13:21:26Z	C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe
+4324	10372	MyClaudeCode.exe	2026-12-06T13:21:29Z	C:\Users\demo\AppData\Local\Programs\My Claude Code\MyClaudeCode.exe
+19196	4324	msedgewebview2.exe	2026-12-06T13:21:29Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+16344	19196	msedgewebview2.exe	2026-12-06T13:21:29Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+16320	19196	msedgewebview2.exe	2026-12-06T13:21:29Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+16260	19196	msedgewebview2.exe	2026-12-06T13:21:29Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+6200	19196	msedgewebview2.exe	2026-12-06T13:21:29Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+19252	4324	mcc-server.exe	2026-12-06T13:21:36Z	C:\Users\demo\.local\bin\mcc-server.exe
+3212	19252	conhost.exe	2026-12-06T13:21:36Z	C:\Windows\system32\conhost.exe
+12792	19252	python.exe	2026-12-06T13:21:36Z	C:\Users\demo\AppData\Roaming\uv\tools\my-claude-code\Scripts\python.exe
+9604	12792	python.exe	2026-12-06T13:21:36Z	C:\Users\demo\AppData\Roaming\uv\python\cpython-3.14.0-windows-x86_64-none\python.exe
+19472	1960	WidgetService.exe	2026-12-06T13:21:38Z	C:\Program Files\WindowsApps\Microsoft.WidgetsPlatformRuntime_1.6.19.0_x64__8wekyb3d8bbwe\WidgetService\WidgetService.exe
+17768	1960	MicrosoftStartFeedProvider.exe	2026-12-06T13:21:38Z	C:\Program Files\WindowsApps\Microsoft.StartExperiencesApp_1.398.9.0_x64__8wekyb3d8bbwe\MicrosoftStartFeedProvider\MicrosoftStartFeedProvider.exe
+10860	16124	OpenConsole.exe	2026-12-06T13:21:45Z	C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\OpenConsole.exe
+14312	16124	powershell.exe	2026-12-06T13:21:45Z	C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+2184	1704	svchost.exe	2026-12-06T13:21:47Z	C:\Windows\system32\svchost.exe
+2616	19196	msedgewebview2.exe	2026-12-06T13:22:03Z	C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe
+12056	13100	vmmemCmZygote	2026-12-06T13:22:07Z	
+17024	14312	claude.exe	2026-12-06T13:22:14Z	C:\Users\demo\.local\bin\claude.exe
+10712	17024	cmd.exe	2026-12-06T13:22:18Z	C:\Windows\system32\cmd.exe
+19580	10712	conhost.exe	2026-12-06T13:22:18Z	C:\Windows\system32\conhost.exe
+11844	17024	cmd.exe	2026-12-06T13:22:18Z	C:\Windows\system32\cmd.exe
+12768	11844	conhost.exe	2026-12-06T13:22:18Z	C:\Windows\system32\conhost.exe
+5808	10712	node.exe	2026-12-06T13:22:18Z	C:\Program Files\nodejs\node.exe
+16412	17024	node.exe	2026-12-06T13:22:18Z	C:\Program Files\nodejs\node.exe
+12320	16412	conhost.exe	2026-12-06T13:22:18Z	C:\Windows\system32\conhost.exe
+18644	11844	node.exe	2026-12-06T13:22:18Z	C:\Program Files\nodejs\node.exe
+10208	17024	node.exe	2026-12-06T13:22:18Z	C:\Program Files\nodejs\node.exe
+21308	10208	conhost.exe	2026-12-06T13:22:18Z	C:\Windows\system32\conhost.exe
+12892	10208	node.exe	2026-12-06T13:22:18Z	C:\Program Files\nodejs\node.exe
+4060	12892	conhost.exe	2026-12-06T13:22:18Z	C:\Windows\system32\conhost.exe
+12836	12892	python.exe	2026-12-06T13:22:22Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\venvs\camoufox-ea1a7c96\Scripts\python.exe
+12460	12836	python.exe	2026-12-06T13:22:22Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\tools\python\cpython-3.13-windows-x86_64-none\python.exe
+15636	5808	cmd.exe	2026-12-06T13:22:22Z	C:\Windows\system32\cmd.exe
+17200	15636	node.exe	2026-12-06T13:22:22Z	C:\Program Files\nodejs\node.exe
+14084	18644	cmd.exe	2026-12-06T13:22:22Z	C:\Windows\system32\cmd.exe
+6184	14084	node.exe	2026-12-06T13:22:22Z	C:\Program Files\nodejs\node.exe
+20500	16124	OpenConsole.exe	2026-12-06T13:22:34Z	C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\OpenConsole.exe
+19892	16124	powershell.exe	2026-12-06T13:22:34Z	C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+2000	19892	claude.exe	2026-12-06T13:22:35Z	C:\Users\demo\.local\bin\claude.exe
+18028	1704	svchost.exe	2026-12-06T13:22:35Z	
+1308	8208	claude.exe	2026-12-06T13:22:37Z	C:\Users\demo\.local\bin\claude.exe
+18360	1704	svchost.exe	2026-12-06T13:22:37Z	
+15200	1704	svchost.exe	2026-12-06T13:22:38Z	
+8212	2000	cmd.exe	2026-12-06T13:22:39Z	C:\Windows\system32\cmd.exe
+17596	8212	conhost.exe	2026-12-06T13:22:39Z	C:\Windows\system32\conhost.exe
+21164	2000	cmd.exe	2026-12-06T13:22:39Z	C:\Windows\system32\cmd.exe
+10628	21164	conhost.exe	2026-12-06T13:22:39Z	C:\Windows\system32\conhost.exe
+7976	8212	node.exe	2026-12-06T13:22:39Z	C:\Program Files\nodejs\node.exe
+12920	2000	node.exe	2026-12-06T13:22:39Z	C:\Program Files\nodejs\node.exe
+13328	12920	conhost.exe	2026-12-06T13:22:39Z	C:\Windows\system32\conhost.exe
+8020	21164	node.exe	2026-12-06T13:22:39Z	C:\Program Files\nodejs\node.exe
+9784	2000	node.exe	2026-12-06T13:22:39Z	C:\Program Files\nodejs\node.exe
+12932	9784	conhost.exe	2026-12-06T13:22:39Z	C:\Windows\system32\conhost.exe
+3340	9784	node.exe	2026-12-06T13:22:42Z	C:\Program Files\nodejs\node.exe
+3116	3340	conhost.exe	2026-12-06T13:22:42Z	C:\Windows\system32\conhost.exe
+10856	7976	cmd.exe	2026-12-06T13:22:44Z	C:\Windows\system32\cmd.exe
+11460	8020	cmd.exe	2026-12-06T13:22:44Z	C:\Windows\system32\cmd.exe
+8120	10856	node.exe	2026-12-06T13:22:44Z	C:\Program Files\nodejs\node.exe
+5824	11460	node.exe	2026-12-06T13:22:44Z	C:\Program Files\nodejs\node.exe
+3272	3340	python.exe	2026-12-06T13:22:46Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\venvs\camoufox-ea1a7c96\Scripts\python.exe
+15564	3272	python.exe	2026-12-06T13:22:46Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\tools\python\cpython-3.13-windows-x86_64-none\python.exe
+9808	1308	cmd.exe	2026-12-06T13:22:51Z	C:\Windows\system32\cmd.exe
+21184	9808	conhost.exe	2026-12-06T13:22:51Z	C:\Windows\system32\conhost.exe
+10220	1308	node.exe	2026-12-06T13:22:51Z	C:\Program Files\nodejs\node.exe
+13480	10220	conhost.exe	2026-12-06T13:22:51Z	C:\Windows\system32\conhost.exe
+3732	9808	node.exe	2026-12-06T13:22:51Z	C:\Program Files\nodejs\node.exe
+5048	1308	node.exe	2026-12-06T13:22:51Z	C:\Program Files\nodejs\node.exe
+12548	5048	conhost.exe	2026-12-06T13:22:51Z	C:\Windows\system32\conhost.exe
+9468	5048	node.exe	2026-12-06T13:22:51Z	C:\Program Files\nodejs\node.exe
+7636	9468	conhost.exe	2026-12-06T13:22:51Z	C:\Windows\system32\conhost.exe
+7204	9468	python.exe	2026-12-06T13:22:54Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\venvs\camoufox-ea1a7c96\Scripts\python.exe
+21068	7204	python.exe	2026-12-06T13:22:54Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\tools\python\cpython-3.13-windows-x86_64-none\python.exe
+20964	3732	cmd.exe	2026-12-06T13:22:55Z	C:\Windows\system32\cmd.exe
+824	20964	node.exe	2026-12-06T13:22:55Z	C:\Program Files\nodejs\node.exe
+4848	10372	chrome.exe	2026-12-06T13:23:35Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+15652	4848	chrome.exe	2026-12-06T13:23:35Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+20936	4848	chrome.exe	2026-12-06T13:23:36Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+15992	4848	chrome.exe	2026-12-06T13:23:36Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+4668	4848	chrome.exe	2026-12-06T13:23:36Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+12860	4848	chrome.exe	2026-12-06T13:23:36Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+9136	4848	chrome.exe	2026-12-06T13:23:37Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+1880	4848	chrome.exe	2026-12-06T13:23:37Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+11700	4848	chrome.exe	2026-12-06T13:23:38Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+4152	4848	chrome.exe	2026-12-06T13:23:38Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+19036	4848	chrome.exe	2026-12-06T13:23:38Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+11280	4848	chrome.exe	2026-12-06T13:23:40Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+15904	4848	chrome.exe	2026-12-06T13:23:42Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+10880	4848	chrome.exe	2026-12-06T13:23:42Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+7388	4848	chrome.exe	2026-12-06T13:23:42Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+5088	4848	chrome.exe	2026-12-06T13:23:47Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+10204	4848	chrome.exe	2026-12-06T13:23:47Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+20264	4848	chrome.exe	2026-12-06T13:23:48Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+9428	16124	OpenConsole.exe	2026-12-06T13:23:51Z	C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\OpenConsole.exe
+20076	16124	powershell.exe	2026-12-06T13:23:51Z	C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+10464	4848	chrome.exe	2026-12-06T13:23:53Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+11364	1960	DataExchangeHost.exe	2026-12-06T13:23:55Z	C:\Windows\System32\DataExchangeHost.exe
+13376	4848	chrome.exe	2026-12-06T13:23:56Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+15572	4848	chrome.exe	2026-12-06T13:23:56Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+19332	4848	chrome.exe	2026-12-06T13:24:01Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+12968	4848	chrome.exe	2026-12-06T13:24:03Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+4456	4848	chrome.exe	2026-12-06T13:24:04Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+18724	4848	chrome.exe	2026-12-06T13:24:07Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+20160	16124	OpenConsole.exe	2026-12-06T13:24:09Z	C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\OpenConsole.exe
+19224	16124	powershell.exe	2026-12-06T13:24:09Z	C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+5712	19224	claude.exe	2026-12-06T13:24:10Z	C:\Users\demo\.local\bin\claude.exe
+8368	4848	chrome.exe	2026-12-06T13:24:11Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+15280	4848	chrome.exe	2026-12-06T13:24:12Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+21676	4848	chrome.exe	2026-12-06T13:24:13Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+22864	5712	cmd.exe	2026-12-06T13:24:14Z	C:\Windows\system32\cmd.exe
+22872	22864	conhost.exe	2026-12-06T13:24:14Z	C:\Windows\system32\conhost.exe
+22984	22864	node.exe	2026-12-06T13:24:14Z	C:\Program Files\nodejs\node.exe
+23016	5712	node.exe	2026-12-06T13:24:14Z	C:\Program Files\nodejs\node.exe
+23028	23016	conhost.exe	2026-12-06T13:24:14Z	C:\Windows\system32\conhost.exe
+23172	5712	node.exe	2026-12-06T13:24:14Z	C:\Program Files\nodejs\node.exe
+23192	23172	conhost.exe	2026-12-06T13:24:14Z	C:\Windows\system32\conhost.exe
+23472	22880	Discord.exe	2026-12-06T13:24:15Z	C:\Users\demo\AppData\Local\Discord\app-1.0.9271\Discord.exe
+23508	4848	chrome.exe	2026-12-06T13:24:15Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+22600	23172	node.exe	2026-12-06T13:24:15Z	C:\Program Files\nodejs\node.exe
+22632	22600	conhost.exe	2026-12-06T13:24:15Z	C:\Windows\system32\conhost.exe
+17608	4848	chrome.exe	2026-12-06T13:24:16Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+22300	23472	Discord.exe	2026-12-06T13:24:16Z	C:\Users\demo\AppData\Local\Discord\app-1.0.9271\Discord.exe
+22972	23472	Discord.exe	2026-12-06T13:24:16Z	C:\Users\demo\AppData\Local\Discord\app-1.0.9271\Discord.exe
+23040	23472	Discord.exe	2026-12-06T13:24:17Z	C:\Users\demo\AppData\Local\Discord\app-1.0.9271\Discord.exe
+24352	1960	dllhost.exe	2026-12-06T13:24:18Z	C:\Windows\system32\DllHost.exe
+24892	4848	chrome.exe	2026-12-06T13:24:19Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+25388	22600	python.exe	2026-12-06T13:24:20Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\venvs\camoufox-ea1a7c96\Scripts\python.exe
+25412	25388	python.exe	2026-12-06T13:24:20Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\tools\python\cpython-3.13-windows-x86_64-none\python.exe
+24120	23472	Discord.exe	2026-12-06T13:24:21Z	C:\Users\demo\AppData\Local\Discord\app-1.0.9271\Discord.exe
+25568	4848	chrome.exe	2026-12-06T13:24:22Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+24676	22984	cmd.exe	2026-12-06T13:24:23Z	C:\Windows\system32\cmd.exe
+10576	24676	node.exe	2026-12-06T13:24:23Z	C:\Program Files\nodejs\node.exe
+25804	23472	Discord.exe	2026-12-06T13:24:27Z	C:\Users\demo\AppData\Local\Discord\app-1.0.9271\Discord.exe
+19592	25828	DiscordSystemHelper.exe	2026-12-06T13:24:36Z	
+26360	24988	DiscordSystemHelper.exe	2026-12-06T13:24:37Z	
+27636	10372	ChatGPT.exe	2026-12-06T13:26:18Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+27632	27636	ChatGPT.exe	2026-12-06T13:26:18Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+13264	27636	ChatGPT.exe	2026-12-06T13:26:19Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+24084	27636	ChatGPT.exe	2026-12-06T13:26:19Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+22152	27636	ChatGPT.exe	2026-12-06T13:26:19Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+27484	27636	ChatGPT.exe	2026-12-06T13:26:25Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+27260	27636	ChatGPT.exe	2026-12-06T13:26:26Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+22724	27636	ChatGPT.exe	2026-12-06T13:26:26Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+22100	27484	codex.exe	2026-12-06T13:26:28Z	C:\Users\demo\AppData\Local\OpenAI\Codex\bin\05cc0fd428644ef6\codex.exe
+20268	22100	conhost.exe	2026-12-06T13:26:28Z	C:\Windows\system32\conhost.exe
+27264	27636	ChatGPT.exe	2026-12-06T13:26:35Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+26280	1704	svchost.exe	2026-12-06T13:26:35Z	
+29412	27636	codex-computer-use-swift.exe	2026-12-06T13:26:39Z	C:\Users\demo\AppData\Local\OpenAI\Codex\runtimes\cua_node\5649c8f9b0cb6b03\bin\node_modules\@oai\sky\bin\windows\swift\x64\codex-computer-use-swift.exe
+29464	29412	conhost.exe	2026-12-06T13:26:39Z	C:\Windows\system32\conhost.exe
+28072	27636	node.exe	2026-12-06T13:26:42Z	C:\Users\demo\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe
+29304	28072	conhost.exe	2026-12-06T13:26:42Z	C:\Windows\system32\conhost.exe
+28368	27636	codex.exe	2026-12-06T13:26:56Z	C:\Users\demo\AppData\Local\OpenAI\Codex\bin\05cc0fd428644ef6\codex.exe
+28420	28368	conhost.exe	2026-12-06T13:26:56Z	C:\Windows\system32\conhost.exe
+28628	1704	svchost.exe	2026-12-06T13:27:03Z	
+28520	27636	ChatGPT.exe	2026-12-06T13:27:06Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+30456	27636	ChatGPT.exe	2026-12-06T13:27:06Z	C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe
+30552	16124	OpenConsole.exe	2026-12-06T13:27:45Z	C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\OpenConsole.exe
+27140	16124	powershell.exe	2026-12-06T13:27:45Z	C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+26776	27140	claude.exe	2026-12-06T13:27:46Z	C:\Users\demo\.local\bin\claude.exe
+18488	26776	cmd.exe	2026-12-06T13:27:50Z	C:\Windows\system32\cmd.exe
+23696	18488	conhost.exe	2026-12-06T13:27:50Z	C:\Windows\system32\conhost.exe
+23576	26776	cmd.exe	2026-12-06T13:27:50Z	C:\Windows\system32\cmd.exe
+25172	23576	conhost.exe	2026-12-06T13:27:50Z	C:\Windows\system32\conhost.exe
+27524	18488	node.exe	2026-12-06T13:27:50Z	C:\Program Files\nodejs\node.exe
+27160	26776	node.exe	2026-12-06T13:27:50Z	C:\Program Files\nodejs\node.exe
+26720	23576	node.exe	2026-12-06T13:27:50Z	C:\Program Files\nodejs\node.exe
+25964	27160	conhost.exe	2026-12-06T13:27:50Z	C:\Windows\system32\conhost.exe
+30584	26776	node.exe	2026-12-06T13:27:51Z	C:\Program Files\nodejs\node.exe
+27432	30584	conhost.exe	2026-12-06T13:27:51Z	C:\Windows\system32\conhost.exe
+28940	30584	node.exe	2026-12-06T13:27:54Z	C:\Program Files\nodejs\node.exe
+22996	28940	conhost.exe	2026-12-06T13:27:54Z	C:\Windows\system32\conhost.exe
+23184	26720	cmd.exe	2026-12-06T13:27:57Z	C:\Windows\system32\cmd.exe
+31740	27524	cmd.exe	2026-12-06T13:27:57Z	C:\Windows\system32\cmd.exe
+27604	23184	node.exe	2026-12-06T13:27:57Z	C:\Program Files\nodejs\node.exe
+24132	31740	node.exe	2026-12-06T13:27:57Z	C:\Program Files\nodejs\node.exe
+6324	28940	python.exe	2026-12-06T13:27:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\venvs\camoufox-ea1a7c96\Scripts\python.exe
+30400	6324	python.exe	2026-12-06T13:27:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\tools\python\cpython-3.13-windows-x86_64-none\python.exe
+27464	25412	node.exe	2026-12-06T13:28:08Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\venvs\camoufox-ea1a7c96\Lib\site-packages\playwright\driver\node.exe
+30920	1960	RuntimeBroker.exe	2026-12-06T13:28:52Z	C:\Windows\System32\RuntimeBroker.exe
+22028	1704	svchost.exe	2026-12-06T13:30:04Z	C:\Windows\system32\svchost.exe
+31576	1960	AppActions.exe	2026-12-06T13:30:24Z	C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\AppActions.exe
+30640	27464	camoufox.exe	2026-12-06T13:31:57Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+24532	30640	camoufox.exe	2026-12-06T13:31:57Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+32292	24532	camoufox.exe	2026-12-06T13:31:57Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+28580	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+29784	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+22628	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+9820	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+30676	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+27352	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+22032	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+9824	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+6440	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+30312	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+5760	24532	camoufox.exe	2026-12-06T13:31:58Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+32704	24532	camoufox.exe	2026-12-06T13:31:59Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+26708	24532	camoufox.exe	2026-12-06T13:31:59Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+28004	24532	camoufox.exe	2026-12-06T13:32:07Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+21400	24532	camoufox.exe	2026-12-06T13:32:17Z	C:\Users\demo\.claude\plugins\data\camoufox-cloakbrowser-mcp\camoufox-overlay\156.0.1-beta.39-b38343bc\camoufox.exe
+28244	23812	Telegram.exe	2026-12-06T13:35:20Z	C:\Users\demo\AppData\Roaming\Telegram Desktop\Telegram.exe
+24156	9812	ShellHost.exe	2026-12-06T13:40:06Z	C:\Windows\System32\ShellHost.exe
+28392	4848	chrome.exe	2026-12-06T13:53:40Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+32312	2000	bash.exe	2026-12-06T13:55:26Z	C:\Program Files\Git\bin\bash.exe
+28440	32312	conhost.exe	2026-12-06T13:55:26Z	C:\Windows\system32\conhost.exe
+7112	32312	bash.exe	2026-12-06T13:55:26Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
+4692	7112	node.exe	2026-12-06T13:55:26Z	C:\Program Files\nodejs\node.exe
+13684	4848	chrome.exe	2026-12-06T14:11:55Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+30068	4848	chrome.exe	2026-12-06T14:12:01Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+26472	1704	svchost.exe	2026-12-06T14:16:49Z	
+4772	4848	chrome.exe	2026-12-06T14:19:18Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+10216	4848	chrome.exe	2026-12-06T14:19:20Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+26120	16124	OpenConsole.exe	2026-12-06T14:20:50Z	C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\OpenConsole.exe
+8576	16124	powershell.exe	2026-12-06T14:20:50Z	C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+13172	8576	claude.exe	2026-12-06T14:20:52Z	C:\Users\demo\.local\bin\claude.exe
+27792	13172	cmd.exe	2026-12-06T14:21:02Z	C:\Windows\system32\cmd.exe
+18424	27792	conhost.exe	2026-12-06T14:21:02Z	C:\Windows\system32\conhost.exe
+30512	13172	node.exe	2026-12-06T14:21:02Z	C:\Program Files\nodejs\node.exe
+26344	30512	conhost.exe	2026-12-06T14:21:02Z	C:\Windows\system32\conhost.exe
+9376	13172	node.exe	2026-12-06T14:21:02Z	C:\Program Files\nodejs\node.exe
+9712	9376	conhost.exe	2026-12-06T14:21:02Z	C:\Windows\system32\conhost.exe
+4876	27792	node.exe	2026-12-06T14:21:02Z	C:\Program Files\nodejs\node.exe
+8428	4876	cmd.exe	2026-12-06T14:21:18Z	C:\Windows\system32\cmd.exe
+31100	8428	node.exe	2026-12-06T14:21:18Z	C:\Program Files\nodejs\node.exe
+15508	13172	bash.exe	2026-12-06T14:27:36Z	C:\Program Files\Git\bin\bash.exe
+25332	15508	conhost.exe	2026-12-06T14:27:36Z	C:\Windows\system32\conhost.exe
+14420	15508	bash.exe	2026-12-06T14:27:36Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
+32380	14420	node.exe	2026-12-06T14:27:36Z	C:\Program Files\nodejs\node.exe
+31532	28336	vctip.exe	2026-12-06T14:29:08Z	C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\VCTIP.EXE
+748	1960	WmiPrvSE.exe	2026-12-06T14:29:13Z	
+26420	4848	chrome.exe	2026-12-06T14:29:17Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+25312	4848	chrome.exe	2026-12-06T14:30:49Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+26984	4580	audiodg.exe	2026-12-06T14:31:00Z	
+24168	2000	bash.exe	2026-12-06T14:31:33Z	C:\Program Files\Git\bin\bash.exe
+4576	24168	bash.exe	2026-12-06T14:31:33Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
+24768	4576	conhost.exe	2026-12-06T14:31:33Z	C:\Windows\system32\conhost.exe
+10696	4576	bash.exe	2026-12-06T14:31:33Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
+4280	10696	python.exe	2026-12-06T14:31:33Z	C:\Users\demo\AppData\Local\Programs\Python\Python313\python.exe
+7180	26500	tail.exe	2026-12-06T14:31:33Z	C:\Program Files\Git\usr\bin\tail.exe
+26952	4848	chrome.exe	2026-12-06T14:31:49Z	C:\Program Files\Google\Chrome\Application\chrome.exe
+22348	2000	bash.exe	2026-12-06T14:32:00Z	C:\Program Files\Git\bin\bash.exe
+29104	22348	bash.exe	2026-12-06T14:32:00Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
+31820	29104	conhost.exe	2026-12-06T14:32:00Z	C:\Windows\system32\conhost.exe
+25496	29104	bash.exe	2026-12-06T14:32:00Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
+23216	25496	python.exe	2026-12-06T14:32:00Z	C:\Users\demo\AppData\Roaming\uv\tools\my-claude-code\Scripts\python.exe
+29240	23216	python.exe	2026-12-06T14:32:00Z	C:\Users\demo\AppData\Roaming\uv\python\cpython-3.14.0-windows-x86_64-none\python.exe
+32684	29240	rust_holder.exe	2026-12-06T14:32:00Z	D:\mcc-inv-desk-scratch\lifecycle\rust_holder.exe
+29092	2000	bash.exe	2026-12-06T14:32:00Z	C:\Program Files\Git\bin\bash.exe
+15684	29092	bash.exe	2026-12-06T14:32:00Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
+31764	15684	conhost.exe	2026-12-06T14:32:00Z	C:\Windows\system32\conhost.exe
+26824	15684	bash.exe	2026-12-06T14:32:00Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
+30740	26824	python.exe	2026-12-06T14:32:00Z	C:\Users\demo\Downloads\FCC_PATCH\my-claude-code\.venv\Scripts\python.exe
+28744	30740	python.exe	2026-12-06T14:32:00Z	C:\Users\demo\AppData\Roaming\uv\python\cpython-3.14.0-windows-x86_64-none\python.exe
+31340	30036	grep.exe	2026-12-06T14:32:00Z	C:\Program Files\Git\usr\bin\grep.exe
+5232	22452	tee.exe	2026-12-06T14:32:01Z	C:\Program Files\Git\usr\bin\tee.exe
+12188	2000	cmd.exe	2026-12-06T14:32:11Z	C:\Windows\System32\cmd.exe
+21792	12188	conhost.exe	2026-12-06T14:32:11Z	C:\Windows\system32\conhost.exe
+28276	12188	pwsh.exe	2026-12-06T14:32:11Z	C:\Program Files\PowerShell\7\pwsh.exe
+25664	28276	powershell.exe	2026-12-06T14:32:12Z	C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+28184	2000	bash.exe	2026-12-06T14:32:12Z	C:\Program Files\Git\bin\bash.exe
+28896	28184	conhost.exe	2026-12-06T14:32:12Z	C:\Windows\system32\conhost.exe
+32044	28184	bash.exe	2026-12-06T14:32:12Z	C:\Program Files\Git\bin\..\usr\bin\bash.exe
