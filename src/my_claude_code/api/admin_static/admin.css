@@ -4768,6 +4768,136 @@ audio.req-media-preview {
   color: var(--text);
 }
 
+/* 8.89.0: the shared per-provider cache-affinity / session section on every
+   provider dialog, and the custom form's name fields beside its mode select. */
+.pv-affinity-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--surface-alt, rgba(255, 255, 255, 0.02));
+}
+
+.pv-affinity-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pv-affinity-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.pv-affinity-chip {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: var(--radius-full, 999px);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--neutral-bg, rgba(148, 163, 184, 0.12));
+  color: var(--muted);
+}
+
+.pv-affinity-chip[data-affinity-status="supported"] {
+  color: var(--ok);
+}
+
+.pv-affinity-chip[data-affinity-status="unknown_unverified"] {
+  color: var(--warn, #d8a23f);
+}
+
+.pv-affinity-chip[data-affinity-status="unsupported"] {
+  color: var(--error);
+}
+
+.pv-affinity-chip[data-affinity-status="protected"] {
+  color: var(--accent, var(--text));
+}
+
+.pv-affinity-note {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pv-affinity-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pv-affinity-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.pv-affinity-label {
+  min-width: 170px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.pv-affinity-mode {
+  min-width: 220px;
+}
+
+.pv-affinity-header-name,
+.pv-affinity-body-key,
+.pv-affinity-session-header {
+  min-width: 180px;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+.pv-affinity-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.pv-affinity-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pv-affinity-save {
+  align-self: flex-start;
+}
+
+.pv-affinity-message {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pv-affinity-message.ok {
+  color: var(--ok);
+}
+
+.pv-affinity-message.error {
+  color: var(--error);
+}
+
+.cp-affinity-names {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cp-affinity-names input[type="text"] {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
 .req-col-endpoint {
   vertical-align: top;
 }

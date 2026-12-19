@@ -53,6 +53,10 @@ ONBOARDING_STATE_FILENAME = "onboarding.json"
 # would drag the GUI stack into a dependency-free command.
 DESKTOP_LOCK_FILENAME = "desktop.lock"
 MODEL_OVERRIDES_FILENAME = "model_overrides.json"
+# 8.89.0: the shared per-provider cache-affinity / session policy (PR-1 of the
+# affinity arc). Its own document beside model_overrides.json so the model
+# override parser and its equality contracts are untouched.
+AFFINITY_POLICY_FILENAME = "cache_affinity.json"
 
 # Where a server records the other My Claude Code servers it found when it
 # started, so the desktop status document can name them without re-scanning
@@ -578,6 +582,12 @@ def model_overrides_path() -> Path:
     """Return the per-provider/per-model request parameter override file."""
 
     return config_dir_path() / MODEL_OVERRIDES_FILENAME
+
+
+def affinity_policy_path() -> Path:
+    """Return the shared per-provider cache-affinity / session policy file."""
+
+    return config_dir_path() / AFFINITY_POLICY_FILENAME
 
 
 def learned_facts_path() -> Path:

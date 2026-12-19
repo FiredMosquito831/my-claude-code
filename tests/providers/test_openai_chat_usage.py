@@ -18,6 +18,7 @@ from my_claude_code.providers.openai_chat import (
     OpenAIChatProfile,
     OpenAIChatProvider,
     OpenAIChatRequestPolicy,
+    ResolvedAffinity,
 )
 from my_claude_code.providers.openai_chat.reasoning import NO_REASONING
 from my_claude_code.providers.openai_chat.usage import (
@@ -55,11 +56,12 @@ class _UsageTestProvider(OpenAIChatProvider):
         *,
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
         wire_notes: dict[str, Any] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> dict:
         # ``wire_notes`` is part of the hook's contract since 8.19.0 (the
         # Google doors record a signature note through it). This double builds
         # a stub body and records nothing, so it accepts and ignores it.
-        del wire_notes
+        del wire_notes, affinity
         return {"model": request.model, "messages": [{"role": "user", "content": "x"}]}
 
 

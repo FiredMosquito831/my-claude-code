@@ -3197,6 +3197,85 @@ The vendor behaviour is documented, not live-tested from MCC: the header is
 sent as the vendor documents it and the request that comes back is the host's
 answer.
 
+<a id="cache-affinity-policy"></a>
+
+### Cache affinity and session headers on any provider card (8.89.0)
+
+Every built-in and custom provider card carries the same **Cache affinity &
+session** section. It edits one shared per-provider policy document,
+`~/.mcc/cache_affinity.json`, and by default (the mode **Off**, absent from the
+file) it sends nothing: every provider's outbound headers and bodies are
+byte-identical to 8.88.0. A policy, once saved, applies to the **next** request
+with no restart; a request already in flight keeps the policy it started with,
+through streaming, retries and recovery.
+
+**The three independent outputs of one policy.**
+
+- **Cache affinity mode**: `off` (default), `header`, `body`, or `both`.
+  `header`/`both` send the configured affinity header, `body`/`both` send the
+  configured body field; the value is always MCC's opaque, restart-stable
+  40-character conversation digest (prefixed `mcc` + `-aff-`, printable ASCII,
+  1-256 characters) -- derived from the inbound root session header, then
+  request metadata, then the opening-turn text, the same digest the Mistral
+  and custom affinity controls already send.
+- **Configurable names**: the affinity header name (default `x-affinity`) and
+  the affinity body field name (default `prompt_cache_key`) are free text on
+  the card, validated on the page and on the server.
+- **Session identity header** (optional, default none): when set, the same
+  digest is sent in that header too -- e.g. `session-id`, `x-session-id` or
+  `x-session-affinity`, or a provider's documented name -- and never in the
+  body. Per-request headers only, so the outbound identity baseline does not
+  move.
+
+**Names are validated on both sides.** A name must be an HTTP header token
+(RFC 9110 token characters: letters, digits and standard token punctuation, at
+most 64 characters) or a JSON key (a letter or `_` followed by letters, digits
+or `_`, at most 64 characters for the body field). Case-insensitively refused:
+credential, protocol and transport
+headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Host`,
+`Content-Length`, `Content-Type`, `Transfer-Encoding`, `Connection`,
+`User-Agent`, `x-api-key`, `api-key`, `anthropic-version`, `anthropic-beta`,
+and the standard hop-by-hop / forwarding headers); provider-owned identity
+header names and namespaces (`x-opencode-*`, `x-codex-*`, `x-goog-*`,
+`chatgpt-*`, `x-stainless-*`, `x-claude-code-*`, `originator`, `openai-beta`,
+`x-client-request-id`, `thread-id`, `x-parent-session-id`, and similar); and
+reserved body fields (`model`, `messages`, `input`, `tools`, `stream`,
+`metadata`, `store`, `reasoning`, and other protocol fields). The documented
+session-identity headers (`CommandCode-Session-Id`, `X-Claude-Code-Session-Id`,
+`session-id`, `session_id`, `x-session-affinity`, `x-deepseek-harness-session-id`,
+`agent-session-id`, `x-session-id`) are accepted as the session identity
+header; `CommandCode-Session-Id` is owned by the Command Code setting above and
+cannot be set as a generic name.
+
+**What each surface accepts.** A body field accepted on Chat Completions is
+never injected into an Anthropic Messages request: the `messages` surface
+declares the affinity header and the session identity header only, so a
+provider that serves both `/chat/completions` and `/messages` sends the body
+field on Chat Completions (and Responses) and never on `/messages`. The
+provider's declared surfaces decide what can be sent.
+
+**Protected providers.** Nine providers configure cache affinity and session
+headers through their own dedicated settings, and the generic section is
+read-only on their cards and refused in code for them: `chatgpt_oauth` (and
+its `openai` alias) via `CHATGPT_OAUTH_SESSION_AFFINITY`; `anthropic_oauth` and
+`antigravity_oauth` (their own pinned client identities); `opencode` and
+`opencode_go` via `OPENCODE_CLIENT_IDENTITY`; `mistral_vibe` and `mistral` via
+`MISTRAL_PROMPT_CACHE_AFFINITY` (plus `MISTRAL_VIBE_CLIENT_IDENTITY`); and
+`anthropic` (the native Messages protocol). Their existing settings keep
+behaving exactly as before, and their outbound bytes are unchanged.
+
+**Capability states on the card.** *Supported*: a built-in provider whose
+OpenAI-chat transport sends the fields. *Support unverified*: a custom host --
+the mechanism is wired through its OpenAI-chat doors, but whether that gateway
+uses or rejects the fields is not verified. *Not supported*: no surface the
+provider serves accepts the field. *Protected*: the provider uses its own
+dedicated mechanism above. Command Code's card is *Supported*, with its session
+identity header field owned by `COMMANDCODE_SESSION_IDENTITY`.
+
+**Incoming session preservation** (forwarding a client's own session header
+value) is deliberately not part of this release: the flag in the policy schema
+ships off and inert, and a write that sets it is refused.
+
 <a id="using-mistral-models"></a>
 
 ### Using Mistral models

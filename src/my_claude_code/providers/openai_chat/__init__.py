@@ -10,15 +10,19 @@ from my_claude_code.providers.rate_limit import ProviderRateLimiter
 
 from .base_url import openai_v1_base_url
 from .cache_affinity import (
+    CACHE_AFFINITY_BODY_KEY,
     CACHE_AFFINITY_HEADER_NAME,
     COMMANDCODE_SESSION_HEADER_NAME,
     CacheAffinitySpec,
+    ResolvedAffinity,
     SessionIdentitySpec,
     apply_cache_affinity_body,
     apply_session_identity_header,
     cache_affinity_headers,
     cache_affinity_spec_for_mode,
+    merged_affinity_headers,
     resolve_affinity_digest,
+    resolve_affinity_for_surface,
     resolve_session_identity_value,
     session_identity_headers,
 )
@@ -122,6 +126,7 @@ def create_openai_chat_provider(
 
 
 __all__ = [
+    "CACHE_AFFINITY_BODY_KEY",
     "CACHE_AFFINITY_HEADER_NAME",
     "CLIENT_FAMILY_ORDER",
     "COMMANDCODE_CHAT_PROFILE",
@@ -145,6 +150,7 @@ __all__ = [
     "OpenAIChatProvider",
     "OpenAIChatRequestPolicy",
     "ReasoningObject",
+    "ResolvedAffinity",
     "ResolvedSurfaceLadder",
     "SessionIdentitySpec",
     "apply_cache_affinity_body",
@@ -171,6 +177,7 @@ __all__ = [
     "learned_surface_last_confirmed",
     "learned_surfaces",
     "matched_token",
+    "merged_affinity_headers",
     "model_accepts_pdf_for_provider",
     "model_is_zero_cost",
     "observe_identity_enforcement",
@@ -181,6 +188,7 @@ __all__ = [
     "profile_with_learned_dialect",
     "remember_response_surfaces",
     "resolve_affinity_digest",
+    "resolve_affinity_for_surface",
     "resolve_response_surface",
     "resolve_session_identity_value",
     "resolve_surface_ladder",

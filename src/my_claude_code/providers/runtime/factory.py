@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from my_claude_code.application.errors import UnknownProviderError
+from my_claude_code.config.affinity_policy import current_affinity_policies
 from my_claude_code.config.constants import (
     PROVIDER_RATE_LIMIT_DEFAULT,
     PROVIDER_RATE_WINDOW_DEFAULT,
@@ -608,7 +609,21 @@ def _instantiate_leaf(
         # Chat Completions alone -- the default, and every entry written before
         # 7.33.0 -- leaves the profile exactly as it was.
         profile = profile_with_declared_surfaces(profile, descriptor.response_surfaces)
-        profile = profile_with_cache_affinity(profile, descriptor.cache_affinity)
+        # 8.89.0: the custom card's mode stays the registry entry's
+        # ``cache_affinity``; the configurable names and the optional generic
+        # session header come from the shared per-provider policy document,
+        # keyed by this provider id. Absent -- the shipped default -- leaves
+        # the profile exactly as 8.88.0 built it.
+        stored_affinity = current_affinity_policies().get(descriptor.provider_id)
+        profile = profile_with_cache_affinity(
+            profile,
+            descriptor.cache_affinity,
+            header_name=stored_affinity.header_name if stored_affinity else None,
+            body_key=stored_affinity.body_key if stored_affinity else None,
+            session_header=(
+                stored_affinity.session_header if stored_affinity else None
+            ),
+        )
         return create_openai_chat_provider(
             descriptor.provider_id, config, rate_limiter, profile=profile
         )

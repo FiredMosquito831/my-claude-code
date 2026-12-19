@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 import httpx
 from loguru import logger
 
+from my_claude_code.config.affinity_policy import effective_affinity_policy
 from my_claude_code.config.marketplaces import MarketplaceDialect
 from my_claude_code.config.settings import (
     configured_responses_carrier_replay,
@@ -138,8 +139,10 @@ from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .cache_affinity import (
     CacheAffinitySpec,
+    ResolvedAffinity,
     SessionIdentitySpec,
     resolve_affinity_digest,
+    resolve_affinity_for_surface,
     session_identity_headers,
 )
 from .client_identity import ClientIdentity, identity_headers_for_body
@@ -709,6 +712,7 @@ class ResponsesTransport:
         max_output_tokens: int | None,
         extra_body: Mapping[str, Any] | None = None,
         wire_notes: dict[str, str] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Build one Responses body and the headers that will carry it.
 
@@ -720,6 +724,10 @@ class ResponsesTransport:
         out of the tools; hand the same mapping to :meth:`stream` so it is
         recorded beside the body it describes.
 
+        ``affinity`` (8.89.0) is the affinity/session declaration resolved once
+        for this logical request on the Responses surface; ``None`` resolves it
+        from the shared per-provider policy now.
+
         Both learned refusals are applied here rather than paid for again: a
         stated tool-name ceiling aliases from the first try, and a model proven
         to take only ``auto`` never has a forced ``tool_choice`` built into its
@@ -727,6 +735,17 @@ class ResponsesTransport:
         always got.
         """
 
+        effective_affinity = (
+            affinity
+            if affinity is not None
+            else resolve_affinity_for_surface(
+                self._provider_id,
+                "responses",
+                policy=effective_affinity_policy(self._provider_id),
+                dedicated_affinity=self._cache_affinity,
+                dedicated_session=self._session_identity,
+            )
+        )
         envelope = request.responses_envelope
         has_envelope = isinstance(envelope, Mapping)
         effective_parallel_tool_calls = configured_responses_parallel_tool_calls()
@@ -828,23 +847,25 @@ class ResponsesTransport:
             and envelope["prompt_cache_key"]
         ):
             body["prompt_cache_key"] = envelope["prompt_cache_key"]
+        affinity_spec = effective_affinity.cache_affinity
         if (
             self._identity is None
-            and self._cache_affinity is not None
-            and self._cache_affinity.is_active()
+            and affinity_spec is not None
+            and affinity_spec.is_active()
         ):
             aff_digest = resolve_affinity_digest(request)
             if aff_digest:
-                if self._cache_affinity.send_body_key:
-                    body.setdefault("prompt_cache_key", aff_digest)
-                if self._cache_affinity.header_name:
-                    headers[self._cache_affinity.header_name] = aff_digest
-        # The declared provider session-identity header (8.88.0): one header
+                if affinity_spec.send_body_key:
+                    body.setdefault(affinity_spec.body_key, aff_digest)
+                if affinity_spec.header_name:
+                    headers[affinity_spec.header_name] = aff_digest
+        # The declared provider session-identity header (8.88.0), or the
+        # generic per-provider one from the shared policy (8.89.0): one header
         # name, derived from this same request object the body was built from.
-        # ``None`` for every profile that declares no session identity, and a
-        # valid header already in the mapping is never overwritten.
+        # ``None`` when neither declares one, and a valid header already in the
+        # mapping is never overwritten.
         session_headers = session_identity_headers(
-            self._session_identity, request, existing_headers=headers
+            effective_affinity.session_identity, request, existing_headers=headers
         )
         if session_headers is not None:
             headers = session_headers
@@ -1042,6 +1063,7 @@ class ResponsesTransport:
         surface_label: str,
         request_id: str | None,
         wire_notes: Mapping[str, str] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> httpx.Response:
         """Send one body, answering the two refusals this surface can recover.
 
@@ -1110,19 +1132,24 @@ class ResponsesTransport:
                 if self._tool_choice_refused(request)
                 else {}
             )
+            recorded_affinity = (
+                affinity.cache_affinity
+                if affinity is not None
+                else self._cache_affinity
+            )
             affinity_record = (
                 {
                     "cache_affinity": {
-                        self._cache_affinity.header_name: headers[
-                            self._cache_affinity.header_name
+                        recorded_affinity.header_name: headers[
+                            recorded_affinity.header_name
                         ]
                     }
                 }
                 if (
                     self._identity is None
-                    and self._cache_affinity is not None
-                    and self._cache_affinity.header_name
-                    and self._cache_affinity.header_name in headers
+                    and recorded_affinity is not None
+                    and recorded_affinity.header_name
+                    and recorded_affinity.header_name in headers
                 )
                 else {}
             )
@@ -1338,6 +1365,7 @@ class ResponsesTransport:
         surface_label: str,
         request_id: str | None = None,
         wire_notes: Mapping[str, str] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> AsyncIterator[str]:
         """Run one Responses request and yield Anthropic SSE.
 
@@ -1345,7 +1373,21 @@ class ResponsesTransport:
         that the surface rung can hand the *same* request to a second endpoint
         after the first refused it, rather than rebuilding one and hoping the
         two match. ``wire_notes`` is what that build recorded about the body.
+        ``affinity`` (8.89.0) is the declaration :meth:`build_body` used, so
+        the wire record names the same configured header.
         """
+
+        effective_affinity = (
+            affinity
+            if affinity is not None
+            else resolve_affinity_for_surface(
+                self._provider_id,
+                "responses",
+                policy=effective_affinity_policy(self._provider_id),
+                dedicated_affinity=self._cache_affinity,
+                dedicated_session=self._session_identity,
+            )
+        )
 
         async def _run() -> AsyncIterator[str]:
             ledger = AnthropicStreamLedger(
@@ -1362,6 +1404,7 @@ class ResponsesTransport:
                     surface_label=surface_label,
                     request_id=request_id,
                     wire_notes=wire_notes,
+                    affinity=effective_affinity,
                 )
                 # Built from the ceiling the accepted body was aliased under,
                 # not from the one the first try used: decoding has to undo

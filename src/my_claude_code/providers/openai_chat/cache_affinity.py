@@ -9,6 +9,18 @@ from typing import Any
 
 from loguru import logger
 
+from my_claude_code.config.affinity_policy import (
+    AFFINITY_DEFAULT_BODY_KEY,
+    AFFINITY_FIELD_BODY,
+    AFFINITY_FIELD_HEADER,
+    AFFINITY_FIELD_SESSION,
+    AFFINITY_VALUE_MAX_CHARS,
+    AffinityPolicy,
+    effective_affinity_policy,
+    is_protected_affinity_provider,
+    surface_affinity_fields,
+    valid_affinity_value,
+)
 from my_claude_code.core.anthropic.models import MessagesRequest
 from my_claude_code.core.client_fingerprint import (
     MAX_CHATGPT_SESSION_CHARS,
@@ -18,6 +30,10 @@ from my_claude_code.core.client_fingerprint import (
 
 #: HTTP header carrying worker cache affinity for Mistral & opted-in custom hosts.
 CACHE_AFFINITY_HEADER_NAME = "x-affinity"
+
+#: The body field carrying worker cache affinity (Mistral, custom cards, and
+#: the generic per-provider policy; 8.89.0 made it configurable per provider).
+CACHE_AFFINITY_BODY_KEY = AFFINITY_DEFAULT_BODY_KEY
 
 #: Opaque prefix for MCC's deterministic prompt cache affinity digest.
 CACHE_AFFINITY_DIGEST_PREFIX = "mcc-aff-"
@@ -35,11 +51,9 @@ MAX_AFFINITY_SEED_TEXT_CHARS = 4_096
 #: (not charged). Header names are case-insensitive and this one is read first.
 COMMANDCODE_SESSION_HEADER_NAME = "CommandCode-Session-Id"
 
-#: The vendor accepts 1 to 256 printable ASCII characters (0x20..0x7E).
-SESSION_IDENTITY_MAX_CHARS = 256
-
-_PRINTABLE_ASCII_LOW = 0x20
-_PRINTABLE_ASCII_HIGH = 0x7E
+#: The vendor accepts 1 to 256 printable ASCII characters (0x20..0x7E). One
+#: bound with the shared policy validator (8.89.0).
+SESSION_IDENTITY_MAX_CHARS = AFFINITY_VALUE_MAX_CHARS
 
 #: ``user_<hash>_account_<uuid>_session_<uuid>``: matches ``core/request_origin.py``.
 _METADATA_SESSION_TAIL = re.compile(r"(?:^|_)session_(?P<value>[0-9A-Za-z-]{8,128})$")
@@ -51,11 +65,14 @@ class CacheAffinitySpec:
 
     Separate from :class:`~my_claude_code.providers.openai_chat.ClientIdentity`:
     adding cache affinity never alters ``client_identity`` or ``default_headers``.
+    ``body_key`` (8.89.0) is the configured body field name; the default is the
+    literal every release before it wrote.
     """
 
     header_name: str | None = CACHE_AFFINITY_HEADER_NAME
     send_body_key: bool = True
     enabled: Callable[[], bool] | None = None
+    body_key: str = AFFINITY_DEFAULT_BODY_KEY
 
     def is_active(self) -> bool:
         """Whether cache affinity is enabled for the current request."""
@@ -70,28 +87,126 @@ class SessionIdentitySpec:
     value the host requires to identify a conversation, not a prompt-cache
     hint, and it never writes a body field. ``enabled`` is read per request,
     so a dashboard save reaches the next request without a restart.
+
+    ``preserve_inbound`` and ``last_resort_uuid`` (8.89.0) describe the value
+    source. Command Code's own header (defaults ``True``) keeps the 8.88.0
+    behaviour: a valid inbound ``CommandCode-Session-Id`` is preserved, and a
+    request with no seed at all falls back to a per-request uuid4. The generic
+    per-provider session header declares both ``False``: its value is MCC's
+    restart-stable digest, never a client header and never an invented id.
     """
 
     header_name: str = COMMANDCODE_SESSION_HEADER_NAME
     enabled: Callable[[], bool] | None = None
+    preserve_inbound: bool = True
+    last_resort_uuid: bool = True
 
     def is_active(self) -> bool:
         """Whether the session-identity header is sent on this request."""
         return True if self.enabled is None else bool(self.enabled())
 
 
-def cache_affinity_spec_for_mode(mode: str) -> CacheAffinitySpec | None:
-    """Build a :class:`CacheAffinitySpec` for one custom-provider mode."""
+@dataclass(frozen=True, slots=True)
+class ResolvedAffinity:
+    """The affinity / session declarations one logical request carries."""
+
+    cache_affinity: CacheAffinitySpec | None = None
+    session_identity: SessionIdentitySpec | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestAffinityPolicy:
+    """The generic per-provider policy resolved once for one logical request.
+
+    The wrapper exists so an already-resolved "nothing" (``policy is None``)
+    is distinguishable from "resolve it now": a config save between two
+    surfaces or retries of one in-flight request cannot change the answer.
+    """
+
+    policy: AffinityPolicy | None = None
+
+
+def request_affinity_policy(provider_id: str) -> RequestAffinityPolicy:
+    """Read the stored generic policy for one provider, once, for one request."""
+    return RequestAffinityPolicy(effective_affinity_policy(provider_id))
+
+
+def resolve_affinity_for_surface(
+    provider_id: str,
+    surface: str,
+    *,
+    policy: AffinityPolicy | None,
+    dedicated_affinity: CacheAffinitySpec | None = None,
+    dedicated_session: SessionIdentitySpec | None = None,
+) -> ResolvedAffinity:
+    """Resolve one logical request's specs for one surface, or nothing.
+
+    The dedicated per-profile declarations win: a §4.2 protected provider never
+    receives a generic field (the guard is here in code, not only in the UI),
+    and a profile that already owns a session header keeps it (Command Code's
+    ``COMMANDCODE_SESSION_IDENTITY``). For every other provider the generic
+    policy contributes only what the surface declares it accepts
+    (``SURFACE_AFFINITY_FIELDS``): a body field accepted on Chat Completions is
+    never injected into an Anthropic Messages request.
+    """
+    affinity = dedicated_affinity
+    session = dedicated_session
+    generic = None if is_protected_affinity_provider(provider_id) else policy
+    if generic is not None and not generic.is_idle:
+        fields = surface_affinity_fields(surface)
+        if affinity is None:
+            header_name = (
+                generic.header_name
+                if generic.affinity_header_active and AFFINITY_FIELD_HEADER in fields
+                else None
+            )
+            send_body_key = (
+                generic.affinity_body_active and AFFINITY_FIELD_BODY in fields
+            )
+            if header_name is not None or send_body_key:
+                affinity = CacheAffinitySpec(
+                    header_name=header_name,
+                    send_body_key=send_body_key,
+                    body_key=generic.body_key,
+                )
+        if (
+            session is None
+            and generic.session_header
+            and AFFINITY_FIELD_SESSION in fields
+        ):
+            session = SessionIdentitySpec(
+                header_name=generic.session_header,
+                preserve_inbound=False,
+                last_resort_uuid=False,
+            )
+    return ResolvedAffinity(cache_affinity=affinity, session_identity=session)
+
+
+def cache_affinity_spec_for_mode(
+    mode: str,
+    *,
+    header_name: str | None = None,
+    body_key: str | None = None,
+) -> CacheAffinitySpec | None:
+    """Build a :class:`CacheAffinitySpec` for one custom-provider mode.
+
+    ``header_name`` and ``body_key`` (8.89.0) are the configurable names; the
+    defaults are today's ``x-affinity`` and ``prompt_cache_key``.
+    """
     normalized = str(mode or "").strip().lower()
+    resolved_header = header_name or CACHE_AFFINITY_HEADER_NAME
+    resolved_body = body_key or AFFINITY_DEFAULT_BODY_KEY
     if normalized == "body":
-        return CacheAffinitySpec(header_name=None, send_body_key=True)
+        return CacheAffinitySpec(
+            header_name=None, send_body_key=True, body_key=resolved_body
+        )
     if normalized == "header":
         return CacheAffinitySpec(
-            header_name=CACHE_AFFINITY_HEADER_NAME, send_body_key=False
+            header_name=resolved_header, send_body_key=False, body_key=resolved_body
         )
     if normalized == "both":
         return CacheAffinitySpec(
-            header_name=CACHE_AFFINITY_HEADER_NAME, send_body_key=True
+            header_name=resolved_header, send_body_key=True, body_key=resolved_body
         )
     return None
 
@@ -266,14 +381,14 @@ def apply_cache_affinity_body(
     *,
     unsupported_body_keys: Iterable[str] = (),
 ) -> str | None:
-    """Set ``body['prompt_cache_key']`` when ``spec`` sends it and seed is non-empty."""
+    """Set ``body[spec.body_key]`` when ``spec`` sends it and the seed is non-empty."""
     if spec is None or not spec.is_active():
         return None
     digest = resolve_affinity_digest(request)
     if digest is None:
         return None
-    if spec.send_body_key and "prompt_cache_key" not in unsupported_body_keys:
-        body.setdefault("prompt_cache_key", digest)
+    if spec.send_body_key and spec.body_key not in unsupported_body_keys:
+        body.setdefault(spec.body_key, digest)
     return digest
 
 
@@ -288,7 +403,7 @@ def cache_affinity_headers(
         return {}
     resolved = digest
     if resolved is None and isinstance(body_or_request, Mapping):
-        existing = body_or_request.get("prompt_cache_key")
+        existing = body_or_request.get(spec.body_key)
         if isinstance(existing, str) and existing.strip():
             resolved = existing.strip()
     if resolved is None:
@@ -304,18 +419,9 @@ def valid_session_identity_value(value: object) -> str | None:
     The Command Code Provider API accepts any printable ASCII text up to 256
     characters as a session id; surrounding whitespace is never part of an
     HTTP field value, so it is trimmed before the length and range checks.
+    One implementation with the shared policy validator (8.89.0).
     """
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    if not cleaned or len(cleaned) > SESSION_IDENTITY_MAX_CHARS:
-        return None
-    if any(
-        not (_PRINTABLE_ASCII_LOW <= ord(char) <= _PRINTABLE_ASCII_HIGH)
-        for char in cleaned
-    ):
-        return None
-    return cleaned
+    return valid_affinity_value(value)
 
 
 def resolve_session_identity_value(
@@ -325,24 +431,31 @@ def resolve_session_identity_value(
     """The session-identity header value for one outbound request, or ``None``.
 
     ``None`` only when ``spec`` is absent or inactive -- the caller then sends
-    exactly what it sent before the policy existed. Otherwise, in order: a
-    valid inbound ``CommandCode-Session-Id`` header the client already sent
-    (preserved verbatim); the existing restart-stable ``mcc-aff-...``
-    conversation digest; and -- only when the request carries no seed at all
-    -- a per-request uuid4, the documented last resort that keeps the header
-    present at the cost of conversation continuity (logged at DEBUG).
+    exactly what it sent before the policy existed. Otherwise:
+
+    * ``spec.preserve_inbound`` (Command Code's own header): a valid inbound
+      ``CommandCode-Session-Id`` header the client already sent is preserved
+      verbatim.
+    * The existing restart-stable ``mcc-aff-...`` conversation digest.
+    * ``spec.last_resort_uuid`` (Command Code only): a per-request uuid4, the
+      documented last resort that keeps the header present at the cost of
+      conversation continuity (logged at DEBUG). The generic per-provider
+      session header declares it off and sends nothing when no seed exists.
 
     Call once per outbound request and reuse the value across retries so one
     request never changes session id midway.
     """
     if spec is None or not spec.is_active():
         return None
-    inbound = valid_session_identity_value(current_commandcode_session_id())
-    if inbound is not None:
-        return inbound
+    if spec.preserve_inbound:
+        inbound = valid_session_identity_value(current_commandcode_session_id())
+        if inbound is not None:
+            return inbound
     digest = resolve_affinity_digest(request_or_body)
     if digest is not None:
-        return digest
+        return valid_session_identity_value(digest)
+    if not spec.last_resort_uuid:
+        return None
     fallback = str(uuid.uuid4())
     logger.debug(
         "Session identity: no conversation seed for {}; using a per-request "
@@ -412,3 +525,44 @@ def session_identity_headers(
     if value is None:
         return None
     return apply_session_identity_header(headers, spec, value)
+
+
+def merged_affinity_headers(
+    provider_id: str,
+    surface: str,
+    request: MessagesRequest,
+    existing_headers: Mapping[str, str],
+    *,
+    dedicated_affinity: CacheAffinitySpec | None = None,
+    dedicated_session: SessionIdentitySpec | None = None,
+) -> Mapping[str, str]:
+    """Merge the shared policy's per-call header(s) for one outbound request.
+
+    The one call site the Messages surfaces share (the OpenAI-chat family's
+    ``MessagesTransport`` and Command Code's native ``/v1/messages``
+    delegate): the policy is resolved for ``surface``, the configured
+    affinity header and the session-identity header are merged over
+    ``existing_headers`` (a declared identity always wins on a clash), and
+    ``existing_headers`` is returned unchanged when nothing applies.
+
+    Never writes a body field -- the ``messages`` surface declares none. A
+    surface probe has no conversation request and does not call this; the
+    dedicated session-identity declaration alone covers a probe.
+    """
+    resolved = resolve_affinity_for_surface(
+        provider_id,
+        surface,
+        policy=effective_affinity_policy(provider_id),
+        dedicated_affinity=dedicated_affinity,
+        dedicated_session=dedicated_session,
+    )
+    updated: Mapping[str, str] = existing_headers
+    affinity_headers = cache_affinity_headers(resolved.cache_affinity, request)
+    if affinity_headers:
+        updated = {**affinity_headers, **updated}
+    session_headers = session_identity_headers(
+        resolved.session_identity, request, existing_headers=updated
+    )
+    if session_headers is not None:
+        updated = session_headers
+    return updated
