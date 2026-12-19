@@ -55,6 +55,10 @@ from my_claude_code.config.admin.persistence import (
     prepare_admin_update,
 )
 from my_claude_code.config.admin.values import ROUTE_PAUSE_KEYS
+from my_claude_code.config.affinity_presets import (
+    AFFINITY_PRESETS,
+    AFFINITY_PRESETS_BY_ID,
+)
 from my_claude_code.config.harnesses import not_yet_cards
 from my_claude_code.config.marketplace_profiles import (
     MarketplaceProfiles,
@@ -16177,6 +16181,179 @@ def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
     assert patch["body"]["cache_affinity_session_header"] == ""
 
     assert "cache affinity both" in cache_affinity_ui["cardDetails"]
+
+
+def _preset_options() -> list[dict[str, str]]:
+    return [
+        {"value": "", "label": "Custom (no preset)"},
+        *[{"value": preset.id, "label": preset.label} for preset in AFFINITY_PRESETS],
+    ]
+
+
+def test_jsdom_cache_affinity_presets_prefill_only_never_activate(
+    cache_affinity_ui: dict,
+) -> None:
+    """8.90.0: a preset fills only the fields its row defines; no save."""
+    assert cache_affinity_ui["fatal"] is None
+    assert cache_affinity_ui.get("scenarioError") is None
+    assert cache_affinity_ui["scriptErrors"] == []
+    assert cache_affinity_ui["consoleErrors"] == []
+
+    steps = cache_affinity_ui["presetSteps"]
+    assert steps["options"] == _preset_options()
+    assert steps["initialValue"] == ""
+    # Choosing presets never posts: the operator's Save is the only write.
+    assert steps["postedWhileChoosing"] == 0
+
+    # openai_compatible defines the body key only: the operator's own header
+    # and session values stay exactly as typed, the mode is untouched.
+    openai = steps["openai_compatible"]
+    assert openai["body"] == "prompt_cache_key"
+    assert openai["header"] == "X-Keep-Mine"
+    assert openai["session"] == "x-keep-session"
+    assert openai["mode"] == "header"
+    assert openai["noteSupport"] == "documented"
+    assert openai["noteHidden"] is False
+    assert openai["note"] == (
+        f"Documented — {AFFINITY_PRESETS_BY_ID['openai_compatible'].note}"
+    )
+    # The mode labels follow the preset's names (existing behaviour).
+    assert openai["modeLabels"] == [
+        "Off (default)",
+        "Body only (prompt_cache_key)",
+        "Header only (X-Keep-Mine)",
+        "Both (prompt_cache_key + X-Keep-Mine)",
+    ]
+
+    # commandcode defines the session header only: header stays the operator's
+    # value, body stays the value the previous preset filled, mode unchanged.
+    cc = steps["commandcode"]
+    assert cc["session"] == "CommandCode-Session-Id"
+    assert cc["header"] == "X-Keep-Mine"
+    assert cc["body"] == "prompt_cache_key"
+    assert cc["mode"] == "header"
+    assert cc["noteSupport"] == "documented"
+    assert cc["note"] == (f"Documented — {AFFINITY_PRESETS_BY_ID['commandcode'].note}")
+
+    # An unverified row shows its own tier, never "Documented".
+    affinity = steps["session_affinity"]
+    assert affinity["session"] == "x-session-affinity"
+    assert affinity["header"] == "X-Keep-Mine"
+    assert affinity["body"] == "prompt_cache_key"
+    assert affinity["mode"] == "header"
+    assert affinity["noteSupport"] == "unverified"
+    assert affinity["note"] == (
+        f"Unverified — {AFFINITY_PRESETS_BY_ID['session_affinity'].note}"
+    )
+
+    # The Custom option clears no field; it only clears the note.
+    custom = steps["custom"]
+    assert custom["header"] == "X-Keep-Mine"
+    assert custom["body"] == "prompt_cache_key"
+    assert custom["session"] == "x-session-affinity"
+    assert custom["mode"] == "header"
+    assert custom["note"] == ""
+    assert custom["noteHidden"] is True
+    assert steps["afterCustomValue"] == ""
+
+
+def test_jsdom_cache_affinity_preset_selector_on_protected_and_owned_cards(
+    cache_affinity_ui: dict,
+) -> None:
+    # Protected cards keep their read-only summary: the preset selector is
+    # disabled there like every other generic control.
+    mistral = cache_affinity_ui["mistralPanel"]
+    assert mistral["presetDisabled"] is True
+    assert mistral["presetValue"] == ""
+    assert mistral["presetOptions"] == _preset_options()
+
+    # Command Code's card is editable, but its session-header input is owned
+    # by COMMANDCODE_SESSION_IDENTITY: the Command Code preset never writes
+    # that disabled input, and never touches the mode.
+    commandcode = cache_affinity_ui["commandcodePanel"]
+    assert commandcode["presetDisabled"] is False
+    owned = cache_affinity_ui["commandcodeOwnedPreset"]
+    assert owned["sessionDisabled"] is True
+    assert owned["sessionValue"] == ""
+    assert owned["headerValue"] == "X-Cmd-Aff"
+    assert owned["bodyValue"] == "prompt_cache_key"
+    assert owned["mode"] == "header"
+    assert owned["noteSupport"] == "documented"
+    assert owned["note"] == (
+        f"Documented — {AFFINITY_PRESETS_BY_ID['commandcode'].note}"
+    )
+
+
+def test_jsdom_cache_affinity_custom_form_preset_prefills_only(
+    cache_affinity_ui: dict,
+) -> None:
+    fields = cache_affinity_ui["customFields"]
+    assert fields["hasPreset"] is True
+    assert "never changes the mode" in fields["presetHelp"]
+    assert "never saves" in fields["presetHelp"]
+
+    preset = cache_affinity_ui["customPreset"]
+    assert preset["options"] == _preset_options()
+    assert preset["initialValue"] == ""
+    assert preset["postedWhileChoosing"] == 0
+
+    openai = preset["openai_compatible"]
+    assert openai["body"] == "prompt_cache_key"
+    assert openai["header"] == "X-Add-Keep"
+    assert openai["session"] == "x-add-session"
+    assert openai["mode"] == "header"
+    assert openai["noteSupport"] == "documented"
+    assert openai["note"] == (
+        f"Documented — {AFFINITY_PRESETS_BY_ID['openai_compatible'].note}"
+    )
+
+    generic = preset["generic_session"]
+    assert generic["session"] == "x-session-id"
+    assert generic["header"] == "X-Add-Keep"
+    assert generic["body"] == "prompt_cache_key"
+    assert generic["mode"] == "header"
+    assert generic["noteSupport"] == "unverified"
+    assert generic["note"] == (
+        f"Unverified — {AFFINITY_PRESETS_BY_ID['generic_session'].note}"
+    )
+
+    custom = preset["custom"]
+    assert custom["header"] == "X-Add-Keep"
+    assert custom["body"] == "prompt_cache_key"
+    assert custom["session"] == "x-session-id"
+    assert custom["mode"] == "header"
+    assert custom["note"] == ""
+    assert custom["noteHidden"] is True
+
+
+def test_jsdom_cache_affinity_saved_custom_value_survives_a_preset_then_cancel(
+    cache_affinity_ui: dict,
+) -> None:
+    cancel = cache_affinity_ui["cancelPreset"]
+    assert cancel is not None
+    # mistral prefills header + body only; the saved session header and the
+    # saved mode are untouched, and nothing is posted.
+    chosen = cancel["chosen"]
+    assert chosen["header"] == "x-affinity"
+    assert chosen["body"] == "prompt_cache_key"
+    assert chosen["session"] == "x-session-id"
+    assert chosen["mode"] == "both"
+    assert chosen["noteSupport"] == "observed"
+    assert chosen["note"] == (
+        f"Observed on the wire — {AFFINITY_PRESETS_BY_ID['mistral'].note}"
+    )
+    assert cancel["postedWhileChoosing"] == 0
+
+    # Cancelling and reopening the card shows the saved values, not a preset's.
+    assert cancel["formOpen"] is True
+    assert cancel["afterCancel"] == {
+        "mode": "both",
+        "headerName": "X-Custom-Aff",
+        "bodyKey": "custom_key",
+        "sessionHeader": "x-session-id",
+        "presetValue": "",
+        "noteHidden": True,
+    }
 
 
 @pytest.fixture(scope="module")

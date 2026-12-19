@@ -16562,6 +16562,121 @@ function affinityFieldRow(labelText, inputClass, value, placeholder, disabled) {
   return row;
 }
 
+/* 8.90.0 (PR-2): the preset selector shared by the built-in overlay panel and
+   the custom-provider form -- one helper, so the two behave identically.
+
+   A preset is data that prefills fields only: choosing one fills the inputs
+   its row defines (null = not defined, so the field is left exactly as it
+   was), never changes the mode select and never saves or writes a store. The
+   "Custom (no preset)" option changes no field at all -- an operator clears
+   whichever field they choose themselves. */
+
+const AFFINITY_PRESET_SUPPORT_LABELS_FALLBACK = {
+  documented: "Documented",
+  observed: "Observed on the wire",
+  unverified: "Unverified",
+};
+
+/** The preset rows the server echoed once in the config payload (data only). */
+function affinityPresets() {
+  const rules = affinityValidation();
+  const rows =
+    rules && Array.isArray(rules.available_affinity_presets)
+      ? rules.available_affinity_presets
+      : [];
+  return rows.filter((row) => row && typeof row.id === "string" && row.id);
+}
+
+function affinityPresetSupportLabel(support) {
+  const rules = affinityValidation();
+  const labels =
+    (rules && rules.preset_support_labels) ||
+    AFFINITY_PRESET_SUPPORT_LABELS_FALLBACK;
+  const key = String(support || "")
+    .trim()
+    .toLowerCase();
+  return labels[key] || AFFINITY_PRESET_SUPPORT_LABELS_FALLBACK.unverified;
+}
+
+/** What the preset note says: the support tier first, then its own note. */
+function affinityPresetNoteText(preset) {
+  const support = String(preset.support || "")
+    .trim()
+    .toLowerCase();
+  const note = String(preset.note || "").trim();
+  return `${affinityPresetSupportLabel(support)} — ${note}`;
+}
+
+/** Show the chosen preset's support tier + note, or clear it for Custom. */
+function showAffinityPresetNote(noteEl, preset) {
+  if (!noteEl) return;
+  if (!preset) {
+    noteEl.textContent = "";
+    noteEl.hidden = true;
+    delete noteEl.dataset.affinityPresetSupport;
+    delete noteEl.dataset.affinityPresetId;
+    return;
+  }
+  noteEl.dataset.affinityPresetSupport = String(preset.support || "")
+    .trim()
+    .toLowerCase();
+  noteEl.dataset.affinityPresetId = preset.id;
+  noteEl.textContent = affinityPresetNoteText(preset);
+  noteEl.hidden = false;
+}
+
+/** Fill ONLY the fields `preset` defines; never mode, never a save.
+ *
+ *  `fields` is `{headerName, bodyKey, sessionHeader}` inputs (null allowed).
+ *  A field the row leaves null or empty is not defined and is not touched; a
+ *  disabled input (a protected or provider-owned field) is never written. */
+function applyAffinityPreset(preset, fields, noteEl) {
+  if (!preset) {
+    showAffinityPresetNote(noteEl, null);
+    return null;
+  }
+  const targets = [
+    [fields && fields.headerName, preset.header_name],
+    [fields && fields.bodyKey, preset.body_key],
+    [fields && fields.sessionHeader, preset.session_header],
+  ];
+  targets.forEach(([input, value]) => {
+    if (!input || input.disabled) return;
+    if (value === null || value === undefined || value === "") return;
+    input.value = String(value);
+  });
+  showAffinityPresetNote(noteEl, preset);
+  return preset;
+}
+
+/** Render the preset options and bind the change handler (both card kinds).
+ *
+ *  Resets the selector to Custom without touching any field. `syncLabels`
+ *  (optional) re-labels the mode options after the preset's names land. */
+function wireAffinityPresetControl({ select, fields, noteEl, syncLabels, disabled }) {
+  if (!select) return;
+  const presets = affinityPresets();
+  select.textContent = "";
+  const custom = document.createElement("option");
+  custom.value = "";
+  custom.textContent = "Custom (no preset)";
+  select.appendChild(custom);
+  presets.forEach((preset) => {
+    const option = document.createElement("option");
+    option.value = preset.id;
+    option.textContent = preset.label || preset.id;
+    select.appendChild(option);
+  });
+  select.value = "";
+  select.disabled = Boolean(disabled);
+  showAffinityPresetNote(noteEl, null);
+  select.onchange = () => {
+    const preset = presets.find((row) => row.id === select.value) || null;
+    applyAffinityPreset(preset, fields, noteEl);
+    if (typeof syncLabels === "function") syncLabels();
+  };
+}
+
 /** One provider card's cache-affinity / session section (built-in dialog). */
 function buildProviderCacheAffinityPanel(provider) {
   const policy = provider && provider.cache_affinity_policy;
@@ -16597,6 +16712,20 @@ function buildProviderCacheAffinityPanel(provider) {
 
   const controls = document.createElement("div");
   controls.className = "pv-affinity-fields";
+
+  const presetRow = document.createElement("label");
+  presetRow.className = "pv-affinity-row";
+  const presetLabel = document.createElement("span");
+  presetLabel.className = "pv-affinity-label";
+  presetLabel.textContent = "Preset (prefills fields)";
+  const presetSelect = document.createElement("select");
+  presetSelect.className = "affinity-preset-select";
+  presetRow.append(presetLabel, presetSelect);
+  controls.appendChild(presetRow);
+  const presetNote = document.createElement("div");
+  presetNote.className = "affinity-preset-note";
+  presetNote.hidden = true;
+  controls.appendChild(presetNote);
 
   const modeRow = document.createElement("label");
   modeRow.className = "pv-affinity-row";
@@ -16673,6 +16802,18 @@ function buildProviderCacheAffinityPanel(provider) {
     refreshAffinityModeOptions(modeSelect, headerInput.value, bodyInput.value);
   headerInput.addEventListener("input", syncLabels);
   bodyInput.addEventListener("input", syncLabels);
+  // 8.90.0: the preset selector prefills the three name inputs only.
+  wireAffinityPresetControl({
+    select: presetSelect,
+    fields: {
+      headerName: headerInput,
+      bodyKey: bodyInput,
+      sessionHeader: sessionInput,
+    },
+    noteEl: presetNote,
+    syncLabels,
+    disabled: !editable,
+  });
   save.addEventListener("click", () =>
     saveProviderCacheAffinity(provider, controls, save, message, validation),
   );
@@ -30122,6 +30263,19 @@ function renderCustomProviderCacheAffinity(provider) {
   if (sessionInput) {
     sessionInput.value = (policy && policy.session_header) || "";
   }
+  // 8.90.0: the shared preset helper. Opening the form resets the selector to
+  // Custom and keeps the saved values above; choosing a preset only fills the
+  // name inputs its row defines -- never the mode select, never a save.
+  wireAffinityPresetControl({
+    select: byId("cpCacheAffinityPreset"),
+    fields: {
+      headerName: headerInput,
+      bodyKey: bodyInput,
+      sessionHeader: sessionInput,
+    },
+    noteEl: byId("cpCacheAffinityPresetNote"),
+    syncLabels: refreshCustomProviderAffinityLabels,
+  });
 }
 
 function refreshCustomProviderAffinityLabels() {

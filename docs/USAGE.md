@@ -3272,6 +3272,15 @@ provider serves accepts the field. *Protected*: the provider uses its own
 dedicated mechanism above. Command Code's card is *Supported*, with its session
 identity header field owned by `COMMANDCODE_SESSION_IDENTITY`.
 
+**Presets (8.90.0).** Every built-in card's overlay and the custom-provider
+form offer a preset selector that only prefills the field names its row
+defines -- Command Code's `CommandCode-Session-Id` session header and its
+documented fallback session headers, Mistral's `x-affinity` +
+`prompt_cache_key`, OpenAI's `prompt_cache_key` body field, the generic
+session headers and `x-affinity` -- each labelled documented, observed on the
+wire or unverified with its note, never changing the mode, never saving, and
+never overwriting a saved choice (the Custom option changes no field).
+
 **Incoming session preservation** (forwarding a client's own session header
 value) is deliberately not part of this release: the flag in the policy schema
 ships off and inert, and a write that sets it is refused.
