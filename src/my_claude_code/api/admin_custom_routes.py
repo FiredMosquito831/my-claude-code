@@ -30,7 +30,6 @@ from my_claude_code.config.affinity_policy import (
     AFFINITY_DEFAULT_HEADER_NAME,
     AffinityPolicy,
     affinity_names_policy,
-    affinity_validation_payload,
     current_affinity_policies,
     normalize_affinity_policy,
     write_affinity_policy_row,
@@ -570,8 +569,6 @@ async def list_custom_providers(
             )
             for entry in registry.list_custom()
         ],
-        # 8.89.0: the shared policy validation rules the custom form mirrors.
-        "cache_affinity_validation": affinity_validation_payload(),
     }
 
 

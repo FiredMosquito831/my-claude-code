@@ -315,7 +315,9 @@ def test_custom_provider_listing_carries_the_policy_block_and_validation(
     }
     assert "unverified" in block["note"].lower()
     listed = client.get("/admin/api/custom-providers").json()
-    assert "cache_affinity_validation" in listed
+    # The refusal rules ride on the config payload the page already loads;
+    # the custom listing keeps its shape ({"providers": [...]}).
+    assert "cache_affinity_validation" not in listed
     assert listed["providers"][0]["cache_affinity_policy"] == block
 
 

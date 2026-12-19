@@ -325,7 +325,6 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
   ROUTES["/admin/api/config"] = makeConfigPayload();
   ROUTES["/admin/api/custom-providers"] = {
     providers: makeCustomProviders(),
-    cache_affinity_validation: VALIDATION,
   };
   ROUTES["/admin/api/models"] = {
     providers: [],

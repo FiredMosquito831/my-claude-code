@@ -4806,19 +4806,19 @@ audio.req-media-preview {
   color: var(--muted);
 }
 
-.pv-affinity-chip-supported {
+.pv-affinity-chip[data-affinity-status="supported"] {
   color: var(--ok);
 }
 
-.pv-affinity-chip-unknown_unverified {
+.pv-affinity-chip[data-affinity-status="unknown_unverified"] {
   color: var(--warn, #d8a23f);
 }
 
-.pv-affinity-chip-unsupported {
+.pv-affinity-chip[data-affinity-status="unsupported"] {
   color: var(--error);
 }
 
-.pv-affinity-chip-protected {
+.pv-affinity-chip[data-affinity-status="protected"] {
   color: var(--accent, var(--text));
 }
 

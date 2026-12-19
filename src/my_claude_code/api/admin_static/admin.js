@@ -16458,11 +16458,7 @@ const AFFINITY_MAX_HEADER_NAME_CHARS = 64;
 const AFFINITY_MAX_BODY_KEY_CHARS = 64;
 
 function affinityValidation() {
-  return (
-    (state.config && state.config.cache_affinity_validation) ||
-    state.customAffinityValidation ||
-    null
-  );
+  return (state.config && state.config.cache_affinity_validation) || null;
 }
 
 /** The client-side mirror of the server's refusal rules for one name field.
@@ -16581,7 +16577,8 @@ function buildProviderCacheAffinityPanel(provider) {
   const status = document.createElement("div");
   status.className = "pv-affinity-status";
   const chip = document.createElement("span");
-  chip.className = `pv-affinity-chip pv-affinity-chip-${policy.status || "unknown"}`;
+  chip.className = "pv-affinity-chip";
+  chip.dataset.affinityStatus = policy.status || "unknown";
   chip.textContent =
     policy.status_label ||
     AFFINITY_STATUS_LABELS_FALLBACK[policy.status] ||
@@ -29793,9 +29790,6 @@ async function loadCustomProviders() {
     return;
   }
   state.customProviders = result.providers || [];
-  if (result.cache_affinity_validation) {
-    state.customAffinityValidation = result.cache_affinity_validation;
-  }
   renderCustomProviders();
 }
 
