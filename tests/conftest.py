@@ -83,6 +83,22 @@ def _reset_stop_deadline():
 
 
 @pytest.fixture(autouse=True)
+def _reset_affinity_policy_cache():
+    """8.89.0: the shared cache-affinity policy table is process-wide on purpose.
+
+    It is read on the request path and re-parsed only when the file's own stat
+    changes (like ``model_overrides.json``), so a test that saved a policy
+    would otherwise leave the parsed table for the next test that happens to
+    point at the same path.
+    """
+    from my_claude_code.config.affinity_policy import reset_affinity_policy_cache
+
+    reset_affinity_policy_cache()
+    yield
+    reset_affinity_policy_cache()
+
+
+@pytest.fixture(autouse=True)
 def _reset_google_thought_signatures():
     """8.19.0: the Google signature cache is process-wide, on purpose.
 

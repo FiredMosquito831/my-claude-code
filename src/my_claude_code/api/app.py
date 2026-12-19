@@ -30,6 +30,7 @@ from my_claude_code.core.trace import (
 )
 from my_claude_code.core.version import package_version
 
+from .admin_affinity_routes import router as admin_affinity_router
 from .admin_agent_install_routes import router as admin_agent_install_router
 from .admin_cache import AdminNoStoreMiddleware, attach_admin_no_store
 from .admin_claude_config_routes import router as admin_claude_config_router
@@ -168,6 +169,7 @@ def create_app(services: ApiServices) -> FastAPI:
     app.include_router(admin_raw_router)
     app.include_router(admin_router)
     app.include_router(admin_custom_router)
+    app.include_router(admin_affinity_router)
     app.include_router(admin_claude_config_router)
     app.include_router(admin_harness_router)
     app.include_router(admin_proxy_router)

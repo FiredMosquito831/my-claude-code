@@ -38,6 +38,8 @@ from my_claude_code.providers.openai_chat import (
     OpenAIChatProfile,
     OpenAIChatProvider,
     OpenAIChatRequestPolicy,
+    ResolvedAffinity,
+    apply_cache_affinity_body,
     build_openai_chat_request_body,
     model_accepts_pdf_for_provider,
 )
@@ -178,8 +180,9 @@ class GeminiProvider(OpenAIChatProvider):
         *,
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
         wire_notes: dict[str, Any] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> dict:
-        return build_openai_chat_request_body(
+        body = build_openai_chat_request_body(
             request,
             reasoning=reasoning,
             policy=self.effective_request_policy_for(request.model, _REQUEST_POLICY),
@@ -201,6 +204,16 @@ class GeminiProvider(OpenAIChatProvider):
                 request.model
             ),
         )
+        # The shared per-provider cache-affinity policy (8.89.0).
+        apply_cache_affinity_body(
+            body,
+            request,
+            self._resolved_chat_affinity(affinity).cache_affinity,
+            unsupported_body_keys=self.effective_request_policy_for(
+                request.model, self._profile.request_policy
+            ).unsupported_body_keys,
+        )
+        return body
 
 
 def _gemini_native_models_url(base_url: str) -> str:

@@ -396,10 +396,21 @@
                     <option value="both">Both (prompt_cache_key + x-affinity)</option>
                   </select>
                   <div class="field-description" id="desc-cpCacheAffinity">
-                    Optional worker cache affinity across Chat Completions and Responses. Off leaves headers and JSON bodies unchanged; Both sends an opaque restart-stable session digest in prompt_cache_key and x-affinity.
+                    Optional worker cache affinity across Chat Completions and Responses. Off leaves headers and JSON bodies unchanged; Both sends an opaque restart-stable session digest in the configured body field and the configured header (prompt_cache_key and x-affinity by default). The names below are configurable; the values sent are always a restart-stable 40-character conversation digest.
                   </div>
                   <div class="field-description cp-note" id="cpCacheAffinityHint" hidden>
-                    Mistral host detected: consider selecting &ldquo;Both (prompt_cache_key + x-affinity)&rdquo; for multi-replica prompt cache stickiness. Your selection is never changed automatically.
+                    Mistral host detected: consider selecting &ldquo;Both&rdquo; for multi-replica prompt cache stickiness. Your selection is never changed automatically.
+                  </div>
+                </div>
+                <div class="field cp-affinity-names" id="cpCacheAffinityNamesField">
+                  <label for="cpCacheAffinityHeaderName"><span>Affinity header name</span></label>
+                  <input id="cpCacheAffinityHeaderName" type="text" autocomplete="off" placeholder="x-affinity" aria-describedby="desc-cpCacheAffinityNames" />
+                  <label for="cpCacheAffinityBodyKey"><span>Affinity body field</span></label>
+                  <input id="cpCacheAffinityBodyKey" type="text" autocomplete="off" placeholder="prompt_cache_key" aria-describedby="desc-cpCacheAffinityNames" />
+                  <label for="cpCacheAffinitySessionHeader"><span>Session identity header (optional)</span></label>
+                  <input id="cpCacheAffinitySessionHeader" type="text" autocomplete="off" placeholder="e.g. x-session-id" aria-describedby="desc-cpCacheAffinityNames" />
+                  <div class="field-description" id="desc-cpCacheAffinityNames">
+                    Leave empty for the defaults (x-affinity, prompt_cache_key, no session header). The session identity header, when set, carries the same restart-stable conversation digest. Credential, protocol, transport and provider-owned identity header names, and reserved body fields, are refused.
                   </div>
                 </div>
                 <div class="cp-form-actions">

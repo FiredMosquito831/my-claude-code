@@ -1516,10 +1516,38 @@ def surface_profile_for(provider_id: str) -> OpenAIChatProfile | None:
 
 
 def profile_with_cache_affinity(
-    profile: OpenAIChatProfile, mode: str
+    profile: OpenAIChatProfile,
+    mode: str,
+    *,
+    header_name: str | None = None,
+    body_key: str | None = None,
+    session_header: str | None = None,
 ) -> OpenAIChatProfile:
-    """Return ``profile`` with cache affinity for ``mode``, or ``profile`` unchanged."""
-    spec = cache_affinity_spec_for_mode(mode)
-    if spec is None:
-        return profile
-    return replace(profile, cache_affinity=spec)
+    """Return ``profile`` with cache affinity for ``mode``, or ``profile`` unchanged.
+
+    ``header_name``, ``body_key`` and ``session_header`` (8.89.0) are the
+    names the shared per-provider policy configures for a custom card; the
+    defaults are the names every release since 8.29.0 wrote. A generic
+    ``session_header`` is MCC's restart-stable digest
+    (``preserve_inbound=False``, ``last_resort_uuid=False``): it never forwards
+    a client session id and never invents one.
+    """
+    spec = cache_affinity_spec_for_mode(
+        mode, header_name=header_name, body_key=body_key
+    )
+    session: SessionIdentitySpec | None = (
+        SessionIdentitySpec(
+            header_name=session_header,
+            preserve_inbound=False,
+            last_resort_uuid=False,
+        )
+        if session_header
+        else None
+    )
+    if spec is not None and session is not None:
+        return replace(profile, cache_affinity=spec, session_identity=session)
+    if spec is not None:
+        return replace(profile, cache_affinity=spec)
+    if session is not None:
+        return replace(profile, session_identity=session)
+    return profile

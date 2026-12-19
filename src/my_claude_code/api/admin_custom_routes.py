@@ -17,12 +17,22 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from loguru import logger
 from pydantic import BaseModel
 
+from my_claude_code.api.affinity_policy_view import cache_affinity_policy_payload
 from my_claude_code.api.model_admin import provider_endpoint_summary
 from my_claude_code.config.admin.route_refs import (
     PausedPair,
     updates_pausing_provider,
     updates_removing_provider,
     updates_unpausing,
+)
+from my_claude_code.config.affinity_policy import (
+    AFFINITY_DEFAULT_BODY_KEY,
+    AFFINITY_DEFAULT_HEADER_NAME,
+    AffinityPolicy,
+    affinity_names_policy,
+    current_affinity_policies,
+    normalize_affinity_policy,
+    write_affinity_policy_row,
 )
 from my_claude_code.config.credential_names import (
     credential_fingerprint,
@@ -133,6 +143,13 @@ class CustomProviderCreatePayload(BaseModel):
     # Opt-in per-card worker cache affinity (``"off"`` | ``"body"`` |
     # ``"header"`` | ``"both"``). Absent or ``"off"`` keeps v8.28.0 bytes.
     cache_affinity: str | None = None
+    # 8.89.0: the configurable names of the shared per-provider policy (the
+    # mode above stays the registry entry's authority). Absent or empty --
+    # every client written before this release -- means the defaults
+    # (x-affinity, prompt_cache_key, no session header).
+    cache_affinity_header_name: str | None = None
+    cache_affinity_body_key: str | None = None
+    cache_affinity_session_header: str | None = None
 
 
 class CustomProviderUpdatePayload(BaseModel):
@@ -158,6 +175,12 @@ class CustomProviderUpdatePayload(BaseModel):
     media_encodings: dict[str, str] | None = None
     # Absent leaves cache affinity unchanged; a valid mode replaces it.
     cache_affinity: str | None = None
+    # 8.89.0: the policy names. Absent leaves a name unchanged; an empty
+    # string resets it to the default (no session header for
+    # ``cache_affinity_session_header``).
+    cache_affinity_header_name: str | None = None
+    cache_affinity_body_key: str | None = None
+    cache_affinity_session_header: str | None = None
 
 
 class CustomProviderKeyPayload(BaseModel):
@@ -266,6 +289,63 @@ def _validated_cache_affinity(value: str | None) -> str:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+def _custom_affinity_policy(entry: CustomProviderEntry) -> AffinityPolicy:
+    """This custom card's effective policy: registry mode + stored names."""
+    stored = current_affinity_policies().get(entry.provider_id)
+    return AffinityPolicy(
+        mode=entry.cache_affinity,
+        header_name=(stored.header_name if stored else AFFINITY_DEFAULT_HEADER_NAME),
+        body_key=stored.body_key if stored else AFFINITY_DEFAULT_BODY_KEY,
+        session_header=stored.session_header if stored else None,
+    )
+
+
+def _validated_affinity_policy(
+    provider_id: str,
+    *,
+    mode: str | None,
+    header_name: str | None,
+    body_key: str | None,
+    session_header: str | None,
+    existing: AffinityPolicy | None = None,
+) -> AffinityPolicy:
+    """Validate submitted policy names with the shared validator (422 on error).
+
+    ``None`` keeps the field as ``existing`` has it (or the default when there
+    is none); an empty string resets to the default (no session header for
+    ``session_header``). ``mode`` falls back to ``existing`` then ``off``.
+    """
+    resolved_mode = mode if mode is not None else (existing.mode if existing else None)
+    resolved_header = (
+        header_name
+        if header_name is not None
+        else (existing.header_name if existing else None)
+    )
+    resolved_body = (
+        body_key if body_key is not None else (existing.body_key if existing else None)
+    )
+    resolved_session = (
+        session_header
+        if session_header is not None
+        else (existing.session_header if existing else None)
+    )
+    try:
+        return normalize_affinity_policy(
+            provider_id,
+            mode=resolved_mode,
+            header_name=resolved_header,
+            body_key=resolved_body,
+            session_header=resolved_session,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _save_custom_affinity_policy(provider_id: str, policy: AffinityPolicy) -> None:
+    """Store a custom card's configurable names (its mode lives in the registry)."""
+    write_affinity_policy_row(provider_id, affinity_names_policy(policy))
+
+
 def _registry_get_or_404(
     registry: ProviderRegistry, provider_id: str
 ) -> CustomProviderEntry:
@@ -365,6 +445,14 @@ def _serialize_entry(
             {"value": value, "label": CUSTOM_CACHE_AFFINITY_LABELS[value]}
             for value in CUSTOM_CACHE_AFFINITY_MODES
         ],
+        # 8.89.0: the uniform cache-affinity / session block every card carries
+        # (the same shape a built-in card's provider_status entry gets).
+        "cache_affinity_policy": cache_affinity_policy_payload(
+            entry.provider_id,
+            custom=True,
+            custom_surfaces=entry.surfaces,
+            policy=_custom_affinity_policy(entry),
+        ),
         "endpoint_summary": endpoint_summary,
     }
 
@@ -480,7 +568,7 @@ async def list_custom_providers(
                 unlabeled_by_provider=unlabeled_by_provider,
             )
             for entry in registry.list_custom()
-        ]
+        ],
     }
 
 
@@ -512,6 +600,15 @@ async def create_custom_provider(
             status_code=409,
             detail=f"Custom provider '{claimed_id}' already exists",
         )
+    # 8.89.0: the names of the shared policy are validated before anything is
+    # created, so a refused name never leaves a half-made provider behind.
+    affinity_policy = _validated_affinity_policy(
+        claimed_id,
+        mode=cache_affinity,
+        header_name=payload.cache_affinity_header_name,
+        body_key=payload.cache_affinity_body_key,
+        session_header=payload.cache_affinity_session_header,
+    )
     try:
         entry = registry.add(
             display_name=display_name,
@@ -527,6 +624,7 @@ async def create_custom_provider(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     provider_id = entry.provider_id
+    _save_custom_affinity_policy(provider_id, affinity_policy)
     _invalidate_custom_usage(provider_id)
     discovery = await _reload_provider_runtime(
         services, refresh_provider_id=_discovery_target(entry)
@@ -625,13 +723,35 @@ async def update_custom_provider(
         )
     if payload.cache_affinity is not None:
         changes["cache_affinity"] = _validated_cache_affinity(payload.cache_affinity)
+    existing_affinity = _custom_affinity_policy(existing)
+    affinity_touched = any(
+        value is not None
+        for value in (
+            payload.cache_affinity,
+            payload.cache_affinity_header_name,
+            payload.cache_affinity_body_key,
+            payload.cache_affinity_session_header,
+        )
+    )
+    affinity_policy = (
+        _validated_affinity_policy(
+            provider_id,
+            mode=changes.get("cache_affinity", existing.cache_affinity),
+            header_name=payload.cache_affinity_header_name,
+            body_key=payload.cache_affinity_body_key,
+            session_header=payload.cache_affinity_session_header,
+            existing=existing_affinity,
+        )
+        if affinity_touched
+        else existing_affinity
+    )
     if payload.reasoning_effort_enum is not None:
         words = normalize_effort_words(payload.reasoning_effort_enum)
         changes["reasoning_effort_enum"] = list(words) if words else None
         changes["reasoning_field_ignored"] = False
         changes["reasoning_probe_status"] = "edited" if words else "cleared"
         changes["reasoning_probed_at"] = _utc_now_iso()
-    if not changes:
+    if not changes and not affinity_touched:
         raise HTTPException(status_code=422, detail="No updatable fields provided")
 
     # The route rewrite happens before the registry changes, while the entry is
@@ -644,9 +764,12 @@ async def update_custom_provider(
         routes = await _unpause_routes_for(services, registry, existing)
 
     try:
-        registry.update(provider_id, **changes)
+        if changes:
+            registry.update(provider_id, **changes)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Unknown custom provider") from exc
+    if affinity_touched:
+        _save_custom_affinity_policy(provider_id, affinity_policy)
     stored = _registry_get_or_404(registry, provider_id)
     _invalidate_custom_usage(provider_id)
     discovery = await _reload_provider_runtime(
@@ -785,6 +908,9 @@ async def delete_custom_provider(
         registry.remove(provider_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Unknown custom provider") from exc
+    # 8.89.0: the policy row keyed on this id is dead weight that would come
+    # back to life under a new provider that happened to reuse it.
+    write_affinity_policy_row(provider_id, None)
     _invalidate_custom_usage(provider_id)
     await _reload_provider_runtime(services)
     # The provider is gone, so its key names are dead weight that would come

@@ -11,6 +11,7 @@ from my_claude_code.providers.base import BaseProvider, ProviderConfig
 from my_claude_code.providers.openai_chat import (
     GENERIC_OPENAI_PROFILE,
     OpenAIChatProvider,
+    ResolvedAffinity,
 )
 
 
@@ -27,10 +28,11 @@ class RecordingOpenAIProvider(OpenAIChatProvider):
         *,
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
         wire_notes: dict[str, Any] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> dict:
         # ``wire_notes`` is part of the hook's contract since 8.19.0; this
         # double records nothing and only counts the calls.
-        del wire_notes
+        del wire_notes, affinity
         self.build_calls.append((request, reasoning))
         return {}
 

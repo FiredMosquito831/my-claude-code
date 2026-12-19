@@ -19,6 +19,7 @@ from my_claude_code.providers.openai_chat import (
     MISTRAL_VIBE_CHAT_PROFILE,
     NamedEffortReasoning,
     OpenAIChatProvider,
+    ResolvedAffinity,
     apply_cache_affinity_body,
     build_openai_chat_request_body,
     model_accepts_pdf_for_provider,
@@ -104,6 +105,7 @@ class MistralProvider(OpenAIChatProvider):
         *,
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
         wire_notes: dict[str, Any] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> dict:
         # ``wire_notes`` is accepted and ignored: Mistral's build records
         # nothing about its body. The keyword is here so the runner can hand
@@ -130,10 +132,19 @@ class MistralProvider(OpenAIChatProvider):
                 request.model
             ),
         )
+        # 8.89.0: ``affinity`` is the logical request's resolved declaration
+        # (the Mistral profile's own dedicated affinity spec; the shared
+        # policy never applies to a §4.2 provider). ``None`` keeps the
+        # profile's declaration, which is what direct callers get.
+        affinity_spec = (
+            affinity.cache_affinity
+            if affinity is not None
+            else self._profile.cache_affinity
+        )
         apply_cache_affinity_body(
             body,
             request,
-            self._profile.cache_affinity,
+            affinity_spec,
             unsupported_body_keys=self._profile.request_policy.unsupported_body_keys,
         )
         # Last, so the claim is attached to the body the ladder will actually
@@ -195,12 +206,15 @@ class MistralProvider(OpenAIChatProvider):
         marketplace: MarketplaceChoice | None = None,
         affinity_digest: str | None = None,
         session_identity_value: str | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> tuple[Any, dict]:
         # ``marketplace`` is passed through untouched (7.109.0); Mistral
         # declares no marketplace, so it is always ``None`` here.
         # ``session_identity_value`` (8.88.0) is likewise always ``None`` for
         # Mistral -- no Mistral profile declares a session identity -- and is
-        # forwarded so the parent seam keeps one signature.
+        # forwarded so the parent seam keeps one signature. ``affinity``
+        # (8.89.0) forwards the logical request's resolved declaration the same
+        # way.
         stream, final_body = await super()._create_stream(
             body,
             surface_label=surface_label,
@@ -208,5 +222,6 @@ class MistralProvider(OpenAIChatProvider):
             marketplace=marketplace,
             affinity_digest=affinity_digest,
             session_identity_value=session_identity_value,
+            affinity=affinity,
         )
         return normalize_mistral_stream(stream), final_body
