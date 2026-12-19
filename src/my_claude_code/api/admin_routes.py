@@ -28,6 +28,7 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from my_claude_code.api.affinity_policy_view import cache_affinity_policy_payload
 from my_claude_code.api.credential_display import credential_name_index
 from my_claude_code.api.docs_content import available_documents
 from my_claude_code.api.docs_render import render_document
@@ -121,6 +122,7 @@ from my_claude_code.config.admin.values import (
     load_config_response,
     load_value_state,
 )
+from my_claude_code.config.affinity_policy import affinity_validation_payload
 from my_claude_code.config.claude_discovery import (
     DiscoveredSettings,
     discover_settings_files,
@@ -1033,6 +1035,9 @@ def _config_response() -> dict[str, Any]:
         }
     }
     _attach_provider_status_endpoints(payload)
+    # The refusal rules the dashboard's own cache-affinity validation mirrors
+    # (8.89.0): sent once per payload rather than per provider card.
+    payload["cache_affinity_validation"] = affinity_validation_payload()
     return payload
 
 
@@ -1053,6 +1058,9 @@ def _attach_provider_status_endpoints(
     cached = cached_models or {}
     observed = observed_by_provider or {}
     unlabeled = unlabeled_by_provider or {}
+    # The rendered settings payload, for a protected provider's dedicated
+    # setting readout on its card (8.89.0): the key's shown value, when present.
+    field_values = _field_values_by_key(payload.get("fields"))
     for entry in statuses:
         if not isinstance(entry, dict):
             continue
@@ -1067,6 +1075,25 @@ def _attach_provider_status_endpoints(
             learned=learned,
             unlabeled_attempt=unlabeled.get(pid),
         )
+        entry["cache_affinity_policy"] = cache_affinity_policy_payload(
+            pid,
+            custom=bool(entry.get("custom")),
+            field_values=field_values,
+        )
+
+
+def _field_values_by_key(fields: object) -> dict[str, str]:
+    """``{setting_key: shown value}`` from a config payload's ``fields`` list."""
+    values: dict[str, str] = {}
+    if not isinstance(fields, Sequence):
+        return values
+    for field in fields:
+        if not isinstance(field, Mapping):
+            continue
+        key = field.get("key")
+        if isinstance(key, str) and key:
+            values[key] = str(field.get("value", ""))
+    return values
 
 
 async def _pool_key_health(

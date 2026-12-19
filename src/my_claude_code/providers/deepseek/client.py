@@ -18,6 +18,8 @@ from my_claude_code.providers.openai_chat import (
     NO_REASONING,
     OpenAIChatProfile,
     OpenAIChatProvider,
+    ResolvedAffinity,
+    apply_cache_affinity_body,
     model_accepts_pdf_for_provider,
     usage_int,
 )
@@ -92,12 +94,13 @@ class DeepSeekProvider(OpenAIChatProvider):
         *,
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
         wire_notes: dict[str, Any] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> dict:
         # ``wire_notes`` is accepted and ignored: DeepSeek's build records
         # nothing about its body. The keyword is here so the runner can hand
         # every provider the same mapping without a special case.
         del wire_notes
-        return build_deepseek_request_body(
+        body = build_deepseek_request_body(
             request,
             reasoning=reasoning,
             provider_id=self._provider_id,
@@ -108,6 +111,18 @@ class DeepSeekProvider(OpenAIChatProvider):
                 request.model
             ),
         )
+        # The shared per-provider cache-affinity policy (8.89.0), never
+        # applied to a §4.2 protected provider: DeepSeek's own body builder
+        # leaves the configured key to the one applier.
+        apply_cache_affinity_body(
+            body,
+            request,
+            self._resolved_chat_affinity(affinity).cache_affinity,
+            unsupported_body_keys=self.effective_request_policy_for(
+                request.model, self._profile.request_policy
+            ).unsupported_body_keys,
+        )
+        return body
 
     def _get_retry_request_body(self, error: Exception, body: dict) -> dict | None:
         """Retry once with a forced named tool_choice downgraded to "required".

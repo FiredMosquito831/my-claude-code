@@ -16430,6 +16430,316 @@ function buildProviderEndpointsPanel(provider) {
   return panel;
 }
 
+/* ------------------------------------------- cache affinity & session (8.89.0)
+
+   The shared per-provider policy every provider card carries: the four mode
+   words (off / header / body / both), the configurable affinity header and
+   body-field names, and the optional session-identity header name. The server
+   sends the whole block per card (`cache_affinity_policy`) plus the refusal
+   rules once per payload (`cache_affinity_validation`); the same rules are
+   mirrored here so a bad name is answered before a request is sent. */
+
+const AFFINITY_STATUS_LABELS_FALLBACK = {
+  supported: "Supported",
+  unknown_unverified: "Support unverified",
+  unsupported: "Not supported",
+  protected: "Protected — uses its own setting",
+};
+
+const AFFINITY_DEFAULTS = {
+  header_name: "x-affinity",
+  body_key: "prompt_cache_key",
+  session_header: "",
+};
+
+const AFFINITY_HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+const AFFINITY_BODY_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const AFFINITY_MAX_HEADER_NAME_CHARS = 64;
+const AFFINITY_MAX_BODY_KEY_CHARS = 64;
+
+function affinityValidation() {
+  return (
+    (state.config && state.config.cache_affinity_validation) ||
+    state.customAffinityValidation ||
+    null
+  );
+}
+
+/** The client-side mirror of the server's refusal rules for one name field.
+ *  Returns "" when the value is acceptable, or the sentence to show. An empty
+ *  value means "use the default" and is always acceptable. */
+function affinityNameProblem(kind, rawValue, validation) {
+  const value = String(rawValue == null ? "" : rawValue).trim();
+  if (!value) return "";
+  const rules = validation || {};
+  const lowered = value.toLowerCase();
+  if (kind === "body") {
+    const maxChars = Number(rules.max_body_key_chars) || AFFINITY_MAX_BODY_KEY_CHARS;
+    if (value.length > maxChars) {
+      return `Body field name must be at most ${maxChars} characters`;
+    }
+    if (!AFFINITY_BODY_KEY_RE.test(value)) {
+      return (
+        "Body field name must be a JSON key: a letter or _ followed by " +
+        "letters, digits or _"
+      );
+    }
+    if ((rules.reserved_body_keys || []).includes(lowered)) {
+      return `"${value}" is a reserved request body field`;
+    }
+    return "";
+  }
+  const maxChars = Number(rules.max_header_name_chars) || AFFINITY_MAX_HEADER_NAME_CHARS;
+  if (value.length > maxChars) {
+    return `Header name must be at most ${maxChars} characters`;
+  }
+  if (!AFFINITY_HEADER_NAME_RE.test(value)) {
+    return "Header name must be an HTTP header token (letters, digits and !#$%&'*+.^_`|~- only)";
+  }
+  if ((rules.reserved_header_names || []).includes(lowered)) {
+    return `"${value}" is a credential, protocol or transport header and cannot be configured`;
+  }
+  if (kind === "session") {
+    if ((rules.documented_session_headers || []).includes(lowered)) return "";
+    if (
+      (rules.session_header_refused_names || []).includes(lowered) ||
+      (rules.session_header_refused_prefixes || []).some((prefix) =>
+        lowered.startsWith(prefix),
+      )
+    ) {
+      return `"${value}" is owned by a provider's own identity headers`;
+    }
+    return "";
+  }
+  if (
+    (rules.header_name_refused_names || []).includes(lowered) ||
+    (rules.header_name_refused_prefixes || []).some((prefix) =>
+      lowered.startsWith(prefix),
+    )
+  ) {
+    return `"${value}" is a provider-owned identity header and cannot be used`;
+  }
+  return "";
+}
+
+/** The mode options, with the labels naming the configured header/body names. */
+function affinityModeOptions(headerName, bodyKey) {
+  const header = String(headerName || "").trim() || AFFINITY_DEFAULTS.header_name;
+  const body = String(bodyKey || "").trim() || AFFINITY_DEFAULTS.body_key;
+  return [
+    { value: "off", label: "Off (default)" },
+    { value: "body", label: `Body only (${body})` },
+    { value: "header", label: `Header only (${header})` },
+    { value: "both", label: `Both (${body} + ${header})` },
+  ];
+}
+
+function refreshAffinityModeOptions(select, headerName, bodyKey) {
+  if (!select) return;
+  const current = select.value || "off";
+  select.textContent = "";
+  affinityModeOptions(headerName, bodyKey).forEach((mode) => {
+    const option = document.createElement("option");
+    option.value = mode.value;
+    option.textContent = mode.label;
+    select.appendChild(option);
+  });
+  select.value = ["off", "header", "body", "both"].includes(current)
+    ? current
+    : "off";
+}
+
+function affinityFieldRow(labelText, inputClass, value, placeholder, disabled) {
+  const row = document.createElement("label");
+  row.className = "pv-affinity-row";
+  const text = document.createElement("span");
+  text.className = "pv-affinity-label";
+  text.textContent = labelText;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.autocomplete = "off";
+  input.className = inputClass;
+  input.value = value == null ? "" : String(value);
+  input.placeholder = placeholder || "";
+  input.disabled = Boolean(disabled);
+  row.append(text, input);
+  return row;
+}
+
+/** One provider card's cache-affinity / session section (built-in dialog). */
+function buildProviderCacheAffinityPanel(provider) {
+  const policy = provider && provider.cache_affinity_policy;
+  if (!policy) return null;
+  const panel = document.createElement("div");
+  panel.className = "pv-affinity-panel";
+
+  const title = document.createElement("p");
+  title.className = "pv-affinity-title";
+  title.textContent = "Cache affinity & session";
+  panel.appendChild(title);
+
+  const status = document.createElement("div");
+  status.className = "pv-affinity-status";
+  const chip = document.createElement("span");
+  chip.className = `pv-affinity-chip pv-affinity-chip-${policy.status || "unknown"}`;
+  chip.textContent =
+    policy.status_label ||
+    AFFINITY_STATUS_LABELS_FALLBACK[policy.status] ||
+    policy.status ||
+    "";
+  status.appendChild(chip);
+  const note = document.createElement("span");
+  note.className = "pv-affinity-note";
+  note.textContent = policy.note || "";
+  status.appendChild(note);
+  panel.appendChild(status);
+
+  const editable = Boolean(policy.editable);
+  const defaults = policy.defaults || AFFINITY_DEFAULTS;
+  const validation = affinityValidation();
+
+  const controls = document.createElement("div");
+  controls.className = "pv-affinity-fields";
+
+  const modeRow = document.createElement("label");
+  modeRow.className = "pv-affinity-row";
+  const modeLabel = document.createElement("span");
+  modeLabel.className = "pv-affinity-label";
+  modeLabel.textContent = "Cache affinity";
+  const modeSelect = document.createElement("select");
+  modeSelect.className = "pv-affinity-mode";
+  refreshAffinityModeOptions(
+    modeSelect,
+    policy.header_name,
+    policy.body_key,
+  );
+  modeSelect.value = ["off", "header", "body", "both"].includes(policy.mode)
+    ? policy.mode
+    : "off";
+  modeSelect.disabled = !editable;
+  modeRow.append(modeLabel, modeSelect);
+  controls.appendChild(modeRow);
+
+  const headerRow = affinityFieldRow(
+    "Affinity header name",
+    "pv-affinity-header-name",
+    policy.header_name || defaults.header_name,
+    defaults.header_name,
+    !editable,
+  );
+  const headerInput = headerRow.querySelector("input");
+  controls.appendChild(headerRow);
+
+  const bodyRow = affinityFieldRow(
+    "Affinity body field",
+    "pv-affinity-body-key",
+    policy.body_key || defaults.body_key,
+    defaults.body_key,
+    !editable,
+  );
+  const bodyInput = bodyRow.querySelector("input");
+  controls.appendChild(bodyRow);
+
+  const sessionOwnedBy = policy.session_header_owned_by || "";
+  const sessionEditable = editable && Boolean(policy.session_header_editable);
+  const sessionRow = affinityFieldRow(
+    "Session identity header (optional)",
+    "pv-affinity-session-header",
+    policy.session_header || "",
+    "e.g. x-session-id",
+    !sessionEditable,
+  );
+  const sessionInput = sessionRow.querySelector("input");
+  controls.appendChild(sessionRow);
+
+  const hint = document.createElement("div");
+  hint.className = "pv-affinity-hint";
+  hint.textContent = sessionOwnedBy
+    ? `The session-identity header is owned by ${sessionOwnedBy} (this provider's own setting); the generic session header cannot be set on it.`
+    : "Optional: sends the same restart-stable 40-character conversation digest in this header. Empty sends no session header.";
+  controls.appendChild(hint);
+  panel.appendChild(controls);
+
+  const actions = document.createElement("div");
+  actions.className = "pv-affinity-actions";
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "secondary-button pv-affinity-save";
+  save.textContent = "Save affinity";
+  save.disabled = !editable;
+  const message = document.createElement("span");
+  message.className = "pv-affinity-message";
+  actions.append(save, message);
+  panel.appendChild(actions);
+
+  const syncLabels = () =>
+    refreshAffinityModeOptions(modeSelect, headerInput.value, bodyInput.value);
+  headerInput.addEventListener("input", syncLabels);
+  bodyInput.addEventListener("input", syncLabels);
+  save.addEventListener("click", () =>
+    saveProviderCacheAffinity(provider, controls, save, message, validation),
+  );
+  return panel;
+}
+
+async function saveProviderCacheAffinity(
+  provider,
+  controls,
+  button,
+  message,
+  validation,
+) {
+  const modeSelect = controls.querySelector(".pv-affinity-mode");
+  const headerInput = controls.querySelector(".pv-affinity-header-name");
+  const bodyInput = controls.querySelector(".pv-affinity-body-key");
+  const sessionInput = controls.querySelector(".pv-affinity-session-header");
+  const mode = modeSelect ? modeSelect.value || "off" : "off";
+  const headerName = headerInput ? headerInput.value.trim() : "";
+  const bodyKey = bodyInput ? bodyInput.value.trim() : "";
+  const sessionHeader =
+    sessionInput && !sessionInput.disabled ? sessionInput.value.trim() : "";
+  const problem =
+    affinityNameProblem("header", headerName, validation) ||
+    affinityNameProblem("body", bodyKey, validation) ||
+    affinityNameProblem("session", sessionHeader, validation);
+  if (problem) {
+    message.textContent = problem;
+    message.className = "pv-affinity-message error";
+    return;
+  }
+  button.disabled = true;
+  message.textContent = "Saving...";
+  message.className = "pv-affinity-message";
+  try {
+    const result = await api("/admin/api/cache-affinity", {
+      method: "POST",
+      body: JSON.stringify({
+        provider_id: provider.provider_id,
+        mode,
+        header_name: headerName,
+        body_key: bodyKey,
+        session_header: sessionHeader,
+      }),
+    });
+    if (result && result.cache_affinity_policy) {
+      provider.cache_affinity_policy = result.cache_affinity_policy;
+      ((state.config && state.config.provider_status) || []).forEach((entry) => {
+        if (entry && entry.provider_id === provider.provider_id) {
+          entry.cache_affinity_policy = result.cache_affinity_policy;
+        }
+      });
+    }
+    message.textContent = "Saved";
+    message.className = "pv-affinity-message ok";
+  } catch (error) {
+    message.textContent = error.message;
+    message.className = "pv-affinity-message error";
+    showMessage(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 /** Build the dialog's body for one provider: everything the card used to hold. */
 function buildProviderOverlayBody(provider, fields) {
   const body = document.createElement("section");
@@ -16450,6 +16760,12 @@ function buildProviderOverlayBody(provider, fields) {
 
   const endpointsPanel = buildProviderEndpointsPanel(provider);
   if (endpointsPanel) body.appendChild(endpointsPanel);
+
+  // 8.89.0: the shared cache-affinity / session section on every card that
+  // carries the policy block (a payload without it -- older fixtures, a
+  // hand-built page -- renders exactly what it always did).
+  const affinityPanel = buildProviderCacheAffinityPanel(provider);
+  if (affinityPanel) body.appendChild(affinityPanel);
 
   const ordered = advancedLast(fields);
   // Every field the provider owns, primary and advanced alike.
@@ -29477,6 +29793,9 @@ async function loadCustomProviders() {
     return;
   }
   state.customProviders = result.providers || [];
+  if (result.cache_affinity_validation) {
+    state.customAffinityValidation = result.cache_affinity_validation;
+  }
   renderCustomProviders();
 }
 
@@ -29761,17 +30080,27 @@ function customProviderCacheAffinityText(provider) {
 function renderCustomProviderCacheAffinity(provider) {
   const select = byId("cpCacheAffinity");
   if (!select) return;
+  const policy = (provider && provider.cache_affinity_policy) || null;
+  const headerName =
+    (policy && policy.header_name) || AFFINITY_DEFAULTS.header_name;
+  const bodyKey = (policy && policy.body_key) || AFFINITY_DEFAULTS.body_key;
   const available =
     (provider &&
     Array.isArray(provider.available_cache_affinity_modes) &&
     provider.available_cache_affinity_modes.length
       ? provider.available_cache_affinity_modes
       : null) || CUSTOM_PROVIDER_CACHE_AFFINITY_FALLBACK;
+  const labels = new Map(
+    affinityModeOptions(headerName, bodyKey).map((mode) => [
+      mode.value,
+      mode.label,
+    ]),
+  );
   select.textContent = "";
   available.forEach((mode) => {
     const option = document.createElement("option");
     option.value = mode.value;
-    option.textContent = mode.label;
+    option.textContent = labels.get(mode.value) || mode.label;
     select.appendChild(option);
   });
   const current =
@@ -29779,12 +30108,56 @@ function renderCustomProviderCacheAffinity(provider) {
       ? provider.cache_affinity
       : "off";
   select.value = available.some((mode) => mode.value === current) ? current : "off";
+  // 8.89.0: the configurable names of the shared policy (empty shows the
+  // placeholder default; the server reads empty as "use the default").
+  const headerInput = byId("cpCacheAffinityHeaderName");
+  if (headerInput) {
+    headerInput.value =
+      policy && policy.header_name && policy.header_name !== AFFINITY_DEFAULTS.header_name
+        ? policy.header_name
+        : "";
+  }
+  const bodyInput = byId("cpCacheAffinityBodyKey");
+  if (bodyInput) {
+    bodyInput.value =
+      policy && policy.body_key && policy.body_key !== AFFINITY_DEFAULTS.body_key
+        ? policy.body_key
+        : "";
+  }
+  const sessionInput = byId("cpCacheAffinitySessionHeader");
+  if (sessionInput) {
+    sessionInput.value = (policy && policy.session_header) || "";
+  }
+}
+
+function refreshCustomProviderAffinityLabels() {
+  const select = byId("cpCacheAffinity");
+  if (!select) return;
+  const headerInput = byId("cpCacheAffinityHeaderName");
+  const bodyInput = byId("cpCacheAffinityBodyKey");
+  refreshAffinityModeOptions(
+    select,
+    headerInput ? headerInput.value : "",
+    bodyInput ? bodyInput.value : "",
+  );
 }
 
 function customProviderCacheAffinityValue() {
   const select = byId("cpCacheAffinity");
   if (!select) return "off";
   return select.value || "off";
+}
+
+/** The three configurable names the custom form submits (8.89.0). */
+function customProviderCacheAffinityNamesValue() {
+  const headerInput = byId("cpCacheAffinityHeaderName");
+  const bodyInput = byId("cpCacheAffinityBodyKey");
+  const sessionInput = byId("cpCacheAffinitySessionHeader");
+  return {
+    cache_affinity_header_name: headerInput ? headerInput.value.trim() : "",
+    cache_affinity_body_key: bodyInput ? bodyInput.value.trim() : "",
+    cache_affinity_session_header: sessionInput ? sessionInput.value.trim() : "",
+  };
 }
 
 /* ---------------------------------------------- a custom provider is a FACE
@@ -30685,6 +31058,26 @@ async function submitCustomProviderForm(event) {
   event.preventDefault();
   const editingId = state.editingCustomProviderId;
   const button = byId("cpSubmitButton");
+  // 8.89.0: the same refusal rules the server applies, checked here first so
+  // a bad name is answered without a round trip.
+  const affinityNames = customProviderCacheAffinityNamesValue();
+  const affinityRules = affinityValidation();
+  const affinityProblem =
+    affinityNameProblem(
+      "header",
+      affinityNames.cache_affinity_header_name,
+      affinityRules,
+    ) ||
+    affinityNameProblem("body", affinityNames.cache_affinity_body_key, affinityRules) ||
+    affinityNameProblem(
+      "session",
+      affinityNames.cache_affinity_session_header,
+      affinityRules,
+    );
+  if (affinityProblem) {
+    showMessage(affinityProblem, "error");
+    return;
+  }
   button.disabled = true;
   let failedDiscovery = null;
   try {
@@ -30700,6 +31093,7 @@ async function submitCustomProviderForm(event) {
           media_operations: customProviderMediaOperationsValue(),
           media_encodings: customProviderMediaEncodingsValue(),
           cache_affinity: customProviderCacheAffinityValue(),
+          ...affinityNames,
         }),
       });
       showMessage(`Updated ${editingId}.`, "ok");
@@ -30716,6 +31110,7 @@ async function submitCustomProviderForm(event) {
           media_operations: customProviderMediaOperationsValue(),
           media_encodings: customProviderMediaEncodingsValue(),
           cache_affinity: customProviderCacheAffinityValue(),
+          ...affinityNames,
         }),
       });
       const discovery = result.discovery || {};
@@ -30773,6 +31168,11 @@ byId("addCustomProviderButton").addEventListener("click", () =>
 );
 byId("cpCancelButton").addEventListener("click", closeCustomProviderForm);
 byId("cpBaseUrl").addEventListener("input", updateCustomProviderCacheAffinityHint);
+// 8.89.0: the mode option labels name the configured field names as you type.
+["cpCacheAffinityHeaderName", "cpCacheAffinityBodyKey"].forEach((id) => {
+  const input = byId(id);
+  if (input) input.addEventListener("input", refreshCustomProviderAffinityLabels);
+});
 byId("customProviderForm").addEventListener("submit", submitCustomProviderForm);
 
 /* --------------------------------------------------------------------- */

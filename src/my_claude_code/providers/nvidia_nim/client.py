@@ -22,6 +22,8 @@ from my_claude_code.providers.openai_chat import (
     NO_REASONING,
     OpenAIChatProfile,
     OpenAIChatProvider,
+    ResolvedAffinity,
+    apply_cache_affinity_body,
     complaint_evidence_snippet,
     is_bad_request,
     model_accepts_pdf_for_provider,
@@ -113,6 +115,7 @@ class NvidiaNimProvider(OpenAIChatProvider):
         *,
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
         wire_notes: dict[str, Any] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> dict:
         """Internal helper for tests and shared building.
 
@@ -121,7 +124,7 @@ class NvidiaNimProvider(OpenAIChatProvider):
         provider the same mapping without a special case.
         """
         del wire_notes
-        return build_nim_request_body(
+        body = build_nim_request_body(
             request,
             self._nim_settings,
             reasoning=reasoning,
@@ -133,6 +136,16 @@ class NvidiaNimProvider(OpenAIChatProvider):
                 request.model
             ),
         )
+        # The shared per-provider cache-affinity policy (8.89.0).
+        apply_cache_affinity_body(
+            body,
+            request,
+            self._resolved_chat_affinity(affinity).cache_affinity,
+            unsupported_body_keys=self.effective_request_policy_for(
+                request.model, self._profile.request_policy
+            ).unsupported_body_keys,
+        )
+        return body
 
     def _prepare_create_body(self, body: dict[str, Any]) -> dict[str, Any]:
         """Strip private request metadata before calling NVIDIA NIM."""

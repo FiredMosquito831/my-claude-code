@@ -1,0 +1,446 @@
+{
+ "base_commit": "3ec6eccc7cf13a27c657556ae84bf4a65f57c89e",
+ "doors": {
+  "commandcode:chat": {
+   "body_sha256": "387fc9b495c16ec799ac83d9735d31cda2d91e00a9e6d59698a9eb2f18101238",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "commandcode-session-id",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/provider/v1/chat/completions"
+  },
+  "commandcode:messages-native": {
+   "body_sha256": "1efcbe744dc56c381f26d5d403e3b434e24ecaa9b0344556e60483eac907001c",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "commandcode-session-id",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent"
+   ],
+   "path": "/provider/v1/messages"
+  },
+  "commandcode:messages-transport": {
+   "body_sha256": "19161d73633d54597d77ac6a93f4a5aa819827a0fc61abf5dcd94aa98e3c086a",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "anthropic-version",
+    "authorization",
+    "commandcode-session-id",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-api-key"
+   ],
+   "path": "/provider/v1/messages"
+  },
+  "commandcode:responses": {
+   "body_sha256": "d1836cd40326ceb4923cdf6fdddc4971a9bc1379b51c2bdfe6e68725804f8b74",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "commandcode-session-id",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent"
+   ],
+   "path": "/provider/v1/responses"
+  },
+  "custom_probe:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/v1/chat/completions"
+  },
+  "custom_probe:messages-transport": {
+   "body_sha256": "44ea6902e291a9dbf741fcf3dd03669ecd38d2a9d51099089937e0242f9612ff",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "anthropic-version",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-api-key"
+   ],
+   "path": "/v1/messages"
+  },
+  "custom_probe:responses": {
+   "body_sha256": "3f8e6ef94f366435c50f132b0c286f2371eebf3eb83f201320646f303a15f88f",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent"
+   ],
+   "path": "/v1/responses"
+  },
+  "deepseek:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/chat/completions"
+  },
+  "gemini:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/v1beta/openai/chat/completions"
+  },
+  "groq:chat": {
+   "body_sha256": "baa77283f57d02ff83e8155924b3caab77f17af013796d3ff4d06572b978f61d",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/openai/v1/chat/completions"
+  },
+  "inferhub:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/v1/chat/completions"
+  },
+  "inferhub:messages-transport": {
+   "body_sha256": "44ea6902e291a9dbf741fcf3dd03669ecd38d2a9d51099089937e0242f9612ff",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "anthropic-version",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-api-key"
+   ],
+   "path": "/v1/messages"
+  },
+  "inferhub:responses": {
+   "body_sha256": "3f8e6ef94f366435c50f132b0c286f2371eebf3eb83f201320646f303a15f88f",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent"
+   ],
+   "path": "/v1/responses"
+  },
+  "mistral:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/v1/chat/completions"
+  },
+  "mistral:responses": {
+   "body_sha256": "3f8e6ef94f366435c50f132b0c286f2371eebf3eb83f201320646f303a15f88f",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent"
+   ],
+   "path": "/v1/responses"
+  },
+  "mistral_vibe:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/v1/chat/completions"
+  },
+  "nvidia_nim:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/v1/chat/completions"
+  },
+  "open_router:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/api/v1/chat/completions"
+  },
+  "opencode:chat": {
+   "body_sha256": "8fa2b9030265e07a0b95e555d8d5264c88a1a0a59dccff53d1f62be7c4850197",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-opencode-client",
+    "x-opencode-project",
+    "x-opencode-request",
+    "x-opencode-session",
+    "x-opencode-session-id",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "path": "/inference/v1/chat/completions"
+  },
+  "opencode:messages-transport": {
+   "body_sha256": "44ea6902e291a9dbf741fcf3dd03669ecd38d2a9d51099089937e0242f9612ff",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "anthropic-version",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-api-key",
+    "x-opencode-client",
+    "x-opencode-project",
+    "x-opencode-request",
+    "x-opencode-session",
+    "x-opencode-session-id"
+   ],
+   "path": "/inference/v1/messages"
+  },
+  "opencode:responses": {
+   "body_sha256": "ee53d7e5a5281bb0decde7088a3302550b44d4323d8b1452ba5392c58a87ca7f",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-opencode-client",
+    "x-opencode-project",
+    "x-opencode-request",
+    "x-opencode-session",
+    "x-opencode-session-id"
+   ],
+   "path": "/inference/v1/responses"
+  },
+  "opencode_go:responses": {
+   "body_sha256": "ee53d7e5a5281bb0decde7088a3302550b44d4323d8b1452ba5392c58a87ca7f",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-opencode-client",
+    "x-opencode-project",
+    "x-opencode-request",
+    "x-opencode-session",
+    "x-opencode-session-id"
+   ],
+   "path": "/inference/go/v1/responses"
+  }
+ },
+ "root_session": "cc-root-session-88",
+ "written_by": "capture script run with each worktree's own venv against a detached worktree at 3ec6eccc7cf13a27c657556ae84bf4a65f57c89e (v8.88.0) and against this tree with no cache-affinity policy stored: request path, sorted lower-cased header names and sha256 of the raw body bytes per provider and door. Values are not recorded (the OpenAI SDK's version and platform headers differ by machine). The inbound fingerprint carries x-claude-code-session-id, an OpenCode user-agent and an OpenCode-shaped x-opencode-session so every derived id is fixed."
+}

@@ -69,6 +69,7 @@ from typing import Any
 from loguru import logger
 
 from my_claude_code.application.marketplace import MarketplaceChoice
+from my_claude_code.config.affinity_policy import is_protected_affinity_provider
 from my_claude_code.config.marketplaces import MarketplaceDialect
 from my_claude_code.config.prompt_cache_lifetimes import prompt_cache_gateway_family
 from my_claude_code.core.anthropic.models import MessagesRequest
@@ -97,7 +98,12 @@ from my_claude_code.providers.recovery import (
     upstream_complaint,
 )
 
-from .cache_affinity import SessionIdentitySpec, session_identity_headers
+from .cache_affinity import (
+    CacheAffinitySpec,
+    SessionIdentitySpec,
+    merged_affinity_headers,
+    session_identity_headers,
+)
 from .client_identity import ClientIdentity, identity_headers_for_body
 from .marketplace import (
     current_marketplace_attempt,
@@ -294,12 +300,22 @@ class MessagesTransport:
         split_mixed_tool_turns: bool = False,
         convert_tool_references: bool = False,
         session_identity: SessionIdentitySpec | None = None,
+        cache_affinity: CacheAffinitySpec | None = None,
     ) -> None:
         self._identity = identity
+        # The catalogue id, which the shared per-provider affinity policy is
+        # keyed on (8.89.0); empty falls back to the log label like the
+        # Responses transport.
+        self._provider_id = provider_id or provider_name
         # The declared provider session-identity header (8.88.0). ``None`` --
         # every profile but Command Code's -- leaves the hook off and every
         # outbound byte exactly as it was.
         self._session_identity = session_identity
+        # A custom profile's cache-affinity declaration (8.89.0): its mode comes
+        # from the registry entry and its names from the shared store, baked
+        # into the profile at construction. ``None`` for every built-in, which
+        # resolves the shared policy per request instead.
+        self._cache_affinity = cache_affinity
         # The price marketplace this host is (7.109.0), or ``None`` -- every
         # host but InferHub -- in which case nothing below differs from the
         # transport 7.108.0 built: the same header provider, no observer, no
@@ -333,12 +349,16 @@ class MessagesTransport:
                 if marketplace is None
                 else self._identity_and_ceiling_headers
             ),
-            # The declared provider session-identity header (8.88.0), when the
-            # profile has one: resolved per outbound request from the request
-            # object the body was built from and merged after the identity.
+            # The declared provider session-identity header (8.88.0), or the
+            # shared per-provider affinity policy (8.89.0), when the profile
+            # has one: resolved per outbound request from the request object
+            # the body was built from and merged after the identity. A §4.2
+            # protected provider without a dedicated session identity keeps
+            # the hook uninstalled -- exactly the call shape it always had.
             request_header_provider=(
-                self._session_identity_request_headers
+                self._affinity_request_headers
                 if session_identity is not None
+                or not is_protected_affinity_provider(self._provider_id)
                 else None
             ),
             # The same catalogue id the gateway's other surfaces use: what this
@@ -382,27 +402,44 @@ class MessagesTransport:
             headers = {**headers, **attempt.headers}
         return headers
 
-    def _session_identity_request_headers(
+    def _affinity_request_headers(
         self,
         request: MessagesRequest | None,
         body: Mapping[str, Any],
         headers: Mapping[str, str],
     ) -> Mapping[str, str]:
-        """Apply the declared provider session-identity header (8.88.0).
+        """Apply the declared session-identity and generic affinity headers (8.88.0).
 
         The complete header mapping is returned when the hook adds or replaces
-        the header (an invalid value already present is removed), and
-        ``headers`` unchanged while the policy is off or a valid value is
-        already there. ``request`` is ``None`` only for a surface probe, which
-        has no conversation request; the probe body is the seed then.
-        """
+        a header (an invalid value already present is removed), and ``headers``
+        unchanged while the policy is off or a valid value is already there.
+        ``request`` is ``None`` only for a surface probe, which has no
+        conversation request: the probe resolves the dedicated session-identity
+        header against the probe body, exactly as 8.88.0 did.
 
-        updated = session_identity_headers(
-            self._session_identity,
-            request if request is not None else body,
-            existing_headers=headers,
+        Since 8.89.0 the shared per-provider policy can also declare the
+        affinity header and a generic session header for this door -- only the
+        fields the ``messages`` surface declares it accepts
+        (``SURFACE_AFFINITY_FIELDS``): the header and the session header, never
+        a body field (the Anthropic Messages protocol has none). A §4.2
+        protected provider gets no generic field: its dedicated declaration is
+        all that reaches here.
+        """
+        if request is None:
+            updated_probe = session_identity_headers(
+                self._session_identity,
+                body,
+                existing_headers=headers,
+            )
+            return headers if updated_probe is None else updated_probe
+        return merged_affinity_headers(
+            self._provider_id,
+            "messages",
+            request,
+            headers,
+            dedicated_affinity=self._cache_affinity,
+            dedicated_session=self._session_identity,
         )
-        return headers if updated is None else updated
 
     def _no_offer_override(self, error: Exception) -> ExecutionFailure | None:
         """Agree with the door about the one 402 that is not out of credits."""

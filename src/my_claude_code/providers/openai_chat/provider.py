@@ -38,6 +38,10 @@ from my_claude_code.application.model_metadata import (
     ResponseSurface,
     ResponseSurfaceSource,
 )
+from my_claude_code.config.affinity_policy import (
+    AffinityPolicy,
+    effective_affinity_policy,
+)
 from my_claude_code.config.settings import configured_chat_structured_reasoning
 from my_claude_code.core.anthropic import (
     CHAT_STOP_SEQUENCES_CLAMPED,
@@ -146,10 +150,14 @@ from my_claude_code.providers.stream_recovery import (
 )
 
 from .cache_affinity import (
+    RequestAffinityPolicy,
+    ResolvedAffinity,
     apply_cache_affinity_body,
     apply_session_identity_header,
     cache_affinity_headers,
+    request_affinity_policy,
     resolve_affinity_digest,
+    resolve_affinity_for_surface,
     resolve_session_identity_value,
     session_identity_headers,
 )
@@ -629,6 +637,10 @@ class OpenAIChatProvider(BaseProvider):
                 # The declared provider session-identity header (8.88.0).
                 # ``None`` -- every profile but Command Code's -- adds nothing.
                 session_identity=self._profile.session_identity,
+                # 8.89.0: a custom profile's registry-mode affinity spec (its
+                # header half reaches this door; the Messages surface declares
+                # no body field). ``None`` for every built-in.
+                cache_affinity=self._profile.cache_affinity,
             )
             self._messages_transport = transport
         return transport
@@ -968,12 +980,48 @@ class OpenAIChatProvider(BaseProvider):
             evidence=evidence,
         )
 
+    def _affinity_for_surface(
+        self, surface: ResponseSurface, policy: AffinityPolicy | None
+    ) -> ResolvedAffinity:
+        """Resolve the affinity/session specs for one surface under ``policy``.
+
+        ``policy`` is the generic per-provider policy resolved once for the
+        logical request (``None`` when nothing is stored, the mode is off, or
+        the provider is §4.2-protected). Dedicated profile declarations win
+        and a protected provider's policy is dropped in code by
+        :func:`resolve_affinity_for_surface`.
+        """
+        return resolve_affinity_for_surface(
+            self._provider_id,
+            surface.value,
+            policy=policy,
+            dedicated_affinity=self._profile.cache_affinity,
+            dedicated_session=self._profile.session_identity,
+        )
+
+    def _resolved_chat_affinity(
+        self, affinity: ResolvedAffinity | None
+    ) -> ResolvedAffinity:
+        """``affinity`` when a caller resolved it, else the Chat door's now.
+
+        Every Chat Completions body builder (this class and the subclasses that
+        override :meth:`_build_request_body`) calls this, so a direct caller
+        and a logical request resolve the shared policy the same way.
+        """
+        if affinity is not None:
+            return affinity
+        return self._affinity_for_surface(
+            ResponseSurface.CHAT_COMPLETIONS,
+            effective_affinity_policy(self._provider_id),
+        )
+
     def _build_request_body(
         self,
         request: MessagesRequest,
         *,
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
         wire_notes: dict[str, Any] | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> dict[str, Any]:
         """Build a provider request from the immutable profile.
 
@@ -982,10 +1030,16 @@ class OpenAIChatProvider(BaseProvider):
         ``gemini_thought_signature_skipped`` (8.19.0). ``None`` -- every
         caller that does not record, and every host with no such note --
         builds exactly the body it always did.
+
+        ``affinity`` (8.89.0) is the affinity/session declaration resolved once
+        for this logical request on the Chat Completions surface. ``None``
+        resolves it from the shared per-provider policy now, which is what
+        preflight and direct callers get.
         """
         effective_policy = self.effective_request_policy_for(
             request.model, self._profile.request_policy
         )
+        effective_affinity = self._resolved_chat_affinity(affinity)
         body = build_openai_chat_request_body(
             request,
             reasoning=reasoning,
@@ -1004,7 +1058,7 @@ class OpenAIChatProvider(BaseProvider):
         apply_cache_affinity_body(
             body,
             request,
-            self._profile.cache_affinity,
+            effective_affinity.cache_affinity,
             unsupported_body_keys=effective_policy.unsupported_body_keys,
         )
         return body
@@ -1162,6 +1216,7 @@ class OpenAIChatProvider(BaseProvider):
         marketplace: MarketplaceChoice | None = None,
         affinity_digest: str | None = None,
         session_identity_value: str | None = None,
+        affinity: ResolvedAffinity | None = None,
     ) -> tuple[Any, dict]:
         """Create a streaming chat completion with bounded request fallbacks.
 
@@ -1181,11 +1236,18 @@ class OpenAIChatProvider(BaseProvider):
         profile that declares no session identity, and every caller with no
         resolved value -- adds no header at all.
 
+        ``affinity`` (8.89.0) is the affinity/session declaration resolved once
+        for this logical request on this surface. ``None`` resolves it from the
+        shared per-provider policy now, which is what direct callers get.
+
         ``wire_notes`` is what building ``body`` left out of the client's
         request (``empty_system_messages_dropped``, counts only), recorded
         beside it. ``None`` or empty -- every request with nothing left out --
         records exactly the params it always did.
         """
+        resolved_affinity = (
+            affinity if affinity is not None else self._resolved_chat_affinity(None)
+        )
         body = self._output_cap_recovery.apply_learned(body)
         body = self._apply_learned_stream_usage(body)
         body = self._apply_learned_structured_output(body)
@@ -1224,23 +1286,24 @@ class OpenAIChatProvider(BaseProvider):
                     inbound.session_id,
                     inbound_sessions=inbound.opencode_session_ids,
                 )
-                affinity = cache_affinity_headers(
-                    self._profile.cache_affinity,
+                affinity_headers = cache_affinity_headers(
+                    resolved_affinity.cache_affinity,
                     body,
                     digest=affinity_digest,
                 )
                 sent_headers = identity
-                if affinity:
-                    sent_headers = {**affinity, **sent_headers}
+                if affinity_headers:
+                    sent_headers = {**affinity_headers, **sent_headers}
                 if marketplace is not None and marketplace.headers:
                     sent_headers = {**sent_headers, **marketplace.headers}
                 # The declared provider session-identity header (8.88.0): one
-                # header name, set only when the profile declares one and the
-                # per-request value was resolved. A valid header the dict
-                # already carries is never overwritten.
+                # header name, set only when the profile declares one (or the
+                # shared per-provider policy declares a generic one, 8.89.0)
+                # and the per-request value was resolved. A valid header the
+                # dict already carries is never overwritten.
                 session_headers = apply_session_identity_header(
                     sent_headers,
-                    self._profile.session_identity,
+                    resolved_affinity.session_identity,
                     session_identity_value,
                 )
                 if session_headers is not None:
@@ -1255,14 +1318,28 @@ class OpenAIChatProvider(BaseProvider):
                         if identity
                         else {}
                     ),
-                    **({"cache_affinity": dict(affinity)} if affinity else {}),
+                    **(
+                        {"cache_affinity": dict(affinity_headers)}
+                        if affinity_headers
+                        else {}
+                    ),
                     **(wire_notes or {}),
                 )
                 stream = adopt_chat_stream(
                     await self._rate_limiter.execute_with_retry(
                         self._client.chat.completions.create,
                         provider_failure_override=self._provider_failure_override,
-                        **create_body,
+                        # 8.89.0: a configured affinity body key the SDK's
+                        # closed parameter list does not name goes through
+                        # ``extra_body``; every other body is unchanged.
+                        **_chat_create_kwargs(
+                            create_body,
+                            wired_keys=(
+                                resolved_affinity.cache_affinity.body_key
+                                if resolved_affinity.cache_affinity is not None
+                                else "",
+                            ),
+                        ),
                         stream=True,
                         **extra,
                     )
@@ -1524,6 +1601,11 @@ class OpenAIChatProvider(BaseProvider):
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
     ) -> AsyncIterator[str]:
         """Stream response in Anthropic SSE format."""
+        # The shared per-provider affinity/session policy is read ONCE per
+        # logical request (8.89.0) before any surface is chosen: a config
+        # save while this request is in flight reaches the next one, never a
+        # retry, recovery continuation or fallback surface of this one.
+        affinity_policy = request_affinity_policy(self._provider_id)
         if not self._profile.response_surfaces:
             # Every profile but the two OpenCode ones. One surface, no
             # resolution, no label -- the call this family has always made.
@@ -1533,6 +1615,7 @@ class OpenAIChatProvider(BaseProvider):
                 input_tokens=input_tokens,
                 request_id=request_id,
                 reasoning=reasoning,
+                affinity_policy=affinity_policy,
             )
             return runner.run()
         if self._profile.marketplace is not None:
@@ -1541,12 +1624,14 @@ class OpenAIChatProvider(BaseProvider):
                 input_tokens=input_tokens,
                 request_id=request_id,
                 reasoning=reasoning,
+                affinity_policy=affinity_policy,
             )
         return self._stream_across_surfaces(
             request,
             input_tokens=input_tokens,
             request_id=request_id,
             reasoning=reasoning,
+            affinity_policy=affinity_policy,
         )
 
     async def _stream_with_ceiling(
@@ -1556,6 +1641,7 @@ class OpenAIChatProvider(BaseProvider):
         input_tokens: int,
         request_id: str | None,
         reasoning: ReasoningPolicy,
+        affinity_policy: RequestAffinityPolicy | None = None,
     ) -> AsyncIterator[str]:
         """A marketplace attempt: its ceiling decided once, then any door.
 
@@ -1590,8 +1676,17 @@ class OpenAIChatProvider(BaseProvider):
                 input_tokens=input_tokens,
                 request_id=request_id,
                 reasoning=reasoning,
+                affinity_policy=self._resolved_affinity_policy(affinity_policy),
             ):
                 yield event
+
+    def _resolved_affinity_policy(
+        self, resolved: RequestAffinityPolicy | None
+    ) -> RequestAffinityPolicy:
+        """``resolved`` when a caller already read it, else the stored policy now."""
+        if resolved is not None:
+            return resolved
+        return request_affinity_policy(self._provider_id)
 
     def resolved_surface(self, model_id: str) -> ResolvedResponseSurface:
         """Which endpoint this provider will use for one model, and why."""
@@ -1626,6 +1721,7 @@ class OpenAIChatProvider(BaseProvider):
         input_tokens: int,
         request_id: str | None,
         reasoning: ReasoningPolicy,
+        affinity_policy: RequestAffinityPolicy | None = None,
     ) -> AsyncIterator[str]:
         """Serve one request on the endpoint that actually serves this model.
 
@@ -1666,6 +1762,7 @@ class OpenAIChatProvider(BaseProvider):
         """
 
         request = self.with_stand_ins(request)
+        resolved_affinity_policy = self._resolved_affinity_policy(affinity_policy)
         ladder = self.resolved_surface_ladder(request.model)
         if ladder.primary.surface is ResponseSurface.UNSERVABLE:
             # Every profile whose ``optimistic_first_try`` is off -- 41 of the
@@ -1762,6 +1859,7 @@ class OpenAIChatProvider(BaseProvider):
                     input_tokens=input_tokens,
                     request_id=request_id,
                     reasoning=reasoning,
+                    affinity_policy=resolved_affinity_policy,
                 )
                 async for event in stream:
                     committed = True
@@ -1883,9 +1981,11 @@ class OpenAIChatProvider(BaseProvider):
         input_tokens: int,
         request_id: str | None,
         reasoning: ReasoningPolicy,
+        affinity_policy: RequestAffinityPolicy | None = None,
     ) -> AsyncIterator[str]:
         """Run this request on one named endpoint."""
 
+        resolved_affinity_policy = self._resolved_affinity_policy(affinity_policy)
         if surface is ResponseSurface.MESSAGES:
             return self._messages.stream(
                 request,
@@ -1896,12 +1996,20 @@ class OpenAIChatProvider(BaseProvider):
             )
         if surface is ResponseSurface.RESPONSES:
             wire_notes: dict[str, str] = {}
+            # The affinity/session declaration for the Responses surface under
+            # the logical request's resolved policy (8.89.0), handed to both
+            # the body build and the send so the header, the body key and the
+            # wire record come from one answer.
+            affinity = self._affinity_for_surface(
+                ResponseSurface.RESPONSES, resolved_affinity_policy.policy
+            )
             body, headers = self._responses.build_body(
                 request,
                 reasoning=reasoning,
                 max_output_tokens=request.max_tokens,
                 extra_body=self._responses_extra_body(request),
                 wire_notes=wire_notes,
+                affinity=affinity,
             )
             return self._responses.stream(
                 request,
@@ -1912,6 +2020,7 @@ class OpenAIChatProvider(BaseProvider):
                 surface_label=label,
                 request_id=request_id,
                 wire_notes=wire_notes,
+                affinity=affinity,
             )
         runner = _OpenAIChatStreamRunner(
             self,
@@ -1920,6 +2029,7 @@ class OpenAIChatProvider(BaseProvider):
             request_id=request_id,
             reasoning=reasoning,
             surface_label=label,
+            affinity_policy=resolved_affinity_policy,
         )
         return runner.run()
 
@@ -2265,6 +2375,87 @@ def _iter_chat_content(
         yield chunk
 
 
+#: The keyword names ``AsyncCompletions.create`` accepts, plus its transport
+#: keywords (``extra_headers``/``extra_query``/``extra_body``/``timeout``).
+#: The SDK's ``create`` takes a closed list with no ``**kwargs``; pinned
+#: against the installed SDK by ``tests/providers/test_affinity_policy_wire.py``
+#: so an SDK upgrade that drops a name fails a test rather than a request.
+CHAT_COMPLETIONS_SDK_KWARGS: frozenset[str] = frozenset(
+    {
+        "audio",
+        "extra_body",
+        "extra_headers",
+        "extra_query",
+        "frequency_penalty",
+        "function_call",
+        "functions",
+        "logit_bias",
+        "logprobs",
+        "max_completion_tokens",
+        "max_tokens",
+        "messages",
+        "metadata",
+        "modalities",
+        "model",
+        "moderation",
+        "n",
+        "parallel_tool_calls",
+        "prediction",
+        "presence_penalty",
+        "prompt_cache_key",
+        "prompt_cache_options",
+        "prompt_cache_retention",
+        "reasoning_effort",
+        "response_format",
+        "safety_identifier",
+        "seed",
+        "service_tier",
+        "stop",
+        "store",
+        "stream",
+        "stream_options",
+        "temperature",
+        "timeout",
+        "tool_choice",
+        "tools",
+        "top_logprobs",
+        "top_p",
+        "user",
+        "verbosity",
+        "web_search_options",
+    }
+)
+
+
+def _chat_create_kwargs(
+    body: Mapping[str, Any], *, wired_keys: Iterable[str] = ()
+) -> dict[str, Any]:
+    """The keyword arguments for ``chat.completions.create``.
+
+    A configured affinity body field whose name the SDK's closed parameter
+    list does not accept (8.89.0) is passed through ``extra_body`` instead:
+    the SDK merges ``extra_body`` into the JSON body at the root, so the
+    configured field reaches the wire exactly as a built-in one does. Every
+    other key is handed to the SDK exactly as before -- with a default
+    ``prompt_cache_key`` or no policy at all this is the mapping it always got.
+    """
+    moved = [
+        key
+        for key in wired_keys
+        if key and key in body and key not in CHAT_COMPLETIONS_SDK_KWARGS
+    ]
+    if not moved:
+        return dict(body)
+    sdk = {key: value for key, value in body.items() if key not in moved}
+    existing = sdk.get("extra_body")
+    merged: dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
+    for key in moved:
+        # A key the caller's own extra_body already carries keeps its value.
+        merged.setdefault(key, body[key])
+    sdk["extra_body"] = merged
+    return sdk
+
+
 class _OpenAIChatStreamRunner:
     """Own one OpenAI-chat request's stream, parsing, and recovery state."""
 
@@ -2277,6 +2468,7 @@ class _OpenAIChatStreamRunner:
         request_id: str | None,
         reasoning: ReasoningPolicy,
         surface_label: str = "",
+        affinity_policy: RequestAffinityPolicy | None = None,
     ) -> None:
         self._provider = provider
         self._surface_label = surface_label
@@ -2304,13 +2496,27 @@ class _OpenAIChatStreamRunner:
         self._prompt_cache = chat_prompt_cache_choice(
             request, provider_id=provider._provider_id
         )
+        # The affinity/session declaration for this logical request on the Chat
+        # Completions surface (8.89.0), resolved once before any send so every
+        # attempt -- create-level retries and mid-stream recovery continuations
+        # included -- carries the same header names, body key and value. A
+        # shared-policy save during the request reaches the next request.
+        resolved_policy = (
+            affinity_policy
+            if affinity_policy is not None
+            else request_affinity_policy(provider._provider_id)
+        )
+        self._affinity = provider._affinity_for_surface(
+            ResponseSurface.CHAT_COMPLETIONS, resolved_policy.policy
+        )
         # The provider session-identity header value for this request (8.88.0),
         # resolved once before any send so every attempt -- create-level retries
         # and mid-stream recovery continuations included -- carries the same
-        # value. ``None`` for every profile that declares no session identity,
-        # which leaves the requests it sends byte-identical.
+        # value. ``None`` for every profile that declares no session identity
+        # and every request whose policy declares none, which leaves the
+        # requests it sends byte-identical.
         self._session_identity_value = resolve_session_identity_value(
-            provider._profile.session_identity, request
+            self._affinity.session_identity, request
         )
         # The price ceiling this attempt sends (7.109.0), or ``None`` -- every
         # request on every host but a marketplace with a profile set -- which
@@ -2414,6 +2620,9 @@ class _OpenAIChatStreamRunner:
             # two Google doors, and every Google request whose signatures were
             # all captured -- leaves it exactly as it was.
             wire_notes=self._wire_notes,
+            # The affinity/session declaration resolved once at runner start
+            # (8.89.0): the body key and the header value come from one answer.
+            affinity=self._affinity,
         )
         # Read off the body just built, after every postprocessor and the
         # operator's own override, so the line and the body cannot disagree.
@@ -2425,7 +2634,7 @@ class _OpenAIChatStreamRunner:
             body, self._prompt_cache, self._wire_notes
         )
         request_stream_usage(body)
-        affinity_spec = self._provider._profile.cache_affinity
+        affinity_spec = self._affinity.cache_affinity
         affinity_digest = (
             resolve_affinity_digest(self._request)
             if affinity_spec is not None and affinity_spec.is_active()
@@ -2474,6 +2683,7 @@ class _OpenAIChatStreamRunner:
                             else {}
                         ),
                         session_identity_value=self._session_identity_value,
+                        affinity=self._affinity,
                     )
                     stream_opened = True
                     # Opposite the wire body recorded at the commit boundary:
@@ -2939,6 +3149,7 @@ class _OpenAIChatStreamRunner:
                     wire_notes=self._wire_notes,
                     **self._marketplace_kwargs(),
                     session_identity_value=self._session_identity_value,
+                    affinity=self._affinity,
                 )
                 text_parts: list[str] = []
                 thinking_parts: list[str] = []

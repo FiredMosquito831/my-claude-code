@@ -5133,6 +5133,15 @@ if (process.env.MCC_JSDOM_SCENARIO === "range_windows") {
   );
   scenario = prepareRangeWindowsScenario({ window, ROUTES, fetchUrls });
 }
+/* MCC_JSDOM_SCENARIO=cache_affinity (8.89.0): the shared per-provider cache
+   affinity & session control on the built-in overlay and the custom form
+   (admin_jsdom_cache_affinity.mjs). */
+if (process.env.MCC_JSDOM_SCENARIO === "cache_affinity") {
+  const { prepareCacheAffinityScenario } = await import(
+    "./admin_jsdom_cache_affinity.mjs"
+  );
+  scenario = prepareCacheAffinityScenario({ window, ROUTES });
+}
 
 const scriptErrors = [];
 window.addEventListener("error", (event) => scriptErrors.push(String(event.message)));

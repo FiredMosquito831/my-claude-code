@@ -21,6 +21,7 @@ from my_claude_code.providers.base import BaseProvider, ProviderConfig
 from my_claude_code.providers.openai_chat import (
     COMMANDCODE_CHAT_PROFILE,
     OpenAIChatProvider,
+    merged_affinity_headers,
     session_identity_headers,
 )
 from my_claude_code.providers.openai_responses import (
@@ -74,21 +75,34 @@ def _commandcode_session_headers(
     body: Mapping[str, Any],
     headers: Mapping[str, str],
 ) -> Mapping[str, str]:
-    """Per-request session-identity header for the native Messages delegate.
+    """Per-request headers for the native Messages delegate.
 
     8.88.0: the same ``_PROFILE.session_identity`` declaration the OpenAI-chat
     doors read, applied from the ``MessagesRequest`` the body was built from
     so all three doors send one value for one conversation. ``None`` request
     is a surface probe, which has no conversation request: the probe body is
     the seed then.
-    """
 
-    updated = session_identity_headers(
-        _PROFILE.session_identity,
-        request if request is not None else body,
-        existing_headers=headers,
+    8.89.0: the shared per-provider policy's declared ``messages``-surface
+    headers (the configured affinity header; the session header stays this
+    provider's own ``CommandCode-Session-Id``) are merged here too, so the
+    native ``claude-*`` delegate follows the same policy as the gateway's own
+    ``/messages`` door. Never a body field.
+    """
+    if request is None:
+        updated_probe = session_identity_headers(
+            _PROFILE.session_identity,
+            body,
+            existing_headers=headers,
+        )
+        return headers if updated_probe is None else updated_probe
+    return merged_affinity_headers(
+        COMMANDCODE_PROVIDER_ID,
+        "messages",
+        request,
+        headers,
+        dedicated_session=_PROFILE.session_identity,
     )
-    return headers if updated is None else updated
 
 
 COMMANDCODE_PROVIDER_ID = "commandcode"

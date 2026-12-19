@@ -16038,6 +16038,148 @@ def test_jsdom_preferred_surface_saves_preserve_dom_and_sync_inherit_label(
 
 
 @pytest.fixture(scope="module")
+def cache_affinity_ui() -> dict:
+    # 8.89.0: the shared per-provider cache-affinity / session control on the
+    # built-in overlay and the custom form (MCC_JSDOM_SCENARIO=cache_affinity).
+    return _run(MCC_JSDOM_SCENARIO="cache_affinity")
+
+
+def test_jsdom_cache_affinity_control_on_builtin_protected_and_owned_cards(
+    cache_affinity_ui: dict,
+) -> None:
+    assert cache_affinity_ui["fatal"] is None
+    assert cache_affinity_ui.get("scenarioError") is None
+    assert cache_affinity_ui["scriptErrors"] == []
+    assert cache_affinity_ui["consoleErrors"] == []
+
+    groq = cache_affinity_ui["groqInitial"]
+    assert groq["title"] == "Cache affinity & session"
+    assert groq["chip"] == "Supported"
+    assert groq["modeValue"] == "off"
+    assert groq["modeDisabled"] is False
+    assert groq["headerValue"] == "x-affinity"
+    assert groq["headerDisabled"] is False
+    assert groq["bodyValue"] == "prompt_cache_key"
+    assert groq["bodyDisabled"] is False
+    assert groq["sessionValue"] == ""
+    assert groq["sessionDisabled"] is False
+    assert groq["saveDisabled"] is False
+    assert groq["modeLabels"] == [
+        "Off (default)",
+        "Body only (prompt_cache_key)",
+        "Header only (x-affinity)",
+        "Both (prompt_cache_key + x-affinity)",
+    ]
+
+    # Protected card: dedicated summary read-only, every generic control off.
+    mistral = cache_affinity_ui["mistralPanel"]
+    assert mistral["chip"] == "Protected — uses its own setting"
+    assert "MISTRAL_PROMPT_CACHE_AFFINITY" in mistral["note"]
+    assert mistral["modeDisabled"] is True
+    assert mistral["headerDisabled"] is True
+    assert mistral["bodyDisabled"] is True
+    assert mistral["sessionDisabled"] is True
+    assert mistral["saveDisabled"] is True
+
+    # Command Code: supported, but its session header belongs to its own setting.
+    commandcode = cache_affinity_ui["commandcodePanel"]
+    assert commandcode["chip"] == "Supported"
+    assert commandcode["modeDisabled"] is False
+    assert commandcode["headerValue"] == "X-Cmd-Aff"
+    assert commandcode["headerDisabled"] is False
+    assert commandcode["sessionDisabled"] is True
+    assert "COMMANDCODE_SESSION_IDENTITY" in commandcode["hint"]
+
+
+def test_jsdom_cache_affinity_labels_follow_names_and_saves_validate(
+    cache_affinity_ui: dict,
+) -> None:
+    # The mode option labels name the configured field names as they are typed.
+    assert cache_affinity_ui["relabelled"] == [
+        "Off (default)",
+        "Body only (my_key)",
+        "Header only (X-My-Aff)",
+        "Both (my_key + X-My-Aff)",
+    ]
+    # A reserved header name is refused on the page: no request, honest message.
+    refused = cache_affinity_ui["invalidRefusal"]
+    assert refused["posted"] == 0
+    assert refused["headerValue"] == "Authorization"
+    assert "credential, protocol or transport header" in refused["message"]
+
+    saved = cache_affinity_ui["groqSaved"]
+    assert saved["message"] == "Saved"
+    assert saved["modeValue"] == "both"
+    assert saved["headerValue"] == "X-My-Aff+1"
+    assert saved["bodyValue"] == "my_key"
+    assert saved["sessionValue"] == "x-session-id"
+    assert saved["posted"] == [
+        {
+            "path": "/admin/api/cache-affinity",
+            "method": "POST",
+            "body": {
+                "provider_id": "groq",
+                "mode": "both",
+                "header_name": "X-My-Aff+1",
+                "body_key": "my_key",
+                "session_header": "x-session-id",
+            },
+        }
+    ]
+
+
+def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
+    cache_affinity_ui: dict,
+) -> None:
+    fields = cache_affinity_ui["customFields"]
+    assert fields["formVisible"] is True
+    assert fields["hasHeaderName"] is True
+    assert fields["hasBodyKey"] is True
+    assert fields["hasSessionHeader"] is True
+    assert "x-affinity" in fields["namesHelp"]
+    assert "refused" in fields["namesHelp"]
+
+    refused = cache_affinity_ui["customInvalidRefusal"]
+    assert refused["posted"] == 0
+    assert refused["formStillOpen"] is True
+    assert "credential, protocol or transport header" in refused["message"]
+    assert "error" in refused["messageClass"]
+
+    created = cache_affinity_ui["customCreated"]
+    assert created["formClosed"] is True
+    (post,) = created["posted"]
+    assert post["path"] == "/admin/api/custom-providers"
+    assert post["method"] == "POST"
+    body = post["body"]
+    assert body["cache_affinity"] == "both"
+    assert body["cache_affinity_header_name"] == "X-New-Aff"
+    assert body["cache_affinity_body_key"] == "new_key"
+    assert body["cache_affinity_session_header"] == "x-session-id"
+
+    patched = cache_affinity_ui["customPatched"]
+    prefill = patched["prefill"]
+    assert prefill["mode"] == "both"
+    assert prefill["headerName"] == "X-Custom-Aff"
+    assert prefill["bodyKey"] == "custom_key"
+    assert prefill["sessionHeader"] == "x-session-id"
+    assert prefill["modeLabels"] == [
+        "Off (default)",
+        "Body only (custom_key)",
+        "Header only (X-Custom-Aff)",
+        "Both (custom_key + X-Custom-Aff)",
+    ]
+    (patch,) = patched["posted"]
+    assert patch["path"] == "/admin/api/custom-providers/custom_house"
+    assert patch["method"] == "PATCH"
+    assert patch["body"]["cache_affinity"] == "both"
+    assert patch["body"]["cache_affinity_header_name"] == "X-Custom-Aff"
+    assert patch["body"]["cache_affinity_body_key"] == "custom_key"
+    assert patch["body"]["cache_affinity_session_header"] == ""
+
+    assert "cache affinity both" in cache_affinity_ui["cardDetails"]
+
+
+@pytest.fixture(scope="module")
 def harness_surfaces_ui() -> dict:
     return _run(MCC_JSDOM_SCENARIO="harness_surfaces")
 
