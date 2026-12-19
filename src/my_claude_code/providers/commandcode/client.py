@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import replace
+from typing import Any
 
 from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.config.prompt_cache_lifetimes import prompt_cache_gateway_family
@@ -20,6 +21,7 @@ from my_claude_code.providers.base import BaseProvider, ProviderConfig
 from my_claude_code.providers.openai_chat import (
     COMMANDCODE_CHAT_PROFILE,
     OpenAIChatProvider,
+    session_identity_headers,
 )
 from my_claude_code.providers.openai_responses import (
     ToolSchemaDialect,
@@ -67,6 +69,28 @@ _PROFILE = replace(
 )
 
 
+def _commandcode_session_headers(
+    request: MessagesRequest | None,
+    body: Mapping[str, Any],
+    headers: Mapping[str, str],
+) -> Mapping[str, str]:
+    """Per-request session-identity header for the native Messages delegate.
+
+    8.88.0: the same ``_PROFILE.session_identity`` declaration the OpenAI-chat
+    doors read, applied from the ``MessagesRequest`` the body was built from
+    so all three doors send one value for one conversation. ``None`` request
+    is a surface probe, which has no conversation request: the probe body is
+    the seed then.
+    """
+
+    updated = session_identity_headers(
+        _PROFILE.session_identity,
+        request if request is not None else body,
+        existing_headers=headers,
+    )
+    return headers if updated is None else updated
+
+
 COMMANDCODE_PROVIDER_ID = "commandcode"
 
 
@@ -92,6 +116,10 @@ class CommandCodeProvider(BaseProvider):
             provider_name="COMMANDCODE",
             rate_limiter=rate_limiter,
             provider_id=COMMANDCODE_PROVIDER_ID,
+            # The session-identity header the vendor requires on /v1/messages
+            # too (8.88.0): the same declaration the OpenAI-chat delegate
+            # carries, derived from the same request.
+            request_header_provider=_commandcode_session_headers,
             # Anthropic's protocol on a host that publishes no cache lifetime
             # (7.105.0): a lifetime only where an override row sets one, and
             # only on the models this delegate serves.

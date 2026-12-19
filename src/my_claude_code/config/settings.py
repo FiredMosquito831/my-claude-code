@@ -42,6 +42,7 @@ from .constants import (
     CHATGPT_OAUTH_SERVICE_TIER_VALUES,
     CHATGPT_OAUTH_SESSION_AFFINITY_DEFAULT,
     CHATGPT_OAUTH_WEBSEARCH_ENABLED_DEFAULT,
+    COMMANDCODE_SESSION_IDENTITY_DEFAULT,
     COST_ESTIMATION_MODE_DEFAULT,
     CREDENTIAL_LOCKOUT_TIERS_DEFAULT,
     CREDENTIAL_MODEL_BENCH_ESCALATION_DEFAULT,
@@ -865,6 +866,15 @@ class Settings(BaseSettings):
 
     # ==================== Command Code Provider API ====================
     commandcode_api_key: str = Field(default="", validation_alias="COMMANDCODE_API_KEY")
+    # Whether Command Code requests carry a per-conversation session id in the
+    # CommandCode-Session-Id header on all three Provider API doors (8.88.0).
+    # Default ``True``: the vendor requires one from 2026-12-23 00:00 UTC on
+    # /v1/chat/completions, /v1/responses and /v1/messages. Set ``false`` to
+    # send v8.87.3's bytes exactly, with no such header.
+    commandcode_session_identity: bool = Field(
+        default=COMMANDCODE_SESSION_IDENTITY_DEFAULT,
+        validation_alias="COMMANDCODE_SESSION_IDENTITY",
+    )
 
     # ==================== Cline Config ====================
     cline_api_key: str = Field(default="", validation_alias="CLINE_API_KEY")
@@ -4148,6 +4158,26 @@ def configured_mistral_prompt_cache_affinity() -> bool:
             settings,
             "mistral_prompt_cache_affinity",
             MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT,
+        )
+    )
+
+
+def configured_commandcode_session_identity() -> bool:
+    """Whether Command Code sends its session-identity header (8.88.0).
+
+    Read per request so a dashboard toggle takes effect on the very next
+    request without restarting the server or rebuilding providers. Defaults
+    to ``True`` (``COMMANDCODE_SESSION_IDENTITY_DEFAULT``): the vendor requires
+    ``CommandCode-Session-Id`` on all three Provider API doors from
+    2026-12-23 00:00 UTC. Set ``false`` to keep v8.87.3 outbound headers and
+    bodies byte-for-byte.
+    """
+    settings = get_settings()
+    return bool(
+        getattr(
+            settings,
+            "commandcode_session_identity",
+            COMMANDCODE_SESSION_IDENTITY_DEFAULT,
         )
     )
 

@@ -1744,3 +1744,253 @@ async def test_the_chatgpt_oauth_service_tier_setting_reaches_the_wire(
 
     assert len(captured) == 1
     assert captured[0].get("service_tier") == expected_tier
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "true", "false"])
+async def test_the_commandcode_session_identity_setting_reaches_the_wire(
+    value: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """8.88.0's COMMANDCODE_SESSION_IDENTITY, from ``Settings`` to all 3 doors."""
+    import json
+
+    import httpx
+
+    from my_claude_code.application.model_metadata import (
+        ProviderModelDeclaration,
+        ProviderModelInfo,
+    )
+    from my_claude_code.config import settings as config_settings
+    from my_claude_code.config.provider_catalog import COMMANDCODE_DEFAULT_BASE
+    from my_claude_code.core.anthropic.models import MessagesRequest
+    from my_claude_code.core.client_family import client_family_scope
+    from my_claude_code.core.client_fingerprint import install_fingerprint
+    from my_claude_code.providers.base import ProviderConfig
+    from my_claude_code.providers.commandcode.client import CommandCodeProvider
+    from my_claude_code.providers.model_listing import set_declared_endpoints_snapshot
+    from tests.providers.support import passthrough_rate_limiter
+
+    expected = True if value is None else value == "true"
+    if value is None:
+        monkeypatch.delenv("COMMANDCODE_SESSION_IDENTITY", raising=False)
+    else:
+        monkeypatch.setenv("COMMANDCODE_SESSION_IDENTITY", value)
+    config_settings.get_settings.cache_clear()
+
+    def _sse(body: bytes) -> httpx.Response:
+        async def _gen() -> Any:
+            yield body
+
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_gen(),
+        )
+
+    def _chat_sse() -> httpx.Response:
+        events = [
+            {
+                "id": "c1",
+                "object": "chat.completion.chunk",
+                "model": "deepseek/deepseek-v4.1-flash",
+                "choices": [
+                    {"index": 0, "delta": {"role": "assistant", "content": "ok"}}
+                ],
+            },
+            {
+                "id": "c1",
+                "object": "chat.completion.chunk",
+                "model": "deepseek/deepseek-v4.1-flash",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            },
+        ]
+        text = (
+            "".join(f"data: {json.dumps(item)}\n\n" for item in events)
+            + "data: [DONE]\n\n"
+        )
+        return _sse(text.encode("utf-8"))
+
+    def _responses_sse() -> httpx.Response:
+        events = [
+            {
+                "type": "response.created",
+                "response": {
+                    "id": "resp_1",
+                    "model": "deepseek/deepseek-v4.1-flash",
+                    "status": "in_progress",
+                },
+            },
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                },
+            },
+            {
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "ok",
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "model": "deepseek/deepseek-v4.1-flash",
+                    "status": "completed",
+                    "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+                },
+            },
+        ]
+        text = "".join(
+            f"event: {item['type']}\ndata: {json.dumps(item)}\n\n" for item in events
+        )
+        return _sse(text.encode("utf-8"))
+
+    def _messages_sse() -> httpx.Response:
+        frames = [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": "claude-sonnet-4-6",
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 3, "output_tokens": 1},
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "ok"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 2},
+            },
+            {"type": "message_stop"},
+        ]
+        text = "".join(
+            f"event: {item['type']}\ndata: {json.dumps(item)}\n\n" for item in frames
+        )
+        return _sse(text.encode("utf-8"))
+
+    captured: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            {
+                "path": request.url.path,
+                "headers": {k.lower(): v for k, v in request.headers.items()},
+            }
+        )
+        if request.url.path.endswith("/responses"):
+            return _responses_sse()
+        if request.url.path.endswith("/messages"):
+            return _messages_sse()
+        return _chat_sse()
+
+    def _provider() -> CommandCodeProvider:
+        return CommandCodeProvider(
+            ProviderConfig(
+                api_key="test_commandcode_key",
+                base_url=COMMANDCODE_DEFAULT_BASE,
+                rate_limit=10,
+                rate_window=60,
+                max_concurrency=5,
+                retry_attempts=1,
+                early_retry_attempts=1,
+                commit_holdback_seconds=0,
+            ),
+            rate_limiter=passthrough_rate_limiter(),
+        )
+
+    def _request(model: str) -> MessagesRequest:
+        return MessagesRequest.model_validate(
+            {
+                "model": model,
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        )
+
+    try:
+        install_fingerprint({"x-claude-code-session-id": "contract-cc-root"})
+        # Door 1: Chat Completions (no declared endpoints -> Chat).
+        provider = _provider()
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        provider._openai._client._client = mock_http
+        _ = [
+            chunk
+            async for chunk in provider.stream_response(
+                _request("deepseek/deepseek-v4.1-flash")
+            )
+        ]
+        await provider.cleanup()
+        await mock_http.aclose()
+        # Door 2: Responses (the model's published endpoint).
+        set_declared_endpoints_snapshot(
+            {
+                "commandcode": (
+                    ProviderModelInfo(
+                        model_id="deepseek/deepseek-v4.1-flash",
+                        declared=ProviderModelDeclaration(endpoints=("/responses",)),
+                    ),
+                )
+            }
+        )
+        provider = _provider()
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        provider._openai._responses._client = mock_http
+        with client_family_scope("messages"):
+            _ = [
+                chunk
+                async for chunk in provider.stream_response(
+                    _request("deepseek/deepseek-v4.1-flash")
+                )
+            ]
+        await provider.cleanup()
+        await mock_http.aclose()
+        # Door 3: Messages (the native claude-* delegate).
+        provider = _provider()
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        provider._anthropic._client = mock_http
+        _ = [
+            chunk
+            async for chunk in provider.stream_response(_request("claude-sonnet-4-6"))
+        ]
+        await provider.cleanup()
+        await mock_http.aclose()
+    finally:
+        install_fingerprint(None)
+        set_declared_endpoints_snapshot(None)
+        config_settings.get_settings.cache_clear()
+
+    assert [entry["path"] for entry in captured] == [
+        "/provider/v1/chat/completions",
+        "/provider/v1/responses",
+        "/provider/v1/messages",
+    ]
+    values = [entry["headers"].get("commandcode-session-id") for entry in captured]
+    assert all(item is not None for item in values) is expected
+    if expected:
+        assert len(set(values)) == 1
+        assert values[0].startswith("mcc-aff-")
+        assert len(values[0]) == 40
+    else:
+        assert all(item is None for item in values)

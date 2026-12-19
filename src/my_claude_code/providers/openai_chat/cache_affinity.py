@@ -2,14 +2,18 @@
 
 import hashlib
 import re
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from loguru import logger
 
 from my_claude_code.core.anthropic.models import MessagesRequest
 from my_claude_code.core.client_fingerprint import (
     MAX_CHATGPT_SESSION_CHARS,
     current_affinity_session_id,
+    current_commandcode_session_id,
 )
 
 #: HTTP header carrying worker cache affinity for Mistral & opted-in custom hosts.
@@ -23,6 +27,19 @@ CACHE_AFFINITY_DIGEST_MAX_CHARS = 64
 
 #: Cap on concatenated ``system + first_user`` fallback seed text before hashing.
 MAX_AFFINITY_SEED_TEXT_CHARS = 4_096
+
+#: Command Code's session-identity header (8.88.0). The Provider API documents
+#: ``/v1/chat/completions``, ``/v1/responses`` and ``/v1/messages`` as
+#: requiring a stable per-conversation id in this header from 2026-12-23
+#: 00:00 UTC; a request without one is answered ``400 session_id_required``
+#: (not charged). Header names are case-insensitive and this one is read first.
+COMMANDCODE_SESSION_HEADER_NAME = "CommandCode-Session-Id"
+
+#: The vendor accepts 1 to 256 printable ASCII characters (0x20..0x7E).
+SESSION_IDENTITY_MAX_CHARS = 256
+
+_PRINTABLE_ASCII_LOW = 0x20
+_PRINTABLE_ASCII_HIGH = 0x7E
 
 #: ``user_<hash>_account_<uuid>_session_<uuid>``: matches ``core/request_origin.py``.
 _METADATA_SESSION_TAIL = re.compile(r"(?:^|_)session_(?P<value>[0-9A-Za-z-]{8,128})$")
@@ -42,6 +59,24 @@ class CacheAffinitySpec:
 
     def is_active(self) -> bool:
         """Whether cache affinity is enabled for the current request."""
+        return True if self.enabled is None else bool(self.enabled())
+
+
+@dataclass(frozen=True, slots=True)
+class SessionIdentitySpec:
+    """Declarative provider session-identity header policy (8.88.0).
+
+    Separate from :class:`CacheAffinitySpec`: a session-identity header is a
+    value the host requires to identify a conversation, not a prompt-cache
+    hint, and it never writes a body field. ``enabled`` is read per request,
+    so a dashboard save reaches the next request without a restart.
+    """
+
+    header_name: str = COMMANDCODE_SESSION_HEADER_NAME
+    enabled: Callable[[], bool] | None = None
+
+    def is_active(self) -> bool:
+        """Whether the session-identity header is sent on this request."""
         return True if self.enabled is None else bool(self.enabled())
 
 
@@ -261,3 +296,119 @@ def cache_affinity_headers(
     if not resolved:
         return {}
     return {spec.header_name: resolved}
+
+
+def valid_session_identity_value(value: object) -> str | None:
+    """``value`` trimmed when it is 1-256 printable ASCII, else ``None``.
+
+    The Command Code Provider API accepts any printable ASCII text up to 256
+    characters as a session id; surrounding whitespace is never part of an
+    HTTP field value, so it is trimmed before the length and range checks.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > SESSION_IDENTITY_MAX_CHARS:
+        return None
+    if any(
+        not (_PRINTABLE_ASCII_LOW <= ord(char) <= _PRINTABLE_ASCII_HIGH)
+        for char in cleaned
+    ):
+        return None
+    return cleaned
+
+
+def resolve_session_identity_value(
+    spec: SessionIdentitySpec | None,
+    request_or_body: MessagesRequest | Mapping[str, Any] | None,
+) -> str | None:
+    """The session-identity header value for one outbound request, or ``None``.
+
+    ``None`` only when ``spec`` is absent or inactive -- the caller then sends
+    exactly what it sent before the policy existed. Otherwise, in order: a
+    valid inbound ``CommandCode-Session-Id`` header the client already sent
+    (preserved verbatim); the existing restart-stable ``mcc-aff-...``
+    conversation digest; and -- only when the request carries no seed at all
+    -- a per-request uuid4, the documented last resort that keeps the header
+    present at the cost of conversation continuity (logged at DEBUG).
+
+    Call once per outbound request and reuse the value across retries so one
+    request never changes session id midway.
+    """
+    if spec is None or not spec.is_active():
+        return None
+    inbound = valid_session_identity_value(current_commandcode_session_id())
+    if inbound is not None:
+        return inbound
+    digest = resolve_affinity_digest(request_or_body)
+    if digest is not None:
+        return digest
+    fallback = str(uuid.uuid4())
+    logger.debug(
+        "Session identity: no conversation seed for {}; using a per-request "
+        "uuid4 ({}) as the last resort -- conversation continuity is lost",
+        spec.header_name,
+        fallback,
+    )
+    return fallback
+
+
+def apply_session_identity_header(
+    headers: Mapping[str, str],
+    spec: SessionIdentitySpec | None,
+    value: str | None,
+) -> dict[str, str] | None:
+    """Return ``headers`` with ``spec.header_name`` applied, or ``None`` unchanged.
+
+    ``None`` when the policy is absent, no ``value`` was resolved (the policy
+    was inactive), or ``headers`` already carries a valid value under the
+    header's name in any case -- an existing valid value is never overwritten.
+    An invalid existing value is replaced: its entry is removed and the
+    canonical header name is set to ``value``.
+    """
+    if spec is None or value is None:
+        return None
+    wanted = spec.header_name.lower()
+    existing_key: str | None = None
+    for raw_name in headers:
+        if str(raw_name).strip().lower() == wanted:
+            existing_key = str(raw_name)
+            break
+    if existing_key is not None and (
+        valid_session_identity_value(headers[existing_key]) is not None
+    ):
+        return None
+    updated = dict(headers)
+    if existing_key is not None:
+        del updated[existing_key]
+    updated[spec.header_name] = value
+    return updated
+
+
+def session_identity_headers(
+    spec: SessionIdentitySpec | None,
+    request_or_body: MessagesRequest | Mapping[str, Any] | None,
+    *,
+    existing_headers: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Resolve and merge the session-identity header in one call.
+
+    The combined form for a single door call site: ``None`` means ``headers``
+    is unchanged (inactive policy, or a valid value already present);
+    otherwise the mapping above is returned with the header applied.
+    """
+    if spec is None or not spec.is_active():
+        return None
+    headers: Mapping[str, str] = (
+        existing_headers if existing_headers is not None else {}
+    )
+    wanted = spec.header_name.lower()
+    for raw_name, existing in headers.items():
+        if str(raw_name).strip().lower() == wanted and (
+            valid_session_identity_value(existing) is not None
+        ):
+            return None
+    value = resolve_session_identity_value(spec, request_or_body)
+    if value is None:
+        return None
+    return apply_session_identity_header(headers, spec, value)

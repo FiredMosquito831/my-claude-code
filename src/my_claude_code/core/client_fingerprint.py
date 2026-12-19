@@ -207,6 +207,18 @@ _CHATGPT_SESSION: ContextVar[str | None] = ContextVar(
     "fcc_chatgpt_session_id", default=None
 )
 
+#: The one header a Command Code client already sets for itself (``8.88.0``).
+#: Command Code's Provider API reads ``CommandCode-Session-Id`` first, so a
+#: valid value an inbound client sent is preserved on the outbound request
+#: rather than replaced. Kept apart from :data:`_CHATGPT_SESSION_HEADERS` and
+#: :class:`ClientFingerprint` for the reason that tuple is: no existing
+#: derivation moves, and the fingerprint stays blind to it.
+_COMMANDCODE_SESSION_HEADER = "commandcode-session-id"
+
+_COMMANDCODE_SESSION: ContextVar[str | None] = ContextVar(
+    "fcc_commandcode_session_id", default=None
+)
+
 
 def chatgpt_session_id_from_headers(
     headers: Mapping[str, str] | None,
@@ -228,6 +240,30 @@ def chatgpt_session_id_from_headers(
     for header_name in _CHATGPT_SESSION_HEADERS:
         if header_name in candidates:
             return candidates[header_name]
+    return None
+
+
+def commandcode_session_id_from_headers(
+    headers: Mapping[str, str] | None,
+) -> str | None:
+    """Extract the inbound ``CommandCode-Session-Id`` header value, if any.
+
+    A client that is itself Command Code sends its own session id under this
+    name; MCC keeps a valid one on the outbound request (8.88.0). The value
+    is bounded like the ChatGPT affinity capture and deliberately not trimmed
+    to the provider's 256-character limit here: a longer value must stay
+    visibly invalid so the caller replaces it instead of forwarding a cut id.
+    """
+    if not headers:
+        return None
+    for raw_name, raw_value in headers.items():
+        if str(raw_name).strip().lower() != _COMMANDCODE_SESSION_HEADER:
+            continue
+        if not isinstance(raw_value, str):
+            continue
+        stripped = raw_value.strip()
+        if stripped:
+            return stripped[:MAX_MIRRORED_CHARS]
     return None
 
 
@@ -274,6 +310,7 @@ def install_fingerprint(headers: Mapping[str, str] | None) -> ClientFingerprint:
     fingerprint = fingerprint_from_headers(headers)
     _CURRENT.set(fingerprint)
     _CHATGPT_SESSION.set(chatgpt_session_id_from_headers(headers))
+    _COMMANDCODE_SESSION.set(commandcode_session_id_from_headers(headers))
     return fingerprint
 
 
@@ -290,6 +327,11 @@ def current_chatgpt_session_id() -> str | None:
 def current_affinity_session_id() -> str | None:
     """The inbound root session id for per-conversation cache affinity, or ``None``."""
     return _CHATGPT_SESSION.get()
+
+
+def current_commandcode_session_id() -> str | None:
+    """The inbound ``CommandCode-Session-Id`` header value, or ``None``."""
+    return _COMMANDCODE_SESSION.get()
 
 
 # ----------------------------------------------------------- harness id --
@@ -539,8 +581,10 @@ __all__ = [
     "HarnessAttribution",
     "chatgpt_session_id_from_headers",
     "classify_user_agent",
+    "commandcode_session_id_from_headers",
     "current_affinity_session_id",
     "current_chatgpt_session_id",
+    "current_commandcode_session_id",
     "current_fingerprint",
     "fingerprint_from_headers",
     "harness_from_headers",

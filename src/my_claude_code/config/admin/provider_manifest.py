@@ -6,6 +6,7 @@ from my_claude_code.config.admin.spec import ConfigOptionSpec
 from my_claude_code.config.constants import (
     ANTIGRAVITY_CLIENT_IDENTITY_DEFAULT,
     ANTIGRAVITY_CLIENT_PROFILE_DEFAULT,
+    COMMANDCODE_SESSION_IDENTITY_DEFAULT,
     MARKETPLACE_PUBLIC_MARKET_DEFAULT,
     MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT,
     MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT,
@@ -533,6 +534,7 @@ def provider_field_specs() -> tuple[dict[str, Any], ...]:
     return (
         *_credential_field_specs(),
         *_rotation_field_specs(),
+        *_commandcode_session_identity_field_specs(),
         *_mistral_cache_affinity_field_specs(),
         *_mistral_vibe_identity_field_specs(),
         *_opencode_identity_field_specs(),
@@ -545,6 +547,32 @@ def provider_field_specs() -> tuple[dict[str, Any], ...]:
         *_inferhub_market_field_specs(),
         *_base_url_field_specs(),
         *_proxy_field_specs(),
+    )
+
+
+def _commandcode_session_identity_field_specs() -> tuple[dict[str, Any], ...]:
+    """Session-identity header toggle on the Command Code card (8.88.0)."""
+    return (
+        {
+            "key": "COMMANDCODE_SESSION_IDENTITY",
+            "label": "Session Identity Header (Command Code)",
+            "section_id": "providers",
+            "provider": "commandcode",
+            "field_type": "boolean",
+            "default": "true" if COMMANDCODE_SESSION_IDENTITY_DEFAULT else "false",
+            "settings_attr": "commandcode_session_identity",
+            "description": (
+                "On (default) sends a stable per-conversation session id in "
+                "the CommandCode-Session-Id header on Command Code's Chat "
+                "Completions, Responses and Messages doors -- the opaque "
+                "mcc-aff-... digest of the conversation (or a valid "
+                "CommandCode-Session-Id the client already sent) -- which "
+                "Command Code's Provider API requires from 2026-12-23 00:00 "
+                "UTC (400 session_id_required without one). Off sends no "
+                "such header, exactly as v8.87.3 did. Applies on the next "
+                "request without a restart."
+            ),
+        },
     )
 
 

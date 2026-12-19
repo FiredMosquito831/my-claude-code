@@ -452,6 +452,10 @@
       "control": "field-COMMANDCODE_PROXY",
       "page": "providers"
     },
+    "COMMANDCODE_SESSION_IDENTITY": {
+      "control": "field-COMMANDCODE_SESSION_IDENTITY",
+      "page": "providers"
+    },
     "CONTEXT7_API_KEY": {
       "control": "field-CONTEXT7_API_KEY",
       "page": "web_search"

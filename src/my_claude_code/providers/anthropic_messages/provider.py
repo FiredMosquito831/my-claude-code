@@ -292,6 +292,13 @@ class AnthropicMessagesProvider(BaseProvider):
         auth: AnthropicMessagesAuth | None = None,
         extra_headers: dict[str, str] | None = None,
         header_provider: Callable[[Mapping[str, Any]], Mapping[str, str]] | None = None,
+        request_header_provider: (
+            Callable[
+                [MessagesRequest | None, Mapping[str, Any], Mapping[str, str]],
+                Mapping[str, str],
+            ]
+            | None
+        ) = None,
         body_transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         provider_id: str = "",
         forward_thinking_display: bool = False,
@@ -358,6 +365,15 @@ class AnthropicMessagesProvider(BaseProvider):
         # request that carried only the constant half would be refused where the
         # Chat Completions request beside it is not.
         self._header_provider = header_provider
+        # The request-aware half of a per-request header policy, added for the
+        # provider session-identity header (8.88.0). ``header_provider`` sees
+        # only the body; an identity derived from the same ``MessagesRequest``
+        # the body was built from (so every door of one request agrees) needs
+        # the request too. Called once per outbound request, before the retry
+        # loop, with the request (``None`` for a surface probe), the first body
+        # and the headers that body carries; its mapping is every attempt's
+        # header set before auth. ``None`` -- every other host -- adds nothing.
+        self._request_header_provider = request_header_provider
         # Applied to the serialized body just before it goes upstream, for
         # upstreams whose wire format differs from the canonical one.
         self._body_transform = body_transform
@@ -659,6 +675,11 @@ class AnthropicMessagesProvider(BaseProvider):
         headers.update(self._extra_headers)
         if self._header_provider is not None:
             headers.update(self._header_provider(body))
+        if self._request_header_provider is not None:
+            # ``None`` request: a probe is not a conversation. The hook still
+            # runs so a host that refuses a request without its session
+            # header answers the probe about the endpoint, not the header.
+            headers = dict(self._request_header_provider(None, body, headers))
         headers.update(await self._auth.headers())
         response = await self._client.post(
             f"{self._base_url}/messages", headers=headers, json=body
@@ -670,8 +691,30 @@ class AnthropicMessagesProvider(BaseProvider):
                 response=response,
             )
 
-    async def _send_stream_request(self, body: dict[str, Any]) -> httpx.Response:
-        response, request = await self._open_stream(body)
+    def _base_headers(self, body: Mapping[str, Any]) -> dict[str, str]:
+        """Content type, the constant headers, and the body-based identity."""
+
+        headers = {"Content-Type": "application/json"}
+        headers.update(self._extra_headers)
+        if self._header_provider is not None:
+            headers.update(self._header_provider(body))
+        return headers
+
+    async def _send_stream_request(
+        self,
+        body: dict[str, Any],
+        *,
+        request_headers: Mapping[str, str] | None = None,
+    ) -> httpx.Response:
+        # ``request_headers`` is passed on only when the hook installed one
+        # (8.88.0): every host without it calls ``_open_stream(body)`` with the
+        # exact shape it always has, test doubles included.
+        if request_headers is None:
+            response, request = await self._open_stream(body)
+        else:
+            response, request = await self._open_stream(
+                body, request_headers=request_headers
+            )
         # The body of a refusal is read RAW and decoded afterwards, so an edge
         # that labels it ``gzip`` when it is not cannot raise before the status
         # exists. See ``providers/http.read_error_body``. It is carried across
@@ -683,7 +726,12 @@ class AnthropicMessagesProvider(BaseProvider):
             error = await read_error_body(response)
             await response.aclose()
             if await self._auth_retry(status):
-                response, request = await self._open_stream(body)
+                if request_headers is None:
+                    response, request = await self._open_stream(body)
+                else:
+                    response, request = await self._open_stream(
+                        body, request_headers=request_headers
+                    )
                 error = None
         if response.status_code >= 400:
             if error is None and not response.is_closed:
@@ -725,12 +773,20 @@ class AnthropicMessagesProvider(BaseProvider):
         return response
 
     async def _open_stream(
-        self, body: dict[str, Any]
+        self,
+        body: dict[str, Any],
+        *,
+        request_headers: Mapping[str, str] | None = None,
     ) -> tuple[httpx.Response, httpx.Request]:
-        headers = {"Content-Type": "application/json"}
-        headers.update(self._extra_headers)
-        if self._header_provider is not None:
-            headers.update(self._header_provider(body))
+        # ``request_headers`` (8.88.0) is the per-request hook's mapping,
+        # resolved once per outbound request before the retry loop; ``None``
+        # -- every host that installs no hook -- builds the same headers as
+        # always from the body about to go out.
+        headers = (
+            self._base_headers(body)
+            if request_headers is None
+            else dict(request_headers)
+        )
         # Resolved per request: a short-lived credential may refresh between
         # attempts, so the header cannot be captured once at construction.
         headers.update(await self._auth.headers())
@@ -899,6 +955,16 @@ class AnthropicMessagesProvider(BaseProvider):
         if self._body_transform is not None:
             body = self._body_transform(body)
         body = self._output_cap_recovery.apply_learned(body)
+        # The request-aware header hook (the provider session-identity header,
+        # 8.88.0) is asked once per outbound request, before the retry loop
+        # and the recovery rungs: every attempt of this request carries the
+        # same value. ``None`` -- every host that installs no hook -- leaves
+        # every attempt's headers exactly as built from its body.
+        request_headers: Mapping[str, str] | None = None
+        if self._request_header_provider is not None:
+            request_headers = self._request_header_provider(
+                request, body, self._base_headers(body)
+            )
         trace_event(
             stage="provider",
             event="provider.request.sent",
@@ -956,6 +1022,11 @@ class AnthropicMessagesProvider(BaseProvider):
                     response = await self._rate_limiter.execute_with_retry(
                         self._send_stream_request,
                         body,
+                        **(
+                            {"request_headers": request_headers}
+                            if request_headers is not None
+                            else {}
+                        ),
                         provider_failure_override=self._failure_override,
                     )
                     stream_opened = True

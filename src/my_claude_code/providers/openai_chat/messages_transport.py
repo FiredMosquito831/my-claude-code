@@ -97,6 +97,7 @@ from my_claude_code.providers.recovery import (
     upstream_complaint,
 )
 
+from .cache_affinity import SessionIdentitySpec, session_identity_headers
 from .client_identity import ClientIdentity, identity_headers_for_body
 from .marketplace import (
     current_marketplace_attempt,
@@ -292,8 +293,13 @@ class MessagesTransport:
         extract_think_tags: bool = False,
         split_mixed_tool_turns: bool = False,
         convert_tool_references: bool = False,
+        session_identity: SessionIdentitySpec | None = None,
     ) -> None:
         self._identity = identity
+        # The declared provider session-identity header (8.88.0). ``None`` --
+        # every profile but Command Code's -- leaves the hook off and every
+        # outbound byte exactly as it was.
+        self._session_identity = session_identity
         # The price marketplace this host is (7.109.0), or ``None`` -- every
         # host but InferHub -- in which case nothing below differs from the
         # transport 7.108.0 built: the same header provider, no observer, no
@@ -326,6 +332,14 @@ class MessagesTransport:
                 self.identity_headers
                 if marketplace is None
                 else self._identity_and_ceiling_headers
+            ),
+            # The declared provider session-identity header (8.88.0), when the
+            # profile has one: resolved per outbound request from the request
+            # object the body was built from and merged after the identity.
+            request_header_provider=(
+                self._session_identity_request_headers
+                if session_identity is not None
+                else None
             ),
             # The same catalogue id the gateway's other surfaces use: what this
             # host said about a model does not stop being true because the
@@ -367,6 +381,28 @@ class MessagesTransport:
         if attempt is not None and attempt.headers:
             headers = {**headers, **attempt.headers}
         return headers
+
+    def _session_identity_request_headers(
+        self,
+        request: MessagesRequest | None,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str],
+    ) -> Mapping[str, str]:
+        """Apply the declared provider session-identity header (8.88.0).
+
+        The complete header mapping is returned when the hook adds or replaces
+        the header (an invalid value already present is removed), and
+        ``headers`` unchanged while the policy is off or a valid value is
+        already there. ``request`` is ``None`` only for a surface probe, which
+        has no conversation request; the probe body is the seed then.
+        """
+
+        updated = session_identity_headers(
+            self._session_identity,
+            request if request is not None else body,
+            existing_headers=headers,
+        )
+        return headers if updated is None else updated
 
     def _no_offer_override(self, error: Exception) -> ExecutionFailure | None:
         """Agree with the door about the one 402 that is not out of credits."""
