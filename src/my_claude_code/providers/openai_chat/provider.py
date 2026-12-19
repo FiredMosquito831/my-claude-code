@@ -147,8 +147,11 @@ from my_claude_code.providers.stream_recovery import (
 
 from .cache_affinity import (
     apply_cache_affinity_body,
+    apply_session_identity_header,
     cache_affinity_headers,
     resolve_affinity_digest,
+    resolve_session_identity_value,
+    session_identity_headers,
 )
 from .chunks import adopt_chat_stream
 from .client_identity import ClientIdentity, identity_headers_for_body
@@ -588,6 +591,7 @@ class OpenAIChatProvider(BaseProvider):
                 # log label several profiles share.
                 provider_id=self._provider_id,
                 cache_affinity=self._profile.cache_affinity,
+                session_identity=self._profile.session_identity,
             )
             self._responses_transport = transport
         return transport
@@ -622,6 +626,9 @@ class OpenAIChatProvider(BaseProvider):
                 # Declared on the profile, so nothing here names a provider.
                 split_mixed_tool_turns=self._profile.messages_split_mixed_tool_turns,
                 convert_tool_references=self._profile.messages_convert_tool_references,
+                # The declared provider session-identity header (8.88.0).
+                # ``None`` -- every profile but Command Code's -- adds nothing.
+                session_identity=self._profile.session_identity,
             )
             self._messages_transport = transport
         return transport
@@ -1154,6 +1161,7 @@ class OpenAIChatProvider(BaseProvider):
         wire_notes: Mapping[str, Any] | None = None,
         marketplace: MarketplaceChoice | None = None,
         affinity_digest: str | None = None,
+        session_identity_value: str | None = None,
     ) -> tuple[Any, dict]:
         """Create a streaming chat completion with bounded request fallbacks.
 
@@ -1167,6 +1175,11 @@ class OpenAIChatProvider(BaseProvider):
         say which of a multi-surface gateway's endpoints served the attempt and
         where that decision came from. Empty for every provider that has one
         surface, which leaves their recorded params byte-identical.
+
+        ``session_identity_value`` is the provider session-identity header
+        value resolved once per outbound request (8.88.0). ``None`` -- every
+        profile that declares no session identity, and every caller with no
+        resolved value -- adds no header at all.
 
         ``wire_notes`` is what building ``body`` left out of the client's
         request (``empty_system_messages_dropped``, counts only), recorded
@@ -1221,6 +1234,17 @@ class OpenAIChatProvider(BaseProvider):
                     sent_headers = {**affinity, **sent_headers}
                 if marketplace is not None and marketplace.headers:
                     sent_headers = {**sent_headers, **marketplace.headers}
+                # The declared provider session-identity header (8.88.0): one
+                # header name, set only when the profile declares one and the
+                # per-request value was resolved. A valid header the dict
+                # already carries is never overwritten.
+                session_headers = apply_session_identity_header(
+                    sent_headers,
+                    self._profile.session_identity,
+                    session_identity_value,
+                )
+                if session_headers is not None:
+                    sent_headers = session_headers
                 extra = {"extra_headers": sent_headers} if sent_headers else {}
                 record_wire_request(
                     create_body,
@@ -2005,16 +2029,17 @@ class OpenAIChatProvider(BaseProvider):
             else:
                 await self._responses.probe(model_id)
             return
+        probe_body: dict[str, Any] = {
+            "messages": [{"role": "user", "content": PROBE_PROMPT}]
+        }
         inbound = current_fingerprint()
-        identity: dict[str, Any] = (
-            {
-                "extra_headers": identity_headers_for_body(
-                    self._profile.client_identity,
-                    {"messages": [{"role": "user", "content": PROBE_PROMPT}]},
-                    inbound.session_id,
-                    inbound_sessions=inbound.opencode_session_ids,
-                )
-            }
+        extra_headers: dict[str, str] = (
+            identity_headers_for_body(
+                self._profile.client_identity,
+                probe_body,
+                inbound.session_id,
+                inbound_sessions=inbound.opencode_session_ids,
+            )
             if self._profile.client_identity is not None
             else {}
         )
@@ -2023,9 +2048,21 @@ class OpenAIChatProvider(BaseProvider):
             # the attempt's ceiling like every other call.
             attempt = current_marketplace_attempt()
             if attempt is not None and attempt.headers:
-                ceiling: dict[str, str] = dict(identity.get("extra_headers", {}))
-                ceiling.update(attempt.headers)
-                identity = {"extra_headers": ceiling}
+                extra_headers.update(attempt.headers)
+        # The session-identity header (8.88.0), when the profile declares one:
+        # a probe is an outbound request to the same door, and the host
+        # refuses a request without the header the same way for a probe as for
+        # a turn. ``None`` for every profile that declares no session identity.
+        probe_session_headers = session_identity_headers(
+            self._profile.session_identity,
+            probe_body,
+            existing_headers=extra_headers,
+        )
+        if probe_session_headers is not None:
+            extra_headers = probe_session_headers
+        identity: dict[str, Any] = (
+            {"extra_headers": extra_headers} if extra_headers else {}
+        )
         if not free_tier_tools:
             await self._client.chat.completions.create(
                 model=model_id,
@@ -2267,6 +2304,14 @@ class _OpenAIChatStreamRunner:
         self._prompt_cache = chat_prompt_cache_choice(
             request, provider_id=provider._provider_id
         )
+        # The provider session-identity header value for this request (8.88.0),
+        # resolved once before any send so every attempt -- create-level retries
+        # and mid-stream recovery continuations included -- carries the same
+        # value. ``None`` for every profile that declares no session identity,
+        # which leaves the requests it sends byte-identical.
+        self._session_identity_value = resolve_session_identity_value(
+            provider._profile.session_identity, request
+        )
         # The price ceiling this attempt sends (7.109.0), or ``None`` -- every
         # request on every host but a marketplace with a profile set -- which
         # adds no keyword to any create call and records nothing.
@@ -2428,6 +2473,7 @@ class _OpenAIChatStreamRunner:
                             if affinity_digest is not None
                             else {}
                         ),
+                        session_identity_value=self._session_identity_value,
                     )
                     stream_opened = True
                     # Opposite the wire body recorded at the commit boundary:
@@ -2892,6 +2938,7 @@ class _OpenAIChatStreamRunner:
                     surface_label=self._surface_label,
                     wire_notes=self._wire_notes,
                     **self._marketplace_kwargs(),
+                    session_identity_value=self._session_identity_value,
                 )
                 text_parts: list[str] = []
                 thinking_parts: list[str] = []

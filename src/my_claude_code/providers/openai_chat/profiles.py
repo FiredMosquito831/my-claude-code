@@ -13,7 +13,10 @@ from my_claude_code.application.model_metadata import (
 )
 from my_claude_code.config.constants import ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
 from my_claude_code.config.marketplaces import INFERHUB_MARKETPLACE, MarketplaceDialect
-from my_claude_code.config.settings import configured_mistral_prompt_cache_affinity
+from my_claude_code.config.settings import (
+    configured_commandcode_session_identity,
+    configured_mistral_prompt_cache_affinity,
+)
 from my_claude_code.core.anthropic import (
     CHAT_STOP_SEQUENCE_LIMIT,
     ReasoningReplayMode,
@@ -39,7 +42,9 @@ from my_claude_code.providers.openai_responses import (
 from .base_url import openai_v1_base_url
 from .cache_affinity import (
     CACHE_AFFINITY_HEADER_NAME,
+    COMMANDCODE_SESSION_HEADER_NAME,
     CacheAffinitySpec,
+    SessionIdentitySpec,
     cache_affinity_spec_for_mode,
 )
 from .client_identity import ClientIdentity
@@ -426,6 +431,10 @@ class OpenAIChatProfile:
     #: including ``mistral_codestral``, ``opencode``, and
     #: ``GENERIC_OPENAI_PROFILE`` -- emits neither header nor body key.
     cache_affinity: CacheAffinitySpec | None = None
+    #: Declarative provider session-identity header (8.88.0), separate from
+    #: :attr:`cache_affinity`. ``None`` -- every profile but Command Code's --
+    #: sends no session header and no body field for it.
+    session_identity: SessionIdentitySpec | None = None
     #: Optional predicate identifying models on a hybrid provider (like
     #: ``commandcode``) that are delegated to a separate native protocol
     #: adapter rather than routed through ``OpenAIChatProvider`` surfaces.
@@ -1477,6 +1486,17 @@ COMMANDCODE_CHAT_PROFILE = OpenAIChatProfile(
     # and both are read only by the Messages builder.
     messages_convert_tool_references=True,
     messages_split_mixed_tool_turns=True,
+    # The vendor-required per-conversation session header (8.88.0, the one
+    # default-ON outbound wire change of the 2026-12-19 affinity decisions):
+    # Command Code's Provider API requires ``CommandCode-Session-Id`` on all
+    # three doors from 2026-12-23 00:00 UTC. The value is the existing
+    # restart-stable ``mcc-aff-...`` conversation digest (or a valid inbound
+    # header the client sent); COMMANDCODE_SESSION_IDENTITY=false opts out.
+    # Read per request, so a dashboard save reaches the next request.
+    session_identity=SessionIdentitySpec(
+        header_name=COMMANDCODE_SESSION_HEADER_NAME,
+        enabled=configured_commandcode_session_identity,
+    ),
     surface_excluded_model=is_commandcode_messages_model,
 )
 

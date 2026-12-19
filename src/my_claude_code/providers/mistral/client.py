@@ -194,14 +194,19 @@ class MistralProvider(OpenAIChatProvider):
         wire_notes: Mapping[str, Any] | None = None,
         marketplace: MarketplaceChoice | None = None,
         affinity_digest: str | None = None,
+        session_identity_value: str | None = None,
     ) -> tuple[Any, dict]:
         # ``marketplace`` is passed through untouched (7.109.0); Mistral
         # declares no marketplace, so it is always ``None`` here.
+        # ``session_identity_value`` (8.88.0) is likewise always ``None`` for
+        # Mistral -- no Mistral profile declares a session identity -- and is
+        # forwarded so the parent seam keeps one signature.
         stream, final_body = await super()._create_stream(
             body,
             surface_label=surface_label,
             wire_notes=wire_notes,
             marketplace=marketplace,
             affinity_digest=affinity_digest,
+            session_identity_value=session_identity_value,
         )
         return normalize_mistral_stream(stream), final_body

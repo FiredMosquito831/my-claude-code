@@ -136,7 +136,12 @@ from my_claude_code.providers.recovery import (
 )
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
-from .cache_affinity import CacheAffinitySpec, resolve_affinity_digest
+from .cache_affinity import (
+    CacheAffinitySpec,
+    SessionIdentitySpec,
+    resolve_affinity_digest,
+    session_identity_headers,
+)
 from .client_identity import ClientIdentity, identity_headers_for_body
 from .marketplace import (
     current_marketplace_attempt,
@@ -395,6 +400,7 @@ class ResponsesTransport:
         marketplace: MarketplaceDialect | None = None,
         provider_id: str = "",
         cache_affinity: CacheAffinitySpec | None = None,
+        session_identity: SessionIdentitySpec | None = None,
     ) -> None:
         self._config = config
         # The price marketplace this host is (7.109.0), or ``None`` -- every
@@ -440,6 +446,9 @@ class ResponsesTransport:
         self._provider_id = provider_id or provider_name
         self._identity = identity
         self._cache_affinity = cache_affinity
+        # The provider session-identity header (8.88.0). ``None`` -- every
+        # profile but Command Code's -- adds nothing to any send below.
+        self._session_identity = session_identity
         self._api_key = api_key
         self._api_key_provider = api_key_provider
         self._client = bound_socks_handshake(
@@ -830,6 +839,15 @@ class ResponsesTransport:
                     body.setdefault("prompt_cache_key", aff_digest)
                 if self._cache_affinity.header_name:
                     headers[self._cache_affinity.header_name] = aff_digest
+        # The declared provider session-identity header (8.88.0): one header
+        # name, derived from this same request object the body was built from.
+        # ``None`` for every profile that declares no session identity, and a
+        # valid header already in the mapping is never overwritten.
+        session_headers = session_identity_headers(
+            self._session_identity, request, existing_headers=headers
+        )
+        if session_headers is not None:
+            headers = session_headers
         return body, headers
 
     def _learned_schema_refusals(self) -> tuple[SchemaKeywordRefusal, ...]:
@@ -1001,7 +1019,13 @@ class ResponsesTransport:
                 }
                 for name, text in free_tier_tools
             ]
-        response = await self.send(body, self._headers(body))
+        probe_headers = self._headers(body)
+        probe_session_headers = session_identity_headers(
+            self._session_identity, body, existing_headers=probe_headers
+        )
+        if probe_session_headers is not None:
+            probe_headers = probe_session_headers
+        response = await self.send(body, probe_headers)
         try:
             if free_tier_tools:
                 async for _chunk in response.aiter_bytes():

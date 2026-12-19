@@ -144,6 +144,22 @@ CHATGPT_OAUTH_SERVICE_TIER_ALIASES: dict[str, str] = {"fast": "priority"}
 # hot-toggleable without restart.
 MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT = False
 
+# Whether built-in Command Code requests carry a per-conversation session id
+# in the ``CommandCode-Session-Id`` header on all three Provider API doors
+# (Chat Completions, Responses, Messages) (8.88.0, PR-0 of the 2026-12-19
+# cache/session affinity decisions, Q7).
+#
+# The vendor documents the header as required on ``/v1/chat/completions``,
+# ``/v1/responses`` and ``/v1/messages`` -- 1-256 printable ASCII, one stable
+# value per conversation -- and from 2026-12-23 00:00 UTC a GOAT/Pro/Max
+# request without one is answered ``400 session_id_required`` (not charged).
+# That is why this is the one default-ON outbound wire change: ``True`` sends
+# the existing restart-stable ``mcc-aff-...`` digest (or a valid inbound
+# ``CommandCode-Session-Id`` the client already sent) on every CommandCode
+# request; ``False`` keeps v8.87.3 wire bytes exactly, with no such header.
+# Hot-toggleable without restart.
+COMMANDCODE_SESSION_IDENTITY_DEFAULT = True
+
 # Which client identity built-in ``mistral_vibe`` presents to Mistral (8.85.0).
 #
 # ``off`` is the default, so every outbound byte for ``mistral`` and

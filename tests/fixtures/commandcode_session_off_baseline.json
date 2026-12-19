@@ -1,0 +1,74 @@
+{
+ "written_by": "the scratch capture script (the same four door requests tests/providers/test_commandcode_session_header.py builds) run against a detached worktree at 1fe5d6cb64c9ab5800cbda76953611e2f4171fc1 (v8.87.3) with that tree's own venv: path, sorted lower-cased header names and sha256 of the raw body bytes per door. Values are not recorded: the OpenAI SDK's version and platform headers differ by machine.",
+ "base_commit": "1fe5d6cb64c9ab5800cbda76953611e2f4171fc1",
+ "root_session": "cc-root-session-88",
+ "doors": {
+  "chat": {
+   "path": "/provider/v1/chat/completions",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-stainless-arch",
+    "x-stainless-async",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-read-timeout",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version"
+   ],
+   "body_sha256": "66e0cb0ffce82b7747d6f99435322e3aed90604251bd7ace45a8b59252423132"
+  },
+  "responses": {
+   "path": "/provider/v1/responses",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent"
+   ],
+   "body_sha256": "03108b7df4d4605c6c5013ebd38265311deac91b5bd8e6ec57f18e70fea02859"
+  },
+  "messages-native": {
+   "path": "/provider/v1/messages",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent"
+   ],
+   "body_sha256": "142198ee354d8c84f6939961bcc204eccff158ddffec7c20e425cf16c7a31930"
+  },
+  "messages-transport": {
+   "path": "/provider/v1/messages",
+   "header_names": [
+    "accept",
+    "accept-encoding",
+    "anthropic-version",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-api-key"
+   ],
+   "body_sha256": "11ef7fdb19ed283cb6c6095c48bd5dca1fc58fa4086f82d17708ece527e0bd09"
+  }
+ }
+}

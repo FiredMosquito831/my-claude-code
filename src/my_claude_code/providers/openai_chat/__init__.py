@@ -11,11 +11,16 @@ from my_claude_code.providers.rate_limit import ProviderRateLimiter
 from .base_url import openai_v1_base_url
 from .cache_affinity import (
     CACHE_AFFINITY_HEADER_NAME,
+    COMMANDCODE_SESSION_HEADER_NAME,
     CacheAffinitySpec,
+    SessionIdentitySpec,
     apply_cache_affinity_body,
+    apply_session_identity_header,
     cache_affinity_headers,
     cache_affinity_spec_for_mode,
     resolve_affinity_digest,
+    resolve_session_identity_value,
+    session_identity_headers,
 )
 from .client_identity import ClientIdentity, identity_headers_for_body
 from .complaint import (
@@ -120,6 +125,7 @@ __all__ = [
     "CACHE_AFFINITY_HEADER_NAME",
     "CLIENT_FAMILY_ORDER",
     "COMMANDCODE_CHAT_PROFILE",
+    "COMMANDCODE_SESSION_HEADER_NAME",
     "GENERIC_OPENAI_PROFILE",
     "MISTRAL_CHAT_PROFILE",
     "MISTRAL_VIBE_CHAT_PROFILE",
@@ -140,7 +146,9 @@ __all__ = [
     "OpenAIChatRequestPolicy",
     "ReasoningObject",
     "ResolvedSurfaceLadder",
+    "SessionIdentitySpec",
     "apply_cache_affinity_body",
+    "apply_session_identity_header",
     "build_openai_chat_request_body",
     "cache_affinity_headers",
     "cache_affinity_spec_for_mode",
@@ -174,8 +182,10 @@ __all__ = [
     "remember_response_surfaces",
     "resolve_affinity_digest",
     "resolve_response_surface",
+    "resolve_session_identity_value",
     "resolve_surface_ladder",
     "sampling_parameter_evidence",
+    "session_identity_headers",
     "surface_profile_for",
     "upstream_complaint",
     "usage_int",

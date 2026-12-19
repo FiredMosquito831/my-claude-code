@@ -3158,6 +3158,45 @@ Claude models also reach you through `bedrock`, `vertex`, and gateways such as `
 
 **`antigravity_oauth` — Google Antigravity, scaffold only (8.22.0).** The card exists and **sign-in does not**: this release adds the provider, its own account store (`~/.mcc/auth/antigravity-oauth.json`), the `v1internal` door, the `fetchAvailableModels` roster reader and the refusal classifier, and there is no way to obtain a credential yet. Until the next release the card reads **Not signed in**, no model on this provider can serve a request, and **nothing changes for any provider you already use** — with no credential Antigravity is never discovered, never listed and never dialled. Settings, all optional: `ANTIGRAVITY_OAUTH_ACCESS_TOKEN` (advanced override; normally the store holds the credential), `ANTIGRAVITY_OAUTH_BASE_URL`, `ANTIGRAVITY_OAUTH_PROXY`, `ANTIGRAVITY_CLIENT_IDENTITY` (`antigravity` by default — Google's official CLI identity, shown as such; `mcc` presents My Claude Code and is expected to be refused), `ANTIGRAVITY_CLIENT_PROFILE` (`cli` by default; `ide` is a declared, unmeasured second profile) and `ANTIGRAVITY_CLIENT_VERSION` (empty uses the dated constant). This direction is MCC calling Antigravity's upstream; serving the `agy` CLI *through* MCC is the other direction and is unchanged. The refusal taxonomy — a `200` with no `currentTier` and a `403 TOS_VIOLATION` are policy refusals, never a quota — is in [OAUTH-PROVIDERS.md](OAUTH-PROVIDERS.md#google-antigravity-scaffold).
 
+<a id="using-command-code-models"></a>
+
+### Using Command Code models
+
+**Session identity header (8.88.0; default `true`).** Command Code's Provider
+API documents a session id it requires on `/v1/chat/completions`,
+`/v1/responses` and `/v1/messages`: any printable ASCII text up to 256
+characters, one stable value per conversation, sent in the
+`CommandCode-Session-Id` header. From **2026-12-23 00:00 UTC** a GOAT, Pro or
+Max request without one is answered `400 session_id_required` (not charged;
+header names are case-insensitive and the API also reads a list of agent
+session headers that MCC never sends). So by default every Command Code
+request MCC sends on all three doors -- Chat Completions, Responses, and
+Messages (both the gateway's own `/messages` surface and the native
+`claude-*` delegate) -- carries `CommandCode-Session-Id`:
+
+- The value is MCC's existing opaque, restart-stable per-conversation digest
+  (prefixed `mcc` + `-aff-`, 40 printable ASCII characters), derived from the same
+  seeds as cache affinity: the inbound root session header (Claude Code's
+  `x-claude-code-session-id` first, so subagents share the root session), then
+  `metadata.user_id` `_session_<id>` / `metadata.session_id`, then the
+  opening-turn text (system + first user message). Every turn of one
+  conversation, on every door, sends the same value; another conversation gets
+  another.
+- A valid `CommandCode-Session-Id` your client already sent is preserved
+  verbatim; an invalid one (empty, over 256 characters, or not printable
+  ASCII) is replaced with the digest. If a request carries no seed at all,
+  MCC sends a per-request uuid4 as the last resort so the header is never
+  omitted -- that one value does not repeat across turns (logged at DEBUG).
+- Nothing else changes: no body field is added or altered, no other header is
+  added or changed, and no other provider receives this header.
+- `COMMANDCODE_SESSION_IDENTITY=false` on the Command Code card (or in `.env`)
+  turns the header off for the next request, no restart: outbound requests are
+  then byte-for-byte what v8.87.3 sent (no `CommandCode-Session-Id` anywhere).
+
+The vendor behaviour is documented, not live-tested from MCC: the header is
+sent as the vendor documents it and the request that comes back is the host's
+answer.
+
 <a id="using-mistral-models"></a>
 
 ### Using Mistral models

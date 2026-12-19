@@ -3424,6 +3424,26 @@
                   its daily free quota, the 429 that resets at midnight UTC is recorded
                   against the provider and shown on <a href="#guide-learned">Models</a>.
                 </p>
+                <p>
+                  <strong>Command Code requires a session id on every door.</strong>
+                  Its Provider API documents <code>CommandCode-Session-Id</code> on
+                  <code>/v1/chat/completions</code>, <code>/v1/responses</code> and
+                  <code>/v1/messages</code> &mdash; 1 to 256 printable ASCII
+                  characters, one stable value per conversation &mdash; and from
+                  2026-12-23 00:00 UTC a request without one is answered
+                  <code>400 session_id_required</code>. So 8.88.0 sends the
+                  conversation&rsquo;s restart-stable 40-character digest
+                  (prefixed <code>mcc</code> + <code>-aff-</code>) in that header on
+                  all three doors &mdash; or a valid
+                  <code>CommandCode-Session-Id</code> the client already sent &mdash;
+                  the same value on every turn and on every door of one
+                  conversation. No other provider receives it and no body field
+                  changes. The <strong>Session Identity Header (Command Code)</strong>
+                  switch on the Command Code card
+                  (<code>COMMANDCODE_SESSION_IDENTITY</code>, on by default) turns it
+                  off for the next request, which then sends exactly what 8.87.3
+                  sent.
+                </p>
                 <p id="guide-opencode-identity">
                   OpenCode Go's Chat endpoint preserves earlier thinking in its native
                   <code>reasoning_content</code> field. A requested <code>max</code> is
