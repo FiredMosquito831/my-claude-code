@@ -4888,6 +4888,32 @@ audio.req-media-preview {
   color: var(--error);
 }
 
+/* 8.90.0: the preset selector shared by the built-in overlay panel and the
+   custom-provider form, and the note naming the chosen preset's support tier
+   (documented / observed on the wire / unverified). */
+.affinity-preset-select {
+  min-width: 260px;
+}
+
+.affinity-preset-note {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.affinity-preset-note[data-affinity-preset-support="documented"] {
+  color: var(--ok);
+}
+
+.affinity-preset-note[data-affinity-preset-support="observed"] {
+  color: var(--warn, #d8a23f);
+}
+
+.affinity-preset-note[data-affinity-preset-support="unverified"] {
+  color: var(--error);
+}
+
 .cp-affinity-names {
   display: flex;
   flex-direction: column;

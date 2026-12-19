@@ -123,6 +123,10 @@ from my_claude_code.config.admin.values import (
     load_value_state,
 )
 from my_claude_code.config.affinity_policy import affinity_validation_payload
+from my_claude_code.config.affinity_presets import (
+    affinity_preset_support_labels,
+    affinity_presets_payload,
+)
 from my_claude_code.config.claude_discovery import (
     DiscoveredSettings,
     discover_settings_files,
@@ -1037,7 +1041,13 @@ def _config_response() -> dict[str, Any]:
     _attach_provider_status_endpoints(payload)
     # The refusal rules the dashboard's own cache-affinity validation mirrors
     # (8.89.0): sent once per payload rather than per provider card.
-    payload["cache_affinity_validation"] = affinity_validation_payload()
+    affinity_validation = affinity_validation_payload()
+    # 8.90.0: the preset rows the card controls prefill from -- pure data, once
+    # per payload beside the rules, the same for every provider. Selecting one
+    # only fills form fields; nothing here applies or stores a policy.
+    affinity_validation["available_affinity_presets"] = affinity_presets_payload()
+    affinity_validation["preset_support_labels"] = affinity_preset_support_labels()
+    payload["cache_affinity_validation"] = affinity_validation
     return payload
 
 

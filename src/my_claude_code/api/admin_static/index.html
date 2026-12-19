@@ -387,6 +387,14 @@
                     Which OpenAI media endpoints this host serves, at their standard paths under the base URL. Tick only what your gateway documents: a media rail (Image, Speech, Transcription, Video on Model Config) skips a provider that declares nothing for it, without charging it a failure. None ticked is a chat-only provider.
                   </div>
                 </div>
+                <div class="field" id="cpCacheAffinityPresetField">
+                  <label for="cpCacheAffinityPreset"><span>Preset</span></label>
+                  <select id="cpCacheAffinityPreset" class="affinity-preset-select" aria-describedby="desc-cpCacheAffinityPreset"></select>
+                  <div class="field-description" id="desc-cpCacheAffinityPreset">
+                    Prefills the name fields below from a documented, observed or unverified preset. It never changes the mode and never saves: choose the mode yourself and press Save.
+                  </div>
+                  <div class="field-description cp-note affinity-preset-note" id="cpCacheAffinityPresetNote" hidden></div>
+                </div>
                 <div class="field" id="cpCacheAffinityField">
                   <label for="cpCacheAffinity"><span>Cache affinity</span></label>
                   <select id="cpCacheAffinity" aria-describedby="desc-cpCacheAffinity">

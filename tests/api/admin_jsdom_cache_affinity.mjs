@@ -53,6 +53,96 @@ const VALIDATION = {
     "x-session-id",
     "x-claude-code-session-id",
   ],
+  // 8.90.0 (PR-2): the preset rows the server echoes once in the config
+  // payload (config/affinity_presets.py, affinity_presets_payload()).
+  available_affinity_presets: [
+    {
+      id: "commandcode",
+      label: "Command Code session (CommandCode-Session-Id)",
+      header_name: null,
+      body_key: null,
+      session_header: "CommandCode-Session-Id",
+      support: "documented",
+      note: "Command Code's Provider API documents this session header on /v1/chat/completions, /v1/responses and /v1/messages: 1-256 printable ASCII characters, one stable value per conversation, required for GOAT/Pro/Max from 2026-12-23 00:00 UTC (HTTP 400 session_id_required when missing, not charged). MCC's Command Code card already sends it by default (COMMANDCODE_SESSION_IDENTITY).",
+    },
+    {
+      id: "mistral",
+      label: "Mistral (x-affinity + prompt_cache_key)",
+      header_name: "x-affinity",
+      body_key: "prompt_cache_key",
+      session_header: null,
+      support: "observed",
+      note: "prompt_cache_key is documented by Mistral; x-affinity is observed on the Mistral Vibe CLI wire and is not a documented routing guarantee. The Mistral cards' own MISTRAL_PROMPT_CACHE_AFFINITY setting is protected and this preset never changes it.",
+    },
+    {
+      id: "openai_compatible",
+      label: "OpenAI-compatible (prompt_cache_key)",
+      header_name: null,
+      body_key: "prompt_cache_key",
+      session_header: null,
+      support: "documented",
+      note: "prompt_cache_key is documented by OpenAI for Chat Completions and Responses. Other OpenAI-compatible gateways vary: some honour it and some ignore or reject an unknown body field.",
+    },
+    {
+      id: "generic_session",
+      label: "Generic session header (x-session-id)",
+      header_name: null,
+      body_key: null,
+      session_header: "x-session-id",
+      support: "unverified",
+      note: "A generic session-header guess, not documented as a cache-affinity or session control by any vendor. It is one of the fallback session headers the Command Code Provider API recognises.",
+    },
+    {
+      id: "session_affinity",
+      label: "Generic session affinity (x-session-affinity)",
+      header_name: null,
+      body_key: null,
+      session_header: "x-session-affinity",
+      support: "unverified",
+      note: "A generic session-header guess, not documented as a cache-affinity control by any vendor; MCC lists it among inbound session headers and the Command Code Provider API recognises it as a fallback session header.",
+    },
+    {
+      id: "codex_session",
+      label: "Codex session header (session-id)",
+      header_name: null,
+      body_key: null,
+      session_header: "session-id",
+      support: "unverified",
+      note: "The Codex CLI's session header and one of the Command Code Provider API's recognised fallback session headers; generic support elsewhere is unverified. MCC sends its own conversation digest in the header, never a client value.",
+    },
+    {
+      id: "generic_cache",
+      label: "Generic cache affinity header (x-affinity)",
+      header_name: "x-affinity",
+      body_key: null,
+      session_header: null,
+      support: "observed",
+      note: "x-affinity is observed on the Mistral Vibe CLI wire as a cache-affinity header and is MCC's default affinity header name; no vendor documents it as a routing guarantee.",
+    },
+    {
+      id: "session_id_underscore",
+      label: "Command Code fallback session header (session_id)",
+      header_name: null,
+      body_key: null,
+      session_header: "session_id",
+      support: "documented",
+      note: "One of the fallback session headers the Command Code Provider API documents (used by Codex CLI before 0.131); documented for Command Code only.",
+    },
+    {
+      id: "deepseek_harness",
+      label: "Command Code fallback session header (x-deepseek-harness-session-id)",
+      header_name: null,
+      body_key: null,
+      session_header: "x-deepseek-harness-session-id",
+      support: "documented",
+      note: "One of the fallback session headers the Command Code Provider API documents; documented for Command Code only.",
+    },
+  ],
+  preset_support_labels: {
+    documented: "Documented",
+    observed: "Observed on the wire",
+    unverified: "Unverified",
+  },
 };
 
 function policyBlock(overrides) {
@@ -431,6 +521,8 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     const body = node.querySelector(".pv-affinity-body-key");
     const session = node.querySelector(".pv-affinity-session-header");
     const save = node.querySelector(".pv-affinity-save");
+    const preset = node.querySelector(".affinity-preset-select");
+    const presetNote = node.querySelector(".affinity-preset-note");
     return {
       title: flat(node.querySelector(".pv-affinity-title")),
       chip: flat(node.querySelector(".pv-affinity-chip")),
@@ -447,6 +539,20 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       hint: flat(node.querySelector(".pv-affinity-hint")),
       saveDisabled: Boolean(save && save.disabled),
       message: flat(node.querySelector(".pv-affinity-message")),
+      presetValue: preset ? preset.value : null,
+      presetDisabled: Boolean(preset && preset.disabled),
+      presetOptions: preset
+        ? Array.from(preset.options).map((o) => ({
+            value: o.value,
+            label: o.textContent,
+          }))
+        : [],
+      presetNote: presetNote && !presetNote.hidden ? flat(presetNote) : "",
+      presetNoteSupport:
+        presetNote && presetNote.dataset
+          ? presetNote.dataset.affinityPresetSupport || ""
+          : "",
+      presetNoteHidden: presetNote ? Boolean(presetNote.hidden) : true,
     };
   }
 
@@ -464,6 +570,57 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       return { scenarioError: "no cache-affinity panel on the groq card" };
     }
     const groqInitial = readPanel();
+
+    // ---- 8.90.0: the preset selector on the built-in panel ----
+    // A preset fills ONLY the fields its row defines: fields it does not
+    // define keep the operator's own (non-empty) values, the mode select is
+    // never changed, and nothing is posted (no save).
+    const groqPanel = panel();
+    const presetSelect = groqPanel.querySelector(".affinity-preset-select");
+    const headerEl = groqPanel.querySelector(".pv-affinity-header-name");
+    const bodyEl = groqPanel.querySelector(".pv-affinity-body-key");
+    const sessionEl = groqPanel.querySelector(".pv-affinity-session-header");
+    const modeEl = groqPanel.querySelector(".pv-affinity-mode");
+    const presetNoteEl = groqPanel.querySelector(".affinity-preset-note");
+    const presetOptionList = Array.from(presetSelect.options).map((o) => ({
+      value: o.value,
+      label: o.textContent,
+    }));
+    headerEl.value = "X-Keep-Mine";
+    bodyEl.value = "keep_key";
+    sessionEl.value = "x-keep-session";
+    modeEl.value = "header";
+    const presetPostsBefore = posts.length;
+    const pickPreset = (id) => {
+      presetSelect.value = id;
+      presetSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
+      return {
+        header: headerEl.value,
+        body: bodyEl.value,
+        session: sessionEl.value,
+        mode: modeEl.value,
+        note: presetNoteEl.hidden ? "" : flat(presetNoteEl),
+        noteSupport: presetNoteEl.hidden
+          ? ""
+          : presetNoteEl.dataset.affinityPresetSupport || "",
+        noteHidden: Boolean(presetNoteEl.hidden),
+        modeLabels: Array.from(modeEl.options).map((o) => o.textContent),
+      };
+    };
+    const openaiCompatibleStep = pickPreset("openai_compatible");
+    const commandcodeStep = pickPreset("commandcode");
+    const sessionAffinityStep = pickPreset("session_affinity");
+    const customStep = pickPreset("");
+    const presetSteps = {
+      options: presetOptionList,
+      initialValue: groqInitial.presetValue,
+      openai_compatible: openaiCompatibleStep,
+      commandcode: commandcodeStep,
+      session_affinity: sessionAffinityStep,
+      custom: customStep,
+      postedWhileChoosing: posts.length - presetPostsBefore,
+      afterCustomValue: presetSelect.value,
+    };
 
     // The mode option labels follow the configured names as you type.
     const groqHeaderInput = panel().querySelector(".pv-affinity-header-name");
@@ -525,6 +682,23 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       return { scenarioError: "no cache-affinity panel on the commandcode card" };
     }
     const commandcodePanel = readPanel();
+    // 8.90.0: the Command Code preset fills only the session-header input,
+    // which on this card is disabled (owned by COMMANDCODE_SESSION_IDENTITY)
+    // -- a disabled input is never written, and the mode is untouched.
+    const ccPresetSelect = doc.querySelector("#providerDetailBody .affinity-preset-select");
+    ccPresetSelect.value = "commandcode";
+    ccPresetSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
+    const ccSessionEl = doc.querySelector("#providerDetailBody .pv-affinity-session-header");
+    const ccNoteEl = doc.querySelector("#providerDetailBody .affinity-preset-note");
+    const commandcodeOwnedPreset = {
+      sessionValue: ccSessionEl.value,
+      sessionDisabled: Boolean(ccSessionEl.disabled),
+      headerValue: doc.querySelector("#providerDetailBody .pv-affinity-header-name").value,
+      bodyValue: doc.querySelector("#providerDetailBody .pv-affinity-body-key").value,
+      mode: doc.querySelector("#providerDetailBody .pv-affinity-mode").value,
+      note: ccNoteEl.hidden ? "" : flat(ccNoteEl),
+      noteSupport: ccNoteEl.hidden ? "" : ccNoteEl.dataset.affinityPresetSupport || "",
+    };
     doc.getElementById("providerDetailClose").click();
     await wait(120);
 
@@ -539,6 +713,47 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       hasBodyKey: Boolean(doc.getElementById("cpCacheAffinityBodyKey")),
       hasSessionHeader: Boolean(doc.getElementById("cpCacheAffinitySessionHeader")),
       namesHelp: flat(doc.getElementById("desc-cpCacheAffinityNames")),
+      hasPreset: Boolean(doc.getElementById("cpCacheAffinityPreset")),
+      presetHelp: flat(doc.getElementById("desc-cpCacheAffinityPreset")),
+    };
+    // 8.90.0: the custom form's preset selector uses the same shared helper.
+    const cpPreset = doc.getElementById("cpCacheAffinityPreset");
+    const cpPresetNote = doc.getElementById("cpCacheAffinityPresetNote");
+    const cpHeaderEl = doc.getElementById("cpCacheAffinityHeaderName");
+    const cpBodyEl = doc.getElementById("cpCacheAffinityBodyKey");
+    const cpSessionEl = doc.getElementById("cpCacheAffinitySessionHeader");
+    const cpModeEl = doc.getElementById("cpCacheAffinity");
+    const customPresetInitial = cpPreset.value;
+    cpHeaderEl.value = "X-Add-Keep";
+    cpBodyEl.value = "add_keep_key";
+    cpSessionEl.value = "x-add-session";
+    cpModeEl.value = "header";
+    const customPresetPostsBefore = posts.length;
+    const pickCustomPreset = (id) => {
+      cpPreset.value = id;
+      cpPreset.dispatchEvent(new window.Event("change", { bubbles: true }));
+      return {
+        header: cpHeaderEl.value,
+        body: cpBodyEl.value,
+        session: cpSessionEl.value,
+        mode: cpModeEl.value,
+        note: cpPresetNote.hidden ? "" : flat(cpPresetNote),
+        noteSupport: cpPresetNote.hidden
+          ? ""
+          : cpPresetNote.dataset.affinityPresetSupport || "",
+        noteHidden: Boolean(cpPresetNote.hidden),
+      };
+    };
+    const customPreset = {
+      options: Array.from(cpPreset.options).map((o) => ({
+        value: o.value,
+        label: o.textContent,
+      })),
+      initialValue: customPresetInitial,
+      openai_compatible: pickCustomPreset("openai_compatible"),
+      generic_session: pickCustomPreset("generic_session"),
+      custom: pickCustomPreset(""),
+      postedWhileChoosing: posts.length - customPresetPostsBefore,
     };
     doc.getElementById("cpDisplayName").value = "New House";
     doc.getElementById("cpBaseUrl").value = "https://new.example/v1";
@@ -572,6 +787,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     };
 
     // Edit the existing custom card: the name inputs prefill from its policy.
+    let cancelPreset = null;
     const houseCard = doc.querySelector('[data-custom-provider="custom_house"]');
     if (houseCard) {
       houseCard.click();
@@ -587,6 +803,43 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         headerName: doc.getElementById("cpCacheAffinityHeaderName").value,
         bodyKey: doc.getElementById("cpCacheAffinityBodyKey").value,
         sessionHeader: doc.getElementById("cpCacheAffinitySessionHeader").value,
+      };
+      // 8.90.0: a preset chosen in the edit form changes only the fields its
+      // row defines (mistral: header + body; session untouched), never the
+      // mode; cancelling and reopening the card shows the SAVED values.
+      const editPreset = doc.getElementById("cpCacheAffinityPreset");
+      const editNote = doc.getElementById("cpCacheAffinityPresetNote");
+      const cancelPostsBefore = posts.length;
+      editPreset.value = "mistral";
+      editPreset.dispatchEvent(new window.Event("change", { bubbles: true }));
+      const presetChosen = {
+        header: doc.getElementById("cpCacheAffinityHeaderName").value,
+        body: doc.getElementById("cpCacheAffinityBodyKey").value,
+        session: doc.getElementById("cpCacheAffinitySessionHeader").value,
+        mode: doc.getElementById("cpCacheAffinity").value,
+        note: editNote.hidden ? "" : flat(editNote),
+        noteSupport:
+          editNote.hidden ? "" : editNote.dataset.affinityPresetSupport || "",
+      };
+      doc.getElementById("cpCancelButton").click();
+      await wait(120);
+      houseCard.click();
+      await wait(150);
+      const reopenEdit = doc.querySelector("#providerDetailBody .cp-edit");
+      if (reopenEdit) reopenEdit.click();
+      await wait(120);
+      cancelPreset = {
+        chosen: presetChosen,
+        postedWhileChoosing: posts.length - cancelPostsBefore,
+        afterCancel: {
+          mode: doc.getElementById("cpCacheAffinity").value,
+          headerName: doc.getElementById("cpCacheAffinityHeaderName").value,
+          bodyKey: doc.getElementById("cpCacheAffinityBodyKey").value,
+          sessionHeader: doc.getElementById("cpCacheAffinitySessionHeader").value,
+          presetValue: doc.getElementById("cpCacheAffinityPreset").value,
+          noteHidden: Boolean(doc.getElementById("cpCacheAffinityPresetNote").hidden),
+        },
+        formOpen: !doc.getElementById("customProviderForm").hidden,
       };
       doc.getElementById("cpCacheAffinitySessionHeader").value = "";
       const beforePatch = posts.length;
@@ -607,10 +860,14 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         groqSaved,
         mistralPanel,
         commandcodePanel,
+        commandcodeOwnedPreset,
         customFields,
         customInvalidRefusal,
         customCreated,
         customPatched,
+        presetSteps,
+        customPreset,
+        cancelPreset,
         cardDetails: typeof window.customProviderDetailsText === "function"
           ? window.customProviderDetailsText({
               key_count: 1,
@@ -633,9 +890,13 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       groqSaved,
       mistralPanel,
       commandcodePanel,
+      commandcodeOwnedPreset,
       customFields,
       customInvalidRefusal,
       customCreated,
+      presetSteps,
+      customPreset,
+      cancelPreset,
       scriptErrors: scriptErrors.slice(),
       consoleErrors: consoleErrors.slice(),
     };
