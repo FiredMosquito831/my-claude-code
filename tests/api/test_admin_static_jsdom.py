@@ -16124,86 +16124,501 @@ def test_jsdom_preferred_surface_saves_preserve_dom_and_sync_inherit_label(
 
 @pytest.fixture(scope="module")
 def cache_affinity_ui() -> dict:
-    # 8.89.0: the shared per-provider cache-affinity / session control on the
-    # built-in overlay and the custom form (MCC_JSDOM_SCENARIO=cache_affinity).
+    # 8.94.0 (UX-S3): the two-section, preset-driven cache-affinity / session
+    # panel on the built-in overlay (MCC_JSDOM_SCENARIO=cache_affinity), plus
+    # the unchanged custom-provider form (S4 is a later slice).
     return _run(MCC_JSDOM_SCENARIO="cache_affinity")
 
 
-def test_jsdom_cache_affinity_control_on_builtin_protected_and_owned_cards(
+def _cache_preset_options() -> list[dict[str, str]]:
+    rows = [preset for preset in AFFINITY_PRESETS if preset.section == "cache"]
+    return [
+        {"value": "", "label": "Off (default)"},
+        *[{"value": preset.id, "label": preset.label} for preset in rows],
+        {"value": "custom", "label": "Custom…"},
+    ]
+
+
+def _session_preset_options() -> list[dict[str, str]]:
+    rows = [preset for preset in AFFINITY_PRESETS if preset.section == "session"]
+    return [
+        {"value": "", "label": "None (default)"},
+        *[{"value": preset.id, "label": preset.label} for preset in rows],
+        {"value": "custom", "label": "Custom…"},
+    ]
+
+
+def _radio_values_checked(radios: list[dict]) -> list[tuple[str, bool, bool]]:
+    return [(radio["value"], radio["checked"], radio["disabled"]) for radio in radios]
+
+
+def test_jsdom_cache_affinity_opens_off_and_none_with_no_custom_fields(
     cache_affinity_ui: dict,
 ) -> None:
+    """8.94.0: with nothing saved the panel opens at Off (default) / None
+    (default) — never "Custom" — with the editable custom fields hidden, the
+    incoming checkbox disabled while idle, and the live summary saying nothing
+    extra is sent."""
     assert cache_affinity_ui["fatal"] is None
     assert cache_affinity_ui.get("scenarioError") is None
     assert cache_affinity_ui["scriptErrors"] == []
     assert cache_affinity_ui["consoleErrors"] == []
 
     groq = cache_affinity_ui["groqInitial"]
+    assert groq["sectionIds"] == ["cache", "session"]
     assert groq["title"] == "Cache affinity & session"
     assert groq["chip"] == "Supported"
-    assert groq["modeValue"] == "off"
-    assert groq["modeDisabled"] is False
-    assert groq["headerValue"] == "x-affinity"
-    assert groq["headerDisabled"] is False
-    assert groq["bodyValue"] == "prompt_cache_key"
-    assert groq["bodyDisabled"] is False
-    assert groq["sessionValue"] == ""
-    assert groq["sessionDisabled"] is False
-    assert groq["incomingChecked"] is False
-    assert groq["incomingDisabled"] is False
-    assert "Off by default" in groq["incomingHint"]
-    assert groq["saveDisabled"] is False
-    assert groq["modeLabels"] == [
-        "Off (default)",
-        "Body only (prompt_cache_key)",
-        "Header only (x-affinity)",
-        "Both (prompt_cache_key + x-affinity)",
+    assert groq["note"] == (
+        "Supported: this provider's OpenAI-chat transport sends the fields "
+        "below when the mode is not off."
+    )
+    assert groq["saved"] == "Saved right now: Off — nothing extra is sent."
+    assert groq["how"].startswith("How it works: MCC can add one opaque")
+    assert "mcc-aff-…" in groq["how"]
+    assert "nothing is saved or sent until you press save" in groq["how"].lower()
+
+    cache = groq["cache"]
+    assert cache["title"] == "1 · Cache affinity"
+    assert "Cache affinity" in cache["title"]
+    assert cache["presetValue"] == ""
+    assert cache["presetDisabled"] is False
+    assert cache["presetOptions"] == _cache_preset_options()
+    assert cache["presetNoteHidden"] is True
+    assert cache["presetNote"] == ""
+    # A preset is selected (Off (default)): the resolved read-out shows, the
+    # custom fields do not.
+    assert cache["resolvedHidden"] is False
+    assert cache["resolvedText"] == "Mode: Off (default) · nothing sent"
+    assert cache["customHidden"] is True
+    assert cache["modeValue"] == "off"
+    assert cache["headerValue"] == "x-affinity"
+    assert cache["headerDisabled"] is False
+    assert cache["bodyValue"] == "prompt_cache_key"
+    assert cache["bodyDisabled"] is False
+    assert cache["bodyNote"] == ""
+    assert cache["radios"] == [
+        {
+            "value": "off",
+            "label": "Off (default)",
+            "checked": True,
+            "disabled": False,
+        },
+        {
+            "value": "body",
+            "label": "Body only (prompt_cache_key)",
+            "checked": False,
+            "disabled": False,
+        },
+        {
+            "value": "header",
+            "label": "Header only (x-affinity)",
+            "checked": False,
+            "disabled": False,
+        },
+        {
+            "value": "both",
+            "label": "Both (prompt_cache_key + x-affinity)",
+            "checked": False,
+            "disabled": False,
+        },
     ]
 
-    # Protected card: dedicated summary read-only, every generic control off.
-    mistral = cache_affinity_ui["mistralPanel"]
-    assert mistral["chip"] == "Protected — uses its own setting"
-    assert "MISTRAL_PROMPT_CACHE_AFFINITY" in mistral["note"]
-    assert mistral["modeDisabled"] is True
-    assert mistral["headerDisabled"] is True
-    assert mistral["bodyDisabled"] is True
-    assert mistral["sessionDisabled"] is True
-    assert mistral["incomingChecked"] is False
-    assert mistral["incomingDisabled"] is True
-    assert mistral["saveDisabled"] is True
+    session = groq["session"]
+    assert session["title"] == "2 · Session identity"
+    assert session["presetValue"] == ""
+    assert session["presetDisabled"] is False
+    assert session["presetOptions"] == _session_preset_options()
+    assert session["presetNoteHidden"] is True
+    assert session["resolvedHidden"] is False
+    assert session["resolvedText"] == "Session: none"
+    assert session["customHidden"] is True
+    assert session["sessionValue"] == ""
+    assert session["sessionDisabled"] is False
+    assert session["locked"] == ""
 
-    # Command Code: supported, but its session header belongs to its own setting.
-    commandcode = cache_affinity_ui["commandcodePanel"]
-    assert commandcode["chip"] == "Supported"
-    assert commandcode["modeDisabled"] is False
-    assert commandcode["headerValue"] == "X-Cmd-Aff"
-    assert commandcode["headerDisabled"] is False
-    assert commandcode["sessionDisabled"] is True
-    assert commandcode["incomingDisabled"] is False
-    assert "COMMANDCODE_SESSION_IDENTITY" in commandcode["hint"]
+    # Preserve incoming session id: unchecked, disabled while the draft is
+    # idle, one-line help + a details block carrying the full help.
+    assert groq["incomingChecked"] is False
+    assert groq["incomingDisabled"] is True
+    assert groq["incomingBlockedHidden"] is False
+    assert "Enable a mode or a session header first" in groq["incomingBlocked"]
+    assert "Off by default" in groq["incomingHelp"]
+    assert "every field in this panel" in groq["incomingHelp"]
+    assert groq["detailsTag"] is True
+    assert groq["detailsSummary"] == "Details"
+    for phrase in (
+        "Off by default",
+        "x-claude-code-session-id",
+        "metadata.session_id",
+        "Privacy:",
+        "Never applied to a protected provider.",
+    ):
+        assert phrase in groq["incomingHint"], phrase
+
+    # Footer: summary directly above Save, Save enabled, no message yet.
+    assert groq["summaryTitle"] == "After Save, MCC will send …"
+    assert groq["summaryLines"] == [
+        "Nothing extra — cache affinity is off and no session header is set."
+    ]
+    assert groq["summaryAboveSave"] is True
+    assert groq["saveDisabled"] is False
+    assert groq["message"] == ""
+
+    # Ticking the disabled incoming box while idle posts nothing and changes
+    # nothing.
+    attempt = cache_affinity_ui["incomingIdleAttempt"]
+    assert attempt["posted"] == 0
+    assert attempt["disabled"] is True
+    assert attempt["summaryLines"] == groq["summaryLines"]
 
 
-def test_jsdom_cache_affinity_labels_follow_names_and_saves_validate(
+def test_jsdom_cache_affinity_cache_presets_fill_mode_names_readout_never_post(
     cache_affinity_ui: dict,
 ) -> None:
-    # The mode option labels name the configured field names as they are typed.
-    assert cache_affinity_ui["relabelled"] == [
+    steps = cache_affinity_ui["cacheSteps"]
+    assert steps["rows"] == affinity_presets_payload()
+    assert steps["postedWhileChoosing"] == 0
+
+    both = steps["recommended_both"]
+    row = AFFINITY_PRESETS_BY_ID["recommended_both"]
+    assert both["cache"]["presetValue"] == "recommended_both"
+    assert both["cache"]["presetNoteHidden"] is False
+    assert both["cache"]["presetNoteSupport"] == "observed"
+    assert both["cache"]["presetNote"] == f"Observed on the wire — {row.note}"
+    assert both["cache"]["resolvedHidden"] is False
+    assert both["cache"]["resolvedText"] == (
+        "Mode: Both · header x-affinity · body prompt_cache_key"
+    )
+    assert both["cache"]["customHidden"] is True
+    assert both["cache"]["modeValue"] == "both"
+    assert both["cache"]["headerValue"] == "x-affinity"
+    assert both["cache"]["bodyValue"] == "prompt_cache_key"
+    assert _radio_values_checked(both["cache"]["radios"]) == [
+        ("off", False, False),
+        ("body", False, False),
+        ("header", False, False),
+        ("both", True, False),
+    ]
+    assert both["summaryLines"] == [
+        "Header: x-affinity — sent on every request.",
+        "Body: prompt_cache_key — sent in the JSON body; Chat Completions / "
+        "Responses only — never /messages.",
+        "Session: none.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+    assert both["incomingDisabled"] is False
+    assert both["incomingBlockedHidden"] is True
+
+    # openai_compatible is a body-only cache preset: mode body, and the
+    # header name resolves to the default even though the row leaves it null.
+    body_only = steps["openai_compatible"]
+    row = AFFINITY_PRESETS_BY_ID["openai_compatible"]
+    assert body_only["cache"]["presetValue"] == "openai_compatible"
+    assert body_only["cache"]["presetNoteSupport"] == "documented"
+    assert body_only["cache"]["presetNote"] == f"Documented — {row.note}"
+    assert body_only["cache"]["resolvedText"] == (
+        "Mode: Body only · body prompt_cache_key"
+    )
+    assert body_only["cache"]["modeValue"] == "body"
+    assert body_only["cache"]["headerValue"] == "x-affinity"
+    assert body_only["cache"]["bodyValue"] == "prompt_cache_key"
+    assert body_only["cache"]["customHidden"] is True
+    assert body_only["summaryLines"] == [
+        "Body: prompt_cache_key — sent in the JSON body; Chat Completions / "
+        "Responses only — never /messages.",
+        "Session: none.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+
+    header_only = steps["generic_cache"]
+    row = AFFINITY_PRESETS_BY_ID["generic_cache"]
+    assert header_only["cache"]["presetValue"] == "generic_cache"
+    assert header_only["cache"]["presetNoteSupport"] == "observed"
+    assert header_only["cache"]["presetNote"] == f"Observed on the wire — {row.note}"
+    assert header_only["cache"]["resolvedText"] == (
+        "Mode: Header only · header x-affinity"
+    )
+    assert header_only["cache"]["modeValue"] == "header"
+    assert header_only["cache"]["headerValue"] == "x-affinity"
+    assert header_only["cache"]["bodyValue"] == "prompt_cache_key"
+    assert header_only["summaryLines"] == [
+        "Header: x-affinity — sent on every request.",
+        "Session: none.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+
+    mistral = steps["mistral"]
+    row = AFFINITY_PRESETS_BY_ID["mistral"]
+    assert mistral["cache"]["presetValue"] == "mistral"
+    assert mistral["cache"]["presetNoteSupport"] == "observed"
+    assert mistral["cache"]["presetNote"] == f"Observed on the wire — {row.note}"
+    assert mistral["cache"]["resolvedText"] == (
+        "Mode: Both · header x-affinity · body prompt_cache_key"
+    )
+    assert mistral["cache"]["modeValue"] == "both"
+
+    # Off (default): back to the default names, nothing sent, incoming
+    # disabled again while idle.
+    off = steps["off"]
+    assert off["cache"]["presetValue"] == ""
+    assert off["cache"]["presetNoteHidden"] is True
+    assert off["cache"]["resolvedText"] == "Mode: Off (default) · nothing sent"
+    assert off["cache"]["modeValue"] == "off"
+    assert off["cache"]["headerValue"] == "x-affinity"
+    assert off["cache"]["bodyValue"] == "prompt_cache_key"
+    assert off["cache"]["customHidden"] is True
+    assert off["summaryLines"] == [
+        "Nothing extra — cache affinity is off and no session header is set."
+    ]
+    assert off["incomingDisabled"] is True
+    assert off["incomingBlockedHidden"] is False
+
+    # Custom…: the resolved line hides and the mode radio group + name inputs
+    # appear, keeping the values the previous choice held (Off's defaults).
+    custom = steps["custom"]
+    assert custom["cache"]["presetValue"] == "custom"
+    assert custom["cache"]["resolvedHidden"] is True
+    assert custom["cache"]["customHidden"] is False
+    assert custom["cache"]["presetNoteHidden"] is True
+    assert custom["cache"]["modeValue"] == "off"
+    assert custom["cache"]["headerValue"] == "x-affinity"
+    assert custom["cache"]["bodyValue"] == "prompt_cache_key"
+
+
+def test_jsdom_cache_affinity_custom_fields_only_appear_for_custom(
+    cache_affinity_ui: dict,
+) -> None:
+    """Choosing Custom… shows the mode radio group and the name inputs; the
+    radio labels follow the names typed; editing posts nothing."""
+    steps = cache_affinity_ui["customSteps"]
+    assert steps["postedWhileEditing"] == 0
+    assert (
+        steps["radiosAtOpen"]
+        == cache_affinity_ui["cacheSteps"]["custom"]["cache"]["radios"]
+    )
+
+    # The Both radio sets the mode in the single-source-of-truth hidden input
+    # and updates the summary.
+    both = steps["bothRadio"]
+    assert both["cache"]["presetValue"] == "custom"
+    assert both["cache"]["customHidden"] is False
+    assert both["cache"]["modeValue"] == "both"
+    assert _radio_values_checked(both["cache"]["radios"]) == [
+        ("off", False, False),
+        ("body", False, False),
+        ("header", False, False),
+        ("both", True, False),
+    ]
+    assert both["summaryLines"][0] == "Header: x-affinity — sent on every request."
+
+    after_header = steps["afterHeader"]
+    assert after_header["cache"]["headerValue"] == "X-My-Aff"
+    assert after_header["cache"]["modeValue"] == "both"
+    assert steps["relabelledHeader"] == [
+        "Off (default)",
+        "Body only (prompt_cache_key)",
+        "Header only (X-My-Aff)",
+        "Both (prompt_cache_key + X-My-Aff)",
+    ]
+    assert after_header["summaryLines"] == [
+        "Header: X-My-Aff — sent on every request.",
+        "Body: prompt_cache_key — sent in the JSON body; Chat Completions / "
+        "Responses only — never /messages.",
+        "Session: none.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+
+    after_body = steps["afterBody"]
+    assert after_body["cache"]["bodyValue"] == "my_key"
+    assert steps["relabelledBody"] == [
         "Off (default)",
         "Body only (my_key)",
         "Header only (X-My-Aff)",
         "Both (my_key + X-My-Aff)",
     ]
-    # A reserved header name is refused on the page: no request, honest message.
+    assert after_body["summaryLines"][1] == (
+        "Body: my_key — sent in the JSON body; Chat Completions / Responses "
+        "only — never /messages."
+    )
+
+
+def test_jsdom_cache_affinity_editing_flips_a_preset_to_custom(
+    cache_affinity_ui: dict,
+) -> None:
+    """Editing a control while a preset is selected flips that section's
+    select to Custom… with the values kept (spec §5 S4)."""
+    flip = cache_affinity_ui["cacheEditFlip"]
+    assert flip["posted"] == 0
+    cache = flip["cache"]
+    assert cache["presetValue"] == "custom"
+    assert cache["presetNoteHidden"] is True
+    assert cache["resolvedHidden"] is True
+    assert cache["customHidden"] is False
+    assert cache["modeValue"] == "both"
+    assert cache["headerValue"] == "X-Edit-Flip"
+    assert cache["bodyValue"] == "prompt_cache_key"
+    assert flip["summaryLines"][0] == "Header: X-Edit-Flip — sent on every request."
+
+
+def test_jsdom_cache_affinity_session_presets_and_edit_flip(
+    cache_affinity_ui: dict,
+) -> None:
+    steps = cache_affinity_ui["sessionSteps"]
+    assert steps["postedWhileChoosing"] == 0
+
+    initial = steps["initialNone"]
+    assert initial["presetValue"] == ""
+    assert initial["resolvedText"] == "Session: none"
+    assert initial["customHidden"] is True
+    assert initial["sessionValue"] == ""
+
+    generic = steps["generic_session"]
+    row = AFFINITY_PRESETS_BY_ID["generic_session"]
+    assert generic["session"]["presetValue"] == "generic_session"
+    assert generic["session"]["presetNoteHidden"] is False
+    assert generic["session"]["presetNoteSupport"] == "documented"
+    assert generic["session"]["presetNote"] == f"Documented — {row.note}"
+    assert generic["session"]["resolvedHidden"] is False
+    assert generic["session"]["resolvedText"] == "Session: header x-session-id"
+    assert generic["session"]["customHidden"] is True
+    assert generic["session"]["sessionValue"] == "x-session-id"
+    assert generic["summaryLines"] == [
+        "Header: X-My-Aff+1 — sent on every request.",
+        "Body: my_key — sent in the JSON body; Chat Completions / Responses "
+        "only — never /messages.",
+        "Session: x-session-id — sent as a session identity header.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+
+    affinity = steps["session_affinity"]
+    assert affinity["session"]["presetValue"] == "session_affinity"
+    assert affinity["session"]["presetNoteSupport"] == "documented"
+    assert affinity["session"]["resolvedText"] == "Session: header x-session-affinity"
+    assert affinity["session"]["sessionValue"] == "x-session-affinity"
+    assert affinity["summaryLines"][2] == (
+        "Session: x-session-affinity — sent as a session identity header."
+    )
+
+    none = steps["none"]
+    assert none["session"]["presetValue"] == ""
+    assert none["session"]["presetNoteHidden"] is True
+    assert none["session"]["resolvedText"] == "Session: none"
+    assert none["session"]["sessionValue"] == ""
+    assert none["summaryLines"][2] == "Session: none."
+
+    custom = steps["custom"]
+    assert custom["session"]["presetValue"] == "custom"
+    assert custom["session"]["resolvedHidden"] is True
+    assert custom["session"]["customHidden"] is False
+    assert custom["session"]["sessionValue"] == ""
+
+    typed = steps["typedCustom"]
+    assert typed["session"]["presetValue"] == "custom"
+    assert typed["session"]["customHidden"] is False
+    assert typed["session"]["sessionValue"] == "x-my-session"
+    assert typed["summaryLines"][2] == (
+        "Session: x-my-session — sent as a session identity header."
+    )
+
+    codex = steps["codex_session"]
+    row = AFFINITY_PRESETS_BY_ID["codex_session"]
+    assert codex["session"]["presetValue"] == "codex_session"
+    assert codex["session"]["presetNote"] == f"Documented — {row.note}"
+    assert codex["session"]["resolvedText"] == "Session: header session-id"
+    assert codex["session"]["sessionValue"] == "session-id"
+
+    # Editing the session input while a preset is selected flips the session
+    # select to Custom… with the value kept (and clears the preset note).
+    edit_flip = steps["editFlip"]
+    assert edit_flip["posted"] == 0
+    assert edit_flip["session"]["presetValue"] == "custom"
+    assert edit_flip["session"]["presetNoteHidden"] is True
+    assert edit_flip["session"]["resolvedHidden"] is True
+    assert edit_flip["session"]["customHidden"] is False
+    assert edit_flip["session"]["sessionValue"] == "x-edit-session"
+    assert edit_flip["summaryLines"][2] == (
+        "Session: x-edit-session — sent as a session identity header."
+    )
+
+    again = steps["generic_session_again"]
+    assert again["session"]["presetValue"] == "generic_session"
+    assert again["session"]["sessionValue"] == "x-session-id"
+    assert again["session"]["resolvedText"] == "Session: header x-session-id"
+
+
+def test_jsdom_cache_affinity_off_with_session_header_says_session_still_sent(
+    cache_affinity_ui: dict,
+) -> None:
+    """Spec §5 S6: a non-empty session header is sent even with the cache
+    mode off; the summary must never say "nothing is sent" while it is set."""
+    off = cache_affinity_ui["offWithSession"]
+    assert off["cache"]["modeValue"] == "off"
+    assert off["cache"]["resolvedText"] == "Mode: Off (default) · nothing sent"
+    assert off["session"]["presetValue"] == "generic_session"
+    assert off["session"]["sessionValue"] == "x-session-id"
+    assert off["summaryLines"] == [
+        "Cache affinity: off — no header or body is sent; the session header "
+        "is still sent.",
+        "Session: x-session-id — sent as a session identity header.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+    assert off["incomingDisabled"] is False
+
+    back = cache_affinity_ui["backToBoth"]
+    assert back["cache"]["presetValue"] == "custom"
+    assert back["cache"]["modeValue"] == "both"
+    # Off (default) reset the names to the shipped defaults; Custom… + the
+    # Both radio only changes the mode (the names typed after this step are
+    # asserted in the save test).
+    assert back["cache"]["headerValue"] == "x-affinity"
+    assert back["cache"]["bodyValue"] == "prompt_cache_key"
+
+
+def test_jsdom_cache_affinity_save_posts_the_unchanged_payload(
+    cache_affinity_ui: dict,
+) -> None:
+    # The client-side refusal mirror stops a reserved name without a request.
     refused = cache_affinity_ui["invalidRefusal"]
     assert refused["posted"] == 0
     assert refused["headerValue"] == "Authorization"
     assert "credential, protocol or transport header" in refused["message"]
 
+    before = cache_affinity_ui["summaryBeforeIncoming"]
+    assert before["summaryLines"] == [
+        "Header: X-My-Aff+1 — sent on every request.",
+        "Body: my_key — sent in the JSON body; Chat Completions / Responses "
+        "only — never /messages.",
+        "Session: x-session-id — sent as a session identity header.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+    assert before["incomingDisabled"] is False
+    # The draft still equals the values saved below (the incoming tick comes
+    # next); the summary right before Save carries the incoming wording.
+    assert cache_affinity_ui["summaryBeforeSave"]["summaryLines"][-1] == (
+        "Value: your client's own inbound session id when it sends a valid "
+        "one; otherwise the MCC digest."
+    )
+
+    # 8.91.0: ticking Preserve incoming session id posts nothing and switches
+    # the Value line to the incoming wording.
+    toggle = cache_affinity_ui["incomingToggle"]
+    assert toggle["posted"] == 0
+    assert toggle["checked"] is True
+    assert toggle["disabled"] is False
+    assert toggle["summaryLines"][-1] == (
+        "Value: your client's own inbound session id when it sends a valid "
+        "one; otherwise the MCC digest."
+    )
+
     saved = cache_affinity_ui["groqSaved"]
     assert saved["message"] == "Saved"
-    assert saved["modeValue"] == "both"
-    assert saved["headerValue"] == "X-My-Aff+1"
-    assert saved["bodyValue"] == "my_key"
-    assert saved["sessionValue"] == "x-session-id"
     assert saved["posted"] == [
         {
             "path": "/admin/api/cache-affinity",
@@ -16218,6 +16633,330 @@ def test_jsdom_cache_affinity_labels_follow_names_and_saves_validate(
             },
         }
     ]
+    assert list(saved["posted"][0]["body"]) == [
+        "provider_id",
+        "mode",
+        "header_name",
+        "body_key",
+        "session_header",
+        "incoming",
+    ]
+    # The "Saved right now: …" line follows the policy the save stored.
+    assert saved["saved"] == (
+        "Saved right now: Cache affinity Both (header X-My-Aff+1 + body "
+        "my_key); session header x-session-id; preserve incoming session id on."
+    )
+    assert saved["summaryLines"][-1] == (
+        "Value: your client's own inbound session id when it sends a valid "
+        "one; otherwise the MCC digest."
+    )
+
+
+def test_jsdom_cache_affinity_protected_cards_stay_readonly_and_ignore_presets(
+    cache_affinity_ui: dict,
+) -> None:
+    """8.94.0/C1: on EVERY protected provider card both preset selects and
+    every other control are disabled, the dedicated setting summary is shown,
+    and a preset selection writes nothing and posts nothing."""
+    cards = cache_affinity_ui["protectedCards"]
+    assert set(cards) == set(PROTECTED_AFFINITY_PROVIDERS)
+    all_ids = [""] + [p.id for p in AFFINITY_PRESETS] + ["custom"]
+    for provider_id, entry in cards.items():
+        assert not entry.get("missingCard"), provider_id
+        assert not entry.get("missingPanel"), provider_id
+        mechanism = PROTECTED_AFFINITY_PROVIDERS[provider_id]
+        initial = entry["initial"]
+        assert initial["chip"] == "Protected — uses its own setting", provider_id
+        assert initial["note"] == mechanism.summary, provider_id
+        # The dedicated setting summary: its name (when it has one) and value,
+        # or the plain dedicated-mechanism sentence.
+        if mechanism.dedicated_setting:
+            assert f"({mechanism.dedicated_setting} = false)" in initial["saved"]
+            assert mechanism.dedicated_label in initial["saved"]
+            expected_summary = [
+                "Nothing from these generic fields: this provider is protected "
+                f"and uses its own setting ({mechanism.dedicated_setting})."
+            ]
+        else:
+            assert "its own dedicated mechanism" in initial["saved"]
+            expected_summary = [
+                "Nothing from these generic fields: this provider is protected "
+                "and uses its own setting."
+            ]
+        assert "the generic fields are never applied" in initial["saved"]
+        assert initial["summaryLines"] == expected_summary
+        assert "never applied or saved" in initial["how"]
+        # Both preset selects exist and are disabled; everything else too.
+        assert entry["selectCount"] == 2, provider_id
+        assert entry["allSelectsDisabled"] is True, provider_id
+        assert initial["cache"]["presetDisabled"] is True, provider_id
+        assert initial["cache"]["presetOptions"] == _cache_preset_options()
+        assert initial["cache"]["presetValue"] == ""
+        assert initial["session"]["presetDisabled"] is True, provider_id
+        assert initial["session"]["presetOptions"] == _session_preset_options()
+        assert initial["session"]["presetValue"] == ""
+        assert entry["modeDisabled"] is True, provider_id
+        assert entry["headerDisabled"] is True, provider_id
+        assert entry["bodyDisabled"] is True, provider_id
+        assert entry["sessionDisabled"] is True, provider_id
+        assert entry["incomingDisabled"] is True, provider_id
+        assert entry["saveDisabled"] is True, provider_id
+        assert all(r["disabled"] for r in initial["cache"]["radios"]), provider_id
+        # Every preset id was attempted on BOTH selects: nothing moved.
+        assert entry["attempted"] == 2 * len(all_ids), provider_id
+        assert entry["before"] == {
+            "mode": "off",
+            "header": "x-affinity",
+            "body": "prompt_cache_key",
+            "session": "",
+            "incoming": False,
+        }, provider_id
+        assert entry["after"] == entry["before"], provider_id
+        assert entry["posted"] == 0, provider_id
+        # Recorded after EACH attempt: no single preset selection moved any
+        # control, not merely the last one in the loop.
+        assert entry["writes"] == [], provider_id
+
+
+def test_jsdom_cache_affinity_commandcode_session_is_locked_and_owned(
+    cache_affinity_ui: dict,
+) -> None:
+    """C2: Command Code's session section is a locked row naming its header
+    and COMMANDCODE_SESSION_IDENTITY, with no session presets offered at all;
+    its saved custom cache header derives Custom… in section 1."""
+    initial = cache_affinity_ui["commandcodeInitial"]
+    assert initial["chip"] == "Supported"
+    assert initial["saved"] == (
+        "Saved right now: Cache affinity Header only (header X-Cmd-Aff); "
+        "session header owned by COMMANDCODE_SESSION_IDENTITY; preserve "
+        "incoming session id off."
+    )
+
+    # Section 1: saved mode header + custom header name X-Cmd-Aff matches no
+    # cache row -> Custom… with the saved values visible.
+    cache = initial["cache"]
+    assert cache["presetValue"] == "custom"
+    assert cache["presetOptions"] == _cache_preset_options()
+    assert cache["customHidden"] is False
+    assert cache["resolvedHidden"] is True
+    assert cache["modeValue"] == "header"
+    assert cache["headerValue"] == "X-Cmd-Aff"
+    assert cache["bodyValue"] == "prompt_cache_key"
+    assert _radio_values_checked(cache["radios"]) == [
+        ("off", False, False),
+        ("body", False, False),
+        ("header", True, False),
+        ("both", False, False),
+    ]
+
+    # Section 2: locked row, no session preset select, no session input.
+    session = initial["session"]
+    assert session["presetPresent"] is False
+    assert session["presetValue"] is None
+    assert session["customHidden"] is True
+    assert session["sessionValue"] is None
+    assert session["locked"] == (
+        "CommandCode-Session-Id — sent by MCC's own setting "
+        "COMMANDCODE_SESSION_IDENTITY; not changed here."
+    )
+    assert cache_affinity_ui["commandcodeSessionSelects"] == 0
+    assert cache_affinity_ui["commandcodeOptions"] == _cache_preset_options()
+    assert initial["incomingChecked"] is False
+    assert initial["incomingDisabled"] is False
+    assert initial["summaryLines"] == [
+        "Session: CommandCode-Session-Id — sent by MCC's own setting "
+        "COMMANDCODE_SESSION_IDENTITY; not changed here.",
+        "Header: X-Cmd-Aff — sent on every request.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+
+    # A cache-affinity preset on the Command Code card fills the mode and the
+    # generic header/body names (editable there); the owned session row stays
+    # locked, no session preset is offered, and nothing is posted.
+    after = cache_affinity_ui["commandcodeCachePreset"]
+    assert after["posted"] == 0
+    assert after["sessionSelects"] == 0
+    assert after["sessionLocked"] == session["locked"]
+    panel_after = after["after"]
+    assert panel_after["cache"]["presetValue"] == "recommended_both"
+    assert panel_after["cache"]["resolvedText"] == (
+        "Mode: Both · header x-affinity · body prompt_cache_key"
+    )
+    assert panel_after["cache"]["modeValue"] == "both"
+    assert panel_after["cache"]["headerValue"] == "x-affinity"
+    assert panel_after["cache"]["bodyValue"] == "prompt_cache_key"
+    assert panel_after["cache"]["customHidden"] is True
+    assert panel_after["session"]["presetPresent"] is False
+    assert panel_after["session"]["locked"] == session["locked"]
+    assert panel_after["summaryLines"] == [
+        "Session: CommandCode-Session-Id — sent by MCC's own setting "
+        "COMMANDCODE_SESSION_IDENTITY; not changed here.",
+        "Header: x-affinity — sent on every request.",
+        "Body: prompt_cache_key — sent in the JSON body; Chat Completions / "
+        "Responses only — never /messages.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+
+
+def test_jsdom_cache_affinity_saved_values_derive_the_preset(
+    cache_affinity_ui: dict,
+) -> None:
+    """Spec §5 S4: the saved policy selects its matching preset, or Custom…
+    with the saved values visible when it matches none."""
+    cards = cache_affinity_ui["derivationCards"]
+    assert set(cards) == {
+        "aff_saved_both",
+        "aff_saved_body",
+        "aff_off_names",
+        "aff_session_custom",
+    }
+
+    # Saved both + default names -> recommended_both (first cache row in table
+    # order beats the identical Mistral row); a saved session header matches
+    # its session row case-insensitively.
+    both = cards["aff_saved_both"]
+    assert both["saved"] == (
+        "Saved right now: Cache affinity Both (header x-affinity + body "
+        "prompt_cache_key); session header X-Session-Id; preserve incoming "
+        "session id on."
+    )
+    assert both["cache"]["presetValue"] == "recommended_both"
+    assert both["cache"]["resolvedText"] == (
+        "Mode: Both · header x-affinity · body prompt_cache_key"
+    )
+    assert both["cache"]["customHidden"] is True
+    assert both["session"]["presetValue"] == "generic_session"
+    assert both["session"]["resolvedText"] == "Session: header X-Session-Id"
+    assert both["session"]["customHidden"] is True
+    assert both["incomingChecked"] is True
+    assert both["incomingDisabled"] is False
+    assert both["summaryLines"][-1] == (
+        "Value: your client's own inbound session id when it sends a valid "
+        "one; otherwise the MCC digest."
+    )
+
+    # Saved body + default names -> openai_compatible; no session header ->
+    # None (default).
+    body = cards["aff_saved_body"]
+    assert body["saved"] == (
+        "Saved right now: Cache affinity Body only (body prompt_cache_key); "
+        "no session header; preserve incoming session id off."
+    )
+    assert body["cache"]["presetValue"] == "openai_compatible"
+    assert body["cache"]["resolvedText"] == "Mode: Body only · body prompt_cache_key"
+    assert body["cache"]["customHidden"] is True
+    assert body["session"]["presetValue"] == ""
+    assert body["session"]["resolvedText"] == "Session: none"
+    assert body["incomingDisabled"] is False
+
+    # Saved off with non-default names -> never Off (default): Custom… with
+    # the names visible; the panel is idle, so incoming is disabled.
+    off_names = cards["aff_off_names"]
+    assert off_names["saved"] == (
+        "Saved right now: Off — nothing extra is sent. Saved names: header "
+        "X-Keep-Mine, body keep_key."
+    )
+    assert off_names["cache"]["presetValue"] == "custom"
+    assert off_names["cache"]["customHidden"] is False
+    assert off_names["cache"]["resolvedHidden"] is True
+    assert off_names["cache"]["modeValue"] == "off"
+    assert off_names["cache"]["headerValue"] == "X-Keep-Mine"
+    assert off_names["cache"]["bodyValue"] == "keep_key"
+    assert _radio_values_checked(off_names["cache"]["radios"]) == [
+        ("off", True, False),
+        ("body", False, False),
+        ("header", False, False),
+        ("both", False, False),
+    ]
+    assert off_names["session"]["presetValue"] == ""
+    assert off_names["incomingDisabled"] is True
+    assert off_names["summaryLines"] == [
+        "Nothing extra — cache affinity is off and no session header is set."
+    ]
+
+    # A saved session header matching no row -> Custom… with the input shown.
+    session_custom = cards["aff_session_custom"]
+    assert session_custom["saved"] == (
+        "Saved right now: Cache affinity Off (no header or body; the session "
+        "header is still sent); session header x-my-session; preserve "
+        "incoming session id off."
+    )
+    assert session_custom["cache"]["presetValue"] == ""
+    assert session_custom["session"]["presetValue"] == "custom"
+    assert session_custom["session"]["customHidden"] is False
+    assert session_custom["session"]["resolvedHidden"] is True
+    assert session_custom["session"]["sessionValue"] == "x-my-session"
+    assert session_custom["incomingDisabled"] is False
+    assert session_custom["summaryLines"] == [
+        "Cache affinity: off — no header or body is sent; the session header "
+        "is still sent.",
+        "Session: x-my-session — sent as a session identity header.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+
+
+def test_jsdom_cache_affinity_messages_only_disables_body_and_summary_says_so(
+    cache_affinity_ui: dict,
+) -> None:
+    """C4: a /messages-only provider disables the body option (with the
+    one-liner) and the summary states the body field is never sent."""
+    only = cache_affinity_ui["messagesOnly"]
+    opened = only["open"]
+    assert opened["cache"]["presetValue"] == ""
+    assert opened["cache"]["resolvedText"] == "Mode: Off (default) · nothing sent"
+    assert opened["cache"]["customHidden"] is True
+    assert opened["cache"]["bodyDisabled"] is True
+    assert opened["incomingDisabled"] is True
+    assert opened["summaryLines"] == [
+        "Nothing extra — cache affinity is off and no session header is set."
+    ]
+
+    custom = only["custom"]["cache"]
+    assert custom["presetValue"] == "custom"
+    assert custom["customHidden"] is False
+    assert custom["bodyDisabled"] is True
+    assert custom["bodyNoteHidden"] is False
+    assert custom["bodyNote"] == (
+        "No served surface accepts a body field — Body only and Both are "
+        "disabled, and the body field is never sent (never /messages)."
+    )
+    assert _radio_values_checked(custom["radios"]) == [
+        ("off", True, False),
+        ("body", False, True),
+        ("header", False, False),
+        ("both", False, True),
+    ]
+
+    assert only["posted"] == 0
+
+    both = only["recommended_both"]
+    assert both["cache"]["presetValue"] == "recommended_both"
+    assert both["cache"]["modeValue"] == "both"
+    assert both["cache"]["customHidden"] is True
+    assert both["summaryLines"] == [
+        "Header: x-affinity — sent on every request.",
+        "Body: not sent — none of this provider's served surfaces accepts a "
+        "body field (never /messages).",
+        "Session: none.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
+    assert both["incomingDisabled"] is False
+
+    header_only = only["generic_cache"]
+    assert header_only["cache"]["presetValue"] == "generic_cache"
+    assert header_only["cache"]["resolvedText"] == (
+        "Mode: Header only · header x-affinity"
+    )
+    assert header_only["summaryLines"] == [
+        "Header: x-affinity — sent on every request.",
+        "Session: none.",
+        "Value: MCC's opaque 40-character per-conversation digest (same on "
+        "every turn, across restarts).",
+    ]
 
 
 def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
@@ -16226,7 +16965,7 @@ def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
     """8.92.0: the custom form is the dialog's own body -- "Add custom
     provider" opens it in create mode, Save is its submit button, and the
     POST / PATCH bodies are the same keys, values and order as the separate
-    Edit form sent."""
+    Edit form sent. (Unchanged by 8.94.0 -- the custom form is a later slice.)"""
     fields = cache_affinity_ui["customFields"]
     assert fields["dialogOpen"] is True
     assert fields["title"] == "Add custom provider"
@@ -16354,219 +17093,11 @@ def _preset_options() -> list[dict[str, str]]:
     ]
 
 
-def test_jsdom_cache_affinity_presets_fill_mode_and_names_never_save(
-    cache_affinity_ui: dict,
-) -> None:
-    """8.90.0: a preset fills only the fields its row defines.
-    8.93.0: a cache-affinity preset also fills its mode; a session preset
-    (mode null) leaves the mode alone; nothing is posted."""
-    assert cache_affinity_ui["fatal"] is None
-    assert cache_affinity_ui.get("scenarioError") is None
-    assert cache_affinity_ui["scriptErrors"] == []
-    assert cache_affinity_ui["consoleErrors"] == []
-
-    steps = cache_affinity_ui["presetSteps"]
-    assert steps["options"] == _preset_options()
-    # The jsdom fixture serves exactly the rows the server module echoes.
-    assert steps["rows"] == affinity_presets_payload()
-    assert steps["initialValue"] == ""
-    # Choosing presets never posts: the operator's Save is the only write.
-    assert steps["postedWhileChoosing"] == 0
-
-    # openai_compatible is a body-only cache preset: it fills the body key and
-    # its mode (body); the operator's own header and session values stay
-    # exactly as typed.
-    openai = steps["openai_compatible"]
-    assert AFFINITY_PRESETS_BY_ID["openai_compatible"].mode == "body"
-    assert openai["body"] == "prompt_cache_key"
-    assert openai["header"] == "X-Keep-Mine"
-    assert openai["session"] == "x-keep-session"
-    assert openai["mode"] == "body"
-    assert openai["noteSupport"] == "documented"
-    assert openai["noteHidden"] is False
-    assert openai["note"] == (
-        f"Documented — {AFFINITY_PRESETS_BY_ID['openai_compatible'].note}"
-    )
-    # The mode labels follow the preset's names (existing behaviour).
-    assert openai["modeLabels"] == [
-        "Off (default)",
-        "Body only (prompt_cache_key)",
-        "Header only (X-Keep-Mine)",
-        "Both (prompt_cache_key + X-Keep-Mine)",
-    ]
-
-    # commandcode is a session-only preset (mode null): its session header is
-    # written, header stays the operator's value, body stays the value the
-    # previous preset filled, and the mode stays the previous preset's ("body").
-    cc = steps["commandcode"]
-    assert AFFINITY_PRESETS_BY_ID["commandcode"].mode is None
-    assert cc["session"] == "CommandCode-Session-Id"
-    assert cc["header"] == "X-Keep-Mine"
-    assert cc["body"] == "prompt_cache_key"
-    assert cc["mode"] == "body"
-    assert cc["noteSupport"] == "documented"
-    assert cc["note"] == (f"Documented — {AFFINITY_PRESETS_BY_ID['commandcode'].note}")
-
-    # session_affinity is another session-only row (mode null): the mode stays
-    # "body", and the row is documented for Command Code only (8.93.0 tier).
-    affinity = steps["session_affinity"]
-    assert AFFINITY_PRESETS_BY_ID["session_affinity"].mode is None
-    assert AFFINITY_PRESETS_BY_ID["session_affinity"].support == "documented"
-    assert affinity["session"] == "x-session-affinity"
-    assert affinity["header"] == "X-Keep-Mine"
-    assert affinity["body"] == "prompt_cache_key"
-    assert affinity["mode"] == "body"
-    assert affinity["noteSupport"] == "documented"
-    assert affinity["note"] == (
-        f"Documented — {AFFINITY_PRESETS_BY_ID['session_affinity'].note}"
-    )
-
-    # generic_cache is a header-only cache preset: mode -> header, header ->
-    # x-affinity; the body and session values the earlier picks filled stay.
-    header_only = steps["generic_cache"]
-    assert AFFINITY_PRESETS_BY_ID["generic_cache"].mode == "header"
-    assert header_only["header"] == "x-affinity"
-    assert header_only["body"] == "prompt_cache_key"
-    assert header_only["session"] == "x-session-affinity"
-    assert header_only["mode"] == "header"
-    assert header_only["noteSupport"] == "observed"
-    assert header_only["note"] == (
-        f"Observed on the wire — {AFFINITY_PRESETS_BY_ID['generic_cache'].note}"
-    )
-
-    # mistral and the neutral recommended_both are both-mode cache presets.
-    mistral = steps["mistral"]
-    assert AFFINITY_PRESETS_BY_ID["mistral"].mode == "both"
-    assert mistral["header"] == "x-affinity"
-    assert mistral["body"] == "prompt_cache_key"
-    assert mistral["session"] == "x-session-affinity"
-    assert mistral["mode"] == "both"
-    assert mistral["note"] == (
-        f"Observed on the wire — {AFFINITY_PRESETS_BY_ID['mistral'].note}"
-    )
-    recommended = steps["recommended_both"]
-    assert AFFINITY_PRESETS_BY_ID["recommended_both"].mode == "both"
-    assert recommended["header"] == "x-affinity"
-    assert recommended["body"] == "prompt_cache_key"
-    assert recommended["session"] == "x-session-affinity"
-    assert recommended["mode"] == "both"
-    assert recommended["noteSupport"] == "observed"
-    assert recommended["note"] == (
-        f"Observed on the wire — {AFFINITY_PRESETS_BY_ID['recommended_both'].note}"
-    )
-
-    # The Custom option clears no field; it only clears the note.
-    custom = steps["custom"]
-    assert custom["header"] == "x-affinity"
-    assert custom["body"] == "prompt_cache_key"
-    assert custom["session"] == "x-session-affinity"
-    assert custom["mode"] == "both"
-    assert custom["note"] == ""
-    assert custom["noteHidden"] is True
-    assert steps["afterCustomValue"] == ""
-
-    # 8.93.0: Save after the presets posts exactly the values the controls show
-    # -- the same payload as choosing those values by hand. The schema is the
-    # unchanged {provider_id, mode, header_name, body_key, session_header,
-    # incoming} in the same wire order.
-    (preset_save,) = cache_affinity_ui["presetSavePosted"]
-    assert preset_save["path"] == "/admin/api/cache-affinity"
-    assert preset_save["method"] == "POST"
-    assert preset_save["body"] == {
-        "provider_id": "groq",
-        "mode": "both",
-        "header_name": "x-affinity",
-        "body_key": "prompt_cache_key",
-        "session_header": "x-session-affinity",
-        "incoming": True,
-    }
-    assert list(preset_save["body"]) == [
-        "provider_id",
-        "mode",
-        "header_name",
-        "body_key",
-        "session_header",
-        "incoming",
-    ]
-
-
-def test_jsdom_cache_affinity_preset_selector_on_protected_and_owned_cards(
-    cache_affinity_ui: dict,
-) -> None:
-    # Protected cards keep their read-only summary: the preset selector is
-    # disabled there like every other generic control.
-    mistral = cache_affinity_ui["mistralPanel"]
-    assert mistral["presetDisabled"] is True
-    assert mistral["presetValue"] == ""
-    assert mistral["presetOptions"] == _preset_options()
-
-    # Command Code's card is editable, but its session-header input is owned
-    # by COMMANDCODE_SESSION_IDENTITY: the Command Code preset never writes
-    # that disabled input, and its mode is null so the mode stays too.
-    commandcode = cache_affinity_ui["commandcodePanel"]
-    assert commandcode["presetDisabled"] is False
-    owned = cache_affinity_ui["commandcodeOwnedPreset"]
-    assert owned["sessionDisabled"] is True
-    assert owned["sessionValue"] == ""
-    assert owned["headerValue"] == "X-Cmd-Aff"
-    assert owned["bodyValue"] == "prompt_cache_key"
-    assert owned["mode"] == "header"
-    assert owned["noteSupport"] == "documented"
-    assert owned["note"] == (
-        f"Documented — {AFFINITY_PRESETS_BY_ID['commandcode'].note}"
-    )
-    # 8.93.0: a cache-affinity preset on the Command Code card fills the mode
-    # and the generic header/body names (editable there), while the owned
-    # session input stays disabled and empty, and nothing is posted.
-    cache_preset = cache_affinity_ui["commandcodeCachePreset"]
-    assert cache_preset["mode"] == "both"
-    assert cache_preset["headerValue"] == "x-affinity"
-    assert cache_preset["bodyValue"] == "prompt_cache_key"
-    assert cache_preset["sessionValue"] == ""
-    assert cache_preset["sessionDisabled"] is True
-    assert cache_preset["noteSupport"] == "observed"
-    assert cache_preset["posted"] == 0
-
-
-def test_jsdom_cache_affinity_presets_never_write_a_protected_card(
-    cache_affinity_ui: dict,
-) -> None:
-    """8.93.0: on EVERY protected provider card a preset selection leaves the
-    mode and every name unchanged -- each control is disabled and even a
-    change event dispatched on the disabled preset selector writes nothing."""
-    attempts = cache_affinity_ui["protectedPresetAttempts"]
-    assert set(attempts) == set(PROTECTED_AFFINITY_PROVIDERS)
-    for provider_id, row in attempts.items():
-        assert not row.get("missingCard"), provider_id
-        assert not row.get("missingPanel"), provider_id
-        assert row["presetDisabled"] is True, provider_id
-        assert row["modeDisabled"] is True, provider_id
-        assert row["headerDisabled"] is True, provider_id
-        assert row["bodyDisabled"] is True, provider_id
-        assert row["sessionDisabled"] is True, provider_id
-        assert row["incomingDisabled"] is True, provider_id
-        assert row["saveDisabled"] is True, provider_id
-        # Every preset row (cache and session alike) was attempted.
-        assert row["attempted"] == len(AFFINITY_PRESETS), provider_id
-        assert row["before"] == {
-            "mode": "off",
-            "header": "x-affinity",
-            "body": "prompt_cache_key",
-            "session": "",
-            "incoming": False,
-        }, provider_id
-        assert row["after"] == row["before"], provider_id
-        assert row["posted"] == 0, provider_id
-
-
 def test_jsdom_cache_affinity_custom_form_preset_fills_mode_and_names(
     cache_affinity_ui: dict,
 ) -> None:
     fields = cache_affinity_ui["customFields"]
     assert fields["hasPreset"] is True
-    # 8.93.0: the custom-form help says the preset fills the mode and names
-    # and that nothing is sent until Save -- the old "never changes the mode"
-    # wording is gone.
     assert "Fills the mode and name fields" in fields["presetHelp"]
     assert "Never saves" in fields["presetHelp"]
     assert "until you press Save" in fields["presetHelp"]
@@ -16666,7 +17197,6 @@ def test_jsdom_cache_affinity_incoming_toggle_is_opt_in_and_posts_only_on_save(
     protected card, and ticking it never posts -- Save / submit does."""
     groq = cache_affinity_ui["groqInitial"]
     assert groq["incomingChecked"] is False
-    assert groq["incomingDisabled"] is False
     assert "x-claude-code-session-id" in groq["incomingHint"]
     assert "metadata.session_id" in groq["incomingHint"]
     assert "Privacy:" in groq["incomingHint"]
@@ -16679,8 +17209,8 @@ def test_jsdom_cache_affinity_incoming_toggle_is_opt_in_and_posts_only_on_save(
     saved = cache_affinity_ui["groqSaved"]["posted"][0]["body"]
     assert saved["incoming"] is True
 
-    # Protected card: read-only, unchecked.
-    mistral = cache_affinity_ui["mistralPanel"]
+    # Protected card: read-only, unchecked, disabled.
+    mistral = cache_affinity_ui["protectedCards"]["mistral"]["initial"]
     assert mistral["incomingChecked"] is False
     assert mistral["incomingDisabled"] is True
 

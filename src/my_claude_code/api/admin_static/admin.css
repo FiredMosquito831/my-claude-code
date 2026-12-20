@@ -4959,7 +4959,7 @@ audio.req-media-preview {
 }
 
 .affinity-preset-note[data-affinity-preset-support="unverified"] {
-  color: var(--error);
+  color: var(--muted);
 }
 
 .cp-affinity-names {
@@ -4970,6 +4970,184 @@ audio.req-media-preview {
 
 .cp-affinity-names input[type="text"] {
   font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+/* 8.94.0 (UX-S3): the rebuilt built-in panel — two stacked sections (1 Cache
+   affinity, 2 Session identity), each preset-driven, the read-only resolved
+   line, the Custom… fields, the locked owned-session row, and the live
+   "After Save, MCC will send …" summary above Save. */
+.pv-affinity-saved {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.pv-affinity-how {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.pv-affinity-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--surface, transparent);
+}
+
+.pv-affinity-section-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pv-affinity-section-help {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.pv-affinity-resolved,
+.pv-affinity-cache-resolved,
+.pv-affinity-session-resolved {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  overflow-wrap: anywhere;
+}
+
+.pv-affinity-custom,
+.pv-affinity-cache-custom,
+.pv-affinity-session-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pv-affinity-mode-radios {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+}
+
+.pv-affinity-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+}
+
+.pv-affinity-mode-radio {
+  flex: none;
+}
+
+.pv-affinity-radio-label {
+  color: var(--text);
+}
+
+.pv-affinity-body-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--warn, #d8a23f);
+  overflow-wrap: anywhere;
+}
+
+.pv-affinity-locked {
+  margin: 0;
+  padding: 4px 8px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-sm, 8px);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  background: var(--surface-alt, rgba(255, 255, 255, 0.02));
+  overflow-wrap: anywhere;
+}
+
+.pv-affinity-incoming-row {
+  margin-top: 2px;
+}
+
+.pv-affinity-incoming-help,
+.pv-affinity-incoming-blocked {
+  margin: 0;
+}
+
+.pv-affinity-incoming-blocked {
+  color: var(--warn, #d8a23f);
+}
+
+.pv-affinity-details {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.pv-affinity-details summary {
+  cursor: pointer;
+}
+
+.pv-affinity-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pv-affinity-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--surface-alt, rgba(255, 255, 255, 0.02));
+}
+
+.pv-affinity-summary-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pv-affinity-summary-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pv-affinity-summary-line {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pv-affinity-cache-preset,
+.pv-affinity-session-preset {
+  min-width: 240px;
+}
+
+.pv-affinity-cache-preset-note,
+.pv-affinity-session-preset-note {
+  overflow-wrap: anywhere;
+}
+
+.pv-affinity-session-locked {
+  border-style: dashed;
 }
 
 .req-col-endpoint {

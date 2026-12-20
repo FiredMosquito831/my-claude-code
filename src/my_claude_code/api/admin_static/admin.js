@@ -16720,10 +16720,343 @@ function wireAffinityPresetControl({
   };
 }
 
-/** One provider card's cache-affinity / session section (built-in dialog). */
+/* 8.94.0 (UX-S3): the two-section, preset-driven cache-affinity / session
+   panel on the built-in provider card (spec INVESTIGATION-AFFINITY-PANEL-UX
+   §7 S3). The prefill-only helper above stays the shared helper of the
+   custom-provider form until S4 brings that form to this structure.
+
+   Each section is driven by its own preset select:
+   - 1 · Cache affinity: `Off (default)` (value ""), the `section === "cache"`
+     rows in table order, then `Custom…` (value "custom"). While a preset is
+     selected its resolved values show as one read-only line (`Mode: Both ·
+     header x-affinity · body prompt_cache_key`); the mode radio group, the
+     header-name input and the body-field input appear only for Custom… (or
+     when the saved policy matches no row).
+   - 2 · Session identity: `None (default)` (value ""), the `section ===
+     "session"` rows, then `Custom…`; or, where the provider owns its
+     session-identity header (`session_header_owned_by`), a locked row naming
+     the header and its own setting, with no session presets offered.
+   Choosing a preset fills that section's controls (mode + names for a cache
+   row; the session header for a session row) and posts nothing; editing any
+   control flips its section's select to Custom… with the values kept. The
+   input elements stay the single source of truth (the hidden custom block
+   only hides them), so saveProviderCacheAffinity posts the unchanged payload.
+   A protected card keeps every control disabled, both preset selects
+   included, and a preset selection writes nothing. */
+
+/** The preset rows of one section ("cache" / "session"), in table order. */
+function affinityPresetsForSection(section) {
+  return affinityPresets().filter((row) => row.section === section);
+}
+
+/** A cache preset row's resolved names: a row's `null` means the default. */
+function affinityCachePresetNames(row, defaults) {
+  const fallback = defaults || AFFINITY_DEFAULTS;
+  const header =
+    row && typeof row.header_name === "string" ? row.header_name.trim() : "";
+  const body = row && typeof row.body_key === "string" ? row.body_key.trim() : "";
+  return {
+    header: header || fallback.header_name,
+    body: body || fallback.body_key,
+  };
+}
+
+/** HTTP header names compare case-insensitively; body keys do not. */
+function sameAffinityHeaderName(left, right) {
+  return (
+    String(left == null ? "" : left)
+      .trim()
+      .toLowerCase() ===
+    String(right == null ? "" : right)
+      .trim()
+      .toLowerCase()
+  );
+}
+
+/** The saved policy's cache-affinity values, normalised with the defaults. */
+function affinitySavedCacheValues(policy, defaults) {
+  const fallback = defaults || AFFINITY_DEFAULTS;
+  const mode = policy && AFFINITY_MODES.includes(policy.mode) ? policy.mode : "off";
+  const header =
+    String((policy && policy.header_name) || "").trim() || fallback.header_name;
+  const body = String((policy && policy.body_key) || "").trim() || fallback.body_key;
+  return { mode, header, body };
+}
+
+/** Which cache-affinity preset option the SAVED policy matches (spec §5 S4):
+ *  `Off (default)` only for mode off plus default names, else the first row
+ *  in table order whose mode and resolved names equal the saved ones, else
+ *  `Custom…` (the saved values are never hidden). */
+function deriveAffinityCachePreset(policy, defaults) {
+  const fallback = defaults || AFFINITY_DEFAULTS;
+  const saved = affinitySavedCacheValues(policy, fallback);
+  if (
+    saved.mode === "off" &&
+    sameAffinityHeaderName(saved.header, fallback.header_name) &&
+    saved.body === fallback.body_key
+  ) {
+    return { value: "", row: null };
+  }
+  const row =
+    affinityPresetsForSection("cache").find((candidate) => {
+      const names = affinityCachePresetNames(candidate, fallback);
+      return (
+        candidate.mode === saved.mode &&
+        sameAffinityHeaderName(names.header, saved.header) &&
+        names.body === saved.body
+      );
+    }) || null;
+  return row ? { value: row.id, row } : { value: "custom", row: null };
+}
+
+/** Which session preset the saved session header matches (case-insensitive):
+ *  `None (default)` when empty, the row with that header, else `Custom…`. */
+function deriveAffinitySessionPreset(policy) {
+  const saved = String((policy && policy.session_header) || "").trim();
+  if (!saved) return { value: "", row: null };
+  const lowered = saved.toLowerCase();
+  const row =
+    affinityPresetsForSection("session").find(
+      (candidate) =>
+        String(candidate.session_header || "").trim().toLowerCase() === lowered,
+    ) || null;
+  return row ? { value: row.id, row } : { value: "custom", row: null };
+}
+
+/** Whether any served surface accepts a body field (C4, `/messages` never
+ *  does). A payload without `surface_fields` answers true: nothing to disable. */
+function affinityBodyAvailable(policy) {
+  const fields = (policy && policy.surface_fields) || {};
+  const surfaces = Object.keys(fields);
+  if (!surfaces.length) return true;
+  return surfaces.some((surface) => {
+    const accepted = fields[surface];
+    return Array.isArray(accepted) && accepted.includes("body");
+  });
+}
+
+/** The header name an owned session-identity setting sends, read from the
+ *  preset data: the session row whose note names the owning setting. */
+function affinityOwnedSessionHeader(ownerSetting) {
+  const owner = String(ownerSetting || "").trim();
+  if (!owner) return "";
+  const row = affinityPresetsForSection("session").find(
+    (candidate) =>
+      String(candidate.session_header || "").trim() &&
+      String(candidate.note || "").includes(owner),
+  );
+  return row ? String(row.session_header).trim() : "";
+}
+
+/** The preset-driven read-out line of section 1 (spec §7 S3). */
+function affinityCacheResolvedText(mode, header, body, defaults) {
+  const fallback = defaults || AFFINITY_DEFAULTS;
+  const headerName = String(header || "").trim() || fallback.header_name;
+  const bodyKey = String(body || "").trim() || fallback.body_key;
+  if (mode === "both") return `Mode: Both · header ${headerName} · body ${bodyKey}`;
+  if (mode === "header") return `Mode: Header only · header ${headerName}`;
+  if (mode === "body") return `Mode: Body only · body ${bodyKey}`;
+  return "Mode: Off (default) · nothing sent";
+}
+
+function affinitySessionResolvedText(sessionHeader) {
+  const value = String(sessionHeader || "").trim();
+  return value ? `Session: header ${value}` : "Session: none";
+}
+
+function affinityCacheModeWords(mode, header, body) {
+  if (mode === "both") return `Both (header ${header} + body ${body})`;
+  if (mode === "header") return `Header only (header ${header})`;
+  if (mode === "body") return `Body only (body ${body})`;
+  return "Off";
+}
+
+/** "Saved right now: …" — the saved policy read-only (mode / header / body /
+ *  session / incoming; the dedicated setting for a protected provider). */
+function affinitySavedRightNowText(policy, defaults) {
+  const fallback = defaults || AFFINITY_DEFAULTS;
+  if (policy && policy.protected) {
+    const mechanism = policy.protected_mechanism || {};
+    const setting = String(mechanism.setting || "").trim();
+    const label = String(mechanism.label || "").trim();
+    const value = mechanism.value;
+    const shown = setting
+      ? `${label ? `${label} ` : ""}(${setting}${
+          value != null && String(value) !== "" ? ` = ${value}` : ""
+        })`
+      : label || "its own dedicated mechanism";
+    return `Saved right now: uses ${shown} — the generic fields are never applied.`;
+  }
+  const saved = affinitySavedCacheValues(policy, fallback);
+  const session = String((policy && policy.session_header) || "").trim();
+  const ownedBy = String((policy && policy.session_header_owned_by) || "").trim();
+  const incoming = Boolean(policy && policy.incoming);
+  if (saved.mode === "off" && !session) {
+    let text = "Saved right now: Off — nothing extra is sent.";
+    if (
+      !sameAffinityHeaderName(saved.header, fallback.header_name) ||
+      saved.body !== fallback.body_key
+    ) {
+      text += ` Saved names: header ${saved.header}, body ${saved.body}.`;
+    }
+    if (incoming) {
+      text +=
+        " Preserve incoming session id is saved on, but nothing carries it while off.";
+    }
+    return text;
+  }
+  const cacheText =
+    saved.mode === "off"
+      ? "Off (no header or body; the session header is still sent)"
+      : affinityCacheModeWords(saved.mode, saved.header, saved.body);
+  const sessionText = ownedBy
+    ? `session header owned by ${ownedBy}`
+    : session
+      ? `session header ${session}`
+      : "no session header";
+  return (
+    `Saved right now: Cache affinity ${cacheText}; ${sessionText}; ` +
+    `preserve incoming session id ${incoming ? "on" : "off"}.`
+  );
+}
+
+/** The live "After Save, MCC will send …" summary lines built from the draft:
+ *  header / body / session / nothing, the `/messages` body rule, the incoming
+ *  value wording, and the owned-session line where a provider owns its one
+ *  (C2, C4, S6). */
+function affinityWireSummaryLines(draft, policy) {
+  const lines = [];
+  if (policy && policy.protected) {
+    const mechanism = policy.protected_mechanism || {};
+    const setting = String(mechanism.setting || "").trim();
+    lines.push(
+      "Nothing from these generic fields: this provider is protected and uses " +
+        `its own setting${setting ? ` (${setting})` : ""}.`,
+    );
+    return lines;
+  }
+  const fallback = AFFINITY_DEFAULTS;
+  const ownedBy = String(draft.ownedBy || "").trim();
+  const header = String(draft.header || "").trim() || fallback.header_name;
+  const body = String(draft.body || "").trim() || fallback.body_key;
+  const session = String(draft.session || "").trim();
+  const mode = AFFINITY_MODES.includes(draft.mode) ? draft.mode : "off";
+  const headerActive = mode === "header" || mode === "both";
+  const bodyActive = mode === "body" || mode === "both";
+  const sessionActive = session !== "";
+  if (ownedBy) {
+    lines.push(
+      draft.ownedHeader
+        ? `Session: ${draft.ownedHeader} — sent by MCC's own setting ${ownedBy}; not changed here.`
+        : `Session: sent by MCC's own setting ${ownedBy}; not changed here.`,
+    );
+  }
+  if (!headerActive && !bodyActive && !sessionActive) {
+    lines.push(
+      ownedBy
+        ? "Cache affinity: off — no header or body is sent from this panel."
+        : "Nothing extra — cache affinity is off and no session header is set.",
+    );
+    return lines;
+  }
+  if (mode === "off") {
+    lines.push(
+      "Cache affinity: off — no header or body is sent; the session header is still sent.",
+    );
+  } else {
+    if (headerActive) lines.push(`Header: ${header} — sent on every request.`);
+    if (bodyActive) {
+      lines.push(
+        draft.bodyAvailable === false
+          ? "Body: not sent — none of this provider's served surfaces accepts a body field (never /messages)."
+          : `Body: ${body} — sent in the JSON body; Chat Completions / Responses only — never /messages.`,
+      );
+    }
+  }
+  if (!ownedBy) {
+    lines.push(
+      sessionActive
+        ? `Session: ${session} — sent as a session identity header.`
+        : "Session: none.",
+    );
+  }
+  lines.push(
+    draft.incoming
+      ? "Value: your client's own inbound session id when it sends a valid one; otherwise the MCC digest."
+      : "Value: MCC's opaque 40-character per-conversation digest (same on every turn, across restarts).",
+  );
+  return lines;
+}
+
+/** The mode radio group of the Custom… cache-affinity fields: the labels
+ *  follow the configured names (affinityModeOptions, the same labels
+ *  refreshAffinityModeOptions gives the custom form's select), the body
+ *  options are disabled when no served surface accepts a body field, and a
+ *  protected card disables every radio. Reused in place across refreshes. */
+function renderAffinityModeRadios(
+  group,
+  selectedMode,
+  headerName,
+  bodyKey,
+  radioName,
+  editable,
+  bodyAvailable,
+) {
+  if (!group) return;
+  const options = affinityModeOptions(headerName, bodyKey);
+  const existing = Array.from(
+    group.querySelectorAll("input.pv-affinity-mode-radio"),
+  );
+  const same =
+    existing.length === options.length &&
+    existing.every((radio, index) => radio.value === options[index].value);
+  if (!same) {
+    group.textContent = "";
+    options.forEach((option) => {
+      const label = document.createElement("label");
+      label.className = "pv-affinity-radio";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.className = "pv-affinity-mode-radio";
+      radio.name = radioName;
+      radio.value = option.value;
+      const text = document.createElement("span");
+      text.className = "pv-affinity-radio-label";
+      text.textContent = option.label;
+      label.append(radio, text);
+      group.appendChild(label);
+    });
+  }
+  Array.from(group.querySelectorAll("input.pv-affinity-mode-radio")).forEach(
+    (radio, index) => {
+      const option = options[index];
+      const text = radio.parentNode
+        ? radio.parentNode.querySelector(".pv-affinity-radio-label")
+        : null;
+      if (text) text.textContent = option.label;
+      const needsBody = option.value === "body" || option.value === "both";
+      radio.disabled = !editable || (needsBody && !bodyAvailable);
+      radio.checked = option.value === selectedMode;
+    },
+  );
+}
+
+/** One provider card's cache-affinity / session panel (built-in dialog). */
 function buildProviderCacheAffinityPanel(provider) {
   const policy = provider && provider.cache_affinity_policy;
   if (!policy) return null;
+  const editable = Boolean(policy.editable);
+  const defaults = policy.defaults || AFFINITY_DEFAULTS;
+  const validation = affinityValidation();
+  const providerId = String(
+    (provider && provider.provider_id) || policy.provider_id || "provider",
+  );
+  const protectedCard = Boolean(policy.protected);
+  const sessionOwnedBy = String(policy.session_header_owned_by || "").trim();
+  const sessionEditable = editable && Boolean(policy.session_header_editable);
+  const bodyAvailable = affinityBodyAvailable(policy);
+  const ownedHeaderValue = affinityOwnedSessionHeader(sessionOwnedBy);
+
   const panel = document.createElement("div");
   panel.className = "pv-affinity-panel";
 
@@ -16749,44 +17082,73 @@ function buildProviderCacheAffinityPanel(provider) {
   status.appendChild(note);
   panel.appendChild(status);
 
-  const editable = Boolean(policy.editable);
-  const defaults = policy.defaults || AFFINITY_DEFAULTS;
-  const validation = affinityValidation();
+  const saved = document.createElement("p");
+  saved.className = "pv-affinity-saved";
+  saved.textContent = affinitySavedRightNowText(policy, defaults);
+  panel.appendChild(saved);
 
-  const controls = document.createElement("div");
-  controls.className = "pv-affinity-fields";
+  const how = document.createElement("p");
+  how.className = "pv-affinity-how";
+  how.textContent = protectedCard
+    ? "How it works: this provider keeps its own dedicated cache-affinity / identity mechanism (shown above); the generic fields in this panel are read-only and are never applied or saved."
+    : "How it works: MCC can add one opaque per-conversation id (mcc-aff-…, 40 characters) to requests so a provider's prompt cache sticks to the same worker. It is derived from your conversation, never your key or messages. Nothing is saved or sent until you press Save; Off (default) adds nothing.";
+  panel.appendChild(how);
 
-  const presetRow = document.createElement("label");
-  presetRow.className = "pv-affinity-row";
-  const presetLabel = document.createElement("span");
-  presetLabel.className = "pv-affinity-label";
-  presetLabel.textContent = "Preset (prefills fields)";
-  const presetSelect = document.createElement("select");
-  presetSelect.className = "affinity-preset-select";
-  presetRow.append(presetLabel, presetSelect);
-  controls.appendChild(presetRow);
-  const presetNote = document.createElement("div");
-  presetNote.className = "affinity-preset-note";
-  presetNote.hidden = true;
-  controls.appendChild(presetNote);
+  const fieldsWrap = document.createElement("div");
+  fieldsWrap.className = "pv-affinity-fields";
 
-  const modeRow = document.createElement("label");
-  modeRow.className = "pv-affinity-row";
-  const modeLabel = document.createElement("span");
-  modeLabel.className = "pv-affinity-label";
-  modeLabel.textContent = "Cache affinity";
-  const modeSelect = document.createElement("select");
-  modeSelect.className = "pv-affinity-mode";
-  refreshAffinityModeOptions(
-    modeSelect,
-    policy.header_name,
-    policy.body_key,
-  );
-  modeSelect.value = AFFINITY_MODES.includes(policy.mode) ? policy.mode : "off";
-  modeSelect.disabled = !editable;
-  modeRow.append(modeLabel, modeSelect);
-  controls.appendChild(modeRow);
+  // ---------------------------------------------------- 1 · Cache affinity
+  const cacheSection = document.createElement("section");
+  cacheSection.className = "pv-affinity-section";
+  cacheSection.dataset.affinitySection = "cache";
+  cacheSection.setAttribute("aria-label", "Cache affinity");
 
+  const cacheTitle = document.createElement("p");
+  cacheTitle.className = "pv-affinity-section-title";
+  cacheTitle.textContent = "1 · Cache affinity";
+  cacheSection.appendChild(cacheTitle);
+
+  const cacheHelp = document.createElement("p");
+  cacheHelp.className = "pv-affinity-section-help";
+  cacheHelp.textContent =
+    "Sends the id in a header, a JSON body field, or both. Pick Both (recommended) unless the provider documents one of the two.";
+  cacheSection.appendChild(cacheHelp);
+
+  // The single source of truth for the mode, read by saveProviderCacheAffinity
+  // exactly as the old `.pv-affinity-mode` select was.
+  const modeInput = document.createElement("input");
+  modeInput.type = "hidden";
+  modeInput.className = "pv-affinity-mode";
+  modeInput.value = AFFINITY_MODES.includes(policy.mode) ? policy.mode : "off";
+  modeInput.disabled = !editable;
+  cacheSection.appendChild(modeInput);
+
+  const cacheInitial = deriveAffinityCachePreset(policy, defaults);
+  const cachePresetRow = document.createElement("label");
+  cachePresetRow.className = "pv-affinity-row";
+  const cachePresetLabel = document.createElement("span");
+  cachePresetLabel.className = "pv-affinity-label";
+  cachePresetLabel.textContent = "Preset";
+  const cachePresetSelect = document.createElement("select");
+  cachePresetSelect.className =
+    "affinity-preset-select pv-affinity-cache-preset";
+  cachePresetRow.append(cachePresetLabel, cachePresetSelect);
+  cacheSection.appendChild(cachePresetRow);
+  const cacheNote = document.createElement("div");
+  cacheNote.className = "affinity-preset-note pv-affinity-cache-preset-note";
+  cacheNote.hidden = true;
+  cacheSection.appendChild(cacheNote);
+  const cacheResolved = document.createElement("p");
+  cacheResolved.className = "pv-affinity-resolved pv-affinity-cache-resolved";
+  cacheSection.appendChild(cacheResolved);
+
+  const cacheCustom = document.createElement("div");
+  cacheCustom.className = "pv-affinity-custom pv-affinity-cache-custom";
+  const radioGroup = document.createElement("div");
+  radioGroup.className = "pv-affinity-mode-radios";
+  radioGroup.setAttribute("role", "radiogroup");
+  radioGroup.setAttribute("aria-label", "Cache affinity mode");
+  cacheCustom.appendChild(radioGroup);
   const headerRow = affinityFieldRow(
     "Affinity header name",
     "pv-affinity-header-name",
@@ -16795,43 +17157,132 @@ function buildProviderCacheAffinityPanel(provider) {
     !editable,
   );
   const headerInput = headerRow.querySelector("input");
-  controls.appendChild(headerRow);
-
+  cacheCustom.appendChild(headerRow);
   const bodyRow = affinityFieldRow(
     "Affinity body field",
     "pv-affinity-body-key",
     policy.body_key || defaults.body_key,
     defaults.body_key,
-    !editable,
+    !editable || !bodyAvailable,
   );
   const bodyInput = bodyRow.querySelector("input");
-  controls.appendChild(bodyRow);
+  cacheCustom.appendChild(bodyRow);
+  const bodyNote = document.createElement("p");
+  bodyNote.className = "pv-affinity-body-note";
+  bodyNote.textContent =
+    "No served surface accepts a body field — Body only and Both are disabled, and the body field is never sent (never /messages).";
+  bodyNote.hidden = bodyAvailable;
+  cacheCustom.appendChild(bodyNote);
+  cacheSection.appendChild(cacheCustom);
+  fieldsWrap.appendChild(cacheSection);
 
-  const sessionOwnedBy = policy.session_header_owned_by || "";
-  const sessionEditable = editable && Boolean(policy.session_header_editable);
-  const sessionRow = affinityFieldRow(
-    "Session identity header (optional)",
-    "pv-affinity-session-header",
-    policy.session_header || "",
-    "e.g. x-session-id",
-    !sessionEditable,
+  function fillAffinityPresetSelect(select, defaultLabel, rows, value) {
+    select.textContent = "";
+    const fallback = document.createElement("option");
+    fallback.value = "";
+    fallback.textContent = defaultLabel;
+    select.appendChild(fallback);
+    rows.forEach((row) => {
+      const option = document.createElement("option");
+      option.value = row.id;
+      option.textContent = row.label || row.id;
+      select.appendChild(option);
+    });
+    const custom = document.createElement("option");
+    custom.value = "custom";
+    custom.textContent = "Custom…";
+    select.appendChild(custom);
+    select.value = value;
+  }
+  fillAffinityPresetSelect(
+    cachePresetSelect,
+    "Off (default)",
+    affinityPresetsForSection("cache"),
+    cacheInitial.value,
   );
-  const sessionInput = sessionRow.querySelector("input");
-  controls.appendChild(sessionRow);
+  cachePresetSelect.disabled = !editable;
+  showAffinityPresetNote(cacheNote, cacheInitial.row);
 
-  const hint = document.createElement("div");
-  hint.className = "pv-affinity-hint";
-  hint.textContent = sessionOwnedBy
-    ? `The session-identity header is owned by ${sessionOwnedBy} (this provider's own setting); the generic session header cannot be set on it.`
-    : "Optional: sends the same restart-stable 40-character conversation digest in this header. Empty sends no session header.";
-  controls.appendChild(hint);
+  // ---------------------------------------------------- 2 · Session identity
+  const sessionSection = document.createElement("section");
+  sessionSection.className = "pv-affinity-section";
+  sessionSection.dataset.affinitySection = "session";
+  sessionSection.setAttribute("aria-label", "Session identity");
 
-  // 8.91.0: the per-provider incoming-session-preservation opt-in. Off by
-  // default; editable only where the generic mechanism applies (a protected
-  // card keeps every generic control disabled), and changing it never sends
-  // anything -- only Save posts the policy.
+  const sessionTitle = document.createElement("p");
+  sessionTitle.className = "pv-affinity-section-title";
+  sessionTitle.textContent = "2 · Session identity";
+  sessionSection.appendChild(sessionTitle);
+
+  const sessionHelp = document.createElement("p");
+  sessionHelp.className = "pv-affinity-section-help";
+  sessionHelp.textContent = sessionOwnedBy
+    ? "This provider sends its own session-identity header; the generic session header cannot be set here."
+    : "Optionally send the same id in a session-identity header (never in the body). Only pick a name the provider recognises.";
+  sessionSection.appendChild(sessionHelp);
+
+  let sessionPresetSelect = null;
+  let sessionNote = null;
+  let sessionResolved = null;
+  let sessionCustom = null;
+  let sessionInput = null;
+  if (sessionOwnedBy) {
+    const locked = document.createElement("p");
+    locked.className = "pv-affinity-locked pv-affinity-session-locked";
+    locked.textContent = ownedHeaderValue
+      ? `${ownedHeaderValue} — sent by MCC's own setting ${sessionOwnedBy}; not changed here.`
+      : `Sent by MCC's own setting ${sessionOwnedBy}; not changed here.`;
+    sessionSection.appendChild(locked);
+  } else {
+    const sessionInitial = deriveAffinitySessionPreset(policy);
+    const sessionPresetRow = document.createElement("label");
+    sessionPresetRow.className = "pv-affinity-row";
+    const sessionPresetLabel = document.createElement("span");
+    sessionPresetLabel.className = "pv-affinity-label";
+    sessionPresetLabel.textContent = "Session header preset";
+    sessionPresetSelect = document.createElement("select");
+    sessionPresetSelect.className =
+      "affinity-preset-select pv-affinity-session-preset";
+    sessionPresetRow.append(sessionPresetLabel, sessionPresetSelect);
+    sessionSection.appendChild(sessionPresetRow);
+    sessionNote = document.createElement("div");
+    sessionNote.className = "affinity-preset-note pv-affinity-session-preset-note";
+    sessionNote.hidden = true;
+    sessionSection.appendChild(sessionNote);
+    sessionResolved = document.createElement("p");
+    sessionResolved.className = "pv-affinity-resolved pv-affinity-session-resolved";
+    sessionSection.appendChild(sessionResolved);
+    sessionCustom = document.createElement("div");
+    sessionCustom.className = "pv-affinity-custom pv-affinity-session-custom";
+    const sessionRow = affinityFieldRow(
+      "Session identity header (optional)",
+      "pv-affinity-session-header",
+      policy.session_header || "",
+      "e.g. x-session-id",
+      !sessionEditable,
+    );
+    sessionInput = sessionRow.querySelector("input");
+    const sessionHint = document.createElement("p");
+    sessionHint.className = "pv-affinity-hint";
+    sessionHint.textContent =
+      "Optional: sends the same restart-stable 40-character id in this header. Empty sends no session header.";
+    sessionCustom.append(sessionRow, sessionHint);
+    sessionSection.appendChild(sessionCustom);
+    fillAffinityPresetSelect(
+      sessionPresetSelect,
+      "None (default)",
+      affinityPresetsForSection("session"),
+      sessionInitial.value,
+    );
+    sessionPresetSelect.disabled = !sessionEditable;
+    showAffinityPresetNote(sessionNote, sessionInitial.row);
+  }
+
+  // Preserve incoming session id — bottom of section 2 (owner Q8 A): it changes
+  // the value of every field in the panel, so its sentence says so. Disabled
+  // while the draft is idle (S6); the long help sits behind a details block.
   const incomingRow = document.createElement("label");
-  incomingRow.className = "pv-affinity-row";
+  incomingRow.className = "pv-affinity-row pv-affinity-incoming-row";
   const incomingLabel = document.createElement("span");
   incomingLabel.className = "pv-affinity-label";
   incomingLabel.textContent = "Preserve incoming session id";
@@ -16839,15 +17290,48 @@ function buildProviderCacheAffinityPanel(provider) {
   incomingInput.type = "checkbox";
   incomingInput.className = "pv-affinity-incoming";
   incomingInput.checked = Boolean(policy.incoming);
-  incomingInput.disabled = !editable;
+  incomingInput.disabled = true;
   incomingRow.append(incomingLabel, incomingInput);
-  controls.appendChild(incomingRow);
-  const incomingHint = document.createElement("div");
+  sessionSection.appendChild(incomingRow);
+
+  const incomingHelp = document.createElement("p");
+  incomingHelp.className = "pv-affinity-hint pv-affinity-incoming-help";
+  incomingHelp.textContent =
+    "Off by default. When on, every field in this panel carries your client's own inbound session id instead of MCC's digest.";
+  sessionSection.appendChild(incomingHelp);
+
+  const incomingBlocked = document.createElement("p");
+  incomingBlocked.className = "pv-affinity-hint pv-affinity-incoming-blocked";
+  incomingBlocked.textContent =
+    "Enable a mode or a session header first — nothing is sent while the panel is idle.";
+  incomingBlocked.hidden = true;
+  sessionSection.appendChild(incomingBlocked);
+
+  const details = document.createElement("details");
+  details.className = "pv-affinity-details";
+  const detailsLabel = document.createElement("summary");
+  detailsLabel.textContent = "Details";
+  const incomingHint = document.createElement("p");
   incomingHint.className = "pv-affinity-hint pv-affinity-incoming-hint";
   incomingHint.textContent = AFFINITY_INCOMING_HELP;
-  controls.appendChild(incomingHint);
+  details.append(detailsLabel, incomingHint);
+  sessionSection.appendChild(details);
 
-  panel.appendChild(controls);
+  fieldsWrap.appendChild(sessionSection);
+  panel.appendChild(fieldsWrap);
+
+  // ---------------------------------------------------- footer: summary + save
+  const footer = document.createElement("div");
+  footer.className = "pv-affinity-footer";
+  const summary = document.createElement("div");
+  summary.className = "pv-affinity-summary";
+  const summaryTitle = document.createElement("p");
+  summaryTitle.className = "pv-affinity-summary-title";
+  summaryTitle.textContent = "After Save, MCC will send …";
+  const summaryLines = document.createElement("div");
+  summaryLines.className = "pv-affinity-summary-lines";
+  summary.append(summaryTitle, summaryLines);
+  footer.appendChild(summary);
 
   const actions = document.createElement("div");
   actions.className = "pv-affinity-actions";
@@ -16859,28 +17343,151 @@ function buildProviderCacheAffinityPanel(provider) {
   const message = document.createElement("span");
   message.className = "pv-affinity-message";
   actions.append(save, message);
-  panel.appendChild(actions);
+  footer.appendChild(actions);
+  panel.appendChild(footer);
 
-  const syncLabels = () =>
-    refreshAffinityModeOptions(modeSelect, headerInput.value, bodyInput.value);
-  headerInput.addEventListener("input", syncLabels);
-  bodyInput.addEventListener("input", syncLabels);
-  // 8.90.0: the preset selector prefills the three name inputs; since 8.93.0
-  // a cache-affinity preset fills the mode select too (never when disabled).
-  wireAffinityPresetControl({
-    select: presetSelect,
-    fields: {
-      headerName: headerInput,
-      bodyKey: bodyInput,
-      sessionHeader: sessionInput,
-    },
-    noteEl: presetNote,
-    syncLabels,
-    disabled: !editable,
-    modeSelect,
+  function draftValues() {
+    return {
+      mode: AFFINITY_MODES.includes(modeInput.value) ? modeInput.value : "off",
+      header: headerInput.value,
+      body: bodyInput.value,
+      session: sessionInput ? sessionInput.value : "",
+      incoming: Boolean(incomingInput.checked) && !incomingInput.disabled,
+      ownedBy: sessionOwnedBy,
+      ownedHeader: ownedHeaderValue,
+      bodyAvailable,
+    };
+  }
+
+  function refreshAffinityPanel() {
+    const cacheCustomMode = cachePresetSelect.value === "custom";
+    cacheCustom.hidden = !cacheCustomMode;
+    cacheResolved.hidden = cacheCustomMode;
+    if (!cacheCustomMode) {
+      cacheResolved.textContent = affinityCacheResolvedText(
+        modeInput.value,
+        headerInput.value,
+        bodyInput.value,
+        defaults,
+      );
+    }
+    renderAffinityModeRadios(
+      radioGroup,
+      modeInput.value,
+      headerInput.value,
+      bodyInput.value,
+      `pv-affinity-mode-${providerId}`,
+      editable,
+      bodyAvailable,
+    );
+    if (sessionPresetSelect) {
+      const sessionView = sessionPresetSelect.value;
+      sessionCustom.hidden = sessionView !== "custom";
+      sessionResolved.hidden = sessionView === "custom";
+      if (sessionView !== "custom") {
+        sessionResolved.textContent = affinitySessionResolvedText(
+          sessionInput ? sessionInput.value : "",
+        );
+      }
+    }
+    const mode = AFFINITY_MODES.includes(modeInput.value) ? modeInput.value : "off";
+    const sessionValue = sessionInput ? String(sessionInput.value || "").trim() : "";
+    const idle = mode === "off" && !sessionValue;
+    incomingInput.disabled = !editable || idle;
+    incomingBlocked.hidden = !(editable && idle);
+    summaryLines.textContent = "";
+    affinityWireSummaryLines(draftValues(), policy).forEach((line) => {
+      const paragraph = document.createElement("p");
+      paragraph.className = "pv-affinity-summary-line";
+      paragraph.textContent = line;
+      summaryLines.appendChild(paragraph);
+    });
+  }
+
+  cachePresetSelect.addEventListener("change", () => {
+    if (!editable) return;
+    const value = cachePresetSelect.value;
+    const row =
+      affinityPresetsForSection("cache").find(
+        (candidate) => candidate.id === value,
+      ) || null;
+    if (value === "custom") {
+      showAffinityPresetNote(cacheNote, null);
+    } else if (row) {
+      const names = affinityCachePresetNames(row, defaults);
+      modeInput.value = AFFINITY_MODES.includes(row.mode) ? row.mode : "off";
+      headerInput.value = names.header;
+      bodyInput.value = names.body;
+      showAffinityPresetNote(cacheNote, row);
+    } else {
+      // Off (default): the shipped default policy — mode off, default names.
+      modeInput.value = "off";
+      headerInput.value = defaults.header_name;
+      bodyInput.value = defaults.body_key;
+      showAffinityPresetNote(cacheNote, null);
+    }
+    refreshAffinityPanel();
   });
+
+  const editCacheFields = () => {
+    if (!editable) return;
+    if (cachePresetSelect.value !== "custom") {
+      cachePresetSelect.value = "custom";
+      showAffinityPresetNote(cacheNote, null);
+    }
+    refreshAffinityPanel();
+  };
+  headerInput.addEventListener("input", editCacheFields);
+  headerInput.addEventListener("change", editCacheFields);
+  bodyInput.addEventListener("input", editCacheFields);
+  bodyInput.addEventListener("change", editCacheFields);
+  radioGroup.addEventListener("change", (event) => {
+    const target = event.target;
+    if (!target || target.type !== "radio" || target.disabled || !editable) return;
+    if (!AFFINITY_MODES.includes(target.value)) return;
+    modeInput.value = target.value;
+    if (cachePresetSelect.value !== "custom") {
+      cachePresetSelect.value = "custom";
+      showAffinityPresetNote(cacheNote, null);
+    }
+    refreshAffinityPanel();
+  });
+
+  if (sessionPresetSelect && sessionInput) {
+    sessionPresetSelect.addEventListener("change", () => {
+      if (!sessionEditable) return;
+      const value = sessionPresetSelect.value;
+      const row =
+        affinityPresetsForSection("session").find(
+          (candidate) => candidate.id === value,
+        ) || null;
+      if (value === "custom") {
+        showAffinityPresetNote(sessionNote, null);
+      } else if (row) {
+        sessionInput.value = String(row.session_header || "");
+        showAffinityPresetNote(sessionNote, row);
+      } else {
+        sessionInput.value = "";
+        showAffinityPresetNote(sessionNote, null);
+      }
+      refreshAffinityPanel();
+    });
+    const editSessionFields = () => {
+      if (!sessionEditable) return;
+      if (sessionPresetSelect.value !== "custom") {
+        sessionPresetSelect.value = "custom";
+        showAffinityPresetNote(sessionNote, null);
+      }
+      refreshAffinityPanel();
+    };
+    sessionInput.addEventListener("input", editSessionFields);
+    sessionInput.addEventListener("change", editSessionFields);
+  }
+  incomingInput.addEventListener("change", () => refreshAffinityPanel());
+
+  refreshAffinityPanel();
   save.addEventListener("click", () =>
-    saveProviderCacheAffinity(provider, controls, save, message, validation),
+    saveProviderCacheAffinity(provider, fieldsWrap, save, message, validation),
   );
   return panel;
 }
@@ -16937,6 +17544,19 @@ async function saveProviderCacheAffinity(
           entry.cache_affinity_policy = result.cache_affinity_policy;
         }
       });
+      // 8.94.0: the "Saved right now: …" line follows the policy just stored
+      // (the panel itself is not rebuilt by a save).
+      const panel =
+        controls && typeof controls.closest === "function"
+          ? controls.closest(".pv-affinity-panel")
+          : null;
+      const savedEl = panel ? panel.querySelector(".pv-affinity-saved") : null;
+      if (savedEl) {
+        savedEl.textContent = affinitySavedRightNowText(
+          result.cache_affinity_policy,
+          result.cache_affinity_policy.defaults || AFFINITY_DEFAULTS,
+        );
+      }
     }
     message.textContent = "Saved";
     message.className = "pv-affinity-message ok";
