@@ -3564,20 +3564,52 @@ textarea:focus-visible,
 }
 
 /* Delete is its own colour and its own end of the row: never the control a
-   thumb lands on while reaching for Enable/Disable or Edit. */
+   thumb lands on while reaching for Enable/Disable. */
 .cp-detail .cp-actions .cp-delete {
   margin-left: auto;
 }
 
 @media (max-width: 560px) {
   /* On a phone the row wraps, and Delete keeps the end of it rather than
-     joining the middle -- `margin-left: auto` alone would put it beside Edit
-     on a wrapped second line, which is the adjacency this rule prevents. */
+     joining the middle -- `margin-left: auto` alone would put it beside
+     Enable/Disable on a wrapped second line, which is the adjacency this rule
+     prevents. */
   .cp-detail .cp-actions .cp-delete {
     margin-left: 0;
     order: 10;
     flex-basis: 100%;
   }
+}
+
+/* 8.92.0: the custom settings form lives inside the panel now (it used to be
+   a separate form on the page). It keeps its `.cp-form` card chrome; inside
+   the dialog's own flex gap it needs no top margin, the groups whose help
+   text is a paragraph take the whole width instead of a 240px column, and
+   Save / Cancel sit on one row under the fields. */
+.cp-detail .cp-form {
+  margin-top: 0;
+}
+
+.cp-detail .cp-form-wide,
+.cp-detail .cp-form-actions {
+  grid-column: 1 / -1;
+}
+
+/* Two rules in the form were written for a 240px card column and read wrong
+   in the panel's full-width fields: the generic `.field label` space-between
+   pushes the incoming-session words to the far edge of the checkbox row, and
+   the full-width select rule stretches each media-encoding picker across the
+   row. Keep the label beside its checkbox and give the picker a fixed column
+   so the six rows line up. */
+.cp-detail .cp-form .cp-affinity-check {
+  justify-content: flex-start;
+}
+
+.cp-detail .cp-media-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 140px;
+  align-items: center;
+  gap: 12px;
 }
 
 /* On a phone the panel is a bottom sheet: it takes the width it has, sits at
@@ -5046,10 +5078,6 @@ audio.req-media-preview {
 .models-chip-endpoint {
   border-color: var(--line);
   color: var(--text);
-}
-
-.cp-edit {
-  white-space: nowrap;
 }
 
 /* `.cp-key-list`, `.cp-key-row`, `.cp-key-label` and `.cp-key-add` are styled

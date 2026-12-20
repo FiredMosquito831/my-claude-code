@@ -122,7 +122,6 @@ const state = {
   // Detect models, write here; a listing load never does. IV.16: unknown is
   // not the same fact as zero, and this is what keeps them apart.
   customProviderDetections: new Set(),
-  editingCustomProviderId: null,
   versionInfo: null,
   versionUpgrading: false,
   desktop: null,
@@ -17185,11 +17184,14 @@ function closeProviderDialog(anchor) {
 function closeProviderOverlay() {
   // A custom provider's card is found by its own attribute -- the Providers
   // card carries `data-provider` too, but on this card that name is `undefined`
-  // and would anchor focus on nothing.
+  // and would anchor focus on nothing. The create dialog has no card: its
+  // opener, the Add custom provider button, is the anchor.
   if (providerOverlayOpen && providerOverlayOpen.kind === "custom") {
-    const id = providerOverlayOpen.provider.provider_id;
+    const provider = providerOverlayOpen.provider;
     closeProviderDialog(
-      `[data-custom-provider="${goToSelectorPart(id)}"]`,
+      provider
+        ? `[data-custom-provider="${goToSelectorPart(provider.provider_id)}"]`
+        : "#addCustomProviderButton",
     );
     return;
   }
@@ -17241,17 +17243,28 @@ function refreshProviderOverlay() {
     // from. `state.customProviders` is replaced by every `loadCustomProviders`
     // -- Refresh models, Save dialect, Enable/Disable, key add/remove all call
     // it -- so this reads the list as it stands rather than a stale copy.
-    const fresh =
-      (state.customProviders || []).find(
-        (candidate) => candidate.provider_id === open.provider.provider_id,
-      ) || open.provider;
-    open.provider = fresh;
-    subtitle.textContent = customProviderStatusLine(fresh);
+    // The create dialog (`open.provider === null`) has no listing entry: its
+    // blank form is rebuilt under whatever the reader has typed.
+    const draft = readCustomProviderFormDraft(body);
+    let fresh = null;
+    if (open.provider) {
+      fresh =
+        (state.customProviders || []).find(
+          (candidate) => candidate.provider_id === open.provider.provider_id,
+        ) || open.provider;
+      open.provider = fresh;
+      subtitle.textContent = customProviderStatusLine(fresh);
+    } else {
+      subtitle.textContent = CUSTOM_PROVIDER_CREATE_SUBTITLE;
+    }
     body.textContent = "";
     body.appendChild(buildCustomProviderOverlayBody(fresh));
-    // The per-key health rail is a second request, fire-and-forget; the body
-    // above draws the masked keys from the listing.
-    loadCustomProviderKeyHealth(fresh.provider_id);
+    restoreCustomProviderFormDraft(body, draft);
+    if (fresh) {
+      // The per-key health rail is a second request, fire-and-forget; the body
+      // above draws the masked keys from the listing.
+      loadCustomProviderKeyHealth(fresh.provider_id);
+    }
   } else if (open) {
     // Re-resolve the provider from the freshly loaded payload, so a status
     // that changed while the dialog was open is the status shown.
@@ -30003,6 +30016,12 @@ function renderCustomProviders() {
       ? providerOverlayOpen
       : null;
   if (open) {
+    // The create dialog has no listing entry to look for: it is rebuilt blank
+    // (under the reader's draft) from whatever the page just loaded.
+    if (!open.provider) {
+      refreshProviderOverlay();
+      return;
+    }
     // A provider that no longer exists has no panel: an entry deleted from
     // another surface must not leave a dialog editing it.
     const still = (state.customProviders || []).some(
@@ -30044,9 +30063,10 @@ function customProviderSurfacesText(provider) {
 
 /* The checkbox group, built from the vocabulary the server sent rather than
    from a list in the page: adding a surface must be one change, in the
-   registry, not two. */
-function renderCustomProviderSurfaces(provider) {
-  const host = byId("cpSurfaces");
+   registry, not two. `root` is the form being built -- the dialog body already
+   holds it, or it is the form element itself before it is appended. */
+function renderCustomProviderSurfaces(provider, root = document) {
+  const host = root.querySelector("#cpSurfaces");
   if (!host) return;
   host.textContent = "";
   const available =
@@ -30086,8 +30106,8 @@ const CUSTOM_PROVIDER_SURFACE_FALLBACK = [
    configuration anybody means, and the registry refuses it -- answering that
    with a 422 the operator has to read would be a worse way to say the same
    thing. */
-function customProviderSurfacesValue() {
-  const host = byId("cpSurfaces");
+function customProviderSurfacesValue(root = document) {
+  const host = root.querySelector("#cpSurfaces");
   if (!host) return ["chat_completions"];
   const ticked = Array.from(host.querySelectorAll("input[type=checkbox]"))
     .filter((box) => box.checked)
@@ -30120,8 +30140,8 @@ const CUSTOM_PROVIDER_MEDIA_ENCODING_FALLBACK = [
 /* The media checkbox group, beside the chat doors and built the same way:
    from the vocabulary the server sends. Unlike the doors, nothing ticked is a
    real answer -- a chat-only host -- and is submitted as one. */
-function renderCustomProviderMediaOperations(provider) {
-  const host = byId("cpMediaOperations");
+function renderCustomProviderMediaOperations(provider, root = document) {
+  const host = root.querySelector("#cpMediaOperations");
   if (!host) return;
   host.textContent = "";
   const available =
@@ -30189,18 +30209,18 @@ const CUSTOM_PROVIDER_MEDIA_FALLBACK = [
   { value: "video", label: "Video jobs (/videos, /videos/{id})" },
 ];
 
-function customProviderMediaOperationsValue() {
-  const host = byId("cpMediaOperations");
+function customProviderMediaOperationsValue(root = document) {
+  const host = root.querySelector("#cpMediaOperations");
   if (!host) return [];
   return Array.from(host.querySelectorAll("input[type=checkbox]"))
     .filter((box) => box.checked)
     .map((box) => box.value);
 }
 
-function customProviderMediaEncodingsValue() {
-  const host = byId("cpMediaOperations");
+function customProviderMediaEncodingsValue(root = document) {
+  const host = root.querySelector("#cpMediaOperations");
   if (!host) return {};
-  const checked = new Set(customProviderMediaOperationsValue());
+  const checked = new Set(customProviderMediaOperationsValue(root));
   const encodings = {};
   Array.from(host.querySelectorAll("select[data-cp-media-encoding]")).forEach(
     (select) => {
@@ -30242,9 +30262,9 @@ function isKnownMistralAffinityHost(rawUrl) {
   }
 }
 
-function updateCustomProviderCacheAffinityHint() {
-  const hint = byId("cpCacheAffinityHint");
-  const baseUrlInput = byId("cpBaseUrl");
+function updateCustomProviderCacheAffinityHint(root = document) {
+  const hint = root.querySelector("#cpCacheAffinityHint");
+  const baseUrlInput = root.querySelector("#cpBaseUrl");
   if (!hint || !baseUrlInput) return;
   hint.hidden = !isKnownMistralAffinityHost(baseUrlInput.value);
 }
@@ -30258,8 +30278,8 @@ function customProviderCacheAffinityText(provider) {
   return ` · cache affinity ${mode}`;
 }
 
-function renderCustomProviderCacheAffinity(provider) {
-  const select = byId("cpCacheAffinity");
+function renderCustomProviderCacheAffinity(provider, root = document) {
+  const select = root.querySelector("#cpCacheAffinity");
   if (!select) return;
   const policy = (provider && provider.cache_affinity_policy) || null;
   const headerName =
@@ -30291,27 +30311,27 @@ function renderCustomProviderCacheAffinity(provider) {
   select.value = available.some((mode) => mode.value === current) ? current : "off";
   // 8.89.0: the configurable names of the shared policy (empty shows the
   // placeholder default; the server reads empty as "use the default").
-  const headerInput = byId("cpCacheAffinityHeaderName");
+  const headerInput = root.querySelector("#cpCacheAffinityHeaderName");
   if (headerInput) {
     headerInput.value =
       policy && policy.header_name && policy.header_name !== AFFINITY_DEFAULTS.header_name
         ? policy.header_name
         : "";
   }
-  const bodyInput = byId("cpCacheAffinityBodyKey");
+  const bodyInput = root.querySelector("#cpCacheAffinityBodyKey");
   if (bodyInput) {
     bodyInput.value =
       policy && policy.body_key && policy.body_key !== AFFINITY_DEFAULTS.body_key
         ? policy.body_key
         : "";
   }
-  const sessionInput = byId("cpCacheAffinitySessionHeader");
+  const sessionInput = root.querySelector("#cpCacheAffinitySessionHeader");
   if (sessionInput) {
     sessionInput.value = (policy && policy.session_header) || "";
   }
   // 8.91.0: the incoming-session-preservation opt-in prefill (off unless the
   // saved policy set it).
-  const incomingInput = byId("cpCacheAffinityIncoming");
+  const incomingInput = root.querySelector("#cpCacheAffinityIncoming");
   if (incomingInput) {
     incomingInput.checked = Boolean(policy && policy.incoming);
   }
@@ -30319,22 +30339,22 @@ function renderCustomProviderCacheAffinity(provider) {
   // Custom and keeps the saved values above; choosing a preset only fills the
   // name inputs its row defines -- never the mode select, never a save.
   wireAffinityPresetControl({
-    select: byId("cpCacheAffinityPreset"),
+    select: root.querySelector("#cpCacheAffinityPreset"),
     fields: {
       headerName: headerInput,
       bodyKey: bodyInput,
       sessionHeader: sessionInput,
     },
-    noteEl: byId("cpCacheAffinityPresetNote"),
-    syncLabels: refreshCustomProviderAffinityLabels,
+    noteEl: root.querySelector("#cpCacheAffinityPresetNote"),
+    syncLabels: () => refreshCustomProviderAffinityLabels(root),
   });
 }
 
-function refreshCustomProviderAffinityLabels() {
-  const select = byId("cpCacheAffinity");
+function refreshCustomProviderAffinityLabels(root = document) {
+  const select = root.querySelector("#cpCacheAffinity");
   if (!select) return;
-  const headerInput = byId("cpCacheAffinityHeaderName");
-  const bodyInput = byId("cpCacheAffinityBodyKey");
+  const headerInput = root.querySelector("#cpCacheAffinityHeaderName");
+  const bodyInput = root.querySelector("#cpCacheAffinityBodyKey");
   refreshAffinityModeOptions(
     select,
     headerInput ? headerInput.value : "",
@@ -30342,19 +30362,19 @@ function refreshCustomProviderAffinityLabels() {
   );
 }
 
-function customProviderCacheAffinityValue() {
-  const select = byId("cpCacheAffinity");
+function customProviderCacheAffinityValue(root = document) {
+  const select = root.querySelector("#cpCacheAffinity");
   if (!select) return "off";
   return select.value || "off";
 }
 
 /** The three configurable names and the incoming opt-in the custom form
  *  submits (8.89.0; ``cache_affinity_incoming`` since 8.91.0). */
-function customProviderCacheAffinityNamesValue() {
-  const headerInput = byId("cpCacheAffinityHeaderName");
-  const bodyInput = byId("cpCacheAffinityBodyKey");
-  const sessionInput = byId("cpCacheAffinitySessionHeader");
-  const incomingInput = byId("cpCacheAffinityIncoming");
+function customProviderCacheAffinityNamesValue(root = document) {
+  const headerInput = root.querySelector("#cpCacheAffinityHeaderName");
+  const bodyInput = root.querySelector("#cpCacheAffinityBodyKey");
+  const sessionInput = root.querySelector("#cpCacheAffinitySessionHeader");
+  const incomingInput = root.querySelector("#cpCacheAffinityIncoming");
   return {
     cache_affinity_header_name: headerInput ? headerInput.value.trim() : "",
     cache_affinity_body_key: bodyInput ? bodyInput.value.trim() : "",
@@ -30371,19 +30391,29 @@ function customProviderCacheAffinityNamesValue() {
    face and a panel over the page. The face carries the same five decisions a
    built-in card's does -- name, status, model count, Refresh models,
    Configure -- and everything else moves into the shared
-   `#providerDetailModal`. USER Q2 (`all rec`): Configure opens the panel and
-   **Edit stays inside it**, so the two card types read the same.
+   `#providerDetailModal`.
+
+   8.92.0: there is no Edit button any more. The separate Edit form's every
+   control -- display name, base URL, API key (create only), key rotation,
+   proxy, wire APIs, media endpoints and the cache-affinity / session block,
+   with Save and Cancel -- is built into the panel itself by
+   `buildCustomProviderSettingsForm`, the one builder both the edit panel and
+   the "Add custom provider" dialog use. The panel is the only surface; the
+   built-in card's panel is the reference behaviour.
 
    The panel body is NOT built into the card. `changedValues()` walks every
-   `[data-key]` in the document and Apply posts what it finds, and the key
-   health listing is one request per provider. See the note above
-   `providerOverlayElements`.
+   `[data-key]` in the document and Apply posts what it finds -- the custom
+   form carries no `data-key` and its own Save posts the custom-provider
+   route -- and the key health listing is one request per provider. See the
+   note above `providerOverlayElements`.
 
-   Nine controls live in the body now, and all nine still exist:
-     1 Delete · 2 Enable/Disable · 3 Edit · 4 per-key Remove · 5 Add-key
-     6 Dialect Save · 7 Probe reasoning dialect · 8 Probe capabilities
-     9 Forget everything learned
-   `tests/api/admin_jsdom_custom_cards.mjs` reads all nine off the rendered
+   The body holds, in order:
+     1 the settings form (`#customProviderForm`) with Save changes / Cancel
+     2 per-key Remove · Add-key, the reasoning dialect controls (Save · Probe
+       reasoning dialect · Probe capabilities · Forget everything learned ·
+       Probe media dialects) and the endpoints panel
+     3 Enable/Disable · Delete, LAST in the body
+   `tests/api/admin_jsdom_custom_cards.mjs` reads the controls off the rendered
    body, and `test_admin_custom_cards_jsdom.py` compares that reading against a
    written-down list, so a control dropped here fails a test rather than being
    quietly removed from the expectation too. */
@@ -30528,7 +30558,15 @@ function customProviderHaystack(provider) {
     .toLowerCase();
 }
 
+/** The dialog's caption in create mode ("Add custom provider"). */
+const CUSTOM_PROVIDER_CREATE_TITLE = "Add custom provider";
+const CUSTOM_PROVIDER_CREATE_SUBTITLE = "New custom provider";
+
 /** Open the shared provider panel for a custom provider.
+ *
+ * `provider` is the registry entry, or `null` for the "Add custom provider"
+ * dialog -- the same panel in create mode: empty fields, the API key input
+ * visible, and nothing to disable or delete because nothing exists yet.
  *
  * `providerOverlayOpen` is the same holder a built-in card uses, so
  * `refreshProviderOverlay()` -- already called by `renderSections` and
@@ -30550,18 +30588,28 @@ function openCustomProviderOverlay(provider, card) {
     card,
     returnFocus: card || document.activeElement,
   };
-  title.textContent = provider.display_name || provider.provider_id;
-  subtitle.textContent = customProviderStatusLine(provider);
+  title.textContent = provider
+    ? provider.display_name || provider.provider_id
+    : CUSTOM_PROVIDER_CREATE_TITLE;
+  subtitle.textContent = provider
+    ? customProviderStatusLine(provider)
+    : CUSTOM_PROVIDER_CREATE_SUBTITLE;
   body.textContent = "";
   body.appendChild(buildCustomProviderOverlayBody(provider));
   applyParkedEdits(body);
   modal.hidden = false;
   lockBackgroundScroll();
-  // The key pool is the reason to open a provider, exactly as on a built-in
-  // card: the panel opens with the rail in front of the reader.
-  loadCustomProviderKeyHealth(provider.provider_id);
-  const close = byId("providerDetailClose");
-  if (close) close.focus();
+  if (provider) {
+    // The key pool is the reason to open a provider, exactly as on a built-in
+    // card: the panel opens with the rail in front of the reader.
+    loadCustomProviderKeyHealth(provider.provider_id);
+  }
+  // A new provider starts at the first field; an existing one at the dialog's
+  // Close button, which is where this dialog has always put focus.
+  const target = provider
+    ? byId("providerDetailClose")
+    : body.querySelector("#cpDisplayName");
+  if (target) target.focus();
 }
 
 /** The panel's caption: status, keys, rotation and the model count. */
@@ -30572,23 +30620,359 @@ function customProviderStatusLine(provider) {
   ].join(" · ");
 }
 
-/** Build the panel's body: the three regions and all nine controls.
+/* The help text the custom provider's settings form carried when it was markup
+   in index.html, word for word: it is what a reader saw beside every control.
+   The incoming-session paragraph is the shared AFFINITY_INCOMING_HELP the
+   built-in panel shows -- one wording for both card kinds. */
+const CUSTOM_PROVIDER_FORM_HELP = {
+  surfaces:
+    "Which wire APIs this host serves. MCC routes each model to the first one " +
+    "that works, and remembers what it proved. Leave Chat Completions ticked " +
+    "on its own unless you know your gateway also answers /responses or " +
+    "/messages — that is what every OpenAI-compatible host speaks. Ticking two " +
+    "or more endpoints enables per-provider and per-model Preferred endpoint " +
+    "selection on the Models page.",
+  mediaOperations:
+    "Which OpenAI media endpoints this host serves, at their standard paths " +
+    "under the base URL. Tick only what your gateway documents: a media rail " +
+    "(Image, Speech, Transcription, Video on Model Config) skips a provider " +
+    "that declares nothing for it, without charging it a failure. None ticked " +
+    "is a chat-only provider.",
+  affinityPreset:
+    "Prefills the name fields below from a documented, observed or unverified " +
+    "preset. It never changes the mode and never saves: choose the mode " +
+    "yourself and press Save.",
+  cacheAffinity:
+    "Optional worker cache affinity across Chat Completions and Responses. " +
+    "Off leaves headers and JSON bodies unchanged; Both sends an opaque " +
+    "restart-stable session digest in the configured body field and the " +
+    "configured header (prompt_cache_key and x-affinity by default). The " +
+    "names below are configurable; the values sent are always a " +
+    "restart-stable 40-character conversation digest.",
+  cacheAffinityHint:
+    "Mistral host detected: consider selecting “Both” for multi-replica " +
+    "prompt cache stickiness. Your selection is never changed automatically.",
+  affinityNames:
+    "Leave empty for the defaults (x-affinity, prompt_cache_key, no session " +
+    "header). The session identity header, when set, carries the same " +
+    "restart-stable conversation digest. Credential, protocol, transport and " +
+    "provider-owned identity header names, and reserved body fields, are " +
+    "refused.",
+};
+
+/** The settings form the custom-provider dialog carries in BOTH modes.
  *
- * `.cp-details`, `.cp-dialect` and the key rail keep their own classes and
- * their own places -- they are what the card used to hold, moved rather than
- * rewritten, which is what makes the completeness proof a count instead of a
- * judgement call.
+ * It is the form the separate Edit surface used to show -- the same ids,
+ * labels, help texts and controls -- built here instead of declared in
+ * index.html, so the panel is its only home and there is one builder for
+ * create and edit alike. The value readers (`customProviderSurfacesValue`,
+ * `customProviderMediaOperationsValue`, `customProviderMediaEncodingsValue`,
+ * `customProviderCacheAffinityValue`, `customProviderCacheAffinityNamesValue`)
+ * and `submitCustomProviderForm` read it through the form element; the POST
+ * and PATCH bodies are therefore the same keys and values, byte for byte.
+ *
+ * `provider === null` builds the "Add custom provider" dialog: empty fields
+ * and the API key input visible. Editing an existing provider prefills every
+ * control from its registry entry and hides the API key field -- the key
+ * lives in the provider's key rail, and a stored key never renders back. */
+function buildCustomProviderSettingsForm(provider) {
+  const form = document.createElement("form");
+  form.id = "customProviderForm";
+  form.className = "cp-form";
+
+  const field = (className, fieldId) => {
+    const wrap = document.createElement("div");
+    wrap.className = className;
+    if (fieldId) wrap.id = fieldId;
+    return wrap;
+  };
+  const help = (id, text, className = "field-description") => {
+    const note = document.createElement("div");
+    note.id = id;
+    note.className = className;
+    note.textContent = text;
+    return note;
+  };
+  const textInput = (id, placeholder) => {
+    const input = document.createElement("input");
+    input.id = id;
+    input.type = "text";
+    input.autocomplete = "off";
+    input.placeholder = placeholder;
+    return input;
+  };
+  const labelFor = (id, text) => {
+    const label = document.createElement("label");
+    label.setAttribute("for", id);
+    const span = document.createElement("span");
+    span.textContent = text;
+    label.appendChild(span);
+    return label;
+  };
+
+  const displayName = textInput("cpDisplayName", "My Provider");
+  const displayNameField = field("field");
+  displayNameField.append(labelFor("cpDisplayName", "Display name"), displayName);
+  form.appendChild(displayNameField);
+
+  const baseUrl = textInput("cpBaseUrl", "https://api.example.com/v1");
+  const baseUrlField = field("field");
+  baseUrlField.append(labelFor("cpBaseUrl", "Base URL"), baseUrl);
+  form.appendChild(baseUrlField);
+
+  // Create mode only: an existing provider's keys live in its key rail, and a
+  // stored key is never rendered into an input.
+  const apiKey = document.createElement("input");
+  apiKey.id = "cpApiKey";
+  apiKey.type = "password";
+  apiKey.autocomplete = "off";
+  apiKey.placeholder = "Paste an API key";
+  apiKey.value = "";
+  const apiKeyField = field("field", "cpApiKeyField");
+  apiKeyField.hidden = Boolean(provider);
+  apiKeyField.append(labelFor("cpApiKey", "API key"), apiKey);
+  form.appendChild(apiKeyField);
+
+  const rotation = document.createElement("select");
+  rotation.id = "cpRotation";
+  ["failover", "single", "round_robin", "least_used"].forEach((value) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value;
+    rotation.appendChild(option);
+  });
+  const rotationField = field("field");
+  rotationField.append(labelFor("cpRotation", "Key rotation"), rotation);
+  form.appendChild(rotationField);
+
+  const proxy = textInput("cpProxy", "http://127.0.0.1:7890");
+  const proxyField = field("field");
+  proxyField.append(labelFor("cpProxy", "Proxy (optional)"), proxy);
+  form.appendChild(proxyField);
+
+  const surfacesLabel = document.createElement("label");
+  surfacesLabel.id = "cpSurfacesLabel";
+  const surfacesLabelText = document.createElement("span");
+  surfacesLabelText.textContent = "Wire APIs";
+  surfacesLabel.appendChild(surfacesLabelText);
+  const surfaces = document.createElement("div");
+  surfaces.id = "cpSurfaces";
+  surfaces.className = "cp-surfaces";
+  surfaces.setAttribute("role", "group");
+  surfaces.setAttribute("aria-labelledby", "cpSurfacesLabel");
+  surfaces.setAttribute("aria-describedby", "desc-cpSurfaces");
+  const surfacesField = field("field cp-form-wide", "cpSurfacesField");
+  surfacesField.append(
+    surfacesLabel,
+    surfaces,
+    help("desc-cpSurfaces", CUSTOM_PROVIDER_FORM_HELP.surfaces),
+  );
+  form.appendChild(surfacesField);
+
+  const mediaLabel = document.createElement("label");
+  mediaLabel.id = "cpMediaOperationsLabel";
+  const mediaLabelText = document.createElement("span");
+  mediaLabelText.textContent = "Media endpoints";
+  mediaLabel.appendChild(mediaLabelText);
+  const mediaOperations = document.createElement("div");
+  mediaOperations.id = "cpMediaOperations";
+  mediaOperations.className = "cp-surfaces";
+  mediaOperations.setAttribute("role", "group");
+  mediaOperations.setAttribute("aria-labelledby", "cpMediaOperationsLabel");
+  mediaOperations.setAttribute("aria-describedby", "desc-cpMediaOperations");
+  const mediaField = field("field cp-form-wide", "cpMediaOperationsField");
+  mediaField.append(
+    mediaLabel,
+    mediaOperations,
+    help("desc-cpMediaOperations", CUSTOM_PROVIDER_FORM_HELP.mediaOperations),
+  );
+  form.appendChild(mediaField);
+
+  const preset = document.createElement("select");
+  preset.id = "cpCacheAffinityPreset";
+  preset.className = "affinity-preset-select";
+  preset.setAttribute("aria-describedby", "desc-cpCacheAffinityPreset");
+  const presetNote = document.createElement("div");
+  presetNote.id = "cpCacheAffinityPresetNote";
+  presetNote.className = "field-description cp-note affinity-preset-note";
+  presetNote.hidden = true;
+  const presetField = field("field", "cpCacheAffinityPresetField");
+  presetField.append(
+    labelFor("cpCacheAffinityPreset", "Preset"),
+    preset,
+    help("desc-cpCacheAffinityPreset", CUSTOM_PROVIDER_FORM_HELP.affinityPreset),
+    presetNote,
+  );
+  form.appendChild(presetField);
+
+  const affinity = document.createElement("select");
+  affinity.id = "cpCacheAffinity";
+  affinity.setAttribute("aria-describedby", "desc-cpCacheAffinity");
+  [
+    ["off", "Off (default)"],
+    ["body", "Body only (prompt_cache_key)"],
+    ["header", "Header only (x-affinity)"],
+    ["both", "Both (prompt_cache_key + x-affinity)"],
+  ].forEach(([value, text]) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    affinity.appendChild(option);
+  });
+  const affinityHint = document.createElement("div");
+  affinityHint.id = "cpCacheAffinityHint";
+  affinityHint.className = "field-description cp-note";
+  affinityHint.hidden = true;
+  affinityHint.textContent = CUSTOM_PROVIDER_FORM_HELP.cacheAffinityHint;
+  const affinityField = field("field cp-form-wide", "cpCacheAffinityField");
+  affinityField.append(
+    labelFor("cpCacheAffinity", "Cache affinity"),
+    affinity,
+    help("desc-cpCacheAffinity", CUSTOM_PROVIDER_FORM_HELP.cacheAffinity),
+    affinityHint,
+  );
+  form.appendChild(affinityField);
+
+  const headerName = textInput("cpCacheAffinityHeaderName", "x-affinity");
+  headerName.setAttribute("aria-describedby", "desc-cpCacheAffinityNames");
+  const bodyKey = textInput("cpCacheAffinityBodyKey", "prompt_cache_key");
+  bodyKey.setAttribute("aria-describedby", "desc-cpCacheAffinityNames");
+  const sessionHeader = textInput("cpCacheAffinitySessionHeader", "e.g. x-session-id");
+  sessionHeader.setAttribute("aria-describedby", "desc-cpCacheAffinityNames");
+  const namesField = field(
+    "field cp-affinity-names cp-form-wide",
+    "cpCacheAffinityNamesField",
+  );
+  namesField.append(
+    labelFor("cpCacheAffinityHeaderName", "Affinity header name"),
+    headerName,
+    labelFor("cpCacheAffinityBodyKey", "Affinity body field"),
+    bodyKey,
+    labelFor("cpCacheAffinitySessionHeader", "Session identity header (optional)"),
+    sessionHeader,
+    help("desc-cpCacheAffinityNames", CUSTOM_PROVIDER_FORM_HELP.affinityNames),
+  );
+  form.appendChild(namesField);
+
+  const incomingLabel = document.createElement("label");
+  incomingLabel.className = "cp-affinity-check";
+  incomingLabel.setAttribute("for", "cpCacheAffinityIncoming");
+  const incoming = document.createElement("input");
+  incoming.id = "cpCacheAffinityIncoming";
+  incoming.type = "checkbox";
+  incoming.setAttribute("aria-describedby", "desc-cpCacheAffinityIncoming");
+  const incomingText = document.createElement("span");
+  incomingText.textContent = "Preserve incoming session id";
+  incomingLabel.append(incoming, incomingText);
+  const incomingField = field("field cp-form-wide", "cpCacheAffinityIncomingField");
+  incomingField.append(
+    incomingLabel,
+    help("desc-cpCacheAffinityIncoming", AFFINITY_INCOMING_HELP),
+  );
+  form.appendChild(incomingField);
+
+  const actions = document.createElement("div");
+  actions.className = "cp-form-actions";
+  const submit = document.createElement("button");
+  submit.id = "cpSubmitButton";
+  submit.className = "primary-button";
+  submit.type = "submit";
+  submit.textContent = provider ? "Save changes" : "Add provider";
+  const cancel = document.createElement("button");
+  cancel.id = "cpCancelButton";
+  cancel.className = "secondary-button";
+  cancel.type = "button";
+  cancel.textContent = "Cancel";
+  actions.append(submit, cancel);
+  form.appendChild(actions);
+
+  // Prefill from the provider exactly as the separate Edit form did; in create
+  // mode every field starts at its default and the API key field is shown.
+  displayName.value = provider ? provider.display_name : "";
+  baseUrl.value = provider ? provider.base_url : "";
+  rotation.value = provider ? provider.credential_rotation : "failover";
+  proxy.value = provider && provider.proxy ? provider.proxy : "";
+  renderCustomProviderSurfaces(provider, form);
+  renderCustomProviderMediaOperations(provider, form);
+  renderCustomProviderCacheAffinity(provider, form);
+  updateCustomProviderCacheAffinityHint(form);
+
+  baseUrl.addEventListener("input", () => updateCustomProviderCacheAffinityHint(form));
+  // 8.89.0: the mode option labels name the configured field names as you type.
+  [headerName, bodyKey].forEach((input) => {
+    input.addEventListener("input", () => refreshCustomProviderAffinityLabels(form));
+  });
+  // Cancel discards: it closes the dialog, and closing clears the body -- the
+  // nodes and every unsubmitted value go with it; reopening draws the stored
+  // provider. Save is the form's own submit (the button is type="submit").
+  cancel.addEventListener("click", () => closeProviderOverlay());
+  form.addEventListener("submit", (event) =>
+    submitCustomProviderForm(event, provider, form),
+  );
+  return form;
+}
+
+/** Snapshot the custom settings form's live values before the dialog body is
+ *  rebuilt, and write them back into the rebuilt form.
+ *
+ *  `refreshProviderOverlay()` rebuilds the body whenever the page re-renders
+ *  under the open dialog -- a key added, a dialect saved, a listing reload --
+ *  exactly as it does for a built-in card. A built-in card's edits are parked
+ *  by setting (`parkEditedControls`, [data-key]); this form's controls carry
+ *  no data-key (the page's Apply must never see them), so its unsubmitted
+ *  values are carried across by control id instead. Closing the dialog drops
+ *  the nodes and with them every unsubmitted value -- Cancel discards. */
+function readCustomProviderFormDraft(body) {
+  const form = body ? body.querySelector("#customProviderForm") : null;
+  if (!form) return null;
+  const draft = {};
+  form.querySelectorAll("input[id], select[id]").forEach((control) => {
+    draft[control.id] =
+      control.type === "checkbox" ? Boolean(control.checked) : control.value;
+  });
+  return draft;
+}
+
+function restoreCustomProviderFormDraft(body, draft) {
+  if (!body || !draft) return;
+  Object.entries(draft).forEach(([id, value]) => {
+    const control = body.querySelector(`#customProviderForm [id="${id}"]`);
+    if (!control) return;
+    if (control.type === "checkbox") control.checked = Boolean(value);
+    else control.value = value;
+  });
+}
+
+/** Build the panel's body for one custom provider, or for a new one.
+ *
+ * `provider === null` is the create dialog ("Add custom provider"): there is
+ * no registry entry yet, so no base URL line, no details line, no key rail, no
+ * dialect and nothing to disable or delete -- the settings form, with the API
+ * key input visible, is the whole body.
+ *
+ * For an existing provider the separate Edit form is gone: its settings are
+ * the `#customProviderForm` section right under the summary lines, built by
+ * `buildCustomProviderSettingsForm` -- one builder for both modes, never a
+ * second copy of the fields. `.cp-details`, `.cp-dialect` and the key rail
+ * keep their own classes and their own places -- they are what the card used
+ * to hold, moved rather than rewritten, which is what makes the completeness
+ * proof a count instead of a judgement call.
  *
  * ORDER MATTERS: Delete and Disable are the last thing in the body, after the
- * dialect block and its own destructive control ("Forget everything learned"),
- * and the only control near the top is settings. A mis-click on Delete inside
- * a panel is a data loss, so the two are nowhere near the dialog's primary
- * position (top-left of the body, where the first control sits) and nowhere
- * near each other. `tests/api/test_admin_custom_cards_jsdom.py` asserts the
- * distance in the rendered body. */
+ * settings form, the key rail, the dialect block and its own destructive
+ * control ("Forget everything learned"). A mis-click on Delete inside a panel
+ * is a data loss, so the two are nowhere near the dialog's primary position
+ * (top-left of the body, where the first control sits) and nowhere near each
+ * other. `tests/api/test_admin_custom_cards_jsdom.py` asserts the distance in
+ * the rendered body. */
 function buildCustomProviderOverlayBody(provider) {
   const body = document.createElement("section");
   body.className = "pv-detail cp-detail";
+
+  if (!provider) {
+    body.appendChild(buildCustomProviderSettingsForm(null));
+    return body;
+  }
 
   const meta = document.createElement("p");
   meta.className = "provider-meta provider-detail-summary cp-base-url";
@@ -30599,6 +30983,9 @@ function buildCustomProviderOverlayBody(provider) {
   details.className = "cp-details";
   details.textContent = customProviderDetailsText(provider);
   body.appendChild(details);
+
+  // Every control the separate Edit form held, inside the dialog.
+  body.appendChild(buildCustomProviderSettingsForm(provider));
 
   const keyList = keyRailList("cp-key-list");
   (provider.masked_keys || []).forEach((masked, index) => {
@@ -30639,15 +31026,6 @@ function buildCustomProviderOverlayBody(provider) {
   const actions = document.createElement("div");
   actions.className = "pv-detail-actions cp-actions";
 
-  const editButton = document.createElement("button");
-  editButton.type = "button";
-  // ``cp-edit`` beside the shared class so the gesture is addressable: every
-  // other control on this card already is, and a test that has to find "Edit"
-  // by its label is a test that breaks when the label is translated.
-  editButton.className = "secondary-button cp-edit";
-  editButton.textContent = "Edit";
-  editButton.addEventListener("click", () => openCustomProviderForm(provider));
-
   // Enable/disable lives here, not only in the API. Disabling a provider a
   // MODEL* route names used to take the whole Settings object down; it now
   // pauses those chain entries, and the gesture that does it has to be
@@ -30668,7 +31046,7 @@ function buildCustomProviderOverlayBody(provider) {
     deleteCustomProvider(provider, deleteButton),
   );
 
-  actions.append(editButton, toggleButton, deleteButton);
+  actions.append(toggleButton, deleteButton);
   body.appendChild(actions);
   return body;
 }
@@ -30855,7 +31233,7 @@ async function loadCustomProviderKeyHealth(providerId) {
     providerOverlayOpen && providerOverlayOpen.kind === "custom"
       ? providerOverlayOpen
       : null;
-  if (!open || open.provider.provider_id !== providerId) return;
+  if (!open || !open.provider || open.provider.provider_id !== providerId) return;
   const card = byId("providerDetailBody");
   if (!card) return;
   const rows = card.querySelectorAll(".cp-key-row");
@@ -31083,7 +31461,7 @@ function updateCustomProviderCard(providerId, status, label, metaText, modelCoun
     providerOverlayOpen && providerOverlayOpen.kind === "custom"
       ? providerOverlayOpen
       : null;
-  if (open && provider && open.provider.provider_id === providerId) {
+  if (open && open.provider && provider && open.provider.provider_id === providerId) {
     open.provider = provider;
     const details = document.querySelector("#providerDetailBody .cp-details");
     if (details) details.textContent = customProviderDetailsText(provider);
@@ -31235,35 +31613,20 @@ async function deleteCustomProvider(provider, button) {
   }
 }
 
-function openCustomProviderForm(provider) {
-  state.editingCustomProviderId = provider ? provider.provider_id : null;
-  byId("cpDisplayName").value = provider ? provider.display_name : "";
-  byId("cpBaseUrl").value = provider ? provider.base_url : "";
-  byId("cpApiKey").value = "";
-  byId("cpApiKeyField").hidden = Boolean(provider);
-  byId("cpRotation").value = provider ? provider.credential_rotation : "failover";
-  byId("cpProxy").value = provider && provider.proxy ? provider.proxy : "";
-  renderCustomProviderSurfaces(provider);
-  renderCustomProviderMediaOperations(provider);
-  renderCustomProviderCacheAffinity(provider);
-  updateCustomProviderCacheAffinityHint();
-  byId("cpSubmitButton").textContent = provider ? "Save changes" : "Add provider";
-  byId("customProviderForm").hidden = false;
-  byId("cpDisplayName").focus();
-}
-
-function closeCustomProviderForm() {
-  byId("customProviderForm").hidden = true;
-  state.editingCustomProviderId = null;
-}
-
-async function submitCustomProviderForm(event) {
+/** Save the custom provider settings form: PATCH for an existing provider,
+ *  POST for a new one, with the same JSON keys, values and order the separate
+ *  Edit form submitted. Every value is read from `form` -- the element the
+ *  open dialog built -- and the value readers are the same functions as
+ *  before. On success the dialog closes and the card list refreshes; a
+ *  client-side refusal or an API error leaves the dialog open with the message
+ *  in the page banner. */
+async function submitCustomProviderForm(event, provider, form) {
   event.preventDefault();
-  const editingId = state.editingCustomProviderId;
-  const button = byId("cpSubmitButton");
+  const editingId = provider ? provider.provider_id : null;
+  const button = form.querySelector("#cpSubmitButton");
   // 8.89.0: the same refusal rules the server applies, checked here first so
   // a bad name is answered without a round trip.
-  const affinityNames = customProviderCacheAffinityNamesValue();
+  const affinityNames = customProviderCacheAffinityNamesValue(form);
   const affinityRules = affinityValidation();
   const affinityProblem =
     affinityNameProblem(
@@ -31284,18 +31647,21 @@ async function submitCustomProviderForm(event) {
   button.disabled = true;
   let failedDiscovery = null;
   try {
+    const fields = {
+      display_name: form.querySelector("#cpDisplayName").value,
+      base_url: form.querySelector("#cpBaseUrl").value,
+      credential_rotation: form.querySelector("#cpRotation").value,
+      proxy: form.querySelector("#cpProxy").value,
+      surfaces: customProviderSurfacesValue(form),
+      media_operations: customProviderMediaOperationsValue(form),
+      media_encodings: customProviderMediaEncodingsValue(form),
+      cache_affinity: customProviderCacheAffinityValue(form),
+    };
     if (editingId) {
       await api(`/admin/api/custom-providers/${editingId}`, {
         method: "PATCH",
         body: JSON.stringify({
-          display_name: byId("cpDisplayName").value,
-          base_url: byId("cpBaseUrl").value,
-          credential_rotation: byId("cpRotation").value,
-          proxy: byId("cpProxy").value,
-          surfaces: customProviderSurfacesValue(),
-          media_operations: customProviderMediaOperationsValue(),
-          media_encodings: customProviderMediaEncodingsValue(),
-          cache_affinity: customProviderCacheAffinityValue(),
+          ...fields,
           ...affinityNames,
         }),
       });
@@ -31304,15 +31670,15 @@ async function submitCustomProviderForm(event) {
       const result = await api("/admin/api/custom-providers", {
         method: "POST",
         body: JSON.stringify({
-          display_name: byId("cpDisplayName").value,
-          base_url: byId("cpBaseUrl").value,
-          api_key: byId("cpApiKey").value,
-          credential_rotation: byId("cpRotation").value,
-          proxy: byId("cpProxy").value,
-          surfaces: customProviderSurfacesValue(),
-          media_operations: customProviderMediaOperationsValue(),
-          media_encodings: customProviderMediaEncodingsValue(),
-          cache_affinity: customProviderCacheAffinityValue(),
+          display_name: fields.display_name,
+          base_url: fields.base_url,
+          api_key: form.querySelector("#cpApiKey").value,
+          credential_rotation: fields.credential_rotation,
+          proxy: fields.proxy,
+          surfaces: fields.surfaces,
+          media_operations: fields.media_operations,
+          media_encodings: fields.media_encodings,
+          cache_affinity: fields.cache_affinity,
           ...affinityNames,
         }),
       });
@@ -31344,7 +31710,9 @@ async function submitCustomProviderForm(event) {
         ...result.models.map((model) => `${result.provider_id}/${model}`),
       ]);
     }
-    closeCustomProviderForm();
+    // Saved: close the dialog (closing clears the body; reopening draws the
+    // stored provider) and refresh the card list.
+    closeProviderOverlay();
     await loadCustomProviders();
     invalidateUsageSnapshot();
     // The list response knows the catalogue is empty but not *why*. Without
@@ -31366,17 +31734,12 @@ async function submitCustomProviderForm(event) {
   }
 }
 
+// "Add custom provider" opens the same panel in create mode. The form's own
+// listeners (submit, Cancel, the affinity hint and the mode-label refresh) are
+// attached by buildCustomProviderSettingsForm each time the dialog builds it.
 byId("addCustomProviderButton").addEventListener("click", () =>
-  openCustomProviderForm(null),
+  openCustomProviderOverlay(null, byId("addCustomProviderButton")),
 );
-byId("cpCancelButton").addEventListener("click", closeCustomProviderForm);
-byId("cpBaseUrl").addEventListener("input", updateCustomProviderCacheAffinityHint);
-// 8.89.0: the mode option labels name the configured field names as you type.
-["cpCacheAffinityHeaderName", "cpCacheAffinityBodyKey"].forEach((id) => {
-  const input = byId(id);
-  if (input) input.addEventListener("input", refreshCustomProviderAffinityLabels);
-});
-byId("customProviderForm").addEventListener("submit", submitCustomProviderForm);
 
 /* --------------------------------------------------------------------- */
 /* Version / self-update                                                 */

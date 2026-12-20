@@ -2804,6 +2804,18 @@ def test_a_create_with_a_failed_discovery_does_not_render_a_healthy_card(
     assert card["failedDetails"].endswith("0 models")
     assert "model discovery failed" in card["message"]
     assert "Refresh models" in card["message"]
+    # 8.92.0: the create ran through the shared dialog -- "Add custom
+    # provider" opened it in create mode with the form inside and the API key
+    # input visible, and the successful save closed it again.
+    assert card["createDialog"] == {
+        "opened": True,
+        "title": "Add custom provider",
+        "formInsideDialog": True,
+        "apiKeyVisible": True,
+        "currentClosed": True,
+    }
+    # And there is no Edit button left in the panel that opened for the edit.
+    assert card["editButtonPresent"] is False
 
 
 def test_the_custom_card_shows_the_dialect_its_host_was_measured_speaking(
@@ -2864,6 +2876,73 @@ def test_ticking_a_door_on_the_card_submits_it(rendered) -> None:
         "chat_completions",
         "responses",
         "messages",
+    ]
+
+
+def test_the_save_payload_is_byte_identical_to_the_old_form_submit(rendered) -> None:
+    """8.92.0: Save submits the same POST / PATCH the separate Edit form did --
+    the same keys in the same wire order and the same values. Measured against
+    the base tree (ba353822): the bodies below are byte-for-byte what the old
+    two-step flow recorded for the same inputs."""
+    card = rendered["customProviders"]
+
+    assert card["createdBody"] == {
+        "display_name": "Bad AI",
+        "base_url": "https://bad.example/v1",
+        "api_key": "sk-test-key",
+        "credential_rotation": "failover",
+        "proxy": "",
+        "surfaces": ["chat_completions"],
+        "media_operations": [],
+        "media_encodings": {},
+        "cache_affinity": "off",
+        "cache_affinity_header_name": "",
+        "cache_affinity_body_key": "",
+        "cache_affinity_session_header": "",
+        "cache_affinity_incoming": False,
+    }
+    assert list(card["createdBody"]) == [
+        "display_name",
+        "base_url",
+        "api_key",
+        "credential_rotation",
+        "proxy",
+        "surfaces",
+        "media_operations",
+        "media_encodings",
+        "cache_affinity",
+        "cache_affinity_header_name",
+        "cache_affinity_body_key",
+        "cache_affinity_session_header",
+        "cache_affinity_incoming",
+    ]
+    assert card["patchedBody"] == {
+        "display_name": "Acme",
+        "base_url": "https://api.acme.example/v1",
+        "credential_rotation": "failover",
+        "proxy": "",
+        "surfaces": ["chat_completions", "responses", "messages"],
+        "media_operations": ["speech", "transcribe"],
+        "media_encodings": {"transcribe": "json"},
+        "cache_affinity": "both",
+        "cache_affinity_header_name": "",
+        "cache_affinity_body_key": "",
+        "cache_affinity_session_header": "",
+        "cache_affinity_incoming": False,
+    }
+    assert list(card["patchedBody"]) == [
+        "display_name",
+        "base_url",
+        "credential_rotation",
+        "proxy",
+        "surfaces",
+        "media_operations",
+        "media_encodings",
+        "cache_affinity",
+        "cache_affinity_header_name",
+        "cache_affinity_body_key",
+        "cache_affinity_session_header",
+        "cache_affinity_incoming",
     ]
 
 
@@ -16142,8 +16221,20 @@ def test_jsdom_cache_affinity_labels_follow_names_and_saves_validate(
 def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
     cache_affinity_ui: dict,
 ) -> None:
+    """8.92.0: the custom form is the dialog's own body -- "Add custom
+    provider" opens it in create mode, Save is its submit button, and the
+    POST / PATCH bodies are the same keys, values and order as the separate
+    Edit form sent."""
     fields = cache_affinity_ui["customFields"]
-    assert fields["formVisible"] is True
+    assert fields["dialogOpen"] is True
+    assert fields["title"] == "Add custom provider"
+    assert fields["subtitle"] == "New custom provider"
+    assert fields["formInsideDialog"] is True
+    assert fields["apiKeyVisible"] is True
+    assert fields["apiKeyType"] == "password"
+    assert fields["submitType"] == "submit"
+    assert fields["submitInForm"] is True
+    assert fields["editButtonPresent"] is False
     assert fields["hasHeaderName"] is True
     assert fields["hasBodyKey"] is True
     assert fields["hasSessionHeader"] is True
@@ -16155,24 +16246,58 @@ def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
 
     refused = cache_affinity_ui["customInvalidRefusal"]
     assert refused["posted"] == 0
-    assert refused["formStillOpen"] is True
+    assert refused["dialogStillOpen"] is True
+    assert refused["formStillPresent"] is True
     assert "credential, protocol or transport header" in refused["message"]
     assert "error" in refused["messageClass"]
 
     created = cache_affinity_ui["customCreated"]
-    assert created["formClosed"] is True
+    assert created["dialogClosed"] is True
+    assert created["formGone"] is True
     (post,) = created["posted"]
     assert post["path"] == "/admin/api/custom-providers"
     assert post["method"] == "POST"
     body = post["body"]
-    assert body["cache_affinity"] == "both"
-    assert body["cache_affinity_header_name"] == "X-New-Aff"
-    assert body["cache_affinity_body_key"] == "new_key"
-    assert body["cache_affinity_session_header"] == "x-session-id"
-    assert body["cache_affinity_incoming"] is True
+    # The whole create body, keys in wire order: what the old form submit sent.
+    assert body == {
+        "display_name": "New House",
+        "base_url": "https://new.example/v1",
+        "api_key": "sk-new-9999",
+        "credential_rotation": "failover",
+        "proxy": "",
+        "surfaces": ["chat_completions"],
+        "media_operations": [],
+        "media_encodings": {},
+        "cache_affinity": "both",
+        "cache_affinity_header_name": "X-New-Aff",
+        "cache_affinity_body_key": "new_key",
+        "cache_affinity_session_header": "x-session-id",
+        "cache_affinity_incoming": True,
+    }
+    assert list(body) == [
+        "display_name",
+        "base_url",
+        "api_key",
+        "credential_rotation",
+        "proxy",
+        "surfaces",
+        "media_operations",
+        "media_encodings",
+        "cache_affinity",
+        "cache_affinity_header_name",
+        "cache_affinity_body_key",
+        "cache_affinity_session_header",
+        "cache_affinity_incoming",
+    ]
 
     patched = cache_affinity_ui["customPatched"]
     prefill = patched["prefill"]
+    assert prefill["dialogOpen"] is True
+    assert prefill["editButtonPresent"] is False
+    assert prefill["apiKeyHidden"] is True
+    assert prefill["displayName"] == "Single House"
+    assert prefill["baseUrl"] == "https://single.example/v1"
+    assert prefill["rotation"] == "failover"
     assert prefill["mode"] == "both"
     assert prefill["headerName"] == "X-Custom-Aff"
     assert prefill["bodyKey"] == "custom_key"
@@ -16187,11 +16312,35 @@ def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
     (patch,) = patched["posted"]
     assert patch["path"] == "/admin/api/custom-providers/custom_house"
     assert patch["method"] == "PATCH"
-    assert patch["body"]["cache_affinity"] == "both"
-    assert patch["body"]["cache_affinity_header_name"] == "X-Custom-Aff"
-    assert patch["body"]["cache_affinity_body_key"] == "custom_key"
-    assert patch["body"]["cache_affinity_session_header"] == ""
-    assert patch["body"]["cache_affinity_incoming"] is True
+    assert patch["body"] == {
+        "display_name": "Single House",
+        "base_url": "https://single.example/v1",
+        "credential_rotation": "failover",
+        "proxy": "",
+        "surfaces": ["chat_completions"],
+        "media_operations": [],
+        "media_encodings": {},
+        "cache_affinity": "both",
+        "cache_affinity_header_name": "X-Custom-Aff",
+        "cache_affinity_body_key": "custom_key",
+        "cache_affinity_session_header": "",
+        "cache_affinity_incoming": True,
+    }
+    assert list(patch["body"]) == [
+        "display_name",
+        "base_url",
+        "credential_rotation",
+        "proxy",
+        "surfaces",
+        "media_operations",
+        "media_encodings",
+        "cache_affinity",
+        "cache_affinity_header_name",
+        "cache_affinity_body_key",
+        "cache_affinity_session_header",
+        "cache_affinity_incoming",
+    ]
+    assert patched["dialogClosed"] is True
 
     assert "cache affinity both" in cache_affinity_ui["cardDetails"]
 
@@ -16357,8 +16506,16 @@ def test_jsdom_cache_affinity_saved_custom_value_survives_a_preset_then_cancel(
     )
     assert cancel["postedWhileChoosing"] == 0
 
-    # Cancelling and reopening the card shows the saved values, not a preset's.
-    assert cancel["formOpen"] is True
+    # 8.92.0: Cancel discards -- the dialog closes and its body (the form)
+    # is cleared without a single write; reopening the card shows the saved
+    # values, not a preset's, because the panel builds the form from the
+    # stored provider each time it opens.
+    assert cancel["cancelClosed"] == {
+        "dialogClosed": True,
+        "bodyCleared": True,
+        "formGone": True,
+    }
+    assert cancel["dialogOpenAfterReopen"] is True
     assert cancel["afterCancel"] == {
         "mode": "both",
         "headerName": "X-Custom-Aff",
