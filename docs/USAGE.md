@@ -3281,9 +3281,50 @@ session headers and `x-affinity` -- each labelled documented, observed on the
 wire or unverified with its note, never changing the mode, never saving, and
 never overwriting a saved choice (the Custom option changes no field).
 
-**Incoming session preservation** (forwarding a client's own session header
-value) is deliberately not part of this release: the flag in the policy schema
-ships off and inert, and a write that sets it is refused.
+**Incoming session preservation (8.91.0).** Every supported card's
+**Cache affinity & session** section carries a **Preserve incoming session
+id** toggle, **off by default**. When on, the value written into the
+configured affinity header, the configured affinity body field (never on the
+Anthropic `messages` surface) and the optional session identity header is the
+client's own inbound session id instead of MCC's restart-stable digest; the
+configured field names are unchanged -- the same value goes to whichever
+outputs you configured, and header and body agree. With the toggle off (the
+default) every byte is identical to 8.90.0.
+
+- **What is forwarded, in order.** One value, resolved once per request:
+  1. the first non-empty inbound session header, in MCC's affinity order:
+     `x-claude-code-session-id`, `x-session-affinity`, `x-session-id`,
+     `session-id`, `session_id`, `thread-id`, `anthropic-session-id`,
+     `x-anthropic-session-id`, `claude-session-id`, `x-claude-session-id`,
+     `x-opencode-session`;
+  2. else the `_session_<id>` tail of `metadata.user_id`;
+  3. else `metadata.session_id`.
+  The first source that supplies a value decides: if it is unusable, MCC
+  falls back to the digest (metadata is not consulted behind a header the
+  client did send).
+- **Validation.** The value is trimmed and must be 1–256 printable ASCII
+  (0x20–0x7E); CR/LF, other control characters, non-ASCII text, an empty or
+  over-long value, and the literal words `null`/`undefined` are refused. An
+  invalid or missing value falls back to the existing digest (prefixed `mcc`
+  + `-aff-`) -- never an empty header, never the raw invalid value, never a
+  truncated id.
+- **Privacy.** A raw session id is not a credential, but forwarding it tells
+  the provider which requests belong to one conversation and links them to
+  your client; the same raw id sent to several providers with the toggle on
+  can be correlated across them. Forwarding `x-claude-code-session-id`
+  specifically makes MCC present the client's own session identity even
+  though MCC is not Claude Code. MCC therefore keeps the toggle per provider
+  and off by default. The forwarded value never appears in MCC's own logs or
+  wire records: the wire snapshot, body summary, upstream error text and
+  stored error message record it as `<redacted>` (the header name is kept).
+- **Protected providers.** The toggle is read-only on the protected cards and
+  refused in code for `chatgpt_oauth` (and the `openai` alias),
+  `anthropic_oauth`, `antigravity_oauth`, `opencode`, `opencode_go`,
+  `mistral_vibe`, `mistral` and `anthropic`; their dedicated mechanisms keep
+  their own behaviour. Command Code's own `CommandCode-Session-Id` header
+  keeps its setting and value source (`COMMANDCODE_SESSION_IDENTITY`); the
+  toggle there applies only to the generic affinity header/body fields it may
+  add.
 
 <a id="using-mistral-models"></a>
 

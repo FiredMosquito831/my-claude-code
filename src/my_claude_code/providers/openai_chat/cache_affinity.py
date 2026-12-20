@@ -26,7 +26,9 @@ from my_claude_code.core.client_fingerprint import (
     MAX_CHATGPT_SESSION_CHARS,
     current_affinity_session_id,
     current_commandcode_session_id,
+    current_incoming_session_id,
 )
+from my_claude_code.core.diagnostics import register_sensitive_values
 
 #: HTTP header carrying worker cache affinity for Mistral & opted-in custom hosts.
 CACHE_AFFINITY_HEADER_NAME = "x-affinity"
@@ -58,6 +60,11 @@ SESSION_IDENTITY_MAX_CHARS = AFFINITY_VALUE_MAX_CHARS
 #: ``user_<hash>_account_<uuid>_session_<uuid>``: matches ``core/request_origin.py``.
 _METADATA_SESSION_TAIL = re.compile(r"(?:^|_)session_(?P<value>[0-9A-Za-z-]{8,128})$")
 
+#: Literal words an inbound session value never forwards (8.91.0): a client
+#: that fills the header with JavaScript's ``null``/``undefined`` meant no id.
+#: Compared case-insensitively after trimming.
+_INCOMING_REJECTED_LITERALS: frozenset[str] = frozenset({"null", "undefined"})
+
 
 @dataclass(frozen=True, slots=True)
 class CacheAffinitySpec:
@@ -73,6 +80,10 @@ class CacheAffinitySpec:
     send_body_key: bool = True
     enabled: Callable[[], bool] | None = None
     body_key: str = AFFINITY_DEFAULT_BODY_KEY
+    #: 8.91.0: opt-in incoming client session preservation. When on, the value
+    #: written here is the validated inbound client session id when there is a
+    #: usable one, else MCC's digest -- never an empty or invalid value.
+    incoming: bool = False
 
     def is_active(self) -> bool:
         """Whether cache affinity is enabled for the current request."""
@@ -100,6 +111,11 @@ class SessionIdentitySpec:
     enabled: Callable[[], bool] | None = None
     preserve_inbound: bool = True
     last_resort_uuid: bool = True
+    #: 8.91.0: opt-in incoming client session preservation for a generic
+    #: session header (`resolve_affinity_for_surface` sets this from the shared
+    #: policy). The dedicated declarations above keep their own sources; a
+    #: value that is present but unusable falls back to the MCC digest.
+    incoming: bool = False
 
     def is_active(self) -> bool:
         """Whether the session-identity header is sent on this request."""
@@ -168,6 +184,7 @@ def resolve_affinity_for_surface(
                     header_name=header_name,
                     send_body_key=send_body_key,
                     body_key=generic.body_key,
+                    incoming=generic.incoming,
                 )
         if (
             session is None
@@ -178,6 +195,7 @@ def resolve_affinity_for_surface(
                 header_name=generic.session_header,
                 preserve_inbound=False,
                 last_resort_uuid=False,
+                incoming=generic.incoming,
             )
     return ResolvedAffinity(cache_affinity=affinity, session_identity=session)
 
@@ -187,26 +205,37 @@ def cache_affinity_spec_for_mode(
     *,
     header_name: str | None = None,
     body_key: str | None = None,
+    incoming: bool = False,
 ) -> CacheAffinitySpec | None:
     """Build a :class:`CacheAffinitySpec` for one custom-provider mode.
 
     ``header_name`` and ``body_key`` (8.89.0) are the configurable names; the
-    defaults are today's ``x-affinity`` and ``prompt_cache_key``.
+    defaults are today's ``x-affinity`` and ``prompt_cache_key``. ``incoming``
+    (8.91.0) is the custom card's opt-in incoming session preservation.
     """
     normalized = str(mode or "").strip().lower()
     resolved_header = header_name or CACHE_AFFINITY_HEADER_NAME
     resolved_body = body_key or AFFINITY_DEFAULT_BODY_KEY
     if normalized == "body":
         return CacheAffinitySpec(
-            header_name=None, send_body_key=True, body_key=resolved_body
+            header_name=None,
+            send_body_key=True,
+            body_key=resolved_body,
+            incoming=incoming,
         )
     if normalized == "header":
         return CacheAffinitySpec(
-            header_name=resolved_header, send_body_key=False, body_key=resolved_body
+            header_name=resolved_header,
+            send_body_key=False,
+            body_key=resolved_body,
+            incoming=incoming,
         )
     if normalized == "both":
         return CacheAffinitySpec(
-            header_name=resolved_header, send_body_key=True, body_key=resolved_body
+            header_name=resolved_header,
+            send_body_key=True,
+            body_key=resolved_body,
+            incoming=incoming,
         )
     return None
 
@@ -374,6 +403,107 @@ def resolve_affinity_digest(
     return f"{CACHE_AFFINITY_DIGEST_PREFIX}{digest}"
 
 
+def valid_incoming_session_value(value: object) -> str | None:
+    """``value`` trimmed when it is a usable 1-256 printable-ASCII session id.
+
+    The incoming-preservation validator (8.91.0): the 1-256 printable ASCII
+    (0x20..0x7E) bound the Command Code Provider API states, rejecting CR/LF
+    and every other control character, non-ASCII text, an empty value and the
+    literal ``null`` / ``undefined`` words a broken client fills a header with.
+    """
+    cleaned = valid_affinity_value(value)
+    if cleaned is None:
+        return None
+    if cleaned.lower() in _INCOMING_REJECTED_LITERALS:
+        return None
+    return cleaned
+
+
+def _request_metadata(
+    request_or_body: MessagesRequest | Mapping[str, Any] | None,
+) -> object:
+    if isinstance(request_or_body, MessagesRequest):
+        return request_or_body.metadata
+    if isinstance(request_or_body, Mapping):
+        return request_or_body.get("metadata")
+    return None
+
+
+def resolve_incoming_session_id(
+    request_or_body: MessagesRequest | Mapping[str, Any] | None,
+) -> str | None:
+    """The validated inbound client session id to preserve, or ``None``.
+
+    One value, resolved by explicit source precedence -- the first source that
+    supplies a value wins, and a value that fails validation yields ``None``
+    (the caller then falls back to :func:`resolve_affinity_digest`; an invalid
+    value is never forwarded, and an over-long one is never cut into a
+    different valid-looking id):
+
+    1. the inbound session header MCC already reads for the affinity seed, in
+       ``_CHATGPT_SESSION_HEADERS`` order: ``x-claude-code-session-id``,
+       ``x-session-affinity``, ``x-session-id``, ``session-id``,
+       ``session_id``, ``thread-id``, ``anthropic-session-id``,
+       ``x-anthropic-session-id``, ``claude-session-id``,
+       ``x-claude-session-id``, ``x-opencode-session``
+       (``current_incoming_session_id()``, kept uncut for the length check);
+    2. ``metadata.user_id`` tail ``_session_<id>``;
+    3. ``metadata.session_id``.
+    """
+    header_value = current_incoming_session_id()
+    if isinstance(header_value, str) and header_value.strip():
+        return valid_incoming_session_value(header_value)
+    metadata = _request_metadata(request_or_body)
+    if isinstance(metadata, Mapping):
+        user_id = metadata.get("user_id")
+        if isinstance(user_id, str) and user_id.strip():
+            match = _METADATA_SESSION_TAIL.search(user_id.strip())
+            if match:
+                return valid_incoming_session_value(match.group("value"))
+        meta_session_id = metadata.get("session_id")
+        if isinstance(meta_session_id, str) and meta_session_id.strip():
+            return valid_incoming_session_value(meta_session_id)
+    return None
+
+
+def _preserved_incoming_value(
+    request_or_body: MessagesRequest | Mapping[str, Any] | None,
+) -> str | None:
+    """:func:`resolve_incoming_session_id` plus redaction registration.
+
+    A forwarded value is registered for the rest of the request's context
+    (:func:`~my_claude_code.core.diagnostics.register_sensitive_values`), so
+    the request's own wire record, body summary, upstream error text and
+    stored error message show ``<redacted>`` instead of the raw client id.
+    Nothing is registered while no policy sets ``incoming``.
+    """
+    incoming = resolve_incoming_session_id(request_or_body)
+    if incoming is not None:
+        register_sensitive_values((incoming,))
+    return incoming
+
+
+def resolve_affinity_value(
+    spec: CacheAffinitySpec | None,
+    request_or_body: MessagesRequest | Mapping[str, Any] | None,
+) -> str | None:
+    """The value one active :class:`CacheAffinitySpec` writes, or ``None``.
+
+    ``incoming=False`` (the default): the existing restart-stable digest,
+    byte-identical to every release before this one. ``incoming=True``: the
+    validated inbound client session id when the client supplied a usable one,
+    else the same digest fallback. ``None`` when the spec is inactive or no
+    seed exists at all.
+    """
+    if spec is None or not spec.is_active():
+        return None
+    if spec.incoming:
+        incoming = _preserved_incoming_value(request_or_body)
+        if incoming is not None:
+            return incoming
+    return resolve_affinity_digest(request_or_body)
+
+
 def apply_cache_affinity_body(
     body: dict[str, Any],
     request: MessagesRequest,
@@ -384,12 +514,12 @@ def apply_cache_affinity_body(
     """Set ``body[spec.body_key]`` when ``spec`` sends it and the seed is non-empty."""
     if spec is None or not spec.is_active():
         return None
-    digest = resolve_affinity_digest(request)
-    if digest is None:
+    value = resolve_affinity_value(spec, request)
+    if value is None:
         return None
     if spec.send_body_key and spec.body_key not in unsupported_body_keys:
-        body.setdefault(spec.body_key, digest)
-    return digest
+        body.setdefault(spec.body_key, value)
+    return value
 
 
 def cache_affinity_headers(
@@ -407,7 +537,7 @@ def cache_affinity_headers(
         if isinstance(existing, str) and existing.strip():
             resolved = existing.strip()
     if resolved is None:
-        resolved = resolve_affinity_digest(body_or_request)
+        resolved = resolve_affinity_value(spec, body_or_request)
     if not resolved:
         return {}
     return {spec.header_name: resolved}
@@ -451,6 +581,10 @@ def resolve_session_identity_value(
         inbound = valid_session_identity_value(current_commandcode_session_id())
         if inbound is not None:
             return inbound
+    if spec.incoming:
+        incoming = _preserved_incoming_value(request_or_body)
+        if incoming is not None:
+            return incoming
     digest = resolve_affinity_digest(request_or_body)
     if digest is not None:
         return valid_session_identity_value(digest)

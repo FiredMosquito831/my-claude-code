@@ -156,8 +156,8 @@ from .cache_affinity import (
     apply_session_identity_header,
     cache_affinity_headers,
     request_affinity_policy,
-    resolve_affinity_digest,
     resolve_affinity_for_surface,
+    resolve_affinity_value,
     resolve_session_identity_value,
     session_identity_headers,
 )
@@ -2635,8 +2635,12 @@ class _OpenAIChatStreamRunner:
         )
         request_stream_usage(body)
         affinity_spec = self._affinity.cache_affinity
+        # 8.91.0: ``resolve_affinity_value`` -- the opt-in incoming client
+        # session id (validated, digest fallback) when the policy sets
+        # ``incoming``, else the digest; resolved once for this request so
+        # every attempt and recovery continuation carries the same value.
         affinity_digest = (
-            resolve_affinity_digest(self._request)
+            resolve_affinity_value(affinity_spec, self._request)
             if affinity_spec is not None and affinity_spec.is_active()
             else None
         )

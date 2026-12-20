@@ -99,6 +99,7 @@ def _effective_policy(provider_id: str, custom: bool) -> AffinityPolicy:
             ),
             body_key=stored.body_key if stored else AFFINITY_DEFAULT_BODY_KEY,
             session_header=stored.session_header if stored else None,
+            incoming=stored.incoming if stored else False,
         )
     if stored is None:
         return AffinityPolicy()

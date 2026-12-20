@@ -16067,6 +16067,9 @@ def test_jsdom_cache_affinity_control_on_builtin_protected_and_owned_cards(
     assert groq["bodyDisabled"] is False
     assert groq["sessionValue"] == ""
     assert groq["sessionDisabled"] is False
+    assert groq["incomingChecked"] is False
+    assert groq["incomingDisabled"] is False
+    assert "Off by default" in groq["incomingHint"]
     assert groq["saveDisabled"] is False
     assert groq["modeLabels"] == [
         "Off (default)",
@@ -16083,6 +16086,8 @@ def test_jsdom_cache_affinity_control_on_builtin_protected_and_owned_cards(
     assert mistral["headerDisabled"] is True
     assert mistral["bodyDisabled"] is True
     assert mistral["sessionDisabled"] is True
+    assert mistral["incomingChecked"] is False
+    assert mistral["incomingDisabled"] is True
     assert mistral["saveDisabled"] is True
 
     # Command Code: supported, but its session header belongs to its own setting.
@@ -16092,6 +16097,7 @@ def test_jsdom_cache_affinity_control_on_builtin_protected_and_owned_cards(
     assert commandcode["headerValue"] == "X-Cmd-Aff"
     assert commandcode["headerDisabled"] is False
     assert commandcode["sessionDisabled"] is True
+    assert commandcode["incomingDisabled"] is False
     assert "COMMANDCODE_SESSION_IDENTITY" in commandcode["hint"]
 
 
@@ -16127,6 +16133,7 @@ def test_jsdom_cache_affinity_labels_follow_names_and_saves_validate(
                 "header_name": "X-My-Aff+1",
                 "body_key": "my_key",
                 "session_header": "x-session-id",
+                "incoming": True,
             },
         }
     ]
@@ -16142,6 +16149,9 @@ def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
     assert fields["hasSessionHeader"] is True
     assert "x-affinity" in fields["namesHelp"]
     assert "refused" in fields["namesHelp"]
+    assert fields["hasIncoming"] is True
+    assert "Off by default" in fields["incomingHelp"]
+    assert "Privacy:" in fields["incomingHelp"]
 
     refused = cache_affinity_ui["customInvalidRefusal"]
     assert refused["posted"] == 0
@@ -16159,6 +16169,7 @@ def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
     assert body["cache_affinity_header_name"] == "X-New-Aff"
     assert body["cache_affinity_body_key"] == "new_key"
     assert body["cache_affinity_session_header"] == "x-session-id"
+    assert body["cache_affinity_incoming"] is True
 
     patched = cache_affinity_ui["customPatched"]
     prefill = patched["prefill"]
@@ -16166,6 +16177,7 @@ def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
     assert prefill["headerName"] == "X-Custom-Aff"
     assert prefill["bodyKey"] == "custom_key"
     assert prefill["sessionHeader"] == "x-session-id"
+    assert prefill["incoming"] is True
     assert prefill["modeLabels"] == [
         "Off (default)",
         "Body only (custom_key)",
@@ -16179,6 +16191,7 @@ def test_jsdom_cache_affinity_custom_form_round_trips_the_names(
     assert patch["body"]["cache_affinity_header_name"] == "X-Custom-Aff"
     assert patch["body"]["cache_affinity_body_key"] == "custom_key"
     assert patch["body"]["cache_affinity_session_header"] == ""
+    assert patch["body"]["cache_affinity_incoming"] is True
 
     assert "cache affinity both" in cache_affinity_ui["cardDetails"]
 
@@ -16351,9 +16364,50 @@ def test_jsdom_cache_affinity_saved_custom_value_survives_a_preset_then_cancel(
         "headerName": "X-Custom-Aff",
         "bodyKey": "custom_key",
         "sessionHeader": "x-session-id",
+        "incoming": True,
         "presetValue": "",
         "noteHidden": True,
     }
+
+
+def test_jsdom_cache_affinity_incoming_toggle_is_opt_in_and_posts_only_on_save(
+    cache_affinity_ui: dict,
+) -> None:
+    """8.91.0: the Preserve incoming session id toggle exists on both card
+    kinds, off by default, editable only where supported, read-only on a
+    protected card, and ticking it never posts -- Save / submit does."""
+    groq = cache_affinity_ui["groqInitial"]
+    assert groq["incomingChecked"] is False
+    assert groq["incomingDisabled"] is False
+    assert "x-claude-code-session-id" in groq["incomingHint"]
+    assert "metadata.session_id" in groq["incomingHint"]
+    assert "Privacy:" in groq["incomingHint"]
+    assert "Never applied to a protected provider." in groq["incomingHint"]
+
+    # Ticking the checkbox alone posts nothing; the Save afterwards includes it.
+    toggle = cache_affinity_ui["incomingToggle"]
+    assert toggle["posted"] == 0
+    assert toggle["checked"] is True
+    saved = cache_affinity_ui["groqSaved"]["posted"][0]["body"]
+    assert saved["incoming"] is True
+
+    # Protected card: read-only, unchecked.
+    mistral = cache_affinity_ui["mistralPanel"]
+    assert mistral["incomingChecked"] is False
+    assert mistral["incomingDisabled"] is True
+
+    # Custom form: same wording as the built-in panel, off-by-default hint,
+    # ticking posts nothing and the submit carries the flag.
+    fields = cache_affinity_ui["customFields"]
+    assert fields["incomingHelp"] == groq["incomingHint"]
+    custom_toggle = cache_affinity_ui["customIncomingToggle"]
+    assert custom_toggle["posted"] == 0
+    assert custom_toggle["checked"] is True
+    (created,) = cache_affinity_ui["customCreated"]["posted"]
+    assert created["body"]["cache_affinity_incoming"] is True
+    # The edit form prefills the saved opt-in and keeps it on PATCH.
+    assert cache_affinity_ui["customPatched"]["prefill"]["incoming"] is True
+    assert cache_affinity_ui["cancelPreset"]["afterCancel"]["incoming"] is True
 
 
 @pytest.fixture(scope="module")

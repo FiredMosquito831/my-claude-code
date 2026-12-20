@@ -21,8 +21,13 @@ declaration, never one setting):
 * the optional **provider session-identity header** (``session_header``), sent
   with the same restart-stable ``mcc-aff-...`` conversation digest.
 
-``incoming`` (incoming client session preservation) is part of the schema for
-PR-3 but ships OFF and inert here: a write with it true is refused.
+``incoming`` (incoming client session preservation, 8.91.0 / PR-3) is an
+explicit per-provider opt-in, OFF by default: when on, the value written into
+the configured affinity header / body field / session header is the validated
+inbound client session id instead of the MCC digest, falling back to the digest
+when the client sent no usable id. It is refused for every §4.2 protected
+provider exactly as the other generic fields are, and never reaches a new wire
+record or log field (the forwarded value is redacted there).
 
 What a provider may receive is declared as data, never branched on a model
 name (IV.6):
@@ -387,6 +392,8 @@ class AffinityPolicy:
     header_name: str = AFFINITY_DEFAULT_HEADER_NAME
     body_key: str = AFFINITY_DEFAULT_BODY_KEY
     session_header: str | None = None
+    #: 8.91.0: send the validated inbound client session id instead of the MCC
+    #: digest in the fields above (opt-in, off by default; digest fallback).
     incoming: bool = False
 
     @property
@@ -444,15 +451,16 @@ def affinity_names_policy(policy: AffinityPolicy) -> AffinityPolicy:
     """The names-only row stored for a custom provider.
 
     A custom card's mode stays the registry entry's ``cache_affinity``
-    (the authority); the shared document carries only the configurable names
-    and the optional session header for it, never a second mode.
+    (the authority); the shared document carries only the configurable names,
+    the optional session header and the incoming-preservation opt-in for it,
+    never a second mode.
     """
     return AffinityPolicy(
         mode=DEFAULT_AFFINITY_POLICY_MODE,
         header_name=policy.header_name,
         body_key=policy.body_key,
         session_header=policy.session_header,
-        incoming=False,
+        incoming=policy.incoming,
     )
 
 
@@ -613,7 +621,8 @@ def normalize_affinity_policy(
 
     This is the strict path (admin API / registry writes): a bad name or an
     attempt to set a policy on a protected provider is refused with a message,
-    never repaired silently.
+    never repaired silently. ``incoming`` (8.91.0) is a boolean opt-in, off by
+    default, accepted only where the other generic fields are.
     """
     pid = (provider_id or "").strip().lower()
     protected = PROTECTED_AFFINITY_PROVIDERS.get(pid)
@@ -639,16 +648,12 @@ def normalize_affinity_policy(
             raise ValueError(f"session_header {session_problem}")
     if incoming is not None and not isinstance(incoming, bool):
         raise ValueError("incoming must be a boolean")
-    if incoming:
-        raise ValueError(
-            "incoming session preservation is not available yet; leave it off"
-        )
     return AffinityPolicy(
         mode=resolved_mode,
         header_name=resolved_header,
         body_key=resolved_body,
         session_header=resolved_session,
-        incoming=False,
+        incoming=bool(incoming),
     )
 
 
@@ -703,17 +708,22 @@ def _lenient_policy_from_row(
                 "CACHE AFFINITY: providers.{}.session_header is refused; ignoring it",
                 provider_id,
             )
-    if row.get("incoming"):
-        logger.warning(
-            "CACHE AFFINITY: providers.{}.incoming is not available yet; ignoring it",
-            provider_id,
-        )
+    incoming = False
+    raw_incoming = row.get("incoming")
+    if raw_incoming is not None:
+        if isinstance(raw_incoming, bool):
+            incoming = raw_incoming
+        else:
+            logger.warning(
+                "CACHE AFFINITY: providers.{}.incoming is not a boolean; using false",
+                provider_id,
+            )
     return AffinityPolicy(
         mode=mode,
         header_name=header_name,
         body_key=body_key,
         session_header=session_header,
-        incoming=False,
+        incoming=incoming,
     )
 
 
@@ -873,6 +883,7 @@ def effective_affinity_policy(
             ),
             body_key=stored.body_key if stored else AFFINITY_DEFAULT_BODY_KEY,
             session_header=stored.session_header if stored else None,
+            incoming=stored.incoming if stored else False,
         )
         return None if policy.is_idle else policy
     if stored is None or stored.is_idle:

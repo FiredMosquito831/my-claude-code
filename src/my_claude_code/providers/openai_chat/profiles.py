@@ -1522,24 +1522,29 @@ def profile_with_cache_affinity(
     header_name: str | None = None,
     body_key: str | None = None,
     session_header: str | None = None,
+    incoming: bool = False,
 ) -> OpenAIChatProfile:
     """Return ``profile`` with cache affinity for ``mode``, or ``profile`` unchanged.
 
     ``header_name``, ``body_key`` and ``session_header`` (8.89.0) are the
     names the shared per-provider policy configures for a custom card; the
-    defaults are the names every release since 8.29.0 wrote. A generic
-    ``session_header`` is MCC's restart-stable digest
-    (``preserve_inbound=False``, ``last_resort_uuid=False``): it never forwards
-    a client session id and never invents one.
+    defaults are the names every release since 8.29.0 wrote. ``incoming``
+    (8.91.0) is the card's opt-in incoming client session preservation: off
+    (the default), a generic ``session_header`` is MCC's restart-stable digest
+    (``preserve_inbound=False``, ``last_resort_uuid=False``) and never forwards
+    a client session id nor invents one; on, the session header and the
+    affinity outputs carry the validated inbound id, falling back to the
+    digest when it is unusable or absent.
     """
     spec = cache_affinity_spec_for_mode(
-        mode, header_name=header_name, body_key=body_key
+        mode, header_name=header_name, body_key=body_key, incoming=incoming
     )
     session: SessionIdentitySpec | None = (
         SessionIdentitySpec(
             header_name=session_header,
             preserve_inbound=False,
             last_resort_uuid=False,
+            incoming=incoming,
         )
         if session_header
         else None

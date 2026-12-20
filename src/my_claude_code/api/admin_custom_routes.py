@@ -150,6 +150,10 @@ class CustomProviderCreatePayload(BaseModel):
     cache_affinity_header_name: str | None = None
     cache_affinity_body_key: str | None = None
     cache_affinity_session_header: str | None = None
+    # 8.91.0: the card's opt-in incoming client session preservation (off by
+    # default; refused for the §4.2 protected providers like every generic
+    # field).
+    cache_affinity_incoming: bool | None = None
 
 
 class CustomProviderUpdatePayload(BaseModel):
@@ -181,6 +185,8 @@ class CustomProviderUpdatePayload(BaseModel):
     cache_affinity_header_name: str | None = None
     cache_affinity_body_key: str | None = None
     cache_affinity_session_header: str | None = None
+    # 8.91.0: ``None`` leaves the incoming opt-in as it is; a boolean sets it.
+    cache_affinity_incoming: bool | None = None
 
 
 class CustomProviderKeyPayload(BaseModel):
@@ -297,6 +303,7 @@ def _custom_affinity_policy(entry: CustomProviderEntry) -> AffinityPolicy:
         header_name=(stored.header_name if stored else AFFINITY_DEFAULT_HEADER_NAME),
         body_key=stored.body_key if stored else AFFINITY_DEFAULT_BODY_KEY,
         session_header=stored.session_header if stored else None,
+        incoming=stored.incoming if stored else False,
     )
 
 
@@ -307,6 +314,7 @@ def _validated_affinity_policy(
     header_name: str | None,
     body_key: str | None,
     session_header: str | None,
+    incoming: bool | None = None,
     existing: AffinityPolicy | None = None,
 ) -> AffinityPolicy:
     """Validate submitted policy names with the shared validator (422 on error).
@@ -314,6 +322,7 @@ def _validated_affinity_policy(
     ``None`` keeps the field as ``existing`` has it (or the default when there
     is none); an empty string resets to the default (no session header for
     ``session_header``). ``mode`` falls back to ``existing`` then ``off``.
+    ``incoming`` (8.91.0) is the boolean opt-in, off by default.
     """
     resolved_mode = mode if mode is not None else (existing.mode if existing else None)
     resolved_header = (
@@ -329,6 +338,9 @@ def _validated_affinity_policy(
         if session_header is not None
         else (existing.session_header if existing else None)
     )
+    resolved_incoming = (
+        incoming if incoming is not None else (existing.incoming if existing else None)
+    )
     try:
         return normalize_affinity_policy(
             provider_id,
@@ -336,6 +348,7 @@ def _validated_affinity_policy(
             header_name=resolved_header,
             body_key=resolved_body,
             session_header=resolved_session,
+            incoming=resolved_incoming,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -608,6 +621,7 @@ async def create_custom_provider(
         header_name=payload.cache_affinity_header_name,
         body_key=payload.cache_affinity_body_key,
         session_header=payload.cache_affinity_session_header,
+        incoming=payload.cache_affinity_incoming,
     )
     try:
         entry = registry.add(
@@ -731,6 +745,7 @@ async def update_custom_provider(
             payload.cache_affinity_header_name,
             payload.cache_affinity_body_key,
             payload.cache_affinity_session_header,
+            payload.cache_affinity_incoming,
         )
     )
     affinity_policy = (
@@ -740,6 +755,7 @@ async def update_custom_provider(
             header_name=payload.cache_affinity_header_name,
             body_key=payload.cache_affinity_body_key,
             session_header=payload.cache_affinity_session_header,
+            incoming=payload.cache_affinity_incoming,
             existing=existing_affinity,
         )
         if affinity_touched

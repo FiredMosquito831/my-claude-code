@@ -3,6 +3,8 @@
 import json
 import re
 import traceback
+from collections.abc import Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,12 +88,70 @@ class UpstreamErrorDetail:
     body_truncated: bool = False
 
 
+REDACTED_VALUE = "<redacted>"
+
+#: Registered literal values (8.91.0) that must never appear in a log line,
+#: wire record, diagnostic or error message. Context-scoped: the opt-in
+#: incoming-session-preservation policy registers the raw client session id it
+#: forwards, for the request that forwards it, and nothing registers while
+#: every policy is off -- so existing output is byte-identical.
+_EPHEMERAL_SENSITIVE_VALUES: ContextVar[frozenset[str]] = ContextVar(
+    "mcc_ephemeral_sensitive_values", default=frozenset()
+)
+
+#: Values at least this long are replaced wherever they occur in diagnostic
+#: text; shorter ones only as a whole token, so a one-character id cannot
+#: rewrite every sentence that happens to contain that letter.
+_EPHEMERAL_SUBSTRING_MIN_CHARS = 8
+
+#: The longest value the incoming-session validator admits (1-256 printable
+#: ASCII); the bounded redactor uses it to keep the scan prefix covering the
+#: caller's cap plus any registered value.
+_MAX_EPHEMERAL_VALUE_CHARS = 256
+
+
+def register_sensitive_values(values: Iterable[str]) -> None:
+    """Register literal values no log line or wire record may carry (8.91.0).
+
+    The incoming-session-preservation policy calls this with the raw client
+    session id it is about to forward, so the request's own wire record, the
+    upstream error text and the stored error message show ``<redacted>``
+    instead of the value.
+    """
+    cleaned = frozenset(value for value in values if isinstance(value, str) and value)
+    if not cleaned:
+        return
+    _EPHEMERAL_SENSITIVE_VALUES.set(_EPHEMERAL_SENSITIVE_VALUES.get() | cleaned)
+
+
+def reset_sensitive_values() -> None:
+    """Forget every registered sensitive value (test isolation)."""
+    _EPHEMERAL_SENSITIVE_VALUES.set(frozenset())
+
+
+def _token_pattern(value: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(value) + r"(?![A-Za-z0-9_-])")
+
+
+def _redact_registered_values(text: str) -> str:
+    """Replace every registered sensitive value in ``text`` with the marker."""
+    values = _EPHEMERAL_SENSITIVE_VALUES.get()
+    if not values or not text:
+        return text
+    for value in sorted(values, key=len, reverse=True):
+        if len(value) >= _EPHEMERAL_SUBSTRING_MIN_CHARS:
+            text = text.replace(value, REDACTED_VALUE)
+        else:
+            text = _token_pattern(value).sub(REDACTED_VALUE, text)
+    return text
+
+
 def redact_sensitive_error_text(text: str) -> str:
     """Redact recognizable credentials while preserving diagnostic context."""
     sanitized = text
     for pattern, replacement in _SECRET_TEXT_REPLACEMENTS:
         sanitized = pattern.sub(replacement, sanitized)
-    return sanitized
+    return _redact_registered_values(sanitized)
 
 
 #: How much of an oversized diagnostic body the bounded redaction reads.
@@ -153,6 +213,13 @@ def redact_sensitive_error_text_bounded(text: str, limit: int) -> str:
     """
     if limit <= 0 or len(text) <= _REDACT_PREFIX_SCAN_CHARS:
         return redact_sensitive_error_text(text)
+    if (
+        _EPHEMERAL_SENSITIVE_VALUES.get()
+        and limit + _MAX_EPHEMERAL_VALUE_CHARS >= _REDACT_PREFIX_SCAN_CHARS
+    ):
+        # A registered value could straddle the prefix cut at this cap; the
+        # whole body is redacted so none of it is lost.
+        return redact_sensitive_error_text(text)
     prefix = text[:_REDACT_PREFIX_SCAN_CHARS]
     tail = prefix[-_REDACT_PREFIX_TAIL_CHARS:]
     if _REDACT_TAIL_MARKER_RE.search(tail) is not None:
@@ -172,7 +239,7 @@ def redact_sensitive_error_text_bounded(text: str, limit: int) -> str:
             return redact_sensitive_error_text(text)
     if len(sanitized) <= limit:
         return redact_sensitive_error_text(text)
-    return sanitized
+    return _redact_registered_values(sanitized)
 
 
 def safe_exception_message(

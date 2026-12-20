@@ -387,6 +387,7 @@ function makeCustomProviders() {
         header_name: "X-Custom-Aff",
         body_key: "custom_key",
         session_header: "x-session-id",
+        incoming: true,
         capabilities: {
           header: "unknown_unverified",
           body: "unknown_unverified",
@@ -472,6 +473,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
             header_name: header,
             body_key: bodyKey,
             session_header: sent.session_header || "",
+            incoming: Boolean(sent.incoming),
             modes: [
               { value: "off", label: "Off (default)" },
               { value: "header", label: `Header only (${header})` },
@@ -523,6 +525,8 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     const save = node.querySelector(".pv-affinity-save");
     const preset = node.querySelector(".affinity-preset-select");
     const presetNote = node.querySelector(".affinity-preset-note");
+    const incoming = node.querySelector(".pv-affinity-incoming");
+    const incomingHint = node.querySelector(".pv-affinity-incoming-hint");
     return {
       title: flat(node.querySelector(".pv-affinity-title")),
       chip: flat(node.querySelector(".pv-affinity-chip")),
@@ -536,6 +540,9 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       bodyDisabled: Boolean(body && body.disabled),
       sessionValue: session ? session.value : null,
       sessionDisabled: Boolean(session && session.disabled),
+      incomingChecked: Boolean(incoming && incoming.checked),
+      incomingDisabled: Boolean(incoming && incoming.disabled),
+      incomingHint: flat(incomingHint),
       hint: flat(node.querySelector(".pv-affinity-hint")),
       saveDisabled: Boolean(save && save.disabled),
       message: flat(node.querySelector(".pv-affinity-message")),
@@ -570,6 +577,18 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       return { scenarioError: "no cache-affinity panel on the groq card" };
     }
     const groqInitial = readPanel();
+
+    // ---- 8.91.0: the incoming-session-preservation toggle is opt-in ----
+    // Ticking it alone posts nothing; only Save sends the policy.
+    const groqIncomingEl = panel().querySelector(".pv-affinity-incoming");
+    const beforeIncomingToggle = posts.length;
+    groqIncomingEl.checked = true;
+    groqIncomingEl.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await wait(80);
+    const incomingToggle = {
+      posted: posts.length - beforeIncomingToggle,
+      checked: readPanel().incomingChecked,
+    };
 
     // ---- 8.90.0: the preset selector on the built-in panel ----
     // A preset fills ONLY the fields its row defines: fields it does not
@@ -715,6 +734,8 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       namesHelp: flat(doc.getElementById("desc-cpCacheAffinityNames")),
       hasPreset: Boolean(doc.getElementById("cpCacheAffinityPreset")),
       presetHelp: flat(doc.getElementById("desc-cpCacheAffinityPreset")),
+      hasIncoming: Boolean(doc.getElementById("cpCacheAffinityIncoming")),
+      incomingHelp: flat(doc.getElementById("desc-cpCacheAffinityIncoming")),
     };
     // 8.90.0: the custom form's preset selector uses the same shared helper.
     const cpPreset = doc.getElementById("cpCacheAffinityPreset");
@@ -759,6 +780,17 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     doc.getElementById("cpBaseUrl").value = "https://new.example/v1";
     doc.getElementById("cpApiKey").value = "sk-new-9999";
     doc.getElementById("cpCacheAffinity").value = "both";
+    // 8.91.0: the custom form's incoming opt-in. Ticking it posts nothing;
+    // the form submit carries it.
+    const cpIncomingEl = doc.getElementById("cpCacheAffinityIncoming");
+    const beforeCustomIncomingToggle = posts.length;
+    cpIncomingEl.checked = true;
+    cpIncomingEl.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await wait(80);
+    const customIncomingToggle = {
+      posted: posts.length - beforeCustomIncomingToggle,
+      checked: cpIncomingEl.checked,
+    };
     doc.getElementById("cpCacheAffinityHeaderName").value = "Authorization";
     doc.getElementById("cpCacheAffinityHeaderName").dispatchEvent(
       new window.Event("input", { bubbles: true }),
@@ -803,6 +835,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         headerName: doc.getElementById("cpCacheAffinityHeaderName").value,
         bodyKey: doc.getElementById("cpCacheAffinityBodyKey").value,
         sessionHeader: doc.getElementById("cpCacheAffinitySessionHeader").value,
+        incoming: Boolean(doc.getElementById("cpCacheAffinityIncoming").checked),
       };
       // 8.90.0: a preset chosen in the edit form changes only the fields its
       // row defines (mistral: header + body; session untouched), never the
@@ -836,6 +869,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
           headerName: doc.getElementById("cpCacheAffinityHeaderName").value,
           bodyKey: doc.getElementById("cpCacheAffinityBodyKey").value,
           sessionHeader: doc.getElementById("cpCacheAffinitySessionHeader").value,
+          incoming: Boolean(doc.getElementById("cpCacheAffinityIncoming").checked),
           presetValue: doc.getElementById("cpCacheAffinityPreset").value,
           noteHidden: Boolean(doc.getElementById("cpCacheAffinityPresetNote").hidden),
         },
@@ -855,6 +889,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       await wait(100);
       return {
         groqInitial,
+        incomingToggle,
         relabelled,
         invalidRefusal,
         groqSaved,
@@ -862,6 +897,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         commandcodePanel,
         commandcodeOwnedPreset,
         customFields,
+        customIncomingToggle,
         customInvalidRefusal,
         customCreated,
         customPatched,
@@ -885,6 +921,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     }
     return {
       groqInitial,
+      incomingToggle,
       relabelled,
       invalidRefusal,
       groqSaved,
@@ -892,6 +929,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       commandcodePanel,
       commandcodeOwnedPreset,
       customFields,
+      customIncomingToggle,
       customInvalidRefusal,
       customCreated,
       presetSteps,

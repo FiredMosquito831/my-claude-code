@@ -219,6 +219,22 @@ _COMMANDCODE_SESSION: ContextVar[str | None] = ContextVar(
     "fcc_commandcode_session_id", default=None
 )
 
+#: Bound on the raw inbound session header value kept for the opt-in incoming
+#: session preservation (8.91.0). Deliberately larger than
+#: :data:`MAX_CHATGPT_SESSION_CHARS`: the affinity capture cuts a header at
+#: 256 characters, so an over-long client id would otherwise look valid; kept
+#: uncut up to this bound, an over-long value stays over the 256-character
+#: emit limit and the incoming validator refuses it.
+MAX_INCOMING_SESSION_CAPTURE_CHARS = 4_096
+
+#: The first non-empty inbound session header (the same declared list and
+#: order ChatGPT OAuth affinity reads), uncut for the incoming-preservation
+#: validator. Read only by the opt-in ``incoming`` policy (8.91.0); no
+#: existing derivation reads it, so nothing changes while every policy is off.
+_INCOMING_SESSION: ContextVar[str | None] = ContextVar(
+    "fcc_incoming_session_id", default=None
+)
+
 
 def chatgpt_session_id_from_headers(
     headers: Mapping[str, str] | None,
@@ -237,6 +253,37 @@ def chatgpt_session_id_from_headers(
         if not stripped:
             continue
         candidates[name] = stripped[:MAX_CHATGPT_SESSION_CHARS]
+    for header_name in _CHATGPT_SESSION_HEADERS:
+        if header_name in candidates:
+            return candidates[header_name]
+    return None
+
+
+def incoming_session_id_from_headers(
+    headers: Mapping[str, str] | None,
+) -> str | None:
+    """First non-empty inbound session header in affinity order, kept uncut.
+
+    The same header list and order as :func:`chatgpt_session_id_from_headers`
+    (:data:`_CHATGPT_SESSION_HEADERS`), but the value is kept up to
+    :data:`MAX_INCOMING_SESSION_CAPTURE_CHARS` instead of being cut at the
+    256-character affinity bound. The incoming-session-preservation validator
+    must be able to refuse an over-long header (1-256 printable ASCII), never
+    forward a cut id, so that it needs the original length.
+    """
+    if not headers:
+        return None
+    candidates: dict[str, str] = {}
+    for raw_name, raw_value in headers.items():
+        name = str(raw_name).strip().lower()
+        if name not in _CHATGPT_SESSION_HEADERS or name in candidates:
+            continue
+        if not isinstance(raw_value, str):
+            continue
+        stripped = raw_value.strip()
+        if not stripped:
+            continue
+        candidates[name] = stripped[:MAX_INCOMING_SESSION_CAPTURE_CHARS]
     for header_name in _CHATGPT_SESSION_HEADERS:
         if header_name in candidates:
             return candidates[header_name]
@@ -311,6 +358,7 @@ def install_fingerprint(headers: Mapping[str, str] | None) -> ClientFingerprint:
     _CURRENT.set(fingerprint)
     _CHATGPT_SESSION.set(chatgpt_session_id_from_headers(headers))
     _COMMANDCODE_SESSION.set(commandcode_session_id_from_headers(headers))
+    _INCOMING_SESSION.set(incoming_session_id_from_headers(headers))
     return fingerprint
 
 
@@ -332,6 +380,16 @@ def current_affinity_session_id() -> str | None:
 def current_commandcode_session_id() -> str | None:
     """The inbound ``CommandCode-Session-Id`` header value, or ``None``."""
     return _COMMANDCODE_SESSION.get()
+
+
+def current_incoming_session_id() -> str | None:
+    """The inbound session header value the incoming opt-in (8.91.0) validates.
+
+    The first non-empty header in :data:`_CHATGPT_SESSION_HEADERS` order, kept
+    up to :data:`MAX_INCOMING_SESSION_CAPTURE_CHARS` so an over-long id is
+    refused instead of cut. ``None`` when the client sent none.
+    """
+    return _INCOMING_SESSION.get()
 
 
 # ----------------------------------------------------------- harness id --
@@ -572,6 +630,7 @@ __all__ = [
     "HARNESS_VERSION_HEADER",
     "MAX_CHATGPT_SESSION_CHARS",
     "MAX_HARNESS_CHARS",
+    "MAX_INCOMING_SESSION_CAPTURE_CHARS",
     "MAX_MIRRORED_CHARS",
     "NON_REGISTRY_HARNESS_IDS",
     "NON_REGISTRY_HARNESS_LABELS",
@@ -588,5 +647,6 @@ __all__ = [
     "current_fingerprint",
     "fingerprint_from_headers",
     "harness_from_headers",
+    "incoming_session_id_from_headers",
     "install_fingerprint",
 ]

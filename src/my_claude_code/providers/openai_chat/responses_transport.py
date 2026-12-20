@@ -141,8 +141,8 @@ from .cache_affinity import (
     CacheAffinitySpec,
     ResolvedAffinity,
     SessionIdentitySpec,
-    resolve_affinity_digest,
     resolve_affinity_for_surface,
+    resolve_affinity_value,
     session_identity_headers,
 )
 from .client_identity import ClientIdentity, identity_headers_for_body
@@ -853,7 +853,10 @@ class ResponsesTransport:
             and affinity_spec is not None
             and affinity_spec.is_active()
         ):
-            aff_digest = resolve_affinity_digest(request)
+            # 8.91.0: the opt-in incoming session value (validated, digest
+            # fallback) or the digest; one value for the body field and the
+            # configured header, so the two cannot disagree.
+            aff_digest = resolve_affinity_value(affinity_spec, request)
             if aff_digest:
                 if affinity_spec.send_body_key:
                     body.setdefault(affinity_spec.body_key, aff_digest)
