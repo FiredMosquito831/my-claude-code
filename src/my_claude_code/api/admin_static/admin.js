@@ -16451,6 +16451,10 @@ const AFFINITY_DEFAULTS = {
   session_header: "",
 };
 
+// 8.93.0: the four cache-affinity mode values a form select carries. A
+// preset's `mode` is filled only when it is one of these.
+const AFFINITY_MODES = ["off", "header", "body", "both"];
+
 const AFFINITY_HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 const AFFINITY_BODY_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const AFFINITY_MAX_HEADER_NAME_CHARS = 64;
@@ -16557,9 +16561,7 @@ function refreshAffinityModeOptions(select, headerName, bodyKey) {
     option.textContent = mode.label;
     select.appendChild(option);
   });
-  select.value = ["off", "header", "body", "both"].includes(current)
-    ? current
-    : "off";
+  select.value = AFFINITY_MODES.includes(current) ? current : "off";
 }
 
 function affinityFieldRow(labelText, inputClass, value, placeholder, disabled) {
@@ -16584,9 +16586,12 @@ function affinityFieldRow(labelText, inputClass, value, placeholder, disabled) {
 
    A preset is data that prefills fields only: choosing one fills the inputs
    its row defines (null = not defined, so the field is left exactly as it
-   was), never changes the mode select and never saves or writes a store. The
-   "Custom (no preset)" option changes no field at all -- an operator clears
-   whichever field they choose themselves. */
+   was) and, since 8.93.0 (owner decision 2026-12-21 Q2 B), a cache-affinity
+   row's `mode` fills the mode select too. It never saves or writes a store --
+   Save is the only write -- and a disabled control (a protected card, or a
+   provider-owned field) is never written. The "Custom (no preset)" option
+   changes no field at all -- an operator clears whichever field they choose
+   themselves. */
 
 const AFFINITY_PRESET_SUPPORT_LABELS_FALLBACK = {
   documented: "Documented",
@@ -16642,12 +16647,16 @@ function showAffinityPresetNote(noteEl, preset) {
   noteEl.hidden = false;
 }
 
-/** Fill ONLY the fields `preset` defines; never mode, never a save.
+/** Fill ONLY the fields `preset` defines, and its mode; never a save.
  *
  *  `fields` is `{headerName, bodyKey, sessionHeader}` inputs (null allowed).
  *  A field the row leaves null or empty is not defined and is not touched; a
- *  disabled input (a protected or provider-owned field) is never written. */
-function applyAffinityPreset(preset, fields, noteEl) {
+ *  disabled input (a protected or provider-owned field) is never written.
+ *  8.93.0: a cache-affinity row's `mode` fills `modeSelect` after the names,
+ *  so the mode option labels already name the preset's configured fields. A
+ *  session row's mode is null; a missing, disabled (protected card) or
+ *  out-of-range mode select is never written. Nothing is posted or stored. */
+function applyAffinityPreset(preset, fields, noteEl, modeSelect) {
   if (!preset) {
     showAffinityPresetNote(noteEl, null);
     return null;
@@ -16662,6 +16671,14 @@ function applyAffinityPreset(preset, fields, noteEl) {
     if (value === null || value === undefined || value === "") return;
     input.value = String(value);
   });
+  if (
+    modeSelect &&
+    !modeSelect.disabled &&
+    typeof preset.mode === "string" &&
+    AFFINITY_MODES.includes(preset.mode)
+  ) {
+    modeSelect.value = preset.mode;
+  }
   showAffinityPresetNote(noteEl, preset);
   return preset;
 }
@@ -16669,8 +16686,17 @@ function applyAffinityPreset(preset, fields, noteEl) {
 /** Render the preset options and bind the change handler (both card kinds).
  *
  *  Resets the selector to Custom without touching any field. `syncLabels`
- *  (optional) re-labels the mode options after the preset's names land. */
-function wireAffinityPresetControl({ select, fields, noteEl, syncLabels, disabled }) {
+ *  (optional) re-labels the mode options after the preset's names land;
+ *  `modeSelect` (optional, 8.93.0) is the mode select a cache-affinity
+ *  preset's `mode` fills. */
+function wireAffinityPresetControl({
+  select,
+  fields,
+  noteEl,
+  syncLabels,
+  disabled,
+  modeSelect,
+}) {
   if (!select) return;
   const presets = affinityPresets();
   select.textContent = "";
@@ -16689,7 +16715,7 @@ function wireAffinityPresetControl({ select, fields, noteEl, syncLabels, disable
   showAffinityPresetNote(noteEl, null);
   select.onchange = () => {
     const preset = presets.find((row) => row.id === select.value) || null;
-    applyAffinityPreset(preset, fields, noteEl);
+    applyAffinityPreset(preset, fields, noteEl, modeSelect);
     if (typeof syncLabels === "function") syncLabels();
   };
 }
@@ -16756,9 +16782,7 @@ function buildProviderCacheAffinityPanel(provider) {
     policy.header_name,
     policy.body_key,
   );
-  modeSelect.value = ["off", "header", "body", "both"].includes(policy.mode)
-    ? policy.mode
-    : "off";
+  modeSelect.value = AFFINITY_MODES.includes(policy.mode) ? policy.mode : "off";
   modeSelect.disabled = !editable;
   modeRow.append(modeLabel, modeSelect);
   controls.appendChild(modeRow);
@@ -16841,7 +16865,8 @@ function buildProviderCacheAffinityPanel(provider) {
     refreshAffinityModeOptions(modeSelect, headerInput.value, bodyInput.value);
   headerInput.addEventListener("input", syncLabels);
   bodyInput.addEventListener("input", syncLabels);
-  // 8.90.0: the preset selector prefills the three name inputs only.
+  // 8.90.0: the preset selector prefills the three name inputs; since 8.93.0
+  // a cache-affinity preset fills the mode select too (never when disabled).
   wireAffinityPresetControl({
     select: presetSelect,
     fields: {
@@ -16852,6 +16877,7 @@ function buildProviderCacheAffinityPanel(provider) {
     noteEl: presetNote,
     syncLabels,
     disabled: !editable,
+    modeSelect,
   });
   save.addEventListener("click", () =>
     saveProviderCacheAffinity(provider, controls, save, message, validation),
@@ -30336,8 +30362,9 @@ function renderCustomProviderCacheAffinity(provider, root = document) {
     incomingInput.checked = Boolean(policy && policy.incoming);
   }
   // 8.90.0: the shared preset helper. Opening the form resets the selector to
-  // Custom and keeps the saved values above; choosing a preset only fills the
-  // name inputs its row defines -- never the mode select, never a save.
+  // Custom and keeps the saved values above; choosing a preset fills the name
+  // inputs its row defines and, since 8.93.0, a cache-affinity row's mode --
+  // never a save (Save / submit is the only write).
   wireAffinityPresetControl({
     select: root.querySelector("#cpCacheAffinityPreset"),
     fields: {
@@ -30347,6 +30374,7 @@ function renderCustomProviderCacheAffinity(provider, root = document) {
     },
     noteEl: root.querySelector("#cpCacheAffinityPresetNote"),
     syncLabels: () => refreshCustomProviderAffinityLabels(root),
+    modeSelect: select,
   });
 }
 
@@ -30639,9 +30667,10 @@ const CUSTOM_PROVIDER_FORM_HELP = {
     "that declares nothing for it, without charging it a failure. None ticked " +
     "is a chat-only provider.",
   affinityPreset:
-    "Prefills the name fields below from a documented, observed or unverified " +
-    "preset. It never changes the mode and never saves: choose the mode " +
-    "yourself and press Save.",
+    "Fills the mode and name fields below from a documented, observed or " +
+    "unverified preset (a cache-affinity preset fills the mode with its " +
+    "names; a session preset fills only the session header). Never saves: " +
+    "nothing is sent until you press Save.",
   cacheAffinity:
     "Optional worker cache affinity across Chat Completions and Responses. " +
     "Off leaves headers and JSON bodies unchanged; Both sends an opaque " +

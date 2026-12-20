@@ -2,9 +2,12 @@
 
 The owner's 2026-12-19 decisions (Q2, Q3): a preset prefills fields only --
 it never activates a policy, never saves and never overwrites a saved choice.
-This file pins the table itself: unique stable ids, the required rows, every
-name passing the PR-1 validators, the CommandCode-Session-Id ownership rule,
-the three support tiers, the plain-data API echo, and that the module is data
+Since 8.93.0 (owner decision 2026-12-21, Q2 B) a cache-affinity row also
+carries the mode it fills into the form (and `section` names which concept a
+row belongs to). This file pins the table itself: unique stable ids, the
+required rows, every name passing the PR-1 validators, the
+CommandCode-Session-Id ownership rule, the three support tiers, the mode and
+section of every row, the plain-data API echo, and that the module is data
 with no provider branching and no model names.
 """
 
@@ -18,6 +21,8 @@ from my_claude_code.config.affinity_policy import (
     AFFINITY_DEFAULT_HEADER_NAME,
     AFFINITY_FIELD_HEADER,
     AFFINITY_FIELD_SESSION,
+    AFFINITY_POLICY_MODES,
+    DOCUMENTED_SESSION_HEADER_NAMES,
     body_key_problem,
     effective_affinity_policy,
     header_name_problem,
@@ -25,10 +30,12 @@ from my_claude_code.config.affinity_policy import (
     normalize_affinity_policy,
 )
 from my_claude_code.config.affinity_presets import (
+    AFFINITY_PRESET_SECTION_CACHE,
+    AFFINITY_PRESET_SECTION_SESSION,
+    AFFINITY_PRESET_SECTIONS,
     AFFINITY_PRESET_SUPPORT_DOCUMENTED,
     AFFINITY_PRESET_SUPPORT_LABELS,
     AFFINITY_PRESET_SUPPORT_OBSERVED,
-    AFFINITY_PRESET_SUPPORT_UNVERIFIED,
     AFFINITY_PRESET_SUPPORTS,
     AFFINITY_PRESETS,
     AFFINITY_PRESETS_BY_ID,
@@ -54,22 +61,53 @@ REQUIRED_ROWS = {
     "session_affinity",
     "codex_session",
     "generic_cache",
+    "session_id_underscore",
+    "deepseek_harness",
+    "x_claude_code_session",
+    "agent_session",
+    "recommended_both",
 }
 
-#: Rows that must carry each tier, by the evidence the docs give.
+#: Rows that must carry each tier, by the evidence the docs give. The Command
+#: Code fallback rows are documented (for Command Code only) since 8.93.0
+#: (owner Q5 B: consistent documented/observed/unverified tiers).
 EXPECTED_SUPPORT = {
+    "recommended_both": AFFINITY_PRESET_SUPPORT_OBSERVED,
     "commandcode": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
     "openai_compatible": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
     "mistral": AFFINITY_PRESET_SUPPORT_OBSERVED,
     "generic_cache": AFFINITY_PRESET_SUPPORT_OBSERVED,
-    "generic_session": AFFINITY_PRESET_SUPPORT_UNVERIFIED,
-    "session_affinity": AFFINITY_PRESET_SUPPORT_UNVERIFIED,
-    "codex_session": AFFINITY_PRESET_SUPPORT_UNVERIFIED,
+    "generic_session": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
+    "session_affinity": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
+    "codex_session": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
+    "session_id_underscore": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
+    "deepseek_harness": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
+    "x_claude_code_session": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
+    "agent_session": AFFINITY_PRESET_SUPPORT_DOCUMENTED,
+}
+
+#: Every row's (mode, section): a cache-affinity row fills one of the three
+#: non-off modes; a session row never touches the mode.
+EXPECTED_MODE_SECTION = {
+    "recommended_both": ("both", AFFINITY_PRESET_SECTION_CACHE),
+    "mistral": ("both", AFFINITY_PRESET_SECTION_CACHE),
+    "openai_compatible": ("body", AFFINITY_PRESET_SECTION_CACHE),
+    "generic_cache": ("header", AFFINITY_PRESET_SECTION_CACHE),
+    "commandcode": (None, AFFINITY_PRESET_SECTION_SESSION),
+    "generic_session": (None, AFFINITY_PRESET_SECTION_SESSION),
+    "session_affinity": (None, AFFINITY_PRESET_SECTION_SESSION),
+    "codex_session": (None, AFFINITY_PRESET_SECTION_SESSION),
+    "session_id_underscore": (None, AFFINITY_PRESET_SECTION_SESSION),
+    "deepseek_harness": (None, AFFINITY_PRESET_SECTION_SESSION),
+    "x_claude_code_session": (None, AFFINITY_PRESET_SECTION_SESSION),
+    "agent_session": (None, AFFINITY_PRESET_SECTION_SESSION),
 }
 
 ECHO_KEYS = {
     "id",
     "label",
+    "mode",
+    "section",
     "header_name",
     "body_key",
     "session_header",
@@ -123,6 +161,89 @@ def test_every_row_names_the_commandcode_header_the_mistral_pair_and_openai() ->
     assert (
         ROWS_BY_ID["deepseek_harness"].session_header == "x-deepseek-harness-session-id"
     )
+
+
+def test_the_two_missing_documented_rows_and_the_recommended_row_exist() -> None:
+    # 8.93.0 (owner Q5 A+B): the two documented Command Code fallback session
+    # headers that had no row yet, and the neutral recommended Both preset.
+    x_claude = ROWS_BY_ID["x_claude_code_session"]
+    assert x_claude.session_header == "x-claude-code-session-id"
+    assert x_claude.header_name is None
+    assert x_claude.body_key is None
+    assert x_claude.support == AFFINITY_PRESET_SUPPORT_DOCUMENTED
+    assert x_claude.mode is None
+    assert x_claude.section == AFFINITY_PRESET_SECTION_SESSION
+    assert "Preserve incoming" in x_claude.note
+    assert "Claude Code session identity" in x_claude.note
+
+    agent = ROWS_BY_ID["agent_session"]
+    assert agent.session_header == "agent-session-id"
+    assert agent.header_name is None
+    assert agent.body_key is None
+    assert agent.support == AFFINITY_PRESET_SUPPORT_DOCUMENTED
+    assert agent.mode is None
+    assert agent.section == AFFINITY_PRESET_SECTION_SESSION
+
+    recommended = ROWS_BY_ID["recommended_both"]
+    assert recommended.mode == "both"
+    assert recommended.header_name == "x-affinity"
+    assert recommended.body_key == "prompt_cache_key"
+    assert recommended.session_header is None
+    assert recommended.section == AFFINITY_PRESET_SECTION_CACHE
+    assert recommended.support == AFFINITY_PRESET_SUPPORT_OBSERVED
+    assert "recommended" in recommended.label.lower()
+
+
+def test_every_documented_session_header_is_a_preset_row() -> None:
+    # 2026-12-21 Q5 A: all eight documented session headers are presets
+    # (compared case-insensitively: CommandCode-Session-Id is capitalised).
+    session_rows = {
+        preset.session_header.lower()
+        for preset in AFFINITY_PRESETS
+        if preset.session_header is not None
+    }
+    assert session_rows == set(DOCUMENTED_SESSION_HEADER_NAMES)
+
+
+def test_the_command_code_fallback_rows_are_documented_for_command_code_only() -> None:
+    # 8.93.0 (owner Q5 B): consistent tiers -- the Command Code documented
+    # fallback session headers carry `documented` and say for whom.
+    fallback_ids = (
+        "generic_session",
+        "session_affinity",
+        "codex_session",
+        "session_id_underscore",
+        "deepseek_harness",
+        "x_claude_code_session",
+        "agent_session",
+    )
+    for preset_id in fallback_ids:
+        row = ROWS_BY_ID[preset_id]
+        assert row.support == AFFINITY_PRESET_SUPPORT_DOCUMENTED, preset_id
+        assert "documented for command code only" in row.note.lower(), preset_id
+        assert row.section == AFFINITY_PRESET_SECTION_SESSION, preset_id
+
+
+def test_every_row_has_its_mode_and_section() -> None:
+    # 8.93.0: `mode` and `section` on every row -- the table is complete and
+    # each cache row carries one of the three non-off modes while each session
+    # row leaves the mode alone (None).
+    assert AFFINITY_PRESET_SECTIONS == ("cache", "session")
+    assert set(EXPECTED_MODE_SECTION) == set(ROWS_BY_ID)
+    for preset_id, (mode, section) in EXPECTED_MODE_SECTION.items():
+        row = ROWS_BY_ID[preset_id]
+        assert row.mode == mode, preset_id
+        assert row.section == section, preset_id
+        assert row.section in AFFINITY_PRESET_SECTIONS
+        if row.section == AFFINITY_PRESET_SECTION_CACHE:
+            assert row.mode in ("body", "header", "both")
+            assert row.mode in AFFINITY_POLICY_MODES
+            assert row.header_name or row.body_key
+            assert row.session_header is None, preset_id
+        else:
+            assert row.mode is None
+            assert row.session_header is not None
+            assert row.header_name is None and row.body_key is None, preset_id
 
 
 # ------------------------------------------------------- the validators ----
@@ -207,7 +328,7 @@ def test_support_labels_are_the_three_evidence_tiers_and_cover_every_row() -> No
 # ------------------------------------------------------------- API echo ----
 
 
-def test_the_echo_is_plain_data_with_exactly_the_seven_fields() -> None:
+def test_the_echo_is_plain_data_with_exactly_the_nine_fields() -> None:
     payload = affinity_presets_payload()
     assert len(payload) == len(AFFINITY_PRESETS)
     assert payload == [preset.as_payload() for preset in AFFINITY_PRESETS]
@@ -215,6 +336,8 @@ def test_the_echo_is_plain_data_with_exactly_the_seven_fields() -> None:
         assert set(entry) == ECHO_KEYS
         assert entry["id"] == preset.id
         assert entry["label"] == preset.label
+        assert entry["mode"] == preset.mode
+        assert entry["section"] == preset.section
         assert entry["header_name"] == preset.header_name
         assert entry["body_key"] == preset.body_key
         assert entry["session_header"] == preset.session_header
@@ -269,7 +392,10 @@ def test_the_module_is_data_with_no_branching_and_no_model_names() -> None:
     assert not any(module.startswith("my_claude_code.providers") for module in imported)
 
     lowered = source.lower()
-    # No model ids in the data (``x-deepseek-harness-session-id`` is the
-    # vendor's documented header name, not a model name).
+    # No model ids in the data. The vendor's documented header names are not
+    # model names, even when a fragment looks like one: strip
+    # ``x-claude-code-session-id`` (8.93.0) before the scan, as
+    # ``x-deepseek-harness-session-id`` never matched a fragment.
+    scanned = lowered.replace("x-claude-code-session-id", "")
     for model_fragment in ("gpt-", "claude-", "llama", "gemini-", "kimi"):
-        assert model_fragment not in lowered, model_fragment
+        assert model_fragment not in scanned, model_fragment

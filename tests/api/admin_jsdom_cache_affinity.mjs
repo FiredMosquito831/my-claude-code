@@ -57,8 +57,21 @@ const VALIDATION = {
   // payload (config/affinity_presets.py, affinity_presets_payload()).
   available_affinity_presets: [
     {
+      id: "recommended_both",
+      label: "Both — x-affinity + prompt_cache_key (recommended)",
+      mode: "both",
+      section: "cache",
+      header_name: "x-affinity",
+      body_key: "prompt_cache_key",
+      session_header: null,
+      support: "observed",
+      note: "The neutral recommended default: MCC's default header x-affinity (observed on the Mistral Vibe CLI wire, not a documented routing guarantee) and default body field prompt_cache_key (documented by OpenAI and Mistral), sent together. A gateway that rejects unknown body fields may answer 400 on prompt_cache_key; Header only is the fallback.",
+    },
+    {
       id: "commandcode",
       label: "Command Code session (CommandCode-Session-Id)",
+      mode: null,
+      section: "session",
       header_name: null,
       body_key: null,
       session_header: "CommandCode-Session-Id",
@@ -68,6 +81,8 @@ const VALIDATION = {
     {
       id: "mistral",
       label: "Mistral (x-affinity + prompt_cache_key)",
+      mode: "both",
+      section: "cache",
       header_name: "x-affinity",
       body_key: "prompt_cache_key",
       session_header: null,
@@ -77,6 +92,8 @@ const VALIDATION = {
     {
       id: "openai_compatible",
       label: "OpenAI-compatible (prompt_cache_key)",
+      mode: "body",
+      section: "cache",
       header_name: null,
       body_key: "prompt_cache_key",
       session_header: null,
@@ -86,33 +103,41 @@ const VALIDATION = {
     {
       id: "generic_session",
       label: "Generic session header (x-session-id)",
+      mode: null,
+      section: "session",
       header_name: null,
       body_key: null,
       session_header: "x-session-id",
-      support: "unverified",
-      note: "A generic session-header guess, not documented as a cache-affinity or session control by any vendor. It is one of the fallback session headers the Command Code Provider API recognises.",
+      support: "documented",
+      note: "A generic session-header name that no vendor documents as a cache-affinity control; the Command Code Provider API documents it as a fallback session header (documented for Command Code only).",
     },
     {
       id: "session_affinity",
       label: "Generic session affinity (x-session-affinity)",
+      mode: null,
+      section: "session",
       header_name: null,
       body_key: null,
       session_header: "x-session-affinity",
-      support: "unverified",
-      note: "A generic session-header guess, not documented as a cache-affinity control by any vendor; MCC lists it among inbound session headers and the Command Code Provider API recognises it as a fallback session header.",
+      support: "documented",
+      note: "A generic session-header name that no vendor documents as a cache-affinity control; MCC lists it among inbound session headers and the Command Code Provider API documents it as a fallback session header (documented for Command Code only).",
     },
     {
       id: "codex_session",
       label: "Codex session header (session-id)",
+      mode: null,
+      section: "session",
       header_name: null,
       body_key: null,
       session_header: "session-id",
-      support: "unverified",
-      note: "The Codex CLI's session header and one of the Command Code Provider API's recognised fallback session headers; generic support elsewhere is unverified. MCC sends its own conversation digest in the header, never a client value.",
+      support: "documented",
+      note: "The Codex CLI's session header and one of the fallback session headers the Command Code Provider API documents (documented for Command Code only); generic support elsewhere is unverified. MCC sends its own conversation digest in the header, never a client value.",
     },
     {
       id: "generic_cache",
       label: "Generic cache affinity header (x-affinity)",
+      mode: "header",
+      section: "cache",
       header_name: "x-affinity",
       body_key: null,
       session_header: null,
@@ -122,6 +147,8 @@ const VALIDATION = {
     {
       id: "session_id_underscore",
       label: "Command Code fallback session header (session_id)",
+      mode: null,
+      section: "session",
       header_name: null,
       body_key: null,
       session_header: "session_id",
@@ -131,9 +158,33 @@ const VALIDATION = {
     {
       id: "deepseek_harness",
       label: "Command Code fallback session header (x-deepseek-harness-session-id)",
+      mode: null,
+      section: "session",
       header_name: null,
       body_key: null,
       session_header: "x-deepseek-harness-session-id",
+      support: "documented",
+      note: "One of the fallback session headers the Command Code Provider API documents; documented for Command Code only.",
+    },
+    {
+      id: "x_claude_code_session",
+      label: "Command Code fallback session header (x-claude-code-session-id)",
+      mode: null,
+      section: "session",
+      header_name: null,
+      body_key: null,
+      session_header: "x-claude-code-session-id",
+      support: "documented",
+      note: "One of the fallback session headers the Command Code Provider API documents; documented for Command Code only. It is also Claude Code's own session header: with Preserve incoming session id on, MCC forwards the client's Claude Code session identity in it.",
+    },
+    {
+      id: "agent_session",
+      label: "Command Code fallback session header (agent-session-id)",
+      mode: null,
+      section: "session",
+      header_name: null,
+      body_key: null,
+      session_header: "agent-session-id",
       support: "documented",
       note: "One of the fallback session headers the Command Code Provider API documents; documented for Command Code only.",
     },
@@ -176,6 +227,107 @@ function policyBlock(overrides) {
     session_header_owned_by: "",
     ...overrides,
   };
+}
+
+// 8.93.0: every provider the server treats as protected (its
+// PROTECTED_AFFINITY_PROVIDERS table) renders its own read-only panel; mistral
+// is written out above (it also carries its own setting field), the other
+// eight are generated. A preset selection on any of them must leave the mode
+// and every name unchanged.
+const PROTECTED_CARDS = [
+  {
+    provider_id: "chatgpt_oauth",
+    display_name: "ChatGPT OAuth",
+    setting: "CHATGPT_OAUTH_SESSION_AFFINITY",
+    label: "Per-Conversation Cache Affinity (ChatGPT OAuth)",
+    summary:
+      "Uses its own ChatGPT OAuth cache affinity: session-id, thread-id, x-client-request-id, x-codex-turn-state and prompt_cache_key, controlled by CHATGPT_OAUTH_SESSION_AFFINITY. The generic cache-affinity fields are never applied.",
+  },
+  {
+    provider_id: "openai",
+    display_name: "OpenAI (ChatGPT OAuth alias)",
+    setting: "CHATGPT_OAUTH_SESSION_AFFINITY",
+    label: "Per-Conversation Cache Affinity (ChatGPT OAuth)",
+    summary:
+      "Uses its own ChatGPT OAuth cache affinity: session-id, thread-id, x-client-request-id, x-codex-turn-state and prompt_cache_key, controlled by CHATGPT_OAUTH_SESSION_AFFINITY. The generic cache-affinity fields are never applied.",
+  },
+  {
+    provider_id: "anthropic_oauth",
+    display_name: "Anthropic OAuth",
+    setting: "",
+    label: "",
+    summary:
+      "Uses its own Claude Code header identity for the Anthropic Messages protocol. The generic cache-affinity fields are never applied.",
+  },
+  {
+    provider_id: "antigravity_oauth",
+    display_name: "Antigravity OAuth",
+    setting: "",
+    label: "",
+    summary:
+      "Uses its own Google Antigravity identity headers. The generic cache-affinity fields are never applied.",
+  },
+  {
+    provider_id: "opencode",
+    display_name: "OpenCode Zen",
+    setting: "OPENCODE_CLIENT_IDENTITY",
+    label: "OpenCode Client Identity",
+    summary:
+      "Uses its own OpenCode client identity (x-opencode-session, x-opencode-request, User-Agent, ...) and the Responses prompt_cache_key, controlled by OPENCODE_CLIENT_IDENTITY. The generic cache-affinity fields are never applied.",
+  },
+  {
+    provider_id: "opencode_go",
+    display_name: "OpenCode Go",
+    setting: "OPENCODE_CLIENT_IDENTITY",
+    label: "OpenCode Client Identity",
+    summary:
+      "Uses its own OpenCode client identity (x-opencode-session, x-opencode-request, User-Agent, ...) and the Responses prompt_cache_key, controlled by OPENCODE_CLIENT_IDENTITY. The generic cache-affinity fields are never applied.",
+  },
+  {
+    provider_id: "mistral_vibe",
+    display_name: "Mistral Vibe",
+    setting: "MISTRAL_PROMPT_CACHE_AFFINITY",
+    label: "Prompt Cache Affinity (Mistral Studio & Vibe)",
+    summary:
+      "Uses its own Mistral cache affinity (MISTRAL_PROMPT_CACHE_AFFINITY: x-affinity + prompt_cache_key) and optional Vibe client identity (MISTRAL_VIBE_CLIENT_IDENTITY). The generic cache-affinity fields are never applied.",
+  },
+  {
+    provider_id: "anthropic",
+    display_name: "Anthropic",
+    setting: "",
+    label: "",
+    summary:
+      "Uses the native Anthropic Messages protocol (cache_control markers). The generic cache-affinity fields are never applied.",
+  },
+];
+
+const PROTECTED_PROVIDER_IDS = [
+  "mistral",
+  ...PROTECTED_CARDS.map((row) => row.provider_id),
+];
+
+function protectedPolicy(row) {
+  return policyBlock({
+    provider_id: row.provider_id,
+    status: "protected",
+    status_label: "Protected — uses its own setting",
+    note: row.summary,
+    editable: false,
+    protected: true,
+    protected_mechanism: {
+      setting: row.setting,
+      label: row.label,
+      value: row.setting ? "false" : null,
+      summary: row.summary,
+    },
+    capabilities: { header: "protected", body: "protected", session: "protected" },
+    session_header_editable: false,
+    surfaces: ["chat_completions", "responses"],
+    surface_fields: {
+      chat_completions: ["body", "header", "session"],
+      responses: ["body", "header", "session"],
+    },
+  });
 }
 
 function makeConfigPayload() {
@@ -241,6 +393,20 @@ function makeConfigPayload() {
         description: "Command Code key.",
         options: [],
       },
+      ...PROTECTED_CARDS.map((row) => ({
+        key: `${row.provider_id.toUpperCase()}_API_KEY`,
+        label: `${row.display_name} API key`,
+        section: "providers",
+        provider: row.provider_id,
+        type: "text",
+        value: `sk-${row.provider_id}-5555`,
+        default: "",
+        configured: true,
+        secret: true,
+        advanced: false,
+        description: `${row.display_name} key.`,
+        options: [],
+      })),
     ],
     provider_status: [
       {
@@ -340,6 +506,27 @@ function makeConfigPayload() {
           session_header_owned_by: "COMMANDCODE_SESSION_IDENTITY",
         }),
       },
+      ...PROTECTED_CARDS.map((row) => ({
+        provider_id: row.provider_id,
+        display_name: row.display_name,
+        group: "inference",
+        kind: "remote",
+        status: "configured",
+        label: "Configured",
+        key_count: 1,
+        credential_env: `${row.provider_id.toUpperCase()}_API_KEY`,
+        credential_owner_id: row.provider_id,
+        credential_owner_name: row.display_name,
+        credential_shared_with: [],
+        endpoint_summary: {
+          publishes: [],
+          can_speak: [{ value: "chat_completions", label: "Chat Completions" }],
+          observed: [],
+          surface_preference: null,
+          face_text: "Speaks: Chat Completions",
+        },
+        cache_affinity_policy: protectedPolicy(row),
+      })),
     ],
     paths: { managed: "C:/tmp/.env", repo: "", explicit: null },
     messaging_auth_open: [],
@@ -592,8 +779,9 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
 
     // ---- 8.90.0: the preset selector on the built-in panel ----
     // A preset fills ONLY the fields its row defines: fields it does not
-    // define keep the operator's own (non-empty) values, the mode select is
-    // never changed, and nothing is posted (no save).
+    // define keep the operator's own (non-empty) values. 8.93.0: a
+    // cache-affinity preset also fills its mode; a session preset (mode null)
+    // leaves the mode alone. Nothing is posted (no save).
     const groqPanel = panel();
     const presetSelect = groqPanel.querySelector(".affinity-preset-select");
     const headerEl = groqPanel.querySelector(".pv-affinity-header-name");
@@ -629,17 +817,31 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     const openaiCompatibleStep = pickPreset("openai_compatible");
     const commandcodeStep = pickPreset("commandcode");
     const sessionAffinityStep = pickPreset("session_affinity");
+    const genericCacheStep = pickPreset("generic_cache");
+    const mistralStep = pickPreset("mistral");
+    const recommendedBothStep = pickPreset("recommended_both");
     const customStep = pickPreset("");
     const presetSteps = {
       options: presetOptionList,
+      rows: VALIDATION.available_affinity_presets,
       initialValue: groqInitial.presetValue,
       openai_compatible: openaiCompatibleStep,
       commandcode: commandcodeStep,
       session_affinity: sessionAffinityStep,
+      generic_cache: genericCacheStep,
+      mistral: mistralStep,
+      recommended_both: recommendedBothStep,
       custom: customStep,
       postedWhileChoosing: posts.length - presetPostsBefore,
       afterCustomValue: presetSelect.value,
     };
+    // 8.93.0: after presets filled the form, Save posts exactly the values the
+    // controls now show -- the same payload as choosing them by hand (the
+    // payload schema is unchanged from 8.90.0).
+    const beforePresetSave = posts.length;
+    panel().querySelector(".pv-affinity-save").click();
+    await wait(200);
+    const presetSavePosted = posts.slice(beforePresetSave);
 
     // The mode option labels follow the configured names as you type.
     const groqHeaderInput = panel().querySelector(".pv-affinity-header-name");
@@ -703,23 +905,104 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     const commandcodePanel = readPanel();
     // 8.90.0: the Command Code preset fills only the session-header input,
     // which on this card is disabled (owned by COMMANDCODE_SESSION_IDENTITY)
-    // -- a disabled input is never written, and the mode is untouched.
+    // -- a disabled input is never written, and its mode is null so the mode
+    // is untouched too.
     const ccPresetSelect = doc.querySelector("#providerDetailBody .affinity-preset-select");
     ccPresetSelect.value = "commandcode";
     ccPresetSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
     const ccSessionEl = doc.querySelector("#providerDetailBody .pv-affinity-session-header");
     const ccNoteEl = doc.querySelector("#providerDetailBody .affinity-preset-note");
+    const ccModeEl = doc.querySelector("#providerDetailBody .pv-affinity-mode");
+    const ccHeaderEl = doc.querySelector("#providerDetailBody .pv-affinity-header-name");
+    const ccBodyEl = doc.querySelector("#providerDetailBody .pv-affinity-body-key");
     const commandcodeOwnedPreset = {
       sessionValue: ccSessionEl.value,
       sessionDisabled: Boolean(ccSessionEl.disabled),
-      headerValue: doc.querySelector("#providerDetailBody .pv-affinity-header-name").value,
-      bodyValue: doc.querySelector("#providerDetailBody .pv-affinity-body-key").value,
-      mode: doc.querySelector("#providerDetailBody .pv-affinity-mode").value,
+      headerValue: ccHeaderEl.value,
+      bodyValue: ccBodyEl.value,
+      mode: ccModeEl.value,
       note: ccNoteEl.hidden ? "" : flat(ccNoteEl),
       noteSupport: ccNoteEl.hidden ? "" : ccNoteEl.dataset.affinityPresetSupport || "",
     };
+    // 8.93.0: a cache-affinity preset on the Command Code card fills the mode
+    // and the generic header/body names (editable there), while the owned
+    // session input stays disabled and empty.
+    const ccPostsBefore = posts.length;
+    ccPresetSelect.value = "recommended_both";
+    ccPresetSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
+    const commandcodeCachePreset = {
+      mode: ccModeEl.value,
+      headerValue: ccHeaderEl.value,
+      bodyValue: ccBodyEl.value,
+      sessionValue: ccSessionEl.value,
+      sessionDisabled: Boolean(ccSessionEl.disabled),
+      noteSupport: ccNoteEl.hidden ? "" : ccNoteEl.dataset.affinityPresetSupport || "",
+      posted: posts.length - ccPostsBefore,
+    };
     doc.getElementById("providerDetailClose").click();
     await wait(120);
+
+    // ---- 8.93.0: every protected card ignores a preset selection ----
+    // Each protected provider keeps its own dedicated mechanism: every generic
+    // control is disabled, and even a change event dispatched on the disabled
+    // preset selector writes no mode and no name (and posts nothing).
+    const protectedPresetAttempts = {};
+    for (const providerId of PROTECTED_PROVIDER_IDS) {
+      const protectedCard = doc.querySelector(
+        `.pv-card[data-provider="${providerId}"]`,
+      );
+      if (!protectedCard) {
+        protectedPresetAttempts[providerId] = { missingCard: true };
+        continue;
+      }
+      protectedCard.querySelector(".pv-configure").click();
+      if (!(await waitFor(() => panel()))) {
+        protectedPresetAttempts[providerId] = { missingPanel: true };
+        continue;
+      }
+      const protectedNode = panel();
+      const pMode = protectedNode.querySelector(".pv-affinity-mode");
+      const pHeader = protectedNode.querySelector(".pv-affinity-header-name");
+      const pBody = protectedNode.querySelector(".pv-affinity-body-key");
+      const pSession = protectedNode.querySelector(".pv-affinity-session-header");
+      const pIncoming = protectedNode.querySelector(".pv-affinity-incoming");
+      const pPreset = protectedNode.querySelector(".affinity-preset-select");
+      const pSave = protectedNode.querySelector(".pv-affinity-save");
+      const protectedSnapshot = () => ({
+        mode: pMode.value,
+        header: pHeader.value,
+        body: pBody.value,
+        session: pSession.value,
+        incoming: Boolean(pIncoming.checked),
+      });
+      const before = protectedSnapshot();
+      const protectedPostsBefore = posts.length;
+      let attempted = 0;
+      presetOptionList
+        .map((option) => option.value)
+        .filter(Boolean)
+        .forEach((presetId) => {
+          pPreset.value = presetId;
+          pPreset.dispatchEvent(new window.Event("change", { bubbles: true }));
+          attempted += 1;
+        });
+      await wait(40);
+      protectedPresetAttempts[providerId] = {
+        modeDisabled: Boolean(pMode.disabled),
+        headerDisabled: Boolean(pHeader.disabled),
+        bodyDisabled: Boolean(pBody.disabled),
+        sessionDisabled: Boolean(pSession.disabled),
+        incomingDisabled: Boolean(pIncoming.disabled),
+        saveDisabled: Boolean(pSave.disabled),
+        presetDisabled: Boolean(pPreset.disabled),
+        attempted,
+        before,
+        after: protectedSnapshot(),
+        posted: posts.length - protectedPostsBefore,
+      };
+      doc.getElementById("providerDetailClose").click();
+      await wait(120);
+    }
 
     // ---- custom card through the dialog's own settings form (8.92.0) ----
     // "Add custom provider" opens the shared dialog in create mode: the form
@@ -791,6 +1074,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       initialValue: customPresetInitial,
       openai_compatible: pickCustomPreset("openai_compatible"),
       generic_session: pickCustomPreset("generic_session"),
+      mistral: pickCustomPreset("mistral"),
       custom: pickCustomPreset(""),
       postedWhileChoosing: posts.length - customPresetPostsBefore,
     };
@@ -863,8 +1147,9 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         incoming: Boolean(doc.getElementById("cpCacheAffinityIncoming").checked),
       };
       // 8.90.0: a preset chosen in the edit panel changes only the fields its
-      // row defines (mistral: header + body; session untouched), never the
-      // mode; cancelling and reopening the card shows the SAVED values.
+      // row defines. 8.93.0: mistral also fills its mode ("both"); a following
+      // cache preset moves the draft mode again (openai_compatible -> "body").
+      // Cancelling and reopening the card shows the SAVED values, mode too.
       const editPreset = doc.getElementById("cpCacheAffinityPreset");
       const editNote = doc.getElementById("cpCacheAffinityPresetNote");
       const cancelPostsBefore = posts.length;
@@ -879,6 +1164,9 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         noteSupport:
           editNote.hidden ? "" : editNote.dataset.affinityPresetSupport || "",
       };
+      editPreset.value = "openai_compatible";
+      editPreset.dispatchEvent(new window.Event("change", { bubbles: true }));
+      const draftModeAfterOpenai = doc.getElementById("cpCacheAffinity").value;
       // Cancel discards: the dialog closes, its body is cleared and nothing
       // is posted; reopening the card draws the stored values.
       doc.getElementById("cpCancelButton").click();
@@ -892,6 +1180,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       await wait(150);
       cancelPreset = {
         chosen: presetChosen,
+        draftModeAfterOpenai,
         postedWhileChoosing: posts.length - cancelPostsBefore,
         cancelClosed,
         dialogOpenAfterReopen: !modal.hidden,
@@ -925,12 +1214,15 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         mistralPanel,
         commandcodePanel,
         commandcodeOwnedPreset,
+        commandcodeCachePreset,
+        protectedPresetAttempts,
         customFields,
         customIncomingToggle,
         customInvalidRefusal,
         customCreated,
         customPatched,
         presetSteps,
+        presetSavePosted,
         customPreset,
         cancelPreset,
         cardDetails: typeof window.customProviderDetailsText === "function"
@@ -957,11 +1249,14 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       mistralPanel,
       commandcodePanel,
       commandcodeOwnedPreset,
+      commandcodeCachePreset,
+      protectedPresetAttempts,
       customFields,
       customIncomingToggle,
       customInvalidRefusal,
       customCreated,
       presetSteps,
+      presetSavePosted,
       customPreset,
       cancelPreset,
       scriptErrors: scriptErrors.slice(),
