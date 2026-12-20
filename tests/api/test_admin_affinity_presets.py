@@ -19,8 +19,10 @@ from fastapi.testclient import TestClient
 from my_claude_code.config.affinity_policy import (
     AFFINITY_DEFAULT_BODY_KEY,
     AFFINITY_DEFAULT_HEADER_NAME,
+    AFFINITY_POLICY_MODES,
 )
 from my_claude_code.config.affinity_presets import (
+    AFFINITY_PRESET_SECTIONS,
     AFFINITY_PRESETS,
     AFFINITY_PRESETS_BY_ID,
     affinity_preset_support_labels,
@@ -33,6 +35,8 @@ KEY = "sk-preset-custom-" + "a" * 24
 ECHO_KEYS = {
     "id",
     "label",
+    "mode",
+    "section",
     "header_name",
     "body_key",
     "session_header",
@@ -96,10 +100,51 @@ def test_the_config_payload_echoes_the_presets_beside_the_validation_rules(
         assert entry["support"] in ("documented", "observed", "unverified")
         assert entry["note"]
         assert entry["label"]
+        assert entry["section"] in AFFINITY_PRESET_SECTIONS
+        if entry["section"] == "cache":
+            assert entry["mode"] in AFFINITY_POLICY_MODES
+            assert entry["mode"] != "off"
+        else:
+            assert entry["mode"] is None
     ids = [entry["id"] for entry in presets]
     assert len(ids) == len(set(ids))
-    assert {"commandcode", "mistral", "openai_compatible"} <= set(ids)
+    assert {
+        "commandcode",
+        "mistral",
+        "openai_compatible",
+        "generic_session",
+        "session_affinity",
+        "codex_session",
+        "generic_cache",
+        "session_id_underscore",
+        "deepseek_harness",
+        "x_claude_code_session",
+        "agent_session",
+        "recommended_both",
+    } <= set(ids)
     assert "provider-session-id" not in ids
+    by_id = {entry["id"]: entry for entry in presets}
+    assert by_id["recommended_both"]["mode"] == "both"
+    assert by_id["recommended_both"]["section"] == "cache"
+    assert by_id["openai_compatible"]["mode"] == "body"
+    assert by_id["generic_cache"]["mode"] == "header"
+    assert by_id["mistral"]["mode"] == "both"
+    assert (
+        by_id["x_claude_code_session"]["session_header"] == "x-claude-code-session-id"
+    )
+    assert by_id["agent_session"]["session_header"] == "agent-session-id"
+    for session_id in (
+        "commandcode",
+        "generic_session",
+        "session_affinity",
+        "codex_session",
+        "session_id_underscore",
+        "deepseek_harness",
+        "x_claude_code_session",
+        "agent_session",
+    ):
+        assert by_id[session_id]["section"] == "session"
+        assert by_id[session_id]["mode"] is None
 
     # The echo is once per payload, not repeated on every provider card.
     statuses = {entry["provider_id"]: entry for entry in body["provider_status"]}
@@ -218,22 +263,26 @@ def test_every_preset_row_is_accepted_by_the_policy_route(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, preset: Any
 ) -> None:
     client = _app(monkeypatch, tmp_path)
+    # 8.93.0: a cache-affinity row's own mode is posted as the form would
+    # submit it; a session row (mode None) is posted with "both" as before.
+    mode = preset.mode or "both"
     saved = _post_policy(
         client,
         provider_id="groq",
-        mode="both",
+        mode=mode,
         header_name=preset.header_name or "",
         body_key=preset.body_key or "",
         session_header=preset.session_header or "",
     )
     assert saved.status_code == 200, saved.text
     block = saved.json()["cache_affinity_policy"]
+    assert block["mode"] == mode
     assert block["header_name"] == (preset.header_name or AFFINITY_DEFAULT_HEADER_NAME)
     assert block["body_key"] == (preset.body_key or AFFINITY_DEFAULT_BODY_KEY)
     assert block["session_header"] == (preset.session_header or "")
     # The stored row is the preset's defined values only (defaults dropped).
     stored = json.loads(_stored_bytes())["providers"]["groq"]
-    expected: dict[str, str] = {"mode": "both"}
+    expected: dict[str, str] = {"mode": mode}
     if (
         preset.header_name is not None
         and preset.header_name != AFFINITY_DEFAULT_HEADER_NAME

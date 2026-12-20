@@ -344,7 +344,11 @@ def test_opening_a_custom_card_shows_every_edit_form_control_without_an_edit_cli
     assert settings["mediaChecked"] == ["speech"]
     assert "skips a provider that declares nothing" in settings["mediaHelp"]
     assert settings["affinityPresetPresent"] is True
-    assert "never changes the mode" in settings["affinityPresetHelp"]
+    # 8.93.0: a preset fills the mode too; the help says so and that nothing
+    # is sent until Save (the old "never changes the mode" wording is gone).
+    assert "Fills the mode and name fields" in settings["affinityPresetHelp"]
+    assert "Never saves" in settings["affinityPresetHelp"]
+    assert "never changes the mode" not in settings["affinityPresetHelp"]
     assert settings["affinityMode"] == "off"
     assert settings["affinityModeOptions"] == ["off", "body", "header", "both"]
     assert settings["affinityHeaderName"] == ""

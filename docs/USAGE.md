@@ -3272,14 +3272,25 @@ provider serves accepts the field. *Protected*: the provider uses its own
 dedicated mechanism above. Command Code's card is *Supported*, with its session
 identity header field owned by `COMMANDCODE_SESSION_IDENTITY`.
 
-**Presets (8.90.0).** Every built-in card's overlay and the custom-provider
-form offer a preset selector that only prefills the field names its row
-defines -- Command Code's `CommandCode-Session-Id` session header and its
-documented fallback session headers, Mistral's `x-affinity` +
-`prompt_cache_key`, OpenAI's `prompt_cache_key` body field, the generic
-session headers and `x-affinity` -- each labelled documented, observed on the
-wire or unverified with its note, never changing the mode, never saving, and
-never overwriting a saved choice (the Custom option changes no field).
+**Presets (8.90.0; mode-filling since 8.93.0).** Every built-in card's overlay
+and the custom-provider form offer a preset selector. A cache-affinity preset
+fills the mode and the name fields its row defines: the neutral recommended
+**Both — x-affinity + prompt_cache_key** (MCC's default pair), Mistral's
+`x-affinity` + `prompt_cache_key` (mode `both`), OpenAI's `prompt_cache_key`
+body field (mode `body`) and the `x-affinity` header (mode `header`). A session
+preset fills only the session identity header and leaves the mode alone:
+Command Code's `CommandCode-Session-Id` and the fallback session headers the
+Command Code Provider API documents (`session-id`, `session_id`,
+`x-session-affinity`, `x-deepseek-harness-session-id`,
+`x-claude-code-session-id`, `agent-session-id`, `x-session-id`) -- documented
+for Command Code only. With **Preserve incoming session id** on,
+`x-claude-code-session-id` forwards the client's own Claude Code session
+identity. Each row is labelled documented, observed on the wire or unverified
+with its note. Choosing a preset still never saves and never overwrites a
+saved choice: nothing is sent until you press Save, Save posts the same
+payload as choosing the same values by hand, and a protected provider's card
+never takes a preset write (its controls stay read-only). The Custom option
+changes no field.
 
 **Incoming session preservation (8.91.0).** Every supported card's
 **Cache affinity & session** section carries a **Preserve incoming session
