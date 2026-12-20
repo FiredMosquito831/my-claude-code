@@ -623,6 +623,11 @@ def _instantiate_leaf(
             session_header=(
                 stored_affinity.session_header if stored_affinity else None
             ),
+            # 8.91.0: the card's opt-in incoming session preservation travels
+            # with the rest of the stored row; off unless the operator saved it.
+            incoming=bool(
+                stored_affinity.incoming if stored_affinity is not None else False
+            ),
         )
         return create_openai_chat_provider(
             descriptor.provider_id, config, rate_limiter, profile=profile

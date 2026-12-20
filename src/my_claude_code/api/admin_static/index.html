@@ -421,6 +421,15 @@
                     Leave empty for the defaults (x-affinity, prompt_cache_key, no session header). The session identity header, when set, carries the same restart-stable conversation digest. Credential, protocol, transport and provider-owned identity header names, and reserved body fields, are refused.
                   </div>
                 </div>
+                <div class="field" id="cpCacheAffinityIncomingField">
+                  <label class="cp-affinity-check" for="cpCacheAffinityIncoming">
+                    <input id="cpCacheAffinityIncoming" type="checkbox" aria-describedby="desc-cpCacheAffinityIncoming" />
+                    <span>Preserve incoming session id</span>
+                  </label>
+                  <div class="field-description" id="desc-cpCacheAffinityIncoming">
+                    Off by default. When on, the configured affinity header, affinity body field and session identity header carry the client's own inbound session id instead of MCC's restart-stable digest. The id is the first non-empty inbound session header (x-claude-code-session-id, x-session-affinity, x-session-id, session-id, session_id, thread-id, anthropic-session-id, x-anthropic-session-id, claude-session-id, x-claude-session-id, x-opencode-session), else metadata.user_id's _session_&lt;id&gt; tail, else metadata.session_id; it is trimmed, must be 1-256 printable ASCII and not null/undefined, and an invalid or missing value falls back to the digest. Privacy: the provider learns your real session id and can link your conversations with it; forwarding x-claude-code-session-id makes MCC present the client's own session identity. Never applied to a protected provider.
+                  </div>
+                </div>
                 <div class="cp-form-actions">
                   <button id="cpSubmitButton" class="primary-button" type="submit">Add provider</button>
                   <button id="cpCancelButton" class="secondary-button" type="button">Cancel</button>

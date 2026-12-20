@@ -715,6 +715,23 @@ def _isolate_client_fingerprint():
 
 
 @pytest.fixture(autouse=True)
+def _reset_ephemeral_sensitive_values():
+    """8.91.0: a forwarded incoming session id must not redact the next test.
+
+    ``core.diagnostics`` holds the literal values registered for redaction in
+    the current request context (the raw client id the opt-in incoming policy
+    forwards). Registered only while an incoming policy resolves one, but a
+    test on the same context would otherwise inherit it and have its wire text
+    redacted.
+    """
+    from my_claude_code.core.diagnostics import reset_sensitive_values
+
+    reset_sensitive_values()
+    yield
+    reset_sensitive_values()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_chatgpt_turn_state_cache():
     """Cached ``x-codex-turn-state`` values must not leak between tests."""
     from my_claude_code.providers.chatgpt_oauth.affinity import (

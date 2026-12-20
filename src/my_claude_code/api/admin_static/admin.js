@@ -16457,6 +16457,24 @@ const AFFINITY_BODY_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const AFFINITY_MAX_HEADER_NAME_CHARS = 64;
 const AFFINITY_MAX_BODY_KEY_CHARS = 64;
 
+/* 8.91.0: the one wording for the incoming-session-preservation opt-in,
+   shared by the built-in overlay panel and the custom form. It states exactly
+   what is forwarded, that it is off by default, and the privacy cost. */
+const AFFINITY_INCOMING_HELP =
+  "Off by default. When on, the configured affinity header, affinity body " +
+  "field and session identity header carry the client's own inbound session " +
+  "id instead of MCC's restart-stable digest. The id is the first non-empty " +
+  "inbound session header (x-claude-code-session-id, x-session-affinity, " +
+  "x-session-id, session-id, session_id, thread-id, anthropic-session-id, " +
+  "x-anthropic-session-id, claude-session-id, x-claude-session-id, " +
+  "x-opencode-session), else metadata.user_id's _session_<id> tail, else " +
+  "metadata.session_id; it is trimmed, must be 1-256 printable ASCII and not " +
+  "null/undefined, and an invalid or missing value falls back to the digest. " +
+  "Privacy: the provider learns your real session id and can link your " +
+  "conversations with it; forwarding x-claude-code-session-id makes MCC " +
+  "present the client's own session identity. Never applied to a protected " +
+  "provider.";
+
 function affinityValidation() {
   return (state.config && state.config.cache_affinity_validation) || null;
 }
@@ -16784,6 +16802,28 @@ function buildProviderCacheAffinityPanel(provider) {
     ? `The session-identity header is owned by ${sessionOwnedBy} (this provider's own setting); the generic session header cannot be set on it.`
     : "Optional: sends the same restart-stable 40-character conversation digest in this header. Empty sends no session header.";
   controls.appendChild(hint);
+
+  // 8.91.0: the per-provider incoming-session-preservation opt-in. Off by
+  // default; editable only where the generic mechanism applies (a protected
+  // card keeps every generic control disabled), and changing it never sends
+  // anything -- only Save posts the policy.
+  const incomingRow = document.createElement("label");
+  incomingRow.className = "pv-affinity-row";
+  const incomingLabel = document.createElement("span");
+  incomingLabel.className = "pv-affinity-label";
+  incomingLabel.textContent = "Preserve incoming session id";
+  const incomingInput = document.createElement("input");
+  incomingInput.type = "checkbox";
+  incomingInput.className = "pv-affinity-incoming";
+  incomingInput.checked = Boolean(policy.incoming);
+  incomingInput.disabled = !editable;
+  incomingRow.append(incomingLabel, incomingInput);
+  controls.appendChild(incomingRow);
+  const incomingHint = document.createElement("div");
+  incomingHint.className = "pv-affinity-hint pv-affinity-incoming-hint";
+  incomingHint.textContent = AFFINITY_INCOMING_HELP;
+  controls.appendChild(incomingHint);
+
   panel.appendChild(controls);
 
   const actions = document.createElement("div");
@@ -16831,11 +16871,16 @@ async function saveProviderCacheAffinity(
   const headerInput = controls.querySelector(".pv-affinity-header-name");
   const bodyInput = controls.querySelector(".pv-affinity-body-key");
   const sessionInput = controls.querySelector(".pv-affinity-session-header");
+  const incomingInput = controls.querySelector(".pv-affinity-incoming");
   const mode = modeSelect ? modeSelect.value || "off" : "off";
   const headerName = headerInput ? headerInput.value.trim() : "";
   const bodyKey = bodyInput ? bodyInput.value.trim() : "";
   const sessionHeader =
     sessionInput && !sessionInput.disabled ? sessionInput.value.trim() : "";
+  const incoming =
+    incomingInput && !incomingInput.disabled
+      ? Boolean(incomingInput.checked)
+      : false;
   const problem =
     affinityNameProblem("header", headerName, validation) ||
     affinityNameProblem("body", bodyKey, validation) ||
@@ -16857,6 +16902,7 @@ async function saveProviderCacheAffinity(
         header_name: headerName,
         body_key: bodyKey,
         session_header: sessionHeader,
+        incoming,
       }),
     });
     if (result && result.cache_affinity_policy) {
@@ -30263,6 +30309,12 @@ function renderCustomProviderCacheAffinity(provider) {
   if (sessionInput) {
     sessionInput.value = (policy && policy.session_header) || "";
   }
+  // 8.91.0: the incoming-session-preservation opt-in prefill (off unless the
+  // saved policy set it).
+  const incomingInput = byId("cpCacheAffinityIncoming");
+  if (incomingInput) {
+    incomingInput.checked = Boolean(policy && policy.incoming);
+  }
   // 8.90.0: the shared preset helper. Opening the form resets the selector to
   // Custom and keeps the saved values above; choosing a preset only fills the
   // name inputs its row defines -- never the mode select, never a save.
@@ -30296,15 +30348,18 @@ function customProviderCacheAffinityValue() {
   return select.value || "off";
 }
 
-/** The three configurable names the custom form submits (8.89.0). */
+/** The three configurable names and the incoming opt-in the custom form
+ *  submits (8.89.0; ``cache_affinity_incoming`` since 8.91.0). */
 function customProviderCacheAffinityNamesValue() {
   const headerInput = byId("cpCacheAffinityHeaderName");
   const bodyInput = byId("cpCacheAffinityBodyKey");
   const sessionInput = byId("cpCacheAffinitySessionHeader");
+  const incomingInput = byId("cpCacheAffinityIncoming");
   return {
     cache_affinity_header_name: headerInput ? headerInput.value.trim() : "",
     cache_affinity_body_key: bodyInput ? bodyInput.value.trim() : "",
     cache_affinity_session_header: sessionInput ? sessionInput.value.trim() : "",
+    cache_affinity_incoming: Boolean(incomingInput && incomingInput.checked),
   };
 }
 

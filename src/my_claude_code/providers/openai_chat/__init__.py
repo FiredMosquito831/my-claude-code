@@ -23,8 +23,11 @@ from .cache_affinity import (
     merged_affinity_headers,
     resolve_affinity_digest,
     resolve_affinity_for_surface,
+    resolve_affinity_value,
+    resolve_incoming_session_id,
     resolve_session_identity_value,
     session_identity_headers,
+    valid_incoming_session_value,
 )
 from .client_identity import ClientIdentity, identity_headers_for_body
 from .complaint import (
@@ -189,6 +192,8 @@ __all__ = [
     "remember_response_surfaces",
     "resolve_affinity_digest",
     "resolve_affinity_for_surface",
+    "resolve_affinity_value",
+    "resolve_incoming_session_id",
     "resolve_response_surface",
     "resolve_session_identity_value",
     "resolve_surface_ladder",
@@ -197,6 +202,7 @@ __all__ = [
     "surface_profile_for",
     "upstream_complaint",
     "usage_int",
+    "valid_incoming_session_value",
     "validate_extra_body_does_not_override_canonical_fields",
     "validate_extra_body_does_not_override_reasoning_fields",
 ]

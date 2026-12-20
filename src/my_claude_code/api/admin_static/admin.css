@@ -4864,6 +4864,22 @@ audio.req-media-preview {
   color: var(--muted);
 }
 
+/* 8.91.0: the opt-in incoming-session-preservation toggle on the built-in
+   panel and the custom form, and its help text beside the field it edits. */
+.pv-affinity-incoming {
+  flex: none;
+}
+
+.pv-affinity-incoming-hint {
+  overflow-wrap: anywhere;
+}
+
+.cp-affinity-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .pv-affinity-actions {
   display: flex;
   flex-wrap: wrap;

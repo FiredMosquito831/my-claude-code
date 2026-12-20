@@ -339,15 +339,21 @@ def test_the_session_identity_validator_and_the_policy_value_validator_agree() -
 # ---------------------------------------------------------------- incoming --
 
 
-def test_incoming_preservation_is_refused_and_inert_in_this_release() -> None:
+def test_incoming_is_an_opt_in_boolean_off_by_default() -> None:
+    # 8.91.0 (PR-3): incoming preservation is a real opt-in field, off by
+    # default; the detail tests live in test_affinity_policy_incoming.py.
     assert AffinityPolicy().incoming is False
-    with pytest.raises(ValueError, match="not available yet"):
-        normalize_affinity_policy("groq", mode="both", incoming=True)
+    assert "incoming" not in AffinityPolicy().as_document()
+    assert AffinityPolicy(incoming=True).is_default is False
+    assert AffinityPolicy(incoming=True).as_document() == {"incoming": True}
     with pytest.raises(ValueError, match="incoming must be a boolean"):
         normalize_affinity_policy("groq", mode="both", incoming="yes")
     policy = normalize_affinity_policy("groq", mode="both", incoming=False)
     assert policy.incoming is False
     assert "incoming" not in policy.as_document()
+    opted_in = normalize_affinity_policy("groq", mode="both", incoming=True)
+    assert opted_in.incoming is True
+    assert opted_in.as_document()["incoming"] is True
 
 
 # ----------------------------------------------------- protected providers --
@@ -581,8 +587,9 @@ def test_a_lenient_load_drops_refused_or_suppressed_fields(
                         "header_name": "Authorization",
                         "body_key": "model",
                         "session_header": "x-opencode-session",
-                        "incoming": True,
+                        "incoming": "yes",
                     },
+                    "deepseek": {"incoming": True},
                     "mistral": {"mode": "both"},
                     "commandcode": {
                         "mode": "header",
@@ -598,8 +605,10 @@ def test_a_lenient_load_drops_refused_or_suppressed_fields(
 
     loaded = load_affinity_policies(path)
     # Every bad field fell back to its default; the row itself stays because
-    # nothing valid was left (so it is the all-default row and dropped).
+    # a non-boolean ``incoming`` is ignored too (so it is the all-default row
+    # and dropped). A real boolean ``incoming`` is kept on its own (8.91.0).
     assert loaded.get("groq") is None
+    assert loaded["deepseek"] == AffinityPolicy(incoming=True)
     # A protected provider's row is never honoured.
     assert "mistral" not in loaded
     # Command Code's session header stays owned by its dedicated setting.
