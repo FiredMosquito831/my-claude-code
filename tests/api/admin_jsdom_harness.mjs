@@ -11596,16 +11596,24 @@ const customProviders = {};
   }
 
   // A create whose discovery failed must not settle into a healthy card.
+  // 8.92.0: "Add custom provider" opens the dialog in create mode -- the form
+  // is inside it, and Save is the form's own submit button.
   doc.getElementById("addCustomProviderButton").click();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  customProviders.createDialog = {
+    opened: panelIsOpen(),
+    title: doc.getElementById("providerDetailTitle").textContent,
+    formInsideDialog: Boolean(
+      doc.getElementById("providerDetailBody")?.querySelector("#customProviderForm"),
+    ),
+    apiKeyVisible: !doc.getElementById("cpApiKeyField").hidden,
+  };
   doc.getElementById("cpDisplayName").value = "Bad AI";
   doc.getElementById("cpBaseUrl").value = "https://bad.example/v1";
   doc.getElementById("cpApiKey").value = "sk-test-key";
-  doc
-    .getElementById("customProviderForm")
-    .dispatchEvent(
-      new window.Event("submit", { bubbles: true, cancelable: true }),
-    );
+  doc.getElementById("cpSubmitButton").click();
   await new Promise((resolve) => setTimeout(resolve, 300));
+  customProviders.createDialog.currentClosed = !panelIsOpen();
   const failedCard = doc.querySelector('[data-custom-provider="custom_bad_ai"]');
   customProviders.failedPill = failedCard
     ? failedCard.querySelector(".status-pill").textContent
@@ -11660,16 +11668,22 @@ const customProviders = {};
     );
     return sent.length ? sent[sent.length - 1].body.surfaces : null;
   })();
-  // The Edit control lives in the panel (USER Q2: it is not a face control),
-  // so the panel is opened and Edit is pressed inside it. Edit still opens the
-  // same shared add/edit form it always did, at the top of the page.
+  // 8.92.0: the whole recorded create body, to pin it equal to the old form's.
+  customProviders.createdBody = (() => {
+    const sent = fetchBodies.filter(
+      (entry) =>
+        entry.path === "/admin/api/custom-providers" && entry.method === "POST",
+    );
+    return sent.length ? sent[sent.length - 1].body : null;
+  })();
+  // 8.92.0: there is no Edit button -- opening the card IS the form. The
+  // panel stays open while the settings are read and the Save is pressed; the
+  // PATCH below closes it. `editButtonPresent` is read to pin its absence.
   const acmeCard = doc.querySelector('[data-custom-provider="custom_acme"]');
+  customProviders.editButtonPresent = false;
   if (acmeCard) {
     await openPanel(acmeCard);
-    const acmeEdit = panel().querySelector(".cp-edit");
-    if (acmeEdit) acmeEdit.click();
-    closePanel();
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    customProviders.editButtonPresent = Boolean(panel().querySelector(".cp-edit"));
   }
   customProviders.surfaceLabels = Array.from(
     doc.querySelectorAll("#cpSurfaces .cp-surface span"),
@@ -11738,6 +11752,8 @@ const customProviders = {};
   );
   if (messagesBox) {
     messagesBox.checked = true;
+    // Save: the form's submit event, the same handler the button and Enter key
+    // reach.
     doc
       .getElementById("customProviderForm")
       .dispatchEvent(
@@ -11745,6 +11761,10 @@ const customProviders = {};
       );
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
+  // The save closes the form's dialog; make sure nothing is left open for the
+  // blocks after this one.
+  if (panelIsOpen()) closePanel();
+  await new Promise((resolve) => setTimeout(resolve, 80));
   customProviders.patchedSurfaces = (() => {
     const sent = fetchBodies.filter(
       (entry) =>
@@ -11752,6 +11772,15 @@ const customProviders = {};
         entry.method === "PATCH",
     );
     return sent.length ? sent[sent.length - 1].body.surfaces : null;
+  })();
+  // 8.92.0: the whole recorded edit body, to pin it equal to the old form's.
+  customProviders.patchedBody = (() => {
+    const sent = fetchBodies.filter(
+      (entry) =>
+        entry.path.startsWith("/admin/api/custom-providers/") &&
+        entry.method === "PATCH",
+    );
+    return sent.length ? sent[sent.length - 1].body : null;
   })();
   customProviders.patchedMedia = (() => {
     const sent = fetchBodies.filter(

@@ -17,13 +17,17 @@ What each section proves, and why it exists:
    holds none of the card's old body: no ``.cp-details``, no ``.cp-dialect``,
    no key rail, no ``[data-key]``.
 
-2. **THE COMPLETENESS LIST** (§D.1 point 7, the hard part) — the nine controls
-   the card carried are each asserted present, by selector AND by the label
-   they rendered before this PR. ``EXPECTED_CONTROLS`` is the list; a control
-   dropped from the body shows up as a missing id.
+2. **THE COMPLETENESS LIST** (§D.1 point 7, the hard part) — the controls the
+   card carried are each asserted present, by selector AND by the label they
+   rendered before this PR. ``EXPECTED_CONTROLS`` is the list; a control
+   dropped from the body shows up as a missing id. 8.92.0: the Edit button is
+   deliberately gone (the panel carries the settings form itself), and
+   ``panel.settings`` / ``create`` assert every control the separate Edit form
+   held is rendered in the dialog without an Edit click.
 
-3. **THE THREE REGIONS** — ``.cp-details``, ``.cp-dialect`` and the key rail,
-   in the unified body, with the masked keys in order and one Remove per key.
+3. **THE THREE REGIONS** — ``.cp-details``, the settings form
+   (``.cp-form``), ``.cp-dialect`` and the key rail, in the unified body, with
+   the masked keys in order and one Remove per key.
 
 4. **DELETE AND DISABLE ARE NOT NEAR THE PRIMARY POSITION** — measured as each
    control's index in the body's own button order. Delete must be last, Disable
@@ -44,8 +48,8 @@ What each section proves, and why it exists:
    move. ``providers`` moves because the custom cards on it are faces now.
 
 8. **THE TWO MUTATION CONTROLS** (§4.6) — a control is deleted from the body in
-   a copy of the shipped ``admin.js`` and the completeness test must fail; Delete
-   is moved next to Edit and the position test must fail.
+   a copy of the shipped ``admin.js`` and the completeness test must fail; the
+   action row is hoisted to the top of the body and the position test must fail.
 """
 
 import json
@@ -132,9 +136,10 @@ def test_a_custom_card_is_a_face(cards) -> None:
 def test_the_face_carries_the_five_decisions_and_nothing_else(cards) -> None:
     """Name, status, model count, Refresh models, Configure.
 
-    USER Q2 (`all rec`): "Configure" opens the panel and **Edit stays inside
-    it**, so the two card types read the same. An "Edit" on this face would be
-    the sixth thing and the reason the count of five stopped being the point.
+    USER Q2 (`all rec`): "Configure" opens the panel, so the two card types
+    read the same. An "Edit" on this face would be the sixth thing and the
+    reason the count of five stopped being the point -- and since 8.92.0 there
+    is no Edit anywhere at all: the panel is the settings form.
     """
     faces = {face["provider"]: face for face in cards["face"]}
 
@@ -175,14 +180,15 @@ def test_a_custom_card_answers_the_pages_own_filters(cards) -> None:
 # 2. the completeness list -- §D.1 point 7
 # --------------------------------------------------------------------------
 
-#: The nine controls the pre-CARDS-FIX-2 card rendered inline, in the spec's
-#: §2 order, keyed by the harness's own id. This is a DEAD LIST on purpose: it
-#: must not be derived from what the page happens to render, or dropping a
-#: control would drop it from the expectation too.
+#: The eight controls the pre-CARDS-FIX-2 card rendered inline that still live
+#: in the panel, in the spec's §2 order, keyed by the harness's own id. This is
+#: a DEAD LIST on purpose: it must not be derived from what the page happens to
+#: render, or dropping a control would drop it from the expectation too.
+#: 8.92.0: `edit` left the list with the Edit button -- the settings form is
+#: asserted in its own tests below (no Edit click anywhere).
 EXPECTED_CONTROLS = {
     "delete": "Delete",
     "enable-disable": "Disable",
-    "edit": "Edit",
     "remove": "Remove",
     "add-key": "Add key",
     "dialect-save": "Save",
@@ -192,7 +198,7 @@ EXPECTED_CONTROLS = {
 }
 
 
-def test_the_panel_holds_all_nine_controls(cards) -> None:
+def test_the_panel_holds_every_control_the_card_used_to_carry(cards) -> None:
     """Dropping any one of these is the failure §D.1 point 7 exists to catch."""
     panel = cards["panel"]
     found = {control["id"]: control for control in panel["controls"]}
@@ -249,16 +255,21 @@ def test_the_panel_opens_as_a_dialog_for_the_provider_that_was_pressed(
 
 
 def test_the_panel_carries_the_three_regions_the_card_had(cards) -> None:
-    """`.cp-details`, `.cp-dialect` and the key rail -- moved, not rewritten.
+    """`.cp-details`, the settings form, `.cp-dialect` and the key rail --
+    moved, not rewritten.
 
     They keep their own classes and their own places, which is what makes the
-    completeness proof a count instead of a judgement call.
+    completeness proof a count instead of a judgement call. 8.92.0: the
+    settings form (`#customProviderForm`, `.cp-form`) sits right under the two
+    summary lines, where the separate Edit form's controls now live, and the
+    action row stays last.
     """
     panel = cards["panel"]
 
     assert panel["regions"] == [
         "provider-meta",
         "cp-details",
+        "cp-form",
         "key-manager-list",
         "cp-dialect",
         "pv-detail-actions",
@@ -286,6 +297,135 @@ def test_the_panel_carries_the_three_regions_the_card_had(cards) -> None:
         cards["mediaProbe"]["updatedLabel"]
         == "media dialect: learned (speech: json-only) on 2026-12-01"
     )
+
+
+# --------------------------------------------------------------------------
+# 3b. the settings form IS the panel -- no Edit step (8.92.0)
+# --------------------------------------------------------------------------
+
+
+def test_the_old_inline_form_is_not_in_the_page_markup(cards) -> None:
+    """The separate `<form id="customProviderForm">` is retired from
+    index.html: before any dialog opens there is no copy of it -- or of any
+    control id it declared -- in the document. The open dialog builds the only
+    one, so no element id ever exists twice."""
+    assert cards["idsInPageMarkupBeforeAnyDialog"] == []
+
+
+def test_opening_a_custom_card_shows_every_edit_form_control_without_an_edit_click(
+    cards,
+) -> None:
+    """(a) The pop-up carries every control the separate Edit form held: the
+    panel was opened by one press on the card face and NOTHING else was
+    clicked or pressed to reach these."""
+    settings = cards["panel"]["settings"]
+
+    assert settings["formPresent"] is True
+    assert settings["formInsidePanel"] is True
+    assert settings["displayName"] == "Probe Gateway"
+    assert settings["baseUrl"] == "https://api.probe.example/v1"
+    assert settings["rotation"] == "failover"
+    assert settings["rotationOptions"] == [
+        "failover",
+        "single",
+        "round_robin",
+        "least_used",
+    ]
+    assert settings["proxy"] == "http://127.0.0.1:7890"
+    assert settings["surfaceLabels"] == [
+        "Chat Completions (/chat/completions)",
+        "Responses (/responses)",
+        "Messages (/messages)",
+    ]
+    assert settings["surfaceChecked"] == ["chat_completions", "responses"]
+    assert "routes each model" in settings["surfaceHelp"]
+    assert "Preferred" in settings["surfaceHelp"]
+    assert settings["mediaLabels"] == ["Speech (/audio/speech)"]
+    assert settings["mediaChecked"] == ["speech"]
+    assert "skips a provider that declares nothing" in settings["mediaHelp"]
+    assert settings["affinityPresetPresent"] is True
+    assert "never changes the mode" in settings["affinityPresetHelp"]
+    assert settings["affinityMode"] == "off"
+    assert settings["affinityModeOptions"] == ["off", "body", "header", "both"]
+    assert settings["affinityHeaderName"] == ""
+    assert settings["affinityBodyKey"] == ""
+    assert settings["affinitySessionHeader"] == ""
+    assert settings["affinityIncomingChecked"] is False
+    assert "Off by default" in settings["affinityIncomingHelp"]
+    assert "Privacy:" in settings["affinityIncomingHelp"]
+    assert "x-affinity" in settings["affinityNamesHelp"]
+    assert settings["affinityHintHidden"] is True
+    assert settings["submitLabel"] == "Save changes"
+    assert settings["cancelLabel"] == "Cancel"
+    # The API key input is the one Edit-form control an existing provider
+    # does not show: the key lives in the key rail, and it is password-typed
+    # and never filled with a stored key.
+    assert settings["apiKeyFieldHidden"] is True
+    assert settings["apiKeyType"] == "password"
+    assert settings["apiKeyValue"] == ""
+
+
+def test_no_edit_button_remains(cards) -> None:
+    """(e) `.cp-edit` is gone from the panel body and from the page."""
+    danger = cards["danger"]
+
+    assert danger["editButtonsInBody"] == 0
+    assert danger["editButtonsInPage"] == 0
+    assert danger["hasEditLabel"] is False
+    assert cards["panel"]["settings"]["editButtons"] == 0
+
+
+def test_add_custom_provider_opens_the_same_dialog_empty_with_the_key_field(
+    cards,
+) -> None:
+    """(d) "Add custom provider" opens the shared dialog in create mode:
+    empty fields, the API key input visible and password-typed, the create
+    vocabulary, the "Add provider" submit -- and nothing that only exists for
+    a saved provider."""
+    create = cards["create"]
+
+    assert create["dialogOpen"] is True
+    assert create["role"] == "dialog"
+    assert create["ariaModal"] == "true"
+    assert create["title"] == "Add custom provider"
+    assert create["subtitle"] == "New custom provider"
+    assert create["focusedId"] == "cpDisplayName"
+    assert create["formPresent"] is True
+    assert create["displayName"] == ""
+    assert create["baseUrl"] == ""
+    assert create["apiKeyFieldHidden"] is False
+    assert create["apiKeyType"] == "password"
+    assert create["apiKeyPlaceholder"] == "Paste an API key"
+    assert create["apiKeyValue"] == ""
+    assert create["rotation"] == "failover"
+    assert create["proxy"] == ""
+    assert create["surfaceLabels"] == [
+        "Chat Completions (/chat/completions)",
+        "Responses (/responses)",
+        "Messages (/messages)",
+    ]
+    assert create["surfaceChecked"] == ["chat_completions"]
+    assert create["mediaChecked"] == []
+    assert create["affinityMode"] == "off"
+    assert create["affinityIncomingChecked"] is False
+    assert create["submitLabel"] == "Add provider"
+    assert create["cancelLabel"] == "Cancel"
+    # A provider that does not exist yet has nothing to key, disable or delete.
+    assert create["regions"] == ["cp-form"]
+    assert create["hasKeyRail"] is False
+    assert create["hasDialect"] is False
+    assert create["deleteButtons"] == 0
+    assert create["toggleButtons"] == 0
+    assert create["editButtons"] == 0
+    assert create["postedWhileOpening"] == 0
+    # Cancel discards and closes, and nothing was posted.
+    assert create["afterCancel"] == {
+        "closed": True,
+        "bodyCleared": True,
+        "formGone": True,
+        "focusReturnedToAdd": True,
+        "postedByCancel": 0,
+    }
 
 
 def test_the_count_on_the_speed_dialect_line_comes_from_the_listing(cards) -> None:
@@ -316,16 +456,18 @@ def test_delete_is_the_last_control_and_disable_the_one_before_it(cards) -> None
     """A mis-click on Delete inside a panel is a data loss.
 
     Asserted by POSITION, not by eye: the destructive pair sits at the end of
-    the body's own button order, after the settings, after the key rail, and
-    after the dialect block's own destructive control.
+    the body's own button order, after the settings form, after the key rail,
+    and after the dialect block's own destructive control. 8.92.0: the action
+    row now holds just the pair -- Edit is gone, and the settings form's Save
+    and Cancel sit up at the top with the fields they save.
     """
     danger = cards["danger"]
 
     assert danger["deleteIsLast"] is True, danger["order"]
     assert danger["deleteIndex"] == danger["lastIndex"]
     assert danger["toggleIndex"] == danger["lastIndex"] - 1
-    # Edit sits with them -- USER Q2: it is a panel control, not a face one.
-    assert danger["editIndex"] == danger["lastIndex"] - 2
+    assert danger["deleteToToggle"] == 1
+    assert danger["order"][:2] == ["Save changes", "Cancel"]
 
 
 def test_neither_destructive_control_is_at_the_primary_position(cards) -> None:
@@ -335,8 +477,9 @@ def test_neither_destructive_control_is_at_the_primary_position(cards) -> None:
     assert danger["deleteDistance"] >= SAFE_DISTANCE
     assert danger["toggleDistance"] >= SAFE_DISTANCE
     assert danger["safe"] is True
-    # And not adjacent to Edit either: the pair is separated from the settings
-    # by the block's own top border, and Delete from Disable by one button.
+    # And nowhere near the top: the pair sits far below the settings form, the
+    # key rail and the dialect block, separated from them by its own top
+    # border, and Delete is one button past Disable.
     assert "Delete" not in danger["order"][:SAFE_DISTANCE]
 
 
@@ -441,19 +584,32 @@ def test_the_two_face_controls_act_and_open_nothing(cards) -> None:
 
 
 def test_a_re_render_keeps_the_panel_open_and_correct(cards) -> None:
-    """`renderSections` and `loadCustomProviders` both rebuild the grid."""
+    """`renderSections` and `loadCustomProviders` both rebuild the grid.
+
+    8.92.0: an edit typed into the panel's own form survives both rebuilds
+    (the separate form used to sit outside the dialog and simply was not
+    rebuilt), and closing the dialog discards it -- reopening draws the stored
+    provider again."""
     reread = cards["reRead"]
 
     assert reread["titleBefore"] == "Probe Gateway"
     assert reread["removeBefore"] == 3
+    assert reread["storedBefore"] == "Probe Gateway"
+    assert reread["draftTyped"] == "Probe Gateway Draft"
     assert reread["afterSections"]["stillOpen"] is True
     assert reread["afterSections"]["title"] == "Probe Gateway"
     assert reread["afterSections"]["removeCount"] == 3
+    assert reread["afterSections"]["draftDisplayName"] == "Probe Gateway Draft"
     assert reread["afterListing"] == {
         "stillOpen": True,
         "title": "Probe Gateway",
         "removeCount": 3,
         "deleteCount": 1,
+        "draftDisplayName": "Probe Gateway Draft",
+    }
+    assert reread["reopenedAfterClose"] == {
+        "open": True,
+        "displayName": "Probe Gateway",
     }
 
 
@@ -583,25 +739,25 @@ def _mutant(tmp_path: Path, needle: str, replacement: str) -> dict:
 
 
 #: The action row's two lines: build it, then put it at the END of the body.
-#: Delete is the third of the three buttons, so its position IS this line.
-ACTION_ROW = """  actions.append(editButton, toggleButton, deleteButton);
+#: Delete is the second of the two buttons, so its position IS this line.
+ACTION_ROW = """  actions.append(toggleButton, deleteButton);
   body.appendChild(actions);"""
 
 #: The control dropped: the row is built and placed, Delete is not in it.
-DELETE_DROPPED = """  actions.append(editButton, toggleButton);
+DELETE_DROPPED = """  actions.append(toggleButton);
   body.appendChild(actions);"""
 
 #: The action row hoisted to the TOP of the body -- the regression a "tidy up
 #: the panel" edit would produce, where `body.appendChild(actions)` is replaced
 #: by an insert at the front, putting Delete at the panel's primary position.
 #:
-#: Moving Delete WITHIN the row is not the counter-example: that leaves it
-#: nineteen buttons below the top, which is where it belongs. The property
-#: under test is distance from the primary position, so the mutant has to
-#: break that property. (`insertBefore` alone would not move it either -- the
-#: stock `appendChild` after it moves the same node straight back to the end,
-#: which is why this replacement carries both lines.)
-ACTION_ROW_HOISTED = """  actions.append(editButton, toggleButton, deleteButton);
+#: Moving Delete WITHIN the row is not the counter-example: that leaves it at
+#: the end of the body, which is where it belongs. The property under test is
+#: distance from the primary position, so the mutant has to break that
+#: property. (`insertBefore` alone would not move it either -- the stock
+#: `appendChild` after it moves the same node straight back to the end, which
+#: is why this replacement carries both lines.)
+ACTION_ROW_HOISTED = """  actions.append(toggleButton, deleteButton);
   body.insertBefore(actions, body.firstChild);"""
 
 
@@ -614,20 +770,20 @@ def test_a_mutant_without_the_delete_control_fails_the_completeness_test(
 
     assert found["delete"]["found"] == []
     assert "delete" in mutant["panel"]["missing"]
-    # The other eight are untouched: this is one control, not a broken body.
+    # The other controls are untouched: this is one control, not a broken body.
     assert set(mutant["panel"]["missing"]) == {"delete"}
 
 
 def test_a_mutant_with_the_action_row_at_the_top_fails_the_position_test(
     tmp_path,
 ) -> None:
-    """Hoist the action row -> Delete is the third control a reader can reach."""
+    """Hoist the action row -> Delete is the second control a reader can reach."""
     mutant = _mutant(tmp_path, ACTION_ROW, ACTION_ROW_HOISTED)
     danger = mutant["danger"]
 
-    # The row is before the key rail and the dialect block, so the destructive
-    # trio lands in the first three positions of the body.
-    assert danger["deleteIndex"] == danger["firstIndex"] + 2
+    # The row is before the settings form, the key rail and the dialect block,
+    # so Disable and Delete land in the first two positions of the body.
+    assert danger["deleteIndex"] == danger["firstIndex"] + 1
     assert danger["deleteIsLast"] is False
     assert danger["deleteDistance"] < SAFE_DISTANCE
     assert danger["toggleDistance"] < SAFE_DISTANCE

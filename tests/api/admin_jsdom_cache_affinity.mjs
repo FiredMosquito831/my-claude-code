@@ -721,13 +721,31 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     doc.getElementById("providerDetailClose").click();
     await wait(120);
 
-    // ---- custom card through the registry form ----
+    // ---- custom card through the dialog's own settings form (8.92.0) ----
+    // "Add custom provider" opens the shared dialog in create mode: the form
+    // is inside the dialog body -- no Edit button, no separate page-level form.
     const addButton = doc.getElementById("addCustomProviderButton");
     addButton.click();
     await wait(80);
     const form = doc.getElementById("customProviderForm");
+    const modal = doc.getElementById("providerDetailModal");
+    const submitButton = () => doc.getElementById("cpSubmitButton");
     const customFields = {
-      formVisible: !form.hidden,
+      dialogOpen: !modal.hidden,
+      title: doc.getElementById("providerDetailTitle").textContent,
+      subtitle: doc.getElementById("providerDetailSubtitle").textContent,
+      formInsideDialog: Boolean(form && form.closest("#providerDetailBody")),
+      apiKeyVisible:
+        Boolean(doc.getElementById("cpApiKeyField")) &&
+        !doc.getElementById("cpApiKeyField").hidden,
+      apiKeyType: doc.getElementById("cpApiKey")
+        ? doc.getElementById("cpApiKey").type
+        : null,
+      submitType: submitButton() ? submitButton().type : null,
+      submitInForm: Boolean(
+        form && submitButton() && submitButton().form === form,
+      ),
+      editButtonPresent: Boolean(doc.querySelector(".cp-edit")),
       hasHeaderName: Boolean(doc.getElementById("cpCacheAffinityHeaderName")),
       hasBodyKey: Boolean(doc.getElementById("cpCacheAffinityBodyKey")),
       hasSessionHeader: Boolean(doc.getElementById("cpCacheAffinitySessionHeader")),
@@ -781,7 +799,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     doc.getElementById("cpApiKey").value = "sk-new-9999";
     doc.getElementById("cpCacheAffinity").value = "both";
     // 8.91.0: the custom form's incoming opt-in. Ticking it posts nothing;
-    // the form submit carries it.
+    // Save carries it.
     const cpIncomingEl = doc.getElementById("cpCacheAffinityIncoming");
     const beforeCustomIncomingToggle = posts.length;
     cpIncomingEl.checked = true;
@@ -796,13 +814,15 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       new window.Event("input", { bubbles: true }),
     );
     const beforeRefusedCreate = posts.length;
-    form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    // Save is the form's own submit button inside the dialog.
+    submitButton().click();
     await wait(150);
     const customInvalidRefusal = {
       posted: posts.length - beforeRefusedCreate,
       message: flat(doc.getElementById("messageArea")),
       messageClass: doc.getElementById("messageArea").className,
-      formStillOpen: !form.hidden,
+      dialogStillOpen: !modal.hidden,
+      formStillPresent: Boolean(doc.getElementById("customProviderForm")),
     };
     doc.getElementById("cpCacheAffinityHeaderName").value = "X-New-Aff";
     doc.getElementById("cpCacheAffinityHeaderName").dispatchEvent(
@@ -811,23 +831,28 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     doc.getElementById("cpCacheAffinityBodyKey").value = "new_key";
     doc.getElementById("cpCacheAffinitySessionHeader").value = "x-session-id";
     const beforeCreate = posts.length;
-    form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    submitButton().click();
     await wait(250);
     const customCreated = {
       posted: posts.slice(beforeCreate),
-      formClosed: form.hidden,
+      dialogClosed: modal.hidden,
+      formGone: doc.getElementById("customProviderForm") === null,
     };
 
-    // Edit the existing custom card: the name inputs prefill from its policy.
+    // Edit the existing custom card: opening the card IS the form now -- the
+    // name inputs prefill from its policy with no Edit click in between.
     let cancelPreset = null;
     const houseCard = doc.querySelector('[data-custom-provider="custom_house"]');
     if (houseCard) {
       houseCard.click();
       await wait(150);
-      const editButton = doc.querySelector("#providerDetailBody .cp-edit");
-      if (editButton) editButton.click();
-      await wait(120);
       const editPrefill = {
+        dialogOpen: !modal.hidden,
+        editButtonPresent: Boolean(doc.querySelector("#providerDetailBody .cp-edit")),
+        apiKeyHidden: Boolean(doc.getElementById("cpApiKeyField").hidden),
+        displayName: doc.getElementById("cpDisplayName").value,
+        baseUrl: doc.getElementById("cpBaseUrl").value,
+        rotation: doc.getElementById("cpRotation").value,
         mode: doc.getElementById("cpCacheAffinity").value,
         modeLabels: Array.from(doc.getElementById("cpCacheAffinity").options).map(
           (o) => o.textContent,
@@ -837,7 +862,7 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         sessionHeader: doc.getElementById("cpCacheAffinitySessionHeader").value,
         incoming: Boolean(doc.getElementById("cpCacheAffinityIncoming").checked),
       };
-      // 8.90.0: a preset chosen in the edit form changes only the fields its
+      // 8.90.0: a preset chosen in the edit panel changes only the fields its
       // row defines (mistral: header + body; session untouched), never the
       // mode; cancelling and reopening the card shows the SAVED values.
       const editPreset = doc.getElementById("cpCacheAffinityPreset");
@@ -854,16 +879,22 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         noteSupport:
           editNote.hidden ? "" : editNote.dataset.affinityPresetSupport || "",
       };
+      // Cancel discards: the dialog closes, its body is cleared and nothing
+      // is posted; reopening the card draws the stored values.
       doc.getElementById("cpCancelButton").click();
       await wait(120);
+      const cancelClosed = {
+        dialogClosed: modal.hidden,
+        bodyCleared: doc.getElementById("providerDetailBody").textContent === "",
+        formGone: doc.getElementById("customProviderForm") === null,
+      };
       houseCard.click();
       await wait(150);
-      const reopenEdit = doc.querySelector("#providerDetailBody .cp-edit");
-      if (reopenEdit) reopenEdit.click();
-      await wait(120);
       cancelPreset = {
         chosen: presetChosen,
         postedWhileChoosing: posts.length - cancelPostsBefore,
+        cancelClosed,
+        dialogOpenAfterReopen: !modal.hidden,
         afterCancel: {
           mode: doc.getElementById("cpCacheAffinity").value,
           headerName: doc.getElementById("cpCacheAffinityHeaderName").value,
@@ -873,17 +904,15 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
           presetValue: doc.getElementById("cpCacheAffinityPreset").value,
           noteHidden: Boolean(doc.getElementById("cpCacheAffinityPresetNote").hidden),
         },
-        formOpen: !doc.getElementById("customProviderForm").hidden,
       };
       doc.getElementById("cpCacheAffinitySessionHeader").value = "";
       const beforePatch = posts.length;
-      doc
-        .getElementById("customProviderForm")
-        .dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+      submitButton().click();
       await wait(250);
       const customPatched = {
         posted: posts.slice(beforePatch),
         prefill: editPrefill,
+        dialogClosed: modal.hidden,
       };
       doc.getElementById("providerDetailClose").click();
       await wait(100);

@@ -319,14 +319,18 @@ const toProviders = async () => {
 
 await toProviders();
 
-/* THE NINE CONTROLS, and the labels the pre-CARDS-FIX-2 card rendered for
-   each. This list is the contract: it is what `customProviderCard` drew on the
-   card body before this PR moved it, one entry per control in the spec's §2
-   table. A control dropped from the panel shows up as `missing`. */
+/* THE CONTROLS the pre-CARDS-FIX-2 card rendered inline, and the labels it
+   gave each. This list is the contract: it is what `customProviderCard` drew on
+   the card body before CARDS-FIX-2 moved it, one entry per control in the
+   spec's §2 table. A control dropped from the panel shows up as `missing`.
+
+   8.92.0: `edit` is gone on purpose -- there is no Edit button any more; the
+   panel itself carries every control the separate Edit form held (read in
+   `panel.settings` below), so the edit step this list used to pin no longer
+   exists. The other eight still live in the panel. */
 const CARD_CONTROLS = [
   { id: "delete", label: "Delete", selector: ".cp-delete" },
   { id: "enable-disable", label: "Disable", selector: ".cp-toggle" },
-  { id: "edit", label: "Edit", selector: ".cp-edit" },
   { id: "remove", label: "Remove", selector: ".cp-key-remove" },
   { id: "add-key", label: "Add key", selector: ".cp-key-add .key-add-submit" },
   { id: "dialect-save", label: "Save", selector: ".cp-dialect-save" },
@@ -347,11 +351,46 @@ const CARD_CONTROLS = [
   },
 ];
 
+/* Every id the old separate `#customProviderForm` declared. None may exist in
+   the page markup before a dialog opens (8.92.0): the form is built into the
+   dialog body, and the dialog body is emptied on close. */
+const FORM_IDS = [
+  "customProviderForm",
+  "cpDisplayName",
+  "cpBaseUrl",
+  "cpApiKeyField",
+  "cpApiKey",
+  "cpRotation",
+  "cpProxy",
+  "cpSurfacesField",
+  "cpSurfaces",
+  "cpMediaOperationsField",
+  "cpMediaOperations",
+  "cpCacheAffinityPresetField",
+  "cpCacheAffinityPreset",
+  "cpCacheAffinityField",
+  "cpCacheAffinity",
+  "cpCacheAffinityHint",
+  "cpCacheAffinityNamesField",
+  "cpCacheAffinityHeaderName",
+  "cpCacheAffinityBodyKey",
+  "cpCacheAffinitySessionHeader",
+  "cpCacheAffinityIncomingField",
+  "cpCacheAffinityIncoming",
+  "cpSubmitButton",
+  "cpCancelButton",
+];
+
 const payload = {
   fatal: null,
   scriptErrors,
   consoleErrors,
   controls: CARD_CONTROLS,
+  // The old inline form is retired: nothing of it sits in the page between
+  // dialogs, so there is exactly one copy of each id -- the open dialog's.
+  idsInPageMarkupBeforeAnyDialog: FORM_IDS.filter(
+    (id) => doc.getElementById(id) !== null,
+  ),
 };
 
 /* 1. THE FACE. Three tight rows and nothing else, on every custom card. */
@@ -434,6 +473,63 @@ payload.panel = {
   // The one setting-control question that matters on a custom card: nothing in
   // here is a `[data-key]`, and the page's Apply must not see a second copy.
   dataKeyControls: bodyHost().querySelectorAll("[data-key]").length,
+  // 8.92.0: every control the separate Edit form held is here, in the panel,
+  // with no Edit click between the reader and it.
+  settings: {
+    formPresent: Boolean(field("#customProviderForm")),
+    formInsidePanel: Boolean(bodyHost().querySelector(".pv-detail > #customProviderForm")),
+    displayName: doc.getElementById("cpDisplayName")?.value ?? null,
+    baseUrl: doc.getElementById("cpBaseUrl")?.value ?? null,
+    apiKeyFieldHidden: Boolean(doc.getElementById("cpApiKeyField")?.hidden),
+    apiKeyType: doc.getElementById("cpApiKey")?.type ?? null,
+    apiKeyValue: doc.getElementById("cpApiKey")?.value ?? null,
+    rotation: doc.getElementById("cpRotation")?.value ?? null,
+    rotationOptions: Array.from(
+      doc.getElementById("cpRotation")?.options || [],
+    ).map((option) => option.value),
+    proxy: doc.getElementById("cpProxy")?.value ?? null,
+    surfaceLabels: Array.from(
+      doc.querySelectorAll("#cpSurfaces .cp-surface span"),
+    ).map((node) => node.textContent),
+    surfaceChecked: Array.from(
+      doc.querySelectorAll("#cpSurfaces input[type=checkbox]"),
+    )
+      .filter((box) => box.checked)
+      .map((box) => box.value),
+    surfaceHelp: doc.getElementById("desc-cpSurfaces")?.textContent ?? "",
+    mediaLabels: Array.from(
+      doc.querySelectorAll("#cpMediaOperations .cp-surface span"),
+    ).map((node) => node.textContent),
+    mediaChecked: Array.from(
+      doc.querySelectorAll("#cpMediaOperations input[type=checkbox]"),
+    )
+      .filter((box) => box.checked)
+      .map((box) => box.value),
+    mediaHelp: doc.getElementById("desc-cpMediaOperations")?.textContent ?? "",
+    affinityPresetPresent: Boolean(doc.getElementById("cpCacheAffinityPreset")),
+    affinityPresetHelp:
+      doc.getElementById("desc-cpCacheAffinityPreset")?.textContent ?? "",
+    affinityMode: doc.getElementById("cpCacheAffinity")?.value ?? null,
+    affinityModeOptions: Array.from(
+      doc.getElementById("cpCacheAffinity")?.options || [],
+    ).map((option) => option.value),
+    affinityHeaderName:
+      doc.getElementById("cpCacheAffinityHeaderName")?.value ?? null,
+    affinityBodyKey: doc.getElementById("cpCacheAffinityBodyKey")?.value ?? null,
+    affinitySessionHeader:
+      doc.getElementById("cpCacheAffinitySessionHeader")?.value ?? null,
+    affinityIncomingChecked: Boolean(
+      doc.getElementById("cpCacheAffinityIncoming")?.checked,
+    ),
+    affinityIncomingHelp:
+      doc.getElementById("desc-cpCacheAffinityIncoming")?.textContent ?? "",
+    affinityNamesHelp:
+      doc.getElementById("desc-cpCacheAffinityNames")?.textContent ?? "",
+    affinityHintHidden: Boolean(doc.getElementById("cpCacheAffinityHint")?.hidden),
+    submitLabel: doc.getElementById("cpSubmitButton")?.textContent ?? null,
+    cancelLabel: doc.getElementById("cpCancelButton")?.textContent ?? null,
+    editButtons: bodyHost().querySelectorAll(".cp-edit").length,
+  },
 };
 payload.panel.missing = payload.panel.controls
   .filter((control) => control.found.length === 0)
@@ -460,7 +556,6 @@ const SAFE_DISTANCE = 4;
     order,
     deleteIndex: at("Delete"),
     toggleIndex: at("Disable"),
-    editIndex: at("Edit"),
     firstIndex: 0,
     lastIndex: order.length - 1,
     deleteIsLast: at("Delete") === order.length - 1,
@@ -468,7 +563,9 @@ const SAFE_DISTANCE = 4;
     // body, which is where a reader's press lands first.
     deleteDistance: at("Delete") - 0,
     toggleDistance: at("Disable") - 0,
-    // And from Edit, the other half of the same action row.
+    // The action row is still the last thing in the body: Disable and Delete
+    // sit next to each other at its end, and the settings form's Save/Cancel
+    // are up at the top with the fields they save.
     deleteToToggle: at("Delete") - at("Disable"),
     safe: at("Delete") > SAFE_DISTANCE && at("Disable") > SAFE_DISTANCE,
     // Nothing destructive may be the first thing in the body.
@@ -476,6 +573,10 @@ const SAFE_DISTANCE = 4;
       order[0] === "Delete" ||
       order[0] === "Disable" ||
       order[0] === "Forget everything learned",
+    // 8.92.0: the Edit button is gone -- the panel is the only surface.
+    editButtonsInBody: bodyHost().querySelectorAll(".cp-edit").length,
+    editButtonsInPage: doc.querySelectorAll(".cp-edit").length,
+    hasEditLabel: order.includes("Edit"),
   };
 }
 
@@ -660,6 +761,14 @@ payload.formIsOnlyInThePanel = {
   await settle();
   const titleBefore = doc.getElementById("providerDetailTitle").textContent;
   const removeBefore = bodyHost().querySelectorAll(".cp-key-remove").length;
+  // 8.92.0: an unsubmitted edit typed into the panel's own form survives a
+  // rebuild of the dialog body (the separate form used to sit outside the
+  // dialog and was never rebuilt at all), and is discarded once the dialog
+  // closes -- reopening draws the stored values again.
+  const draftInput = doc.getElementById("cpDisplayName");
+  const storedBefore = draftInput.value;
+  draftInput.value = "Probe Gateway Draft";
+  draftInput.dispatchEvent(new window.Event("input", { bubbles: true }));
   window.eval("renderSections")([{ id: "providers", label: "Providers", description: "", advanced: false }], []);
   await settle();
   const afterSections = {
@@ -667,12 +776,15 @@ payload.formIsOnlyInThePanel = {
     title: doc.getElementById("providerDetailTitle").textContent,
     removeCount: bodyHost().querySelectorAll(".cp-key-remove").length,
     details: bodyHost().querySelector(".cp-details")?.textContent ?? null,
+    draftDisplayName: doc.getElementById("cpDisplayName")?.value ?? null,
   };
   await window.eval("loadCustomProviders")();
   await settle();
   payload.reRead = {
     titleBefore,
     removeBefore,
+    storedBefore,
+    draftTyped: "Probe Gateway Draft",
     afterSections,
     afterListing: {
       stillOpen: openModal(),
@@ -681,7 +793,18 @@ payload.formIsOnlyInThePanel = {
       // A dialog holding two copies of one control would post whichever Apply
       // walked to; one body, one of each.
       deleteCount: bodyHost().querySelectorAll(".cp-delete").length,
+      draftDisplayName: doc.getElementById("cpDisplayName")?.value ?? null,
     },
+  };
+  doc.dispatchEvent(
+    new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+  await tick();
+  card("custom_probe").click();
+  await settle();
+  payload.reRead.reopenedAfterClose = {
+    open: openModal(),
+    displayName: doc.getElementById("cpDisplayName")?.value ?? null,
   };
   doc.dispatchEvent(
     new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
@@ -711,6 +834,75 @@ payload.formIsOnlyInThePanel = {
     new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
   );
   await tick();
+}
+
+/* 8c. "ADD CUSTOM PROVIDER" OPENS THE SAME DIALOG IN CREATE MODE (8.92.0).
+ * Empty fields, the API key input visible and password-typed, the create
+ * vocabulary, the "Add provider" submit -- and nothing that only exists for a
+ * saved provider (no key rail, no dialect block, no Disable or Delete). Cancel
+ * closes it and gives focus back to the button that opened it. */
+{
+  const postsBefore = fetchBodies.length;
+  const addButton = doc.getElementById("addCustomProviderButton");
+  addButton.click();
+  await settle();
+  const body = bodyHost();
+  payload.create = {
+    dialogOpen: openModal(),
+    role: doc.getElementById("providerDetailModal").getAttribute("role"),
+    ariaModal: doc.getElementById("providerDetailModal").getAttribute("aria-modal"),
+    title: doc.getElementById("providerDetailTitle").textContent,
+    subtitle: doc.getElementById("providerDetailSubtitle").textContent,
+    focusedId: doc.activeElement ? doc.activeElement.id : null,
+    formPresent: Boolean(body.querySelector("#customProviderForm")),
+    displayName: doc.getElementById("cpDisplayName")?.value ?? null,
+    baseUrl: doc.getElementById("cpBaseUrl")?.value ?? null,
+    apiKeyFieldHidden: Boolean(doc.getElementById("cpApiKeyField")?.hidden),
+    apiKeyType: doc.getElementById("cpApiKey")?.type ?? null,
+    apiKeyPlaceholder: doc.getElementById("cpApiKey")?.placeholder ?? null,
+    apiKeyValue: doc.getElementById("cpApiKey")?.value ?? null,
+    rotation: doc.getElementById("cpRotation")?.value ?? null,
+    proxy: doc.getElementById("cpProxy")?.value ?? null,
+    surfaceLabels: Array.from(
+      body.querySelectorAll("#cpSurfaces .cp-surface span"),
+    ).map((node) => node.textContent),
+    surfaceChecked: Array.from(
+      body.querySelectorAll("#cpSurfaces input[type=checkbox]"),
+    )
+      .filter((box) => box.checked)
+      .map((box) => box.value),
+    mediaChecked: Array.from(
+      body.querySelectorAll("#cpMediaOperations input[type=checkbox]"),
+    )
+      .filter((box) => box.checked)
+      .map((box) => box.value),
+    affinityMode: doc.getElementById("cpCacheAffinity")?.value ?? null,
+    affinityIncomingChecked: Boolean(
+      doc.getElementById("cpCacheAffinityIncoming")?.checked,
+    ),
+    submitLabel: doc.getElementById("cpSubmitButton")?.textContent ?? null,
+    cancelLabel: doc.getElementById("cpCancelButton")?.textContent ?? null,
+    // A provider that does not exist yet has nothing to disable, delete, key
+    // or probe: only the form is drawn.
+    regions: Array.from(body.querySelector(".pv-detail").children).map(
+      (node) => node.className.split(" ")[0],
+    ),
+    hasKeyRail: Boolean(body.querySelector(".key-manager-list")),
+    hasDialect: Boolean(body.querySelector(".cp-dialect")),
+    deleteButtons: body.querySelectorAll(".cp-delete").length,
+    toggleButtons: body.querySelectorAll(".cp-toggle").length,
+    editButtons: body.querySelectorAll(".cp-edit").length,
+    postedWhileOpening: fetchBodies.length - postsBefore,
+  };
+  doc.getElementById("cpCancelButton").click();
+  await tick();
+  payload.create.afterCancel = {
+    closed: !openModal(),
+    bodyCleared: bodyHost().textContent === "",
+    formGone: doc.getElementById("customProviderForm") === null,
+    focusReturnedToAdd: doc.activeElement === doc.getElementById("addCustomProviderButton"),
+    postedByCancel: fetchBodies.length - postsBefore,
+  };
 }
 
 /* 9. A DELETED PROVIDER TAKES ITS PANEL WITH IT (and nothing else). */
