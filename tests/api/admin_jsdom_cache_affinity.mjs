@@ -306,6 +306,64 @@ const PROTECTED_PROVIDER_IDS = [
   ...PROTECTED_CARDS.map((row) => row.provider_id),
 ];
 
+// 8.94.0 (UX-S3): cards that pin the saved-values -> preset derivation, the
+// unmatched saved names, the case-insensitive session match and the
+// /messages-only body rule.
+const SYNTHETIC_CARDS = [
+  {
+    provider_id: "aff_saved_both",
+    display_name: "Aff saved both",
+    policy: policyBlock({
+      provider_id: "aff_saved_both",
+      mode: "both",
+      header_name: "x-affinity",
+      body_key: "prompt_cache_key",
+      session_header: "X-Session-Id",
+      incoming: true,
+    }),
+  },
+  {
+    provider_id: "aff_saved_body",
+    display_name: "Aff saved body",
+    policy: policyBlock({
+      provider_id: "aff_saved_body",
+      mode: "body",
+    }),
+  },
+  {
+    provider_id: "aff_off_names",
+    display_name: "Aff off names",
+    policy: policyBlock({
+      provider_id: "aff_off_names",
+      mode: "off",
+      header_name: "X-Keep-Mine",
+      body_key: "keep_key",
+    }),
+  },
+  {
+    provider_id: "aff_session_custom",
+    display_name: "Aff session custom",
+    policy: policyBlock({
+      provider_id: "aff_session_custom",
+      session_header: "x-my-session",
+    }),
+  },
+  {
+    provider_id: "aff_messages_only",
+    display_name: "Aff messages only",
+    policy: policyBlock({
+      provider_id: "aff_messages_only",
+      surfaces: ["messages"],
+      surface_fields: { messages: ["header", "session"] },
+      capabilities: {
+        header: "supported",
+        body: "unsupported",
+        session: "supported",
+      },
+    }),
+  },
+];
+
 function protectedPolicy(row) {
   return policyBlock({
     provider_id: row.provider_id,
@@ -393,6 +451,20 @@ function makeConfigPayload() {
         description: "Command Code key.",
         options: [],
       },
+      ...SYNTHETIC_CARDS.map((row) => ({
+        key: `${row.provider_id.toUpperCase()}_API_KEY`,
+        label: `${row.display_name} API key`,
+        section: "providers",
+        provider: row.provider_id,
+        type: "text",
+        value: `sk-${row.provider_id}-6666`,
+        default: "",
+        configured: true,
+        secret: true,
+        advanced: false,
+        description: `${row.display_name} key.`,
+        options: [],
+      })),
       ...PROTECTED_CARDS.map((row) => ({
         key: `${row.provider_id.toUpperCase()}_API_KEY`,
         label: `${row.display_name} API key`,
@@ -526,6 +598,27 @@ function makeConfigPayload() {
           face_text: "Speaks: Chat Completions",
         },
         cache_affinity_policy: protectedPolicy(row),
+      })),
+      ...SYNTHETIC_CARDS.map((row) => ({
+        provider_id: row.provider_id,
+        display_name: row.display_name,
+        group: "inference",
+        kind: "remote",
+        status: "configured",
+        label: "Configured",
+        key_count: 1,
+        credential_env: `${row.provider_id.toUpperCase()}_API_KEY`,
+        credential_owner_id: row.provider_id,
+        credential_owner_name: row.display_name,
+        credential_shared_with: [],
+        endpoint_summary: {
+          publishes: [],
+          can_speak: [{ value: "chat_completions", label: "Chat Completions" }],
+          observed: [],
+          surface_preference: null,
+          face_text: "Speaks: Chat Completions",
+        },
+        cache_affinity_policy: row.policy,
       })),
     ],
     paths: { managed: "C:/tmp/.env", repo: "", explicit: null },
@@ -702,37 +795,26 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
   };
   const panel = () => doc.querySelector("#providerDetailBody .pv-affinity-panel");
 
-  function readPanel() {
-    const node = panel();
-    if (!node) return null;
-    const mode = node.querySelector(".pv-affinity-mode");
-    const header = node.querySelector(".pv-affinity-header-name");
-    const body = node.querySelector(".pv-affinity-body-key");
-    const session = node.querySelector(".pv-affinity-session-header");
-    const save = node.querySelector(".pv-affinity-save");
-    const preset = node.querySelector(".affinity-preset-select");
-    const presetNote = node.querySelector(".affinity-preset-note");
-    const incoming = node.querySelector(".pv-affinity-incoming");
-    const incomingHint = node.querySelector(".pv-affinity-incoming-hint");
+  function readSection(section) {
+    if (!section) return null;
+    const preset = section.querySelector(".affinity-preset-select");
+    const presetNote = section.querySelector(".affinity-preset-note");
+    const resolved = section.querySelector(".pv-affinity-resolved");
+    const custom = section.querySelector(".pv-affinity-custom");
+    const mode = section.querySelector(".pv-affinity-mode");
+    const header = section.querySelector(".pv-affinity-header-name");
+    const body = section.querySelector(".pv-affinity-body-key");
+    const session = section.querySelector(".pv-affinity-session-header");
+    const radios = Array.from(
+      section.querySelectorAll("input.pv-affinity-mode-radio"),
+    );
+    const locked = section.querySelector(".pv-affinity-locked");
+    const bodyNote = section.querySelector(".pv-affinity-body-note");
     return {
-      title: flat(node.querySelector(".pv-affinity-title")),
-      chip: flat(node.querySelector(".pv-affinity-chip")),
-      note: flat(node.querySelector(".pv-affinity-note")),
-      modeValue: mode ? mode.value : null,
-      modeDisabled: Boolean(mode && mode.disabled),
-      modeLabels: mode ? Array.from(mode.options).map((o) => o.textContent) : [],
-      headerValue: header ? header.value : null,
-      headerDisabled: Boolean(header && header.disabled),
-      bodyValue: body ? body.value : null,
-      bodyDisabled: Boolean(body && body.disabled),
-      sessionValue: session ? session.value : null,
-      sessionDisabled: Boolean(session && session.disabled),
-      incomingChecked: Boolean(incoming && incoming.checked),
-      incomingDisabled: Boolean(incoming && incoming.disabled),
-      incomingHint: flat(incomingHint),
-      hint: flat(node.querySelector(".pv-affinity-hint")),
-      saveDisabled: Boolean(save && save.disabled),
-      message: flat(node.querySelector(".pv-affinity-message")),
+      present: true,
+      title: flat(section.querySelector(".pv-affinity-section-title")),
+      help: flat(section.querySelector(".pv-affinity-section-help")),
+      presetPresent: Boolean(preset),
       presetValue: preset ? preset.value : null,
       presetDisabled: Boolean(preset && preset.disabled),
       presetOptions: preset
@@ -743,12 +825,154 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         : [],
       presetNote: presetNote && !presetNote.hidden ? flat(presetNote) : "",
       presetNoteSupport:
-        presetNote && presetNote.dataset
+        presetNote && !presetNote.hidden && presetNote.dataset
           ? presetNote.dataset.affinityPresetSupport || ""
           : "",
       presetNoteHidden: presetNote ? Boolean(presetNote.hidden) : true,
+      resolvedText: resolved ? flat(resolved) : "",
+      resolvedHidden: resolved ? Boolean(resolved.hidden) : true,
+      customHidden: custom ? Boolean(custom.hidden) : true,
+      modeValue: mode ? mode.value : null,
+      headerValue: header ? header.value : null,
+      headerDisabled: Boolean(header && header.disabled),
+      bodyValue: body ? body.value : null,
+      bodyDisabled: Boolean(body && body.disabled),
+      bodyNote: bodyNote && !bodyNote.hidden ? flat(bodyNote) : "",
+      bodyNoteHidden: bodyNote ? Boolean(bodyNote.hidden) : true,
+      sessionValue: session ? session.value : null,
+      sessionDisabled: Boolean(session && session.disabled),
+      radios: radios.map((radio) => ({
+        value: radio.value,
+        label: flat(
+          radio.parentNode
+            ? radio.parentNode.querySelector(".pv-affinity-radio-label")
+            : null,
+        ),
+        checked: Boolean(radio.checked),
+        disabled: Boolean(radio.disabled),
+      })),
+      locked: locked ? flat(locked) : "",
     };
   }
+
+  function readPanel() {
+    const node = panel();
+    if (!node) return null;
+    const save = node.querySelector(".pv-affinity-save");
+    const incoming = node.querySelector(".pv-affinity-incoming");
+    const summary = node.querySelector(".pv-affinity-summary");
+    const blocked = node.querySelector(".pv-affinity-incoming-blocked");
+    const details = node.querySelector(".pv-affinity-details");
+    const sections = Array.from(node.querySelectorAll(".pv-affinity-section"));
+    return {
+      title: flat(node.querySelector(".pv-affinity-title")),
+      chip: flat(node.querySelector(".pv-affinity-chip")),
+      note: flat(node.querySelector(".pv-affinity-note")),
+      saved: flat(node.querySelector(".pv-affinity-saved")),
+      how: flat(node.querySelector(".pv-affinity-how")),
+      sectionIds: sections.map((s) => s.dataset.affinitySection),
+      cache: readSection(
+        node.querySelector('[data-affinity-section="cache"]'),
+      ),
+      session: readSection(
+        node.querySelector('[data-affinity-section="session"]'),
+      ),
+      incomingChecked: Boolean(incoming && incoming.checked),
+      incomingDisabled: Boolean(incoming && incoming.disabled),
+      incomingHelp: flat(node.querySelector(".pv-affinity-incoming-help")),
+      incomingBlocked: flat(blocked),
+      incomingBlockedHidden: blocked ? Boolean(blocked.hidden) : true,
+      incomingHint: flat(node.querySelector(".pv-affinity-incoming-hint")),
+      detailsTag: Boolean(details && details.tagName === "DETAILS"),
+      detailsSummary:
+        details && details.querySelector("summary")
+          ? flat(details.querySelector("summary"))
+          : "",
+      summaryTitle: flat(node.querySelector(".pv-affinity-summary-title")),
+      summaryLines: Array.from(
+        node.querySelectorAll(".pv-affinity-summary-line"),
+      ).map(flat),
+      summaryAboveSave: Boolean(
+        summary &&
+          save &&
+          summary.compareDocumentPosition(save) & 4,
+      ),
+      saveDisabled: Boolean(save && save.disabled),
+      message: flat(node.querySelector(".pv-affinity-message")),
+    };
+  }
+
+  const cacheSelect = () =>
+    panel().querySelector(
+      '[data-affinity-section="cache"] .affinity-preset-select',
+    );
+  const sessionSelect = () =>
+    panel().querySelector(
+      '[data-affinity-section="session"] .affinity-preset-select',
+    );
+  const cacheHeaderInput = () =>
+    panel().querySelector('[data-affinity-section="cache"] .pv-affinity-header-name');
+  const cacheBodyInput = () =>
+    panel().querySelector('[data-affinity-section="cache"] .pv-affinity-body-key');
+  const sessionHeaderInput = () =>
+    panel().querySelector(
+      '[data-affinity-section="session"] .pv-affinity-session-header',
+    );
+  const pickCachePreset = (value) => {
+    const select = cacheSelect();
+    select.value = value;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    return readPanel();
+  };
+  const pickSessionPreset = (value) => {
+    const select = sessionSelect();
+    select.value = value;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    return readPanel();
+  };
+  const pickCacheRadio = (value) => {
+    const radio = panel().querySelector(
+      `[data-affinity-section="cache"] input.pv-affinity-mode-radio[value="${value}"]`,
+    );
+    radio.checked = true;
+    radio.dispatchEvent(new window.Event("change", { bubbles: true }));
+    return readPanel();
+  };
+  const typeCacheHeader = (value) => {
+    const input = cacheHeaderInput();
+    input.value = value;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    return readPanel();
+  };
+  const typeCacheBody = (value) => {
+    const input = cacheBodyInput();
+    input.value = value;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    return readPanel();
+  };
+  const typeSessionHeader = (value) => {
+    const input = sessionHeaderInput();
+    input.value = value;
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    return readPanel();
+  };
+  const toggleIncoming = (checked) => {
+    const input = panel().querySelector(".pv-affinity-incoming");
+    input.checked = checked;
+    input.dispatchEvent(new window.Event("change", { bubbles: true }));
+    return readPanel();
+  };
+  const openCard = async (providerId) => {
+    const card = doc.querySelector(`.pv-card[data-provider="${providerId}"]`);
+    if (!card) return { missingCard: true };
+    card.querySelector(".pv-configure").click();
+    if (!(await waitFor(() => panel()))) return { missingPanel: true };
+    return { card };
+  };
+  const closeCard = async () => {
+    doc.getElementById("providerDetailClose").click();
+    await wait(120);
+  };
 
   async function run({ scriptErrors, consoleErrors }) {
     const ready = await waitFor(
@@ -758,251 +982,298 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       return { scenarioError: "no groq provider card" };
     }
 
-    // ---- supported built-in card (groq) ----
-    doc.querySelector('.pv-card[data-provider="groq"] .pv-configure').click();
-    if (!(await waitFor(() => panel()))) {
+    // ---- supported built-in card (groq): opens Off (default) / None (default)
+    // with no custom inputs shown, incoming disabled while idle ----
+    const groqOpen = await openCard("groq");
+    if (groqOpen.missingCard) {
+      return { scenarioError: "no groq provider card" };
+    }
+    if (groqOpen.missingPanel) {
       return { scenarioError: "no cache-affinity panel on the groq card" };
     }
     const groqInitial = readPanel();
 
-    // ---- 8.91.0: the incoming-session-preservation toggle is opt-in ----
-    // Ticking it alone posts nothing; only Save sends the policy.
-    const groqIncomingEl = panel().querySelector(".pv-affinity-incoming");
-    const beforeIncomingToggle = posts.length;
-    groqIncomingEl.checked = true;
-    groqIncomingEl.dispatchEvent(new window.Event("change", { bubbles: true }));
-    await wait(80);
-    const incomingToggle = {
-      posted: posts.length - beforeIncomingToggle,
-      checked: readPanel().incomingChecked,
+    // 8.91.0/8.94.0: the incoming-session-preservation checkbox is disabled
+    // while the draft is idle; ticking the disabled box posts nothing.
+    const beforeIdleIncoming = posts.length;
+    const idleIncomingTicked = toggleIncoming(true);
+    const incomingIdleAttempt = {
+      posted: posts.length - beforeIdleIncoming,
+      disabled: idleIncomingTicked.incomingDisabled,
+      summaryLines: idleIncomingTicked.summaryLines,
     };
+    toggleIncoming(false);
 
-    // ---- 8.90.0: the preset selector on the built-in panel ----
-    // A preset fills ONLY the fields its row defines: fields it does not
-    // define keep the operator's own (non-empty) values. 8.93.0: a
-    // cache-affinity preset also fills its mode; a session preset (mode null)
-    // leaves the mode alone. Nothing is posted (no save).
-    const groqPanel = panel();
-    const presetSelect = groqPanel.querySelector(".affinity-preset-select");
-    const headerEl = groqPanel.querySelector(".pv-affinity-header-name");
-    const bodyEl = groqPanel.querySelector(".pv-affinity-body-key");
-    const sessionEl = groqPanel.querySelector(".pv-affinity-session-header");
-    const modeEl = groqPanel.querySelector(".pv-affinity-mode");
-    const presetNoteEl = groqPanel.querySelector(".affinity-preset-note");
-    const presetOptionList = Array.from(presetSelect.options).map((o) => ({
-      value: o.value,
-      label: o.textContent,
-    }));
-    headerEl.value = "X-Keep-Mine";
-    bodyEl.value = "keep_key";
-    sessionEl.value = "x-keep-session";
-    modeEl.value = "header";
-    const presetPostsBefore = posts.length;
-    const pickPreset = (id) => {
-      presetSelect.value = id;
-      presetSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
-      return {
-        header: headerEl.value,
-        body: bodyEl.value,
-        session: sessionEl.value,
-        mode: modeEl.value,
-        note: presetNoteEl.hidden ? "" : flat(presetNoteEl),
-        noteSupport: presetNoteEl.hidden
-          ? ""
-          : presetNoteEl.dataset.affinityPresetSupport || "",
-        noteHidden: Boolean(presetNoteEl.hidden),
-        modeLabels: Array.from(modeEl.options).map((o) => o.textContent),
-      };
-    };
-    const openaiCompatibleStep = pickPreset("openai_compatible");
-    const commandcodeStep = pickPreset("commandcode");
-    const sessionAffinityStep = pickPreset("session_affinity");
-    const genericCacheStep = pickPreset("generic_cache");
-    const mistralStep = pickPreset("mistral");
-    const recommendedBothStep = pickPreset("recommended_both");
-    const customStep = pickPreset("");
-    const presetSteps = {
-      options: presetOptionList,
+    // ---- 8.94.0: section 1 preset-driven — a cache preset fills the mode and
+    // the resolved names, shows its note + resolved read-out, never posts ----
+    const cacheStepsBefore = posts.length;
+    const recommendedBoth = pickCachePreset("recommended_both");
+    const openaiCompatible = pickCachePreset("openai_compatible");
+    const genericCache = pickCachePreset("generic_cache");
+    const mistralBoth = pickCachePreset("mistral");
+    const backToOff = pickCachePreset("");
+    const toCustom = pickCachePreset("custom");
+    const cacheSteps = {
       rows: VALIDATION.available_affinity_presets,
-      initialValue: groqInitial.presetValue,
-      openai_compatible: openaiCompatibleStep,
-      commandcode: commandcodeStep,
-      session_affinity: sessionAffinityStep,
-      generic_cache: genericCacheStep,
-      mistral: mistralStep,
-      recommended_both: recommendedBothStep,
-      custom: customStep,
-      postedWhileChoosing: posts.length - presetPostsBefore,
-      afterCustomValue: presetSelect.value,
+      recommended_both: recommendedBoth,
+      openai_compatible: openaiCompatible,
+      generic_cache: genericCache,
+      mistral: mistralBoth,
+      off: backToOff,
+      custom: toCustom,
+      postedWhileChoosing: posts.length - cacheStepsBefore,
     };
-    // 8.93.0: after presets filled the form, Save posts exactly the values the
-    // controls now show -- the same payload as choosing them by hand (the
-    // payload schema is unchanged from 8.90.0).
-    const beforePresetSave = posts.length;
-    panel().querySelector(".pv-affinity-save").click();
-    await wait(200);
-    const presetSavePosted = posts.slice(beforePresetSave);
 
-    // The mode option labels follow the configured names as you type.
-    const groqHeaderInput = panel().querySelector(".pv-affinity-header-name");
-    const groqBodyInput = panel().querySelector(".pv-affinity-body-key");
-    groqHeaderInput.value = "X-My-Aff";
-    groqHeaderInput.dispatchEvent(new window.Event("input", { bubbles: true }));
-    groqBodyInput.value = "my_key";
-    groqBodyInput.dispatchEvent(new window.Event("input", { bubbles: true }));
-    const relabelled = Array.from(
-      panel().querySelector(".pv-affinity-mode").options,
-    ).map((o) => o.textContent);
+    // ---- Custom…: the mode radio group and the name inputs appear; the
+    // radio labels follow the names typed; editing posts nothing ----
+    const customBothRadio = pickCacheRadio("both");
+    const afterHeaderType = typeCacheHeader("X-My-Aff");
+    const relabelledHeader = afterHeaderType.cache.radios.map((r) => r.label);
+    const afterBodyType = typeCacheBody("my_key");
+    const relabelledBody = afterBodyType.cache.radios.map((r) => r.label);
+    const customSteps = {
+      radiosAtOpen: toCustom.cache.radios,
+      bothRadio: customBothRadio,
+      afterHeader: afterHeaderType,
+      afterBody: afterBodyType,
+      relabelledHeader,
+      relabelledBody,
+      postedWhileEditing: posts.length - cacheStepsBefore,
+    };
+
+    // Editing a control while a preset is selected flips the select to
+    // Custom… with the values kept (spec §5 S4).
+    pickCachePreset("recommended_both");
+    const beforeCacheFlip = posts.length;
+    const afterCacheFlip = typeCacheHeader("X-Edit-Flip");
+    const cacheEditFlip = {
+      cache: afterCacheFlip.cache,
+      summaryLines: afterCacheFlip.summaryLines,
+      posted: posts.length - beforeCacheFlip,
+    };
 
     // The client-side refusal mirror stops a reserved name without a request.
+    typeCacheHeader("Authorization");
     const beforeInvalid = posts.length;
-    groqHeaderInput.value = "Authorization";
-    groqHeaderInput.dispatchEvent(new window.Event("input", { bubbles: true }));
     panel().querySelector(".pv-affinity-save").click();
     await wait(120);
     const invalidRefusal = {
       message: readPanel().message,
       posted: posts.length - beforeInvalid,
-      headerValue: groqHeaderInput.value,
+      headerValue: cacheHeaderInput().value,
+    };
+    typeCacheHeader("X-My-Aff+1");
+    typeCacheBody("my_key");
+
+    // ---- section 2 preset-driven: session presets fill the session header,
+    // show note + resolved line, flip to Custom… when edited, never post ----
+    const sessionStepsBefore = posts.length;
+    const sessionNone = readPanel().session;
+    const genericSession = pickSessionPreset("generic_session");
+    const sessionAffinity = pickSessionPreset("session_affinity");
+    const sessionNoneAgain = pickSessionPreset("");
+    const sessionCustomOpen = pickSessionPreset("custom");
+    const sessionTypedCustom = typeSessionHeader("x-my-session");
+    const codexSession = pickSessionPreset("codex_session");
+    const beforeSessionFlip = posts.length;
+    const afterSessionFlip = typeSessionHeader("x-edit-session");
+    const sessionEditFlip = {
+      session: afterSessionFlip.session,
+      summaryLines: afterSessionFlip.summaryLines,
+      posted: posts.length - beforeSessionFlip,
+    };
+    const genericSessionAgain = pickSessionPreset("generic_session");
+    const sessionSteps = {
+      initialNone: sessionNone,
+      generic_session: genericSession,
+      session_affinity: sessionAffinity,
+      none: sessionNoneAgain,
+      custom: sessionCustomOpen,
+      typedCustom: sessionTypedCustom,
+      codex_session: codexSession,
+      editFlip: sessionEditFlip,
+      generic_session_again: genericSessionAgain,
+      postedWhileChoosing: posts.length - sessionStepsBefore,
     };
 
-    // A valid save posts the whole policy and reports Saved.
-    groqHeaderInput.value = "X-My-Aff+1";
-    groqHeaderInput.dispatchEvent(new window.Event("input", { bubbles: true }));
-    const modeSelect = panel().querySelector(".pv-affinity-mode");
-    modeSelect.value = "both";
-    const sessionInput = panel().querySelector(".pv-affinity-session-header");
-    sessionInput.value = "x-session-id";
+    // Mode off with a session header set: the summary must not claim nothing
+    // is sent (spec §5 S6).
+    const offWithSession = pickCachePreset("");
+    // Back to a Both draft: Custom…, the Both radio, the typed names.
+    const backToCustom = pickCachePreset("custom");
+    const backToBoth = pickCacheRadio("both");
+    typeCacheHeader("X-My-Aff+1");
+    typeCacheBody("my_key");
+
+    // 8.91.0: ticking Preserve incoming session id (now enabled) posts nothing
+    // and switches the summary's Value line to the incoming wording.
+    const summaryBeforeIncoming = readPanel();
+    const beforeIncomingToggle = posts.length;
+    const incomingTicked = toggleIncoming(true);
+    const incomingToggle = {
+      posted: posts.length - beforeIncomingToggle,
+      checked: incomingTicked.incomingChecked,
+      disabled: incomingTicked.incomingDisabled,
+      summaryLines: incomingTicked.summaryLines,
+    };
+
+    // Save posts exactly the values the controls show — the same payload as
+    // choosing them by hand ({provider_id, mode, header_name, body_key,
+    // session_header, incoming}); the saved line follows the stored policy.
+    const summaryBeforeSave = readPanel();
     const beforeSave = posts.length;
     panel().querySelector(".pv-affinity-save").click();
     await wait(200);
+    const afterSave = readPanel();
     const groqSaved = {
-      message: readPanel().message,
-      modeValue: readPanel().modeValue,
-      headerValue: readPanel().headerValue,
-      bodyValue: readPanel().bodyValue,
-      sessionValue: readPanel().sessionValue,
+      message: afterSave.message,
+      saved: afterSave.saved,
+      summaryLines: afterSave.summaryLines,
       posted: posts.slice(beforeSave),
-      fetchCalls: JSON.parse(JSON.stringify(posts)).length,
     };
-    doc.getElementById("providerDetailClose").click();
-    await wait(120);
+    await closeCard();
 
-    // ---- protected card (mistral) ----
-    doc.querySelector('.pv-card[data-provider="mistral"] .pv-configure').click();
-    if (!(await waitFor(() => panel()))) {
-      return { scenarioError: "no cache-affinity panel on the mistral card" };
-    }
-    const mistralPanel = readPanel();
-    doc.getElementById("providerDetailClose").click();
-    await wait(120);
-
-    // ---- Command Code's card: session header owned by its own setting ----
-    doc.querySelector('.pv-card[data-provider="commandcode"] .pv-configure').click();
-    if (!(await waitFor(() => panel()))) {
-      return { scenarioError: "no cache-affinity panel on the commandcode card" };
-    }
-    const commandcodePanel = readPanel();
-    // 8.90.0: the Command Code preset fills only the session-header input,
-    // which on this card is disabled (owned by COMMANDCODE_SESSION_IDENTITY)
-    // -- a disabled input is never written, and its mode is null so the mode
-    // is untouched too.
-    const ccPresetSelect = doc.querySelector("#providerDetailBody .affinity-preset-select");
-    ccPresetSelect.value = "commandcode";
-    ccPresetSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
-    const ccSessionEl = doc.querySelector("#providerDetailBody .pv-affinity-session-header");
-    const ccNoteEl = doc.querySelector("#providerDetailBody .affinity-preset-note");
-    const ccModeEl = doc.querySelector("#providerDetailBody .pv-affinity-mode");
-    const ccHeaderEl = doc.querySelector("#providerDetailBody .pv-affinity-header-name");
-    const ccBodyEl = doc.querySelector("#providerDetailBody .pv-affinity-body-key");
-    const commandcodeOwnedPreset = {
-      sessionValue: ccSessionEl.value,
-      sessionDisabled: Boolean(ccSessionEl.disabled),
-      headerValue: ccHeaderEl.value,
-      bodyValue: ccBodyEl.value,
-      mode: ccModeEl.value,
-      note: ccNoteEl.hidden ? "" : flat(ccNoteEl),
-      noteSupport: ccNoteEl.hidden ? "" : ccNoteEl.dataset.affinityPresetSupport || "",
-    };
-    // 8.93.0: a cache-affinity preset on the Command Code card fills the mode
-    // and the generic header/body names (editable there), while the owned
-    // session input stays disabled and empty.
-    const ccPostsBefore = posts.length;
-    ccPresetSelect.value = "recommended_both";
-    ccPresetSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
-    const commandcodeCachePreset = {
-      mode: ccModeEl.value,
-      headerValue: ccHeaderEl.value,
-      bodyValue: ccBodyEl.value,
-      sessionValue: ccSessionEl.value,
-      sessionDisabled: Boolean(ccSessionEl.disabled),
-      noteSupport: ccNoteEl.hidden ? "" : ccNoteEl.dataset.affinityPresetSupport || "",
-      posted: posts.length - ccPostsBefore,
-    };
-    doc.getElementById("providerDetailClose").click();
-    await wait(120);
-
-    // ---- 8.93.0: every protected card ignores a preset selection ----
-    // Each protected provider keeps its own dedicated mechanism: every generic
-    // control is disabled, and even a change event dispatched on the disabled
-    // preset selector writes no mode and no name (and posts nothing).
-    const protectedPresetAttempts = {};
+    // ---- 8.94.0: every protected card stays read-only — every control
+    // disabled, BOTH preset selects disabled, a preset selection writes
+    // nothing and posts nothing ----
+    const allPresetIds = [
+      "",
+      ...VALIDATION.available_affinity_presets.map((row) => row.id),
+      "custom",
+    ];
+    const protectedCards = {};
     for (const providerId of PROTECTED_PROVIDER_IDS) {
-      const protectedCard = doc.querySelector(
-        `.pv-card[data-provider="${providerId}"]`,
-      );
-      if (!protectedCard) {
-        protectedPresetAttempts[providerId] = { missingCard: true };
+      const opened = await openCard(providerId);
+      if (opened.missingCard) {
+        protectedCards[providerId] = { missingCard: true };
         continue;
       }
-      protectedCard.querySelector(".pv-configure").click();
-      if (!(await waitFor(() => panel()))) {
-        protectedPresetAttempts[providerId] = { missingPanel: true };
+      if (opened.missingPanel) {
+        protectedCards[providerId] = { missingPanel: true };
         continue;
       }
-      const protectedNode = panel();
-      const pMode = protectedNode.querySelector(".pv-affinity-mode");
-      const pHeader = protectedNode.querySelector(".pv-affinity-header-name");
-      const pBody = protectedNode.querySelector(".pv-affinity-body-key");
-      const pSession = protectedNode.querySelector(".pv-affinity-session-header");
-      const pIncoming = protectedNode.querySelector(".pv-affinity-incoming");
-      const pPreset = protectedNode.querySelector(".affinity-preset-select");
-      const pSave = protectedNode.querySelector(".pv-affinity-save");
-      const protectedSnapshot = () => ({
+      const initial = readPanel();
+      const node = panel();
+      const pMode = node.querySelector(".pv-affinity-mode");
+      const pHeader = node.querySelector(".pv-affinity-header-name");
+      const pBody = node.querySelector(".pv-affinity-body-key");
+      const pSession = node.querySelector(".pv-affinity-session-header");
+      const pIncoming = node.querySelector(".pv-affinity-incoming");
+      const pSave = node.querySelector(".pv-affinity-save");
+      const selects = Array.from(node.querySelectorAll(".affinity-preset-select"));
+      const snapshot = () => ({
         mode: pMode.value,
         header: pHeader.value,
         body: pBody.value,
         session: pSession.value,
         incoming: Boolean(pIncoming.checked),
       });
-      const before = protectedSnapshot();
+      const before = snapshot();
       const protectedPostsBefore = posts.length;
       let attempted = 0;
-      presetOptionList
-        .map((option) => option.value)
-        .filter(Boolean)
-        .forEach((presetId) => {
-          pPreset.value = presetId;
-          pPreset.dispatchEvent(new window.Event("change", { bubbles: true }));
+      // Any value that moves away from `before` after ONE attempt, recorded
+      // immediately (a later attempt resetting it must not hide the write).
+      const writes = [];
+      selects.forEach((select, selectIndex) => {
+        allPresetIds.forEach((presetId) => {
+          select.value = presetId;
+          select.dispatchEvent(new window.Event("change", { bubbles: true }));
           attempted += 1;
+          const now = snapshot();
+          if (JSON.stringify(now) !== JSON.stringify(before)) {
+            writes.push(`${selectIndex}:${presetId}:${JSON.stringify(now)}`);
+          }
         });
+      });
       await wait(40);
-      protectedPresetAttempts[providerId] = {
+      protectedCards[providerId] = {
+        initial,
+        selectCount: selects.length,
+        allSelectsDisabled: selects.every((select) => Boolean(select.disabled)),
         modeDisabled: Boolean(pMode.disabled),
         headerDisabled: Boolean(pHeader.disabled),
         bodyDisabled: Boolean(pBody.disabled),
         sessionDisabled: Boolean(pSession.disabled),
         incomingDisabled: Boolean(pIncoming.disabled),
         saveDisabled: Boolean(pSave.disabled),
-        presetDisabled: Boolean(pPreset.disabled),
         attempted,
+        writes,
         before,
-        after: protectedSnapshot(),
+        after: snapshot(),
         posted: posts.length - protectedPostsBefore,
       };
-      doc.getElementById("providerDetailClose").click();
-      await wait(120);
+      await closeCard();
     }
+
+    // ---- Command Code: session section locked, no session presets offered;
+    // its saved custom header name derives Custom… in section 1 ----
+    const ccOpen = await openCard("commandcode");
+    if (ccOpen.missingCard) {
+      return { scenarioError: "no commandcode provider card" };
+    }
+    if (ccOpen.missingPanel) {
+      return { scenarioError: "no cache-affinity panel on the commandcode card" };
+    }
+    const commandcodeInitial = readPanel();
+    const commandcodeSessionSelects = panel().querySelectorAll(
+      '[data-affinity-section="session"] select',
+    ).length;
+    const commandcodeOptions = commandcodeInitial.cache.presetOptions;
+    const ccPostsBefore = posts.length;
+    const commandcodeAfterPreset = pickCachePreset("recommended_both");
+    const commandcodeCachePreset = {
+      after: commandcodeAfterPreset,
+      sessionSelects: panel().querySelectorAll(
+        '[data-affinity-section="session"] select',
+      ).length,
+      sessionLocked: panel().querySelector(
+        '[data-affinity-section="session"] .pv-affinity-locked',
+      )
+        ? flat(
+            panel().querySelector(
+              '[data-affinity-section="session"] .pv-affinity-locked',
+            ),
+          )
+        : "",
+      posted: posts.length - ccPostsBefore,
+    };
+    await closeCard();
+
+    // ---- saved-values → preset derivation (spec §5 S4) ----
+    const derivationCards = {};
+    for (const row of SYNTHETIC_CARDS) {
+      if (row.provider_id === "aff_messages_only") continue;
+      const opened = await openCard(row.provider_id);
+      if (opened.missingCard || opened.missingPanel) {
+        derivationCards[row.provider_id] = {
+          missingCard: Boolean(opened.missingCard),
+          missingPanel: Boolean(opened.missingPanel),
+        };
+        continue;
+      }
+      derivationCards[row.provider_id] = readPanel();
+      await closeCard();
+    }
+
+    // ---- /messages-only card: body option disabled + one-liner; the summary
+    // says the body field is never sent ----
+    const moOpen = await openCard("aff_messages_only");
+    if (moOpen.missingCard || moOpen.missingPanel) {
+      return { scenarioError: "no aff_messages_only card or panel" };
+    }
+    const messagesOnlyOpen = readPanel();
+    const moCustom = pickCachePreset("custom");
+    const moPostsBefore = posts.length;
+    const moBoth = pickCachePreset("recommended_both");
+    const moHeader = pickCachePreset("generic_cache");
+    const messagesOnly = {
+      open: messagesOnlyOpen,
+      custom: moCustom,
+      recommended_both: moBoth,
+      generic_cache: moHeader,
+      posted: posts.length - moPostsBefore,
+    };
+    await closeCard();
 
     // ---- custom card through the dialog's own settings form (8.92.0) ----
     // "Add custom provider" opens the shared dialog in create mode: the form
@@ -1207,22 +1478,31 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       await wait(100);
       return {
         groqInitial,
-        incomingToggle,
-        relabelled,
+        incomingIdleAttempt,
+        cacheSteps,
+        customSteps,
+        cacheEditFlip,
         invalidRefusal,
+        sessionSteps,
+        offWithSession,
+        backToCustom,
+        backToBoth,
+        incomingToggle,
+        summaryBeforeIncoming,
+        summaryBeforeSave,
         groqSaved,
-        mistralPanel,
-        commandcodePanel,
-        commandcodeOwnedPreset,
+        protectedCards,
+        commandcodeInitial,
+        commandcodeSessionSelects,
+        commandcodeOptions,
         commandcodeCachePreset,
-        protectedPresetAttempts,
+        derivationCards,
+        messagesOnly,
         customFields,
         customIncomingToggle,
         customInvalidRefusal,
         customCreated,
         customPatched,
-        presetSteps,
-        presetSavePosted,
         customPreset,
         cancelPreset,
         cardDetails: typeof window.customProviderDetailsText === "function"
@@ -1242,21 +1522,31 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     }
     return {
       groqInitial,
-      incomingToggle,
-      relabelled,
+      incomingIdleAttempt,
+      cacheSteps,
+      customSteps,
+      cacheEditFlip,
       invalidRefusal,
+      sessionSteps,
+      offWithSession,
+      backToCustom,
+      backToBoth,
+      incomingToggle,
+      summaryBeforeIncoming,
+      summaryBeforeSave,
       groqSaved,
-      mistralPanel,
-      commandcodePanel,
-      commandcodeOwnedPreset,
+      protectedCards,
+      commandcodeInitial,
+      commandcodeSessionSelects,
+      commandcodeOptions,
       commandcodeCachePreset,
-      protectedPresetAttempts,
+      derivationCards,
+      messagesOnly,
       customFields,
       customIncomingToggle,
       customInvalidRefusal,
       customCreated,
-      presetSteps,
-      presetSavePosted,
+      customPatched,
       customPreset,
       cancelPreset,
       scriptErrors: scriptErrors.slice(),
