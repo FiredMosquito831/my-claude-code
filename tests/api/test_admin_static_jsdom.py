@@ -16125,8 +16125,9 @@ def test_jsdom_preferred_surface_saves_preserve_dom_and_sync_inherit_label(
 @pytest.fixture(scope="module")
 def cache_affinity_ui() -> dict:
     # 8.94.0 (UX-S3): the two-section, preset-driven cache-affinity / session
-    # panel on the built-in overlay (MCC_JSDOM_SCENARIO=cache_affinity), plus
-    # the unchanged custom-provider form (S4 is a later slice).
+    # panel on the built-in overlay (MCC_JSDOM_SCENARIO=cache_affinity).
+    # 8.95.0 (UX-S4): the custom-provider form carries the same two-section,
+    # preset-driven view with its own ids.
     return _run(MCC_JSDOM_SCENARIO="cache_affinity")
 
 
