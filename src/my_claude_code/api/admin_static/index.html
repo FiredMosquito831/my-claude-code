@@ -3370,7 +3370,13 @@
                   switch on the Command Code card
                   (<code>COMMANDCODE_SESSION_IDENTITY</code>, on by default) turns it
                   off for the next request, which then sends exactly what 8.87.3
-                  sent.
+                  sent. The card&rsquo;s shared <strong>Cache affinity &amp;
+                  session</strong> panel keeps that header owned by this switch: its
+                  <strong>2 &middot; Session identity</strong> section shows a locked
+                  <code>CommandCode-Session-Id</code> row and offers no session
+                  presets, while its <strong>1 &middot; Cache affinity</strong>
+                  section still works for a generic affinity header or body field
+                  (Preserve incoming applies only to those generic fields).
                 </p>
                 <p id="guide-opencode-identity">
                   OpenCode Go's Chat endpoint preserves earlier thinking in its native
@@ -3452,6 +3458,46 @@
                   model list once and publishes it everywhere immediately, with no restart;
                   if that read fails the card says so, and <em>Refresh models</em> retries
                   on demand.
+                </p>
+                <p>
+                  <strong>Cache affinity &amp; session (8.94.0&ndash;8.95.0).</strong>
+                  Every provider card &mdash; built-in and custom &mdash; carries the
+                  same panel in its <em>Configure</em> window, in two stacked
+                  sections: <strong>1 &middot; Cache affinity</strong> (a
+                  <em>Preset</em> list, the mode, the affinity header name and the
+                  affinity body field) and <strong>2 &middot; Session identity</strong>
+                  (a <em>Session header preset</em> list and the optional session
+                  identity header), with <strong>Preserve incoming session id</strong>
+                  at the bottom of the second section. A card with nothing saved opens
+                  at <code>Off (default)</code> and <code>None (default)</code> and
+                  sends nothing; the safe default preset <strong>Both &mdash;
+                  x-affinity + prompt_cache_key (recommended)</strong> is one pick
+                  below Off. Choosing a preset fills its section &mdash; the mode and
+                  names for a cache-affinity preset, only the session header for a
+                  session preset &mdash; and hides the editable fields behind it,
+                  leaving one read-only line of resolved values; they appear only for
+                  <code>Custom…</code> (or when a saved policy matches no preset),
+                  and editing any of them flips that section to
+                  <code>Custom…</code>. A live <strong>After Save, MCC will send
+                  …</strong> summary above the Save button says what the next Save
+                  will send; choosing a preset or editing saves and sends nothing
+                  &mdash; Save is the only write. Each preset note is labelled
+                  Documented, Observed on the wire or Unverified. The nine protected
+                  providers (<code>chatgpt_oauth</code>, <code>openai</code>,
+                  <code>anthropic_oauth</code>, <code>antigravity_oauth</code>,
+                  <code>opencode</code>, <code>opencode_go</code>,
+                  <code>mistral_vibe</code>, <code>mistral</code>,
+                  <code>anthropic</code>) keep their own dedicated mechanism: their
+                  panel is a read-only summary naming it, with every control
+                  disabled, and a preset never changes their mode or names. Command
+                  Code&rsquo;s card is editable, but its <strong>2 &middot; Session
+                  identity</strong> section is locked to
+                  <code>CommandCode-Session-Id</code> &mdash; sent by MCC&rsquo;s own
+                  <code>COMMANDCODE_SESSION_IDENTITY</code> setting &mdash; and offers
+                  no session presets. <strong>Preserve incoming session id</strong>
+                  (off by default, disabled while the draft is idle) makes every field
+                  in the panel carry the client&rsquo;s own validated inbound session
+                  id instead of MCC&rsquo;s digest.
                 </p>
                 <p>
                   Local backends take a base URL instead of a key, and offer
@@ -3702,10 +3748,13 @@ OLLAMA_BASE_URL="http://127.0.0.1:11434"</code></pre>
                     Enable <code>MISTRAL_PROMPT_CACHE_AFFINITY</code> on the Mistral
                     Studio card to send an opaque restart-stable session digest in
                     <code>prompt_cache_key</code> and <code>x-affinity</code> for
-                    Mistral Studio and Mistral Vibe (Codestral stays OFF). Custom
-                    provider cards expose a per-card <strong>Cache affinity</strong>
-                    selector (<code>off</code>, <code>body</code>,
-                    <code>header</code>, or <code>both</code>).
+                    Mistral Studio and Mistral Vibe (Codestral stays OFF). Every card
+                    &mdash; built-in and custom &mdash; also carries the shared
+                    <strong>Cache affinity &amp; session</strong> panel described
+                    under <a href="#guide-keys">Add a provider</a>; the two Mistral
+                    cards are protected, so its generic fields are a read-only summary
+                    of <code>MISTRAL_PROMPT_CACHE_AFFINITY</code> and no preset changes
+                    it.
                   </p>
                   <p>
                     <strong>Regional endpoints &amp; Responses surface (8.31.0).</strong>

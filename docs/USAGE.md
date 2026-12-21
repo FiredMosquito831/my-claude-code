@@ -3192,6 +3192,15 @@ Messages (both the gateway's own `/messages` surface and the native
 - `COMMANDCODE_SESSION_IDENTITY=false` on the Command Code card (or in `.env`)
   turns the header off for the next request, no restart: outbound requests are
   then byte-for-byte what v8.87.3 sent (no `CommandCode-Session-Id` anywhere).
+- The generic **Cache affinity & session** panel on the Command Code card does
+  not replace this header: its **2 · Session identity** section shows a locked
+  row (`CommandCode-Session-Id — sent by MCC's own setting
+  COMMANDCODE_SESSION_IDENTITY; not changed here.`) and offers no session
+  presets or generic session-header input. Its **1 · Cache affinity** section
+  still works for a generic affinity header or body field, and **Preserve
+  incoming session id** applies only to those generic fields; this header
+  keeps the value source above (details under *Cache affinity and session
+  headers on any provider card*).
 
 The vendor behaviour is documented, not live-tested from MCC: the header is
 sent as the vendor documents it and the request that comes back is the host's
@@ -3199,15 +3208,160 @@ answer.
 
 <a id="cache-affinity-policy"></a>
 
-### Cache affinity and session headers on any provider card (8.89.0)
+### Cache affinity and session headers on any provider card (8.89.0; panel UX 8.94.0–8.95.0)
 
 Every built-in and custom provider card carries the same **Cache affinity &
-session** section. It edits one shared per-provider policy document,
+session** panel. It edits one shared per-provider policy document,
 `~/.mcc/cache_affinity.json`, and by default (the mode **Off**, absent from the
 file) it sends nothing: every provider's outbound headers and bodies are
 byte-identical to 8.88.0. A policy, once saved, applies to the **next** request
 with no restart; a request already in flight keeps the policy it started with,
 through streaming, retries and recovery.
+
+**The panel is two stacked sections (8.94.0; custom form 8.95.0).** On a
+built-in card the panel is in the provider's **Configure** overlay: at its top
+are the status chip and its note (capability states below), a read-only **Saved
+right now:** line describing the stored policy, and a **How it works:** line:
+MCC can add one opaque per-conversation id (`mcc` + `-aff-`, 40 characters,
+stable across restarts) to requests so a provider's prompt cache sticks to the
+same worker; it is derived from your conversation, never your key or messages;
+nothing is saved or sent until you press Save; Off (default) adds nothing. The
+custom-provider form (the **Add custom provider** dialog and an existing
+custom provider's **Configure** panel) carries the same two sections, wording,
+controls and footer summary.
+
+- **1 · Cache affinity** owns the cache-affinity half: its **Preset** select,
+  the mode control, the affinity header name and the affinity body field. The
+  line under the heading reads *Sends the id in a header, a JSON body field,
+  or both. Pick Both (recommended) unless the provider documents one of the
+  two.*
+- **2 · Session identity** owns the session half: its **Session header
+  preset** select and the optional session identity header, with **Preserve
+  incoming session id** at its bottom (it changes the value of every field in
+  the panel, not only the session header).
+- The footer holds a live **After Save, MCC will send …** summary directly
+  above the Save button (**Save affinity** on a built-in card; **Save changes**
+  or **Add provider** on the custom-provider form).
+
+**Off by default; the safe default preset is one pick away.** A card with
+nothing saved opens at **Off (default)** in section 1 and **None (default)**
+in section 2 -- never "Custom" -- with no editable fields shown and nothing
+extra sent. Section 1's preset list starts with `Off (default)`, then the safe
+default preset **Both — x-affinity + prompt_cache_key (recommended)** (MCC's
+default pair, mode `both`), then the other cache presets, then `Custom…`;
+section 2's list is `None (default)`, the session-header presets, then
+`Custom…`.
+
+**Preset-driven fields (8.93.0; preset-owned sections 8.94.0–8.95.0).** Each
+section's preset select owns that whole section:
+
+- Choosing a cache-affinity preset fills the mode and the names its row
+  defines; choosing a session preset fills only the session identity header
+  and never touches the cache-affinity mode. `Off (default)` restores the
+  shipped defaults (mode off, `x-affinity`, `prompt_cache_key`); `None
+  (default)` clears the session header. `Custom…` by itself changes nothing.
+- While a preset is chosen the editable controls stay hidden behind it and one
+  read-only line shows the resolved values -- e.g. `Mode: Both · header
+  x-affinity · body prompt_cache_key`, `Mode: Off (default) · nothing sent`,
+  `Session: header x-session-id` or `Session: none`. The editable controls
+  (the mode control -- a radio group on a built-in card, a select on the
+  custom-provider form -- labelled Off (default), Body only, Header only and
+  Both with the configured names in parentheses; the affinity header name; the
+  affinity body field; the session identity header) appear only under
+  `Custom…`, or when the saved policy matches no preset -- then `Custom…` is
+  selected and the saved values are shown, never hidden. Editing any control
+  flips that section's select to `Custom…` with the values kept.
+- When the panel opens, the saved policy is matched back to its preset: mode
+  off with the default names shows `Off (default)`; otherwise the first cache
+  row in list order whose mode and names match is selected (so a saved `both`
+  policy with the default names shows the recommended row, not the Mistral
+  row); anything else shows `Custom…` with its values. An empty session header
+  shows `None (default)`, a session header matching a row (ignoring letter
+  case) shows that row, anything else `Custom…`. No preset id is stored: the
+  saved explicit values are the truth, and the panel re-derives the row from
+  them every time.
+
+**Presets and their evidence.** A chosen row's note is prefixed by its
+evidence tier -- **Documented** (a vendor's own documentation names the
+field), **Observed on the wire** (seen on a real client's wire, not documented
+by the vendor) or **Unverified** (a generic name nobody documents for this
+use). No row is labelled Unverified today; the tier stays in the panel's label
+set. The cache-affinity rows:
+
+- **Both — x-affinity + prompt_cache_key (recommended)** -- mode `both`,
+  Observed on the wire: MCC's default header `x-affinity` (observed on the
+  Mistral Vibe CLI wire; not a documented routing guarantee) and default body
+  field `prompt_cache_key` (documented by OpenAI and Mistral), sent together.
+  A gateway that rejects unknown body fields may answer 400 on
+  `prompt_cache_key`; Header only is the fallback.
+- **Mistral (x-affinity + prompt_cache_key)** -- mode `both`, Observed on the
+  wire: the same pair; `prompt_cache_key` is documented by Mistral and
+  `x-affinity` is observed on the Mistral Vibe CLI wire. The Mistral cards'
+  own `MISTRAL_PROMPT_CACHE_AFFINITY` setting is protected and a preset never
+  changes it.
+- **OpenAI-compatible (prompt_cache_key)** -- mode `body`, Documented:
+  `prompt_cache_key` is documented by OpenAI for Chat Completions and
+  Responses; other OpenAI-compatible gateways vary -- some honour it and some
+  ignore or reject an unknown body field.
+- **Generic cache affinity header (x-affinity)** -- mode `header`, Observed on
+  the wire: observed on the Mistral Vibe CLI wire and MCC's default affinity
+  header name; no vendor documents it as a routing guarantee.
+
+The session-header rows are all **Documented** and set the session identity
+header only (never the mode): **Command Code session (CommandCode-Session-Id)**
+(Command Code's Provider API documents it on `/v1/chat/completions`,
+`/v1/responses` and `/v1/messages`), **Generic session header (x-session-id)**,
+**Generic session affinity (x-session-affinity)**, **Codex session header
+(session-id)**, **Command Code fallback session header (session_id)**,
+**Command Code fallback session header (x-deepseek-harness-session-id)**,
+**Command Code fallback session header (x-claude-code-session-id)** and
+**Command Code fallback session header (agent-session-id)**. `session-id`
+(Codex CLI's session header), `x-session-id`, `x-session-affinity`,
+`session_id`, `x-deepseek-harness-session-id`, `x-claude-code-session-id` and
+`agent-session-id` are the fallback session headers the Command Code Provider
+API documents -- documented for Command Code only; generic support elsewhere
+for `x-session-id`, `x-session-affinity` and `session-id` is unverified.
+`x-claude-code-session-id` is also Claude Code's own session header: with
+**Preserve incoming session id** on, MCC forwards the client's Claude Code
+session identity in it. The Command Code card itself offers no session presets
+-- its own setting already owns `CommandCode-Session-Id` (below).
+
+**The live "After Save, MCC will send …" summary.** The footer summary is
+computed from the draft controls and updates with every change; it says what
+the next Save will send, while **Saved right now:** says what is stored now.
+
+- With the draft idle (mode off and no session header): `Nothing extra — cache
+  affinity is off and no session header is set.` With the mode off but a
+  session header set: `Cache affinity: off — no header or body is sent; the
+  session header is still sent.` (a saved session header is sent even with the
+  mode off).
+- With an output active: `Header: x-affinity — sent on every request.`,
+  `Body: prompt_cache_key — sent in the JSON body; Chat Completions /
+  Responses only — never /messages.`, `Session: x-session-id — sent as a
+  session identity header.` or `Session: none.`
+- `Value: MCC's opaque 40-character per-conversation digest (same on every
+  turn, across restarts).` -- or, with Preserve incoming ticked, `Value: your
+  client's own inbound session id when it sends a valid one; otherwise the MCC
+  digest.`
+- When none of the provider's declared surfaces accepts a body field (a
+  `/messages`-only custom provider), Body only and Both are disabled in the
+  mode control, the body field is disabled, the panel shows *No served surface
+  accepts a body field — Body only and Both are disabled, and the body field
+  is never sent (never /messages).* and the summary reads `Body: not sent —
+  none of this provider's served surfaces accepts a body field (never
+  /messages).`
+
+**Save is the only write.** Picking a preset, choosing `Custom…`, editing a
+field or ticking Preserve incoming changes only the draft: nothing is posted,
+nothing is stored and nothing is sent until you press Save (a protected card's
+controls are read-only). Save posts the same request as choosing the same
+values by hand (`POST /admin/api/cache-affinity` on a built-in card;
+`POST /admin/api/custom-providers` or `PATCH /admin/api/custom-providers/{id}`
+on the custom form); a saved policy takes effect on the
+next request with no restart. Closing or cancelling the panel discards the
+draft; reopening shows the saved values. Saving the default state (mode off,
+default names, no session header, incoming off) stores nothing -- the row is
+dropped from `~/.mcc/cache_affinity.json` -- and sends nothing.
 
 **The three independent outputs of one policy.**
 
@@ -3255,52 +3409,91 @@ field on Chat Completions (and Responses) and never on `/messages`. The
 provider's declared surfaces decide what can be sent.
 
 **Protected providers.** Nine providers configure cache affinity and session
-headers through their own dedicated settings, and the generic section is
-read-only on their cards and refused in code for them: `chatgpt_oauth` (and
-its `openai` alias) via `CHATGPT_OAUTH_SESSION_AFFINITY`; `anthropic_oauth` and
-`antigravity_oauth` (their own pinned client identities); `opencode` and
-`opencode_go` via `OPENCODE_CLIENT_IDENTITY`; `mistral_vibe` and `mistral` via
-`MISTRAL_PROMPT_CACHE_AFFINITY` (plus `MISTRAL_VIBE_CLIENT_IDENTITY`); and
-`anthropic` (the native Messages protocol). Their existing settings keep
-behaving exactly as before, and their outbound bytes are unchanged.
+headers through their own dedicated settings, and the generic panel is
+read-only on their cards and refused in code for them (a save is answered
+`422`):
+
+- `chatgpt_oauth` (and its `openai` alias) -- `CHATGPT_OAUTH_SESSION_AFFINITY`,
+  labelled **Per-Conversation Cache Affinity (ChatGPT OAuth)**: its own
+  `session-id`, `thread-id`, `x-client-request-id`, `x-codex-turn-state` and
+  `prompt_cache_key`;
+- `anthropic_oauth` -- its own Claude Code header identity for the Anthropic
+  Messages protocol (no MCC setting to change);
+- `antigravity_oauth` -- its own Google Antigravity identity headers (no MCC
+  setting to change);
+- `opencode` and `opencode_go` -- `OPENCODE_CLIENT_IDENTITY`: its own
+  `x-opencode-session`, `x-opencode-request`, User-Agent and the Responses
+  `prompt_cache_key`;
+- `mistral_vibe` -- `MISTRAL_PROMPT_CACHE_AFFINITY` (`x-affinity` +
+  `prompt_cache_key`) and the optional Vibe client identity
+  (`MISTRAL_VIBE_CLIENT_IDENTITY`);
+- `mistral` -- `MISTRAL_PROMPT_CACHE_AFFINITY` (`x-affinity` +
+  `prompt_cache_key`);
+- `anthropic` -- the native Anthropic Messages protocol (`cache_control`
+  markers).
+
+Their existing settings keep behaving exactly as before, their outbound bytes
+are unchanged, and the new presets never change their mode or names. On a
+protected card the panel is a read-only summary of that mechanism:
+
+- the chip reads **Protected — uses its own setting**, followed by the note
+  describing the dedicated mechanism; the **How it works:** line says the
+  provider keeps its own dedicated cache-affinity / identity mechanism and the
+  generic fields are read-only and are never applied or saved;
+- the **Saved right now:** line names the dedicated setting and its current
+  value -- e.g. `Saved right now: uses Per-Conversation Cache Affinity
+  (ChatGPT OAuth) (CHATGPT_OAUTH_SESSION_AFFINITY = true) — the generic fields
+  are never applied.` -- or `uses its own dedicated mechanism` where the
+  provider has no MCC setting (`anthropic_oauth`, `antigravity_oauth`,
+  `anthropic`);
+- the **After Save, MCC will send …** summary reads `Nothing from these
+  generic fields: this provider is protected and uses its own setting
+  (CHATGPT_OAUTH_SESSION_AFFINITY).` (naming that provider's own setting when
+  there is one);
+- every control, both preset selects included, is disabled, and a preset
+  selection writes nothing.
+
+**Command Code's own session header.** The Command Code card is *Supported*,
+not protected, and its **1 · Cache affinity** section works like any other
+card. Its **2 · Session identity** section does not offer the generic session
+header: `CommandCode-Session-Id` is owned by the card's own
+`COMMANDCODE_SESSION_IDENTITY` setting (on by default, see *Using Command Code
+models* above), so the section shows a locked row -- `CommandCode-Session-Id —
+sent by MCC's own setting COMMANDCODE_SESSION_IDENTITY; not changed here.`,
+the help *This provider sends its own session-identity header; the generic
+session header cannot be set here.* -- and no session-header preset select or
+input. The summary repeats the owned line (`Session: CommandCode-Session-Id —
+sent by MCC's own setting COMMANDCODE_SESSION_IDENTITY; not changed here.`)
+next to the cache-affinity lines, and a generic session header submitted for
+Command Code is refused in code. **Preserve incoming session id** on this card
+applies only to the generic affinity header/body fields the panel may add; the
+`CommandCode-Session-Id` value keeps its own source (a valid inbound
+`CommandCode-Session-Id`, else MCC's digest, else a per-request uuid4).
 
 **Capability states on the card.** *Supported*: a built-in provider whose
 OpenAI-chat transport sends the fields. *Support unverified*: a custom host --
 the mechanism is wired through its OpenAI-chat doors, but whether that gateway
 uses or rejects the fields is not verified. *Not supported*: no surface the
-provider serves accepts the field. *Protected*: the provider uses its own
-dedicated mechanism above. Command Code's card is *Supported*, with its session
-identity header field owned by `COMMANDCODE_SESSION_IDENTITY`.
+provider serves accepts the field. *Protected — uses its own setting*: the
+provider uses its own dedicated mechanism above. Command Code's card is
+*Supported*, with its session identity header field owned by
+`COMMANDCODE_SESSION_IDENTITY`.
 
-**Presets (8.90.0; mode-filling since 8.93.0).** Every built-in card's overlay
-and the custom-provider form offer a preset selector. A cache-affinity preset
-fills the mode and the name fields its row defines: the neutral recommended
-**Both — x-affinity + prompt_cache_key** (MCC's default pair), Mistral's
-`x-affinity` + `prompt_cache_key` (mode `both`), OpenAI's `prompt_cache_key`
-body field (mode `body`) and the `x-affinity` header (mode `header`). A session
-preset fills only the session identity header and leaves the mode alone:
-Command Code's `CommandCode-Session-Id` and the fallback session headers the
-Command Code Provider API documents (`session-id`, `session_id`,
-`x-session-affinity`, `x-deepseek-harness-session-id`,
-`x-claude-code-session-id`, `agent-session-id`, `x-session-id`) -- documented
-for Command Code only. With **Preserve incoming session id** on,
-`x-claude-code-session-id` forwards the client's own Claude Code session
-identity. Each row is labelled documented, observed on the wire or unverified
-with its note. Choosing a preset still never saves and never overwrites a
-saved choice: nothing is sent until you press Save, Save posts the same
-payload as choosing the same values by hand, and a protected provider's card
-never takes a preset write (its controls stay read-only). The Custom option
-changes no field.
-
-**Incoming session preservation (8.91.0).** Every supported card's
-**Cache affinity & session** section carries a **Preserve incoming session
-id** toggle, **off by default**. When on, the value written into the
+**Incoming session preservation (8.91.0).** Every supported card's **2 ·
+Session identity** section ends with the **Preserve incoming session id**
+checkbox and its one-line help (*Off by default. When on, every field in this
+panel carries your client's own inbound session id instead of MCC's digest.*);
+the full rules below sit behind the **Details** disclosure. It is **off by
+default**, and it changes the value of every field in the panel -- the
 configured affinity header, the configured affinity body field (never on the
-Anthropic `messages` surface) and the optional session identity header is the
-client's own inbound session id instead of MCC's restart-stable digest; the
-configured field names are unchanged -- the same value goes to whichever
-outputs you configured, and header and body agree. With the toggle off (the
-default) every byte is identical to 8.90.0.
+Anthropic `messages` surface) and the optional session identity header -- to
+the client's own inbound session id instead of MCC's restart-stable digest; the
+configured field names are unchanged, the same value goes to whichever outputs
+you configured, and header and body agree. While the draft is idle (mode off
+and no session header) the checkbox is disabled with *Enable a mode or a
+session header first — nothing is sent while the panel is idle.* -- a tick
+alone sends nothing. With the toggle off (the default) every byte is identical
+to the same policy without it (and with nothing saved, to 8.88.0).
 
 - **What is forwarded, in order.** One value, resolved once per request:
   1. the first non-empty inbound session header, in MCC's affinity order:
@@ -3428,10 +3621,14 @@ restart-stable 40-character session digest (prefixed `mcc` + `-aff-`) in both bo
 `mistral_vibe` (derived from `x-claude-code-session-id` and sibling session
 headers, `metadata.user_id`/`metadata.session_id`, or opening turns so Claude
 Code subagents share the parent session's cache pod). `mistral_codestral`
-stays OFF by default. Custom provider cards also expose a per-card **Cache
-affinity** selector (`off` default, `body`, `header`, or `both`) across Chat
-Completions and Responses, with a non-mutating UI hint when the Base URL
-targets `api.mistral.ai`, `api.eu.mistral.ai`, or `api.us.mistral.ai`.
+stays OFF by default. Custom provider cards — and every built-in card — carry
+the shared **Cache affinity & session** panel described under *Cache affinity
+and session headers on any provider card*; on a custom provider its
+cache-affinity mode select (under `Custom…`, default `Off (default)`) offers
+`off`, `body`, `header` and `both` across Chat Completions and Responses, with a
+non-mutating UI hint when the Base URL targets `api.mistral.ai`,
+`api.eu.mistral.ai` or `api.us.mistral.ai` (the hint only suggests Both for
+multi-replica stickiness and never changes the selection).
 
 **Regional hosts (`MISTRAL_BASE_URL` / `MISTRAL_VIBE_BASE_URL`, 8.31.0).**
 Leave empty for `https://api.mistral.ai/v1` (global default), or set
