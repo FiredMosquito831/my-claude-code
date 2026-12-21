@@ -689,6 +689,61 @@ function makeCustomProviders() {
         face_text: "Speaks: Chat Completions",
       },
     },
+    // 8.95.0 (UX-S4): a custom provider whose only served surface is Messages
+    // (no body field is ever sent there — the built-in panel's C4 rule).
+    {
+      provider_id: "custom_messages_only",
+      display_name: "Messages Only",
+      base_url: "https://messages.example/v1",
+      key_count: 1,
+      masked_keys: ["sk-m…1111"],
+      credential_rotation: "failover",
+      proxy: null,
+      enabled: true,
+      model_count: 1,
+      status: "configured",
+      models: ["m-2"],
+      added_at: "2026-11-25T00:00:00Z",
+      reasoning_effort_enum: null,
+      reasoning_dialect_label: "unknown (not probed)",
+      surfaces: ["messages"],
+      available_surfaces: [
+        { value: "chat_completions", label: "Chat Completions (/chat/completions)" },
+        { value: "responses", label: "Responses (/responses)" },
+        { value: "messages", label: "Messages (/messages)" },
+      ],
+      media_operations: [],
+      available_media_operations: [],
+      cache_affinity: "off",
+      available_cache_affinity_modes: [
+        { value: "off", label: "Off (default)" },
+        { value: "body", label: "Body only (prompt_cache_key)" },
+        { value: "header", label: "Header only (x-affinity)" },
+        { value: "both", label: "Both (prompt_cache_key + x-affinity)" },
+      ],
+      cache_affinity_policy: policyBlock({
+        provider_id: "custom_messages_only",
+        status: "unknown_unverified",
+        status_label: "Support unverified",
+        note: "Support unverified: the mechanism is wired through this custom host's Messages door, but whether this gateway uses or rejects these fields has not been verified.",
+        mode: "off",
+        surfaces: ["messages"],
+        surface_fields: { messages: ["header", "session"] },
+        capabilities: {
+          header: "unknown_unverified",
+          body: "unknown_unverified",
+          session: "unknown_unverified",
+        },
+      }),
+      auto_paused_refs: [],
+      endpoint_summary: {
+        publishes: [],
+        can_speak: [{ value: "messages", label: "Messages" }],
+        observed: [],
+        surface_preference: null,
+        face_text: "Speaks: Messages",
+      },
+    },
   ];
 }
 
@@ -899,6 +954,103 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       ),
       saveDisabled: Boolean(save && save.disabled),
       message: flat(node.querySelector(".pv-affinity-message")),
+    };
+  }
+
+  // 8.95.0 (UX-S4): the custom-provider form's own two-section, preset-driven
+  // affinity view (it keeps its own element ids; the DOM shape and wording
+  // match the built-in panel above).
+  const cpForm = () => doc.getElementById("customProviderForm");
+  function readCpAffinitySection(section) {
+    if (!section) return null;
+    const preset = section.querySelector("select.affinity-preset-select");
+    const presetNote = section.querySelector(".affinity-preset-note");
+    const resolved = section.querySelector(".pv-affinity-resolved");
+    const custom = section.querySelector(".pv-affinity-custom");
+    const bodyNote = section.querySelector(".pv-affinity-body-note");
+    return {
+      present: true,
+      title: flat(section.querySelector(".pv-affinity-section-title")),
+      help: flat(section.querySelector(".pv-affinity-section-help")),
+      presetPresent: Boolean(preset),
+      presetId: preset ? preset.id : null,
+      presetValue: preset ? preset.value : null,
+      presetDisabled: Boolean(preset && preset.disabled),
+      presetOptions: preset
+        ? Array.from(preset.options).map((o) => ({
+            value: o.value,
+            label: o.textContent,
+          }))
+        : [],
+      presetNote: presetNote && !presetNote.hidden ? flat(presetNote) : "",
+      presetNoteSupport:
+        presetNote && !presetNote.hidden && presetNote.dataset
+          ? presetNote.dataset.affinityPresetSupport || ""
+          : "",
+      presetNoteHidden: presetNote ? Boolean(presetNote.hidden) : true,
+      resolvedText: resolved ? flat(resolved) : "",
+      resolvedHidden: resolved ? Boolean(resolved.hidden) : true,
+      customHidden: custom ? Boolean(custom.hidden) : true,
+      bodyNote: bodyNote && !bodyNote.hidden ? flat(bodyNote) : "",
+      bodyNoteHidden: bodyNote ? Boolean(bodyNote.hidden) : true,
+    };
+  }
+  function readCpAffinity() {
+    const form = cpForm();
+    if (!form) return null;
+    const mode = doc.getElementById("cpCacheAffinity");
+    const header = doc.getElementById("cpCacheAffinityHeaderName");
+    const body = doc.getElementById("cpCacheAffinityBodyKey");
+    const session = doc.getElementById("cpCacheAffinitySessionHeader");
+    const incoming = doc.getElementById("cpCacheAffinityIncoming");
+    const blocked = form.querySelector(".pv-affinity-incoming-blocked");
+    const summary = form.querySelector(".pv-affinity-summary");
+    const saveButton = doc.getElementById("cpSubmitButton");
+    const cacheSection = form.querySelector(
+      'section.pv-affinity-section[data-affinity-section="cache"]',
+    );
+    const sessionSection = form.querySelector(
+      'section.pv-affinity-section[data-affinity-section="session"]',
+    );
+    const cacheCustom = form.querySelector(".pv-affinity-cache-custom");
+    return {
+      sectionIds: Array.from(
+        form.querySelectorAll("section.pv-affinity-section"),
+      ).map((section) => section.dataset.affinitySection),
+      cache: readCpAffinitySection(cacheSection),
+      session: readCpAffinitySection(sessionSection),
+      modePresent: Boolean(mode),
+      modeEnabled: Boolean(mode && !mode.disabled),
+      modeHidden: Boolean(cacheCustom && cacheCustom.hidden),
+      modeValue: mode ? mode.value : null,
+      modeOptions: mode
+        ? Array.from(mode.options).map((option) => ({
+            value: option.value,
+            label: option.textContent,
+            disabled: Boolean(option.disabled),
+          }))
+        : [],
+      headerValue: header ? header.value : null,
+      bodyValue: body ? body.value : null,
+      bodyDisabled: Boolean(body && body.disabled),
+      sessionDisabled: Boolean(session && session.disabled),
+      sessionValue: session ? session.value : null,
+      incomingChecked: Boolean(incoming && incoming.checked),
+      incomingDisabled: Boolean(incoming && incoming.disabled),
+      incomingBlocked: blocked && !blocked.hidden ? flat(blocked) : "",
+      summaryTitle: flat(form.querySelector(".pv-affinity-summary-title")),
+      summaryLines: Array.from(
+        form.querySelectorAll(".pv-affinity-summary-line"),
+      ).map(flat),
+      summaryAboveSave: Boolean(
+        summary && saveButton && summary.compareDocumentPosition(saveButton) & 4,
+      ),
+      sectionsAboveSummary: Boolean(
+        cacheSection &&
+          sessionSection &&
+          summary &&
+          sessionSection.compareDocumentPosition(summary) & 4,
+      ),
     };
   }
 
@@ -1275,7 +1427,8 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     };
     await closeCard();
 
-    // ---- custom card through the dialog's own settings form (8.92.0) ----
+    // ---- custom card through the dialog's own settings form (8.92.0; the
+    // two-section preset-driven view since 8.95.0, spec §7 S4) ----
     // "Add custom provider" opens the shared dialog in create mode: the form
     // is inside the dialog body -- no Edit button, no separate page-level form.
     const addButton = doc.getElementById("addCustomProviderButton");
@@ -1308,54 +1461,124 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       presetHelp: flat(doc.getElementById("desc-cpCacheAffinityPreset")),
       hasIncoming: Boolean(doc.getElementById("cpCacheAffinityIncoming")),
       incomingHelp: flat(doc.getElementById("desc-cpCacheAffinityIncoming")),
+      hasSessionPreset: Boolean(doc.getElementById("cpSessionPreset")),
+      sectionIds: Array.from(
+        form.querySelectorAll("section.pv-affinity-section"),
+      ).map((section) => section.dataset.affinitySection),
     };
-    // 8.90.0: the custom form's preset selector uses the same shared helper.
-    const cpPreset = doc.getElementById("cpCacheAffinityPreset");
-    const cpPresetNote = doc.getElementById("cpCacheAffinityPresetNote");
+    // 8.95.0 (UX-S4): the create form opens Off (default) / None (default),
+    // never "Custom", with no custom inputs shown and the incoming opt-in
+    // disabled while the draft is idle.
+    const customOpen = readCpAffinity();
+    const cpCachePresetEl = doc.getElementById("cpCacheAffinityPreset");
+    const cpCacheNoteEl = doc.getElementById("cpCacheAffinityPresetNote");
+    const cpSessionPresetEl = doc.getElementById("cpSessionPreset");
+    const cpSessionNoteEl = doc.getElementById("cpSessionPresetNote");
     const cpHeaderEl = doc.getElementById("cpCacheAffinityHeaderName");
     const cpBodyEl = doc.getElementById("cpCacheAffinityBodyKey");
     const cpSessionEl = doc.getElementById("cpCacheAffinitySessionHeader");
     const cpModeEl = doc.getElementById("cpCacheAffinity");
-    const customPresetInitial = cpPreset.value;
+    const cpIncomingEl = doc.getElementById("cpCacheAffinityIncoming");
+    const customPresetInitial = {
+      cacheValue: cpCachePresetEl.value,
+      sessionValue: cpSessionPresetEl ? cpSessionPresetEl.value : null,
+    };
+    // A draft typed by hand first, so a preset choice is shown to replace the
+    // WHOLE section (mode + resolved names), not just the fields it names.
     cpHeaderEl.value = "X-Add-Keep";
     cpBodyEl.value = "add_keep_key";
     cpSessionEl.value = "x-add-session";
     cpModeEl.value = "header";
     const customPresetPostsBefore = posts.length;
-    const pickCustomPreset = (id) => {
-      cpPreset.value = id;
-      cpPreset.dispatchEvent(new window.Event("change", { bubbles: true }));
-      return {
-        header: cpHeaderEl.value,
-        body: cpBodyEl.value,
-        session: cpSessionEl.value,
-        mode: cpModeEl.value,
-        note: cpPresetNote.hidden ? "" : flat(cpPresetNote),
-        noteSupport: cpPresetNote.hidden
-          ? ""
-          : cpPresetNote.dataset.affinityPresetSupport || "",
-        noteHidden: Boolean(cpPresetNote.hidden),
-      };
+    const pickCpCachePreset = (value) => {
+      cpCachePresetEl.value = value;
+      cpCachePresetEl.dispatchEvent(new window.Event("change", { bubbles: true }));
+      return readCpAffinity();
     };
-    const customPreset = {
-      options: Array.from(cpPreset.options).map((o) => ({
+    const pickCpSessionPreset = (value) => {
+      cpSessionPresetEl.value = value;
+      cpSessionPresetEl.dispatchEvent(new window.Event("change", { bubbles: true }));
+      return readCpAffinity();
+    };
+    const customCachePresets = {
+      options: Array.from(cpCachePresetEl.options).map((o) => ({
         value: o.value,
         label: o.textContent,
       })),
-      initialValue: customPresetInitial,
-      openai_compatible: pickCustomPreset("openai_compatible"),
-      generic_session: pickCustomPreset("generic_session"),
-      mistral: pickCustomPreset("mistral"),
-      custom: pickCustomPreset(""),
-      postedWhileChoosing: posts.length - customPresetPostsBefore,
+      recommended_both: pickCpCachePreset("recommended_both"),
+      openai_compatible: pickCpCachePreset("openai_compatible"),
+      generic_cache: pickCpCachePreset("generic_cache"),
+      mistral: pickCpCachePreset("mistral"),
+      off: pickCpCachePreset(""),
+      custom: pickCpCachePreset("custom"),
     };
+    // Editing a name while a preset is selected flips section 1's select to
+    // Custom… with the values kept (spec §5 S4); nothing is posted.
+    pickCpCachePreset("recommended_both");
+    const cpCacheFlipBefore = posts.length;
+    cpHeaderEl.value = "X-Edit-Flip";
+    cpHeaderEl.dispatchEvent(new window.Event("input", { bubbles: true }));
+    const customCacheEditFlip = {
+      view: readCpAffinity(),
+      posted: posts.length - cpCacheFlipBefore,
+    };
+    // Section 2: the session header preset select (None (default) / rows /
+    // Custom…) fills only the session header and shows its resolved line.
+    const customSessionPresets = {
+      options: Array.from(cpSessionPresetEl.options).map((o) => ({
+        value: o.value,
+        label: o.textContent,
+      })),
+      generic_session: pickCpSessionPreset("generic_session"),
+      session_affinity: pickCpSessionPreset("session_affinity"),
+      none: pickCpSessionPreset(""),
+      custom: pickCpSessionPreset("custom"),
+      codex_session: pickCpSessionPreset("codex_session"),
+    };
+    // Editing the session header flips section 2 to Custom… with the value
+    // kept.
+    const cpSessionFlipBefore = posts.length;
+    cpSessionEl.value = "x-edit-session";
+    cpSessionEl.dispatchEvent(new window.Event("input", { bubbles: true }));
+    const customSessionEditFlip = {
+      view: readCpAffinity(),
+      posted: posts.length - cpSessionFlipBefore,
+    };
+    // Off (cache) with a session header still set: the summary must never
+    // claim nothing is sent (spec §5 S6), and the incoming opt-in is enabled
+    // because the draft is not idle.
+    pickCpSessionPreset("generic_session");
+    const customOffWithSession = pickCpCachePreset("");
+    // Idle again: Off (default) + no session header disables the incoming
+    // opt-in; ticking it (even by dispatch) posts nothing and is not sent.
+    const customIdle = pickCpSessionPreset("");
+    const customIdlePostsBefore = posts.length;
+    cpIncomingEl.checked = true;
+    cpIncomingEl.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await wait(40);
+    const customIncomingIdle = {
+      view: readCpAffinity(),
+      posted: posts.length - customIdlePostsBefore,
+    };
+    cpIncomingEl.checked = false;
+    cpIncomingEl.dispatchEvent(new window.Event("change", { bubbles: true }));
+    const customChoosingPosted = posts.length - customPresetPostsBefore;
+
+    // The submit path after presets: pick a cache preset + a session preset,
+    // edit two names by hand (each flips its section to Custom…), tick the
+    // incoming opt-in, and Save -- the posted body is exactly what the old
+    // manual form sent for the same choices (asserted literally in Python).
     doc.getElementById("cpDisplayName").value = "New House";
     doc.getElementById("cpBaseUrl").value = "https://new.example/v1";
     doc.getElementById("cpApiKey").value = "sk-new-9999";
-    doc.getElementById("cpCacheAffinity").value = "both";
+    const customDraftBeforeSave = pickCpCachePreset("recommended_both");
+    pickCpSessionPreset("generic_session");
+    cpHeaderEl.value = "X-New-Aff";
+    cpHeaderEl.dispatchEvent(new window.Event("input", { bubbles: true }));
+    cpBodyEl.value = "new_key";
+    cpBodyEl.dispatchEvent(new window.Event("input", { bubbles: true }));
     // 8.91.0: the custom form's incoming opt-in. Ticking it posts nothing;
     // Save carries it.
-    const cpIncomingEl = doc.getElementById("cpCacheAffinityIncoming");
     const beforeCustomIncomingToggle = posts.length;
     cpIncomingEl.checked = true;
     cpIncomingEl.dispatchEvent(new window.Event("change", { bubbles: true }));
@@ -1363,11 +1586,12 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
     const customIncomingToggle = {
       posted: posts.length - beforeCustomIncomingToggle,
       checked: cpIncomingEl.checked,
+      view: readCpAffinity(),
     };
-    doc.getElementById("cpCacheAffinityHeaderName").value = "Authorization";
-    doc.getElementById("cpCacheAffinityHeaderName").dispatchEvent(
-      new window.Event("input", { bubbles: true }),
-    );
+    // The client-side refusal mirror: a reserved name stops the submit before
+    // any request is sent and the dialog stays open.
+    cpHeaderEl.value = "Authorization";
+    cpHeaderEl.dispatchEvent(new window.Event("input", { bubbles: true }));
     const beforeRefusedCreate = posts.length;
     // Save is the form's own submit button inside the dialog.
     submitButton().click();
@@ -1379,12 +1603,9 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       dialogStillOpen: !modal.hidden,
       formStillPresent: Boolean(doc.getElementById("customProviderForm")),
     };
-    doc.getElementById("cpCacheAffinityHeaderName").value = "X-New-Aff";
-    doc.getElementById("cpCacheAffinityHeaderName").dispatchEvent(
-      new window.Event("input", { bubbles: true }),
-    );
-    doc.getElementById("cpCacheAffinityBodyKey").value = "new_key";
-    doc.getElementById("cpCacheAffinitySessionHeader").value = "x-session-id";
+    cpHeaderEl.value = "X-New-Aff";
+    cpHeaderEl.dispatchEvent(new window.Event("input", { bubbles: true }));
+    const customSummaryBeforeSave = readCpAffinity();
     const beforeCreate = posts.length;
     submitButton().click();
     await wait(250);
@@ -1416,11 +1637,15 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         bodyKey: doc.getElementById("cpCacheAffinityBodyKey").value,
         sessionHeader: doc.getElementById("cpCacheAffinitySessionHeader").value,
         incoming: Boolean(doc.getElementById("cpCacheAffinityIncoming").checked),
+        cachePresetValue: doc.getElementById("cpCacheAffinityPreset").value,
+        sessionPresetValue: doc.getElementById("cpSessionPreset").value,
+        view: readCpAffinity(),
       };
-      // 8.90.0: a preset chosen in the edit panel changes only the fields its
-      // row defines. 8.93.0: mistral also fills its mode ("both"); a following
-      // cache preset moves the draft mode again (openai_compatible -> "body").
-      // Cancelling and reopening the card shows the SAVED values, mode too.
+      // 8.95.0: a saved policy that matches no preset shows Custom… with the
+      // saved values visible; a cache preset fills its mode + names (mistral
+      // -> both; a following openai_compatible -> body), the saved session
+      // header untouched. Cancelling and reopening the card shows the SAVED
+      // values, mode too.
       const editPreset = doc.getElementById("cpCacheAffinityPreset");
       const editNote = doc.getElementById("cpCacheAffinityPresetNote");
       const cancelPostsBefore = posts.length;
@@ -1462,8 +1687,18 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
           sessionHeader: doc.getElementById("cpCacheAffinitySessionHeader").value,
           incoming: Boolean(doc.getElementById("cpCacheAffinityIncoming").checked),
           presetValue: doc.getElementById("cpCacheAffinityPreset").value,
+          sessionPresetValue: doc.getElementById("cpSessionPreset").value,
           noteHidden: Boolean(doc.getElementById("cpCacheAffinityPresetNote").hidden),
+          cacheCustomHidden: Boolean(
+            doc.querySelector("#customProviderForm .pv-affinity-cache-custom")
+              .hidden,
+          ),
+          cacheResolvedHidden: Boolean(
+            doc.querySelector("#customProviderForm .pv-affinity-cache-resolved")
+              .hidden,
+          ),
         },
+        afterCancelView: readCpAffinity(),
       };
       doc.getElementById("cpCacheAffinitySessionHeader").value = "";
       const beforePatch = posts.length;
@@ -1474,6 +1709,37 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         prefill: editPrefill,
         dialogClosed: modal.hidden,
       };
+      // 8.95.0 (UX-S4): a /messages-only custom provider disables Body only and
+      // Both (and the body field, with its one-liner) — the same rule as the
+      // built-in panel — and the summary says the body field is never sent.
+      const msgCard = doc.querySelector(
+        '[data-custom-provider="custom_messages_only"]',
+      );
+      let customMessagesOnly = null;
+      if (msgCard) {
+        msgCard.click();
+        await wait(150);
+        const pickMsgCachePreset = (value) => {
+          const el = doc.getElementById("cpCacheAffinityPreset");
+          el.value = value;
+          el.dispatchEvent(new window.Event("change", { bubbles: true }));
+          return readCpAffinity();
+        };
+        const msgOpen = readCpAffinity();
+        const msgPostsBefore = posts.length;
+        const msgCustom = pickMsgCachePreset("custom");
+        const msgBoth = pickMsgCachePreset("recommended_both");
+        const msgHeader = pickMsgCachePreset("generic_cache");
+        customMessagesOnly = {
+          open: msgOpen,
+          custom: msgCustom,
+          recommended_both: msgBoth,
+          generic_cache: msgHeader,
+          posted: posts.length - msgPostsBefore,
+        };
+        doc.getElementById("providerDetailClose").click();
+        await wait(100);
+      }
       doc.getElementById("providerDetailClose").click();
       await wait(100);
       return {
@@ -1499,11 +1765,23 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
         derivationCards,
         messagesOnly,
         customFields,
+        customOpen,
+        customPresetInitial,
+        customCachePresets,
+        customCacheEditFlip,
+        customSessionPresets,
+        customSessionEditFlip,
+        customOffWithSession,
+        customIdle,
+        customIncomingIdle,
+        customChoosingPosted,
+        customDraftBeforeSave,
         customIncomingToggle,
         customInvalidRefusal,
+        customSummaryBeforeSave,
         customCreated,
         customPatched,
-        customPreset,
+        customMessagesOnly,
         cancelPreset,
         cardDetails: typeof window.customProviderDetailsText === "function"
           ? window.customProviderDetailsText({
@@ -1543,11 +1821,23 @@ export function prepareCacheAffinityScenario({ window, ROUTES }) {
       derivationCards,
       messagesOnly,
       customFields,
+      customOpen,
+      customPresetInitial,
+      customCachePresets,
+      customCacheEditFlip,
+      customSessionPresets,
+      customSessionEditFlip,
+      customOffWithSession,
+      customIdle,
+      customIncomingIdle,
+      customChoosingPosted,
+      customDraftBeforeSave,
       customIncomingToggle,
       customInvalidRefusal,
+      customSummaryBeforeSave,
       customCreated,
       customPatched,
-      customPreset,
+      customMessagesOnly,
       cancelPreset,
       scriptErrors: scriptErrors.slice(),
       consoleErrors: consoleErrors.slice(),

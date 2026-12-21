@@ -16581,17 +16581,15 @@ function affinityFieldRow(labelText, inputClass, value, placeholder, disabled) {
   return row;
 }
 
-/* 8.90.0 (PR-2): the preset selector shared by the built-in overlay panel and
-   the custom-provider form -- one helper, so the two behave identically.
-
-   A preset is data that prefills fields only: choosing one fills the inputs
-   its row defines (null = not defined, so the field is left exactly as it
-   was) and, since 8.93.0 (owner decision 2026-12-21 Q2 B), a cache-affinity
-   row's `mode` fills the mode select too. It never saves or writes a store --
-   Save is the only write -- and a disabled control (a protected card, or a
-   provider-owned field) is never written. The "Custom (no preset)" option
-   changes no field at all -- an operator clears whichever field they choose
-   themselves. */
+/* 8.90.0 (PR-2): the preset note + support label shared by the built-in
+   overlay panel and the custom-provider form. A preset is data and choosing
+   one never saves or writes a store -- Save is the only write. 8.93.0 (owner
+   decision 2026-12-21 Q2 B) let a cache-affinity row's `mode` fill the mode
+   control; 8.95.0 (UX-S4) replaced the prefill-only selector that used to sit
+   above this comment (and the panel's earlier use of it in 8.94.0) with the
+   per-section selects below: choose a row and the whole section takes that
+   row's values (affinityCacheChoiceValues / affinitySessionChoiceValue), and
+   `Custom…` reveals the editable controls. */
 
 const AFFINITY_PRESET_SUPPORT_LABELS_FALLBACK = {
   documented: "Documented",
@@ -16647,83 +16645,12 @@ function showAffinityPresetNote(noteEl, preset) {
   noteEl.hidden = false;
 }
 
-/** Fill ONLY the fields `preset` defines, and its mode; never a save.
- *
- *  `fields` is `{headerName, bodyKey, sessionHeader}` inputs (null allowed).
- *  A field the row leaves null or empty is not defined and is not touched; a
- *  disabled input (a protected or provider-owned field) is never written.
- *  8.93.0: a cache-affinity row's `mode` fills `modeSelect` after the names,
- *  so the mode option labels already name the preset's configured fields. A
- *  session row's mode is null; a missing, disabled (protected card) or
- *  out-of-range mode select is never written. Nothing is posted or stored. */
-function applyAffinityPreset(preset, fields, noteEl, modeSelect) {
-  if (!preset) {
-    showAffinityPresetNote(noteEl, null);
-    return null;
-  }
-  const targets = [
-    [fields && fields.headerName, preset.header_name],
-    [fields && fields.bodyKey, preset.body_key],
-    [fields && fields.sessionHeader, preset.session_header],
-  ];
-  targets.forEach(([input, value]) => {
-    if (!input || input.disabled) return;
-    if (value === null || value === undefined || value === "") return;
-    input.value = String(value);
-  });
-  if (
-    modeSelect &&
-    !modeSelect.disabled &&
-    typeof preset.mode === "string" &&
-    AFFINITY_MODES.includes(preset.mode)
-  ) {
-    modeSelect.value = preset.mode;
-  }
-  showAffinityPresetNote(noteEl, preset);
-  return preset;
-}
-
-/** Render the preset options and bind the change handler (both card kinds).
- *
- *  Resets the selector to Custom without touching any field. `syncLabels`
- *  (optional) re-labels the mode options after the preset's names land;
- *  `modeSelect` (optional, 8.93.0) is the mode select a cache-affinity
- *  preset's `mode` fills. */
-function wireAffinityPresetControl({
-  select,
-  fields,
-  noteEl,
-  syncLabels,
-  disabled,
-  modeSelect,
-}) {
-  if (!select) return;
-  const presets = affinityPresets();
-  select.textContent = "";
-  const custom = document.createElement("option");
-  custom.value = "";
-  custom.textContent = "Custom (no preset)";
-  select.appendChild(custom);
-  presets.forEach((preset) => {
-    const option = document.createElement("option");
-    option.value = preset.id;
-    option.textContent = preset.label || preset.id;
-    select.appendChild(option);
-  });
-  select.value = "";
-  select.disabled = Boolean(disabled);
-  showAffinityPresetNote(noteEl, null);
-  select.onchange = () => {
-    const preset = presets.find((row) => row.id === select.value) || null;
-    applyAffinityPreset(preset, fields, noteEl, modeSelect);
-    if (typeof syncLabels === "function") syncLabels();
-  };
-}
-
 /* 8.94.0 (UX-S3): the two-section, preset-driven cache-affinity / session
    panel on the built-in provider card (spec INVESTIGATION-AFFINITY-PANEL-UX
-   §7 S3). The prefill-only helper above stays the shared helper of the
-   custom-provider form until S4 brings that form to this structure.
+   §7 S3). 8.95.0 (UX-S4) brings the custom-provider form to the same
+   structure through renderCustomProviderCacheAffinity, reusing the pure
+   helpers below (and affinityPresetRowFor / affinityCacheChoiceValues /
+   affinitySessionChoiceValue / fillAffinityPresetSelect above).
 
    Each section is driven by its own preset select:
    - 1 · Cache affinity: `Off (default)` (value ""), the `section === "cache"`
@@ -16846,6 +16773,74 @@ function affinityOwnedSessionHeader(ownerSetting) {
       String(candidate.note || "").includes(owner),
   );
   return row ? String(row.session_header).trim() : "";
+}
+
+/** The preset row a section's select value names (null for `Off (default)` /
+ *  `None (default)` (""), `Custom…` ("custom"), and anything unknown). */
+function affinityPresetRowFor(selectValue, section) {
+  return (
+    affinityPresetsForSection(section).find(
+      (candidate) => candidate.id === selectValue,
+    ) || null
+  );
+}
+
+/** The values a cache-affinity preset choice applies (the complete
+ *  value-set for section 1, spec §5 S1/S4): a `section === "cache"` row sets
+ *  its mode and its resolved names (a row's `null` means the default);
+ *  `Off (default)` (value "") restores the shipped defaults; `Custom…` (value
+ *  "custom") changes nothing and returns null. Shared by the built-in panel
+ *  and the custom-provider form so both sections behave identically. */
+function affinityCacheChoiceValues(value, defaults) {
+  if (value === "custom") return null;
+  const fallback = defaults || AFFINITY_DEFAULTS;
+  const row = affinityPresetRowFor(value, "cache");
+  if (!row) {
+    return {
+      mode: "off",
+      header: fallback.header_name,
+      body: fallback.body_key,
+    };
+  }
+  const names = affinityCachePresetNames(row, fallback);
+  return {
+    mode: AFFINITY_MODES.includes(row.mode) ? row.mode : "off",
+    header: names.header,
+    body: names.body,
+  };
+}
+
+/** The session header a session-identity preset choice applies (section 2):
+ *  a `section === "session"` row's `session_header`; `None (default)` (value
+ *  "") clears it; `Custom…` (value "custom") changes nothing and returns
+ *  null. Shared by the built-in panel and the custom-provider form. */
+function affinitySessionChoiceValue(value) {
+  if (value === "custom") return null;
+  const row = affinityPresetRowFor(value, "session");
+  return row ? String(row.session_header || "") : "";
+}
+
+/** Fill one section's preset select: its default option (value ""), the rows
+ *  of that section in table order, then `Custom…` (value "custom"). Shared by
+ *  the built-in panel and the custom-provider form. */
+function fillAffinityPresetSelect(select, defaultLabel, rows, value) {
+  if (!select) return;
+  select.textContent = "";
+  const fallback = document.createElement("option");
+  fallback.value = "";
+  fallback.textContent = defaultLabel;
+  select.appendChild(fallback);
+  rows.forEach((row) => {
+    const option = document.createElement("option");
+    option.value = row.id;
+    option.textContent = row.label || row.id;
+    select.appendChild(option);
+  });
+  const custom = document.createElement("option");
+  custom.value = "custom";
+  custom.textContent = "Custom…";
+  select.appendChild(custom);
+  select.value = value;
 }
 
 /** The preset-driven read-out line of section 1 (spec §7 S3). */
@@ -17176,24 +17171,6 @@ function buildProviderCacheAffinityPanel(provider) {
   cacheSection.appendChild(cacheCustom);
   fieldsWrap.appendChild(cacheSection);
 
-  function fillAffinityPresetSelect(select, defaultLabel, rows, value) {
-    select.textContent = "";
-    const fallback = document.createElement("option");
-    fallback.value = "";
-    fallback.textContent = defaultLabel;
-    select.appendChild(fallback);
-    rows.forEach((row) => {
-      const option = document.createElement("option");
-      option.value = row.id;
-      option.textContent = row.label || row.id;
-      select.appendChild(option);
-    });
-    const custom = document.createElement("option");
-    custom.value = "custom";
-    custom.textContent = "Custom…";
-    select.appendChild(custom);
-    select.value = value;
-  }
   fillAffinityPresetSelect(
     cachePresetSelect,
     "Off (default)",
@@ -17407,25 +17384,18 @@ function buildProviderCacheAffinityPanel(provider) {
   cachePresetSelect.addEventListener("change", () => {
     if (!editable) return;
     const value = cachePresetSelect.value;
-    const row =
-      affinityPresetsForSection("cache").find(
-        (candidate) => candidate.id === value,
-      ) || null;
-    if (value === "custom") {
-      showAffinityPresetNote(cacheNote, null);
-    } else if (row) {
-      const names = affinityCachePresetNames(row, defaults);
-      modeInput.value = AFFINITY_MODES.includes(row.mode) ? row.mode : "off";
-      headerInput.value = names.header;
-      bodyInput.value = names.body;
-      showAffinityPresetNote(cacheNote, row);
-    } else {
-      // Off (default): the shipped default policy — mode off, default names.
-      modeInput.value = "off";
-      headerInput.value = defaults.header_name;
-      bodyInput.value = defaults.body_key;
-      showAffinityPresetNote(cacheNote, null);
+    // Off (default) / a cache row / Custom… — the shared choice helper gives
+    // the mode + resolved names a row sets (null for Custom…: no change).
+    const choice = affinityCacheChoiceValues(value, defaults);
+    if (choice) {
+      modeInput.value = choice.mode;
+      headerInput.value = choice.header;
+      bodyInput.value = choice.body;
     }
+    showAffinityPresetNote(
+      cacheNote,
+      value === "custom" ? null : affinityPresetRowFor(value, "cache"),
+    );
     refreshAffinityPanel();
   });
 
@@ -17457,19 +17427,12 @@ function buildProviderCacheAffinityPanel(provider) {
     sessionPresetSelect.addEventListener("change", () => {
       if (!sessionEditable) return;
       const value = sessionPresetSelect.value;
-      const row =
-        affinityPresetsForSection("session").find(
-          (candidate) => candidate.id === value,
-        ) || null;
-      if (value === "custom") {
-        showAffinityPresetNote(sessionNote, null);
-      } else if (row) {
-        sessionInput.value = String(row.session_header || "");
-        showAffinityPresetNote(sessionNote, row);
-      } else {
-        sessionInput.value = "";
-        showAffinityPresetNote(sessionNote, null);
-      }
+      const headerValue = affinitySessionChoiceValue(value);
+      if (headerValue !== null) sessionInput.value = headerValue;
+      showAffinityPresetNote(
+        sessionNote,
+        value === "custom" ? null : affinityPresetRowFor(value, "session"),
+      );
       refreshAffinityPanel();
     });
     const editSessionFields = () => {
@@ -30924,10 +30887,41 @@ function customProviderCacheAffinityText(provider) {
   return ` · cache affinity ${mode}`;
 }
 
+/* 8.95.0 (UX-S4): the policy/defaults the open custom-provider form's
+   affinity sections were built from. syncCustomProviderAffinityView reads it
+   for the resolved read-outs, the /messages body rule and the owned-session
+   wording; one custom form exists at a time (the dialog body is emptied on
+   close and rebuilt from the stored provider). */
+let customProviderAffinityFormContext = null;
+
+/** The open custom form for `root` (the form itself, or a document/body that
+ *  contains it), or null when there is none. */
+function customProviderAffinityForm(root = document) {
+  if (!root) return null;
+  if (root.id === "customProviderForm") return root;
+  return typeof root.querySelector === "function"
+    ? root.querySelector("#customProviderForm")
+    : null;
+}
+
+/** Prefill the custom form's cache-affinity / session controls from the
+ *  stored provider (or the shipped defaults in create mode) and wire the
+ *  two-section, preset-driven view (8.95.0, spec §7 S4) — the same sections,
+ *  wording and pure helpers as the built-in card's panel (S3).
+ *
+ *  Opening state: Off (default) / None (default), never "Custom"; the custom
+ *  fields show only for Custom… or when the saved policy matches no preset
+ *  (spec §5 S4). Choosing a preset fills that section's controls and its
+ *  mode, never posts, and never writes a store — Save (submit) is the only
+ *  write. The controls stay the single source of truth, so
+ *  submitCustomProviderForm / customProviderCacheAffinityNamesValue post the
+ *  unchanged body. */
 function renderCustomProviderCacheAffinity(provider, root = document) {
-  const select = root.querySelector("#cpCacheAffinity");
+  const form = customProviderAffinityForm(root) || root;
+  const select = form.querySelector("#cpCacheAffinity");
   if (!select) return;
   const policy = (provider && provider.cache_affinity_policy) || null;
+  const defaults = (policy && policy.defaults) || AFFINITY_DEFAULTS;
   const headerName =
     (policy && policy.header_name) || AFFINITY_DEFAULTS.header_name;
   const bodyKey = (policy && policy.body_key) || AFFINITY_DEFAULTS.body_key;
@@ -30957,57 +30951,271 @@ function renderCustomProviderCacheAffinity(provider, root = document) {
   select.value = available.some((mode) => mode.value === current) ? current : "off";
   // 8.89.0: the configurable names of the shared policy (empty shows the
   // placeholder default; the server reads empty as "use the default").
-  const headerInput = root.querySelector("#cpCacheAffinityHeaderName");
+  const headerInput = form.querySelector("#cpCacheAffinityHeaderName");
   if (headerInput) {
     headerInput.value =
       policy && policy.header_name && policy.header_name !== AFFINITY_DEFAULTS.header_name
         ? policy.header_name
         : "";
   }
-  const bodyInput = root.querySelector("#cpCacheAffinityBodyKey");
+  const bodyInput = form.querySelector("#cpCacheAffinityBodyKey");
   if (bodyInput) {
     bodyInput.value =
       policy && policy.body_key && policy.body_key !== AFFINITY_DEFAULTS.body_key
         ? policy.body_key
         : "";
   }
-  const sessionInput = root.querySelector("#cpCacheAffinitySessionHeader");
+  const sessionInput = form.querySelector("#cpCacheAffinitySessionHeader");
   if (sessionInput) {
     sessionInput.value = (policy && policy.session_header) || "";
   }
   // 8.91.0: the incoming-session-preservation opt-in prefill (off unless the
   // saved policy set it).
-  const incomingInput = root.querySelector("#cpCacheAffinityIncoming");
+  const incomingInput = form.querySelector("#cpCacheAffinityIncoming");
   if (incomingInput) {
     incomingInput.checked = Boolean(policy && policy.incoming);
   }
-  // 8.90.0: the shared preset helper. Opening the form resets the selector to
-  // Custom and keeps the saved values above; choosing a preset fills the name
-  // inputs its row defines and, since 8.93.0, a cache-affinity row's mode --
-  // never a save (Save / submit is the only write).
-  wireAffinityPresetControl({
-    select: root.querySelector("#cpCacheAffinityPreset"),
-    fields: {
-      headerName: headerInput,
-      bodyKey: bodyInput,
-      sessionHeader: sessionInput,
-    },
-    noteEl: root.querySelector("#cpCacheAffinityPresetNote"),
-    syncLabels: () => refreshCustomProviderAffinityLabels(root),
-    modeSelect: select,
-  });
+
+  const ownedBy = String((policy && policy.session_header_owned_by) || "").trim();
+  customProviderAffinityFormContext = {
+    policy,
+    defaults,
+    bodyAvailable: affinityBodyAvailable(policy),
+    ownedBy,
+    ownedHeader: affinityOwnedSessionHeader(ownedBy),
+  };
+
+  // The saved policy derives the section's preset (spec §5 S4): Off (default)
+  // / None (default) for the shipped defaults, the first matching row, else
+  // Custom… with the saved values shown (never hidden).
+  const cachePreset = form.querySelector("#cpCacheAffinityPreset");
+  const cacheNote = form.querySelector("#cpCacheAffinityPresetNote");
+  const cacheInitial = deriveAffinityCachePreset(policy, defaults);
+  fillAffinityPresetSelect(
+    cachePreset,
+    "Off (default)",
+    affinityPresetsForSection("cache"),
+    cacheInitial.value,
+  );
+  showAffinityPresetNote(cacheNote, cacheInitial.row);
+
+  const sessionPreset = form.querySelector("#cpSessionPreset");
+  const sessionNote = form.querySelector("#cpSessionPresetNote");
+  const sessionInitial = deriveAffinitySessionPreset(policy);
+  fillAffinityPresetSelect(
+    sessionPreset,
+    "None (default)",
+    affinityPresetsForSection("session"),
+    sessionInitial.value,
+  );
+  showAffinityPresetNote(sessionNote, sessionInitial.row);
+
+  if (cachePreset) {
+    cachePreset.onchange = () => {
+      const value = cachePreset.value;
+      // Off (default) / a cache row / Custom…: the shared choice helper gives
+      // the mode + resolved names a row sets (null for Custom…: no change).
+      const choice = affinityCacheChoiceValues(value, defaults);
+      if (choice) {
+        select.value = choice.mode;
+        if (headerInput) headerInput.value = choice.header;
+        if (bodyInput) bodyInput.value = choice.body;
+      }
+      showAffinityPresetNote(
+        cacheNote,
+        value === "custom" ? null : affinityPresetRowFor(value, "cache"),
+      );
+      refreshCustomProviderAffinityLabels(form);
+      syncCustomProviderAffinityView(form);
+    };
+  }
+  if (sessionPreset) {
+    sessionPreset.onchange = () => {
+      const value = sessionPreset.value;
+      const headerValue = affinitySessionChoiceValue(value);
+      if (headerValue !== null && sessionInput) sessionInput.value = headerValue;
+      showAffinityPresetNote(
+        sessionNote,
+        value === "custom" ? null : affinityPresetRowFor(value, "session"),
+      );
+      syncCustomProviderAffinityView(form);
+    };
+  }
+  // Editing the mode or the incoming opt-in (Custom… view) refreshes the
+  // read-out and the summary at once; editing a name flips its section to
+  // Custom… (see editCustomProviderCacheAffinityNames / …SessionHeader).
+  select.onchange = () => syncCustomProviderAffinityView(form);
+  if (incomingInput) {
+    incomingInput.onchange = () => syncCustomProviderAffinityView(form);
+  }
+
+  refreshCustomProviderAffinityLabels(form);
+  syncCustomProviderAffinityView(form);
 }
 
+/** Re-label the mode options from the configured names (8.89.0) and apply the
+ *  built-in panel's /messages rule through the same affinityBodyAvailable()
+ *  helper (8.95.0): when no served surface accepts a body field, Body only
+ *  and Both are disabled and the body-field input is disabled with its
+ *  one-liner shown. */
 function refreshCustomProviderAffinityLabels(root = document) {
-  const select = root.querySelector("#cpCacheAffinity");
+  const form = customProviderAffinityForm(root) || root;
+  const select = form.querySelector("#cpCacheAffinity");
   if (!select) return;
-  const headerInput = root.querySelector("#cpCacheAffinityHeaderName");
-  const bodyInput = root.querySelector("#cpCacheAffinityBodyKey");
+  const headerInput = form.querySelector("#cpCacheAffinityHeaderName");
+  const bodyInput = form.querySelector("#cpCacheAffinityBodyKey");
   refreshAffinityModeOptions(
     select,
     headerInput ? headerInput.value : "",
     bodyInput ? bodyInput.value : "",
   );
+  const context = customProviderAffinityFormContext;
+  const bodyAvailable = !context || context.bodyAvailable;
+  Array.from(select.options).forEach((option) => {
+    if (option.value === "body" || option.value === "both") {
+      option.disabled = !bodyAvailable;
+    }
+  });
+  if (bodyInput) bodyInput.disabled = !bodyAvailable;
+  const bodyNote = form.querySelector(".pv-affinity-body-note");
+  if (bodyNote) bodyNote.hidden = bodyAvailable;
+}
+
+/** Apply the preset-driven view of the custom form's two affinity sections
+ *  from the current control values (spec §5 S4/S6, §7 S3/S4): Custom… shows
+ *  the editable fields and hides the resolved line; any other selection shows
+ *  the resolved read-out and hides the fields; the incoming opt-in is
+ *  disabled while the draft is idle; and the footer's live "After Save, MCC
+ *  will send …" summary follows the draft. Reads the controls as the single
+ *  source of truth; never posts or saves. */
+function syncCustomProviderAffinityView(root = document) {
+  const form = customProviderAffinityForm(root) || root;
+  const modeSelect = form.querySelector("#cpCacheAffinity");
+  if (!modeSelect) return;
+  const context = customProviderAffinityFormContext || {
+    policy: null,
+    defaults: AFFINITY_DEFAULTS,
+    bodyAvailable: true,
+    ownedBy: "",
+    ownedHeader: "",
+  };
+  const defaults = context.defaults || AFFINITY_DEFAULTS;
+  const cachePreset = form.querySelector("#cpCacheAffinityPreset");
+  const sessionPreset = form.querySelector("#cpSessionPreset");
+  const headerInput = form.querySelector("#cpCacheAffinityHeaderName");
+  const bodyInput = form.querySelector("#cpCacheAffinityBodyKey");
+  const sessionInput = form.querySelector("#cpCacheAffinitySessionHeader");
+  const incomingInput = form.querySelector("#cpCacheAffinityIncoming");
+  const cacheView = cachePreset ? cachePreset.value : "custom";
+  const cacheCustom = form.querySelector(".pv-affinity-cache-custom");
+  const cacheResolved = form.querySelector(".pv-affinity-cache-resolved");
+  if (cacheCustom) cacheCustom.hidden = cacheView !== "custom";
+  if (cacheResolved) {
+    cacheResolved.hidden = cacheView === "custom";
+    if (cacheView !== "custom") {
+      cacheResolved.textContent = affinityCacheResolvedText(
+        modeSelect.value,
+        headerInput ? headerInput.value : "",
+        bodyInput ? bodyInput.value : "",
+        defaults,
+      );
+    }
+  }
+  if (sessionPreset) {
+    const sessionView = sessionPreset.value;
+    const sessionCustom = form.querySelector(".pv-affinity-session-custom");
+    const sessionResolved = form.querySelector(".pv-affinity-session-resolved");
+    if (sessionCustom) sessionCustom.hidden = sessionView !== "custom";
+    if (sessionResolved) {
+      sessionResolved.hidden = sessionView === "custom";
+      if (sessionView !== "custom") {
+        sessionResolved.textContent = affinitySessionResolvedText(
+          sessionInput ? sessionInput.value : "",
+        );
+      }
+    }
+  }
+  const mode = AFFINITY_MODES.includes(modeSelect.value) ? modeSelect.value : "off";
+  const sessionValue = sessionInput ? String(sessionInput.value || "").trim() : "";
+  const idle = mode === "off" && !sessionValue;
+  if (incomingInput) incomingInput.disabled = idle;
+  const blocked = form.querySelector(".pv-affinity-incoming-blocked");
+  if (blocked) blocked.hidden = !idle;
+  const summaryLines = form.querySelector(".pv-affinity-summary-lines");
+  if (summaryLines) {
+    summaryLines.textContent = "";
+    affinityWireSummaryLines(
+      {
+        mode,
+        header: headerInput ? headerInput.value : "",
+        body: bodyInput ? bodyInput.value : "",
+        session: sessionValue,
+        incoming: Boolean(
+          incomingInput && incomingInput.checked && !incomingInput.disabled,
+        ),
+        ownedBy: context.ownedBy,
+        ownedHeader: context.ownedHeader,
+        bodyAvailable: context.bodyAvailable,
+      },
+      context.policy,
+    ).forEach((line) => {
+      const paragraph = document.createElement("p");
+      paragraph.className = "pv-affinity-summary-line";
+      paragraph.textContent = line;
+      summaryLines.appendChild(paragraph);
+    });
+  }
+}
+
+/** A cache-affinity name was typed in the custom form: flip section 1's
+ *  preset select to Custom… with the values kept, re-label the mode options
+ *  and re-sync the read-out + summary (spec §5 S4). Never posts. */
+function editCustomProviderCacheAffinityNames(root = document) {
+  const form = customProviderAffinityForm(root) || root;
+  const preset = form.querySelector("#cpCacheAffinityPreset");
+  if (preset && preset.value !== "custom") {
+    preset.value = "custom";
+    showAffinityPresetNote(form.querySelector("#cpCacheAffinityPresetNote"), null);
+  }
+  refreshCustomProviderAffinityLabels(form);
+  syncCustomProviderAffinityView(form);
+}
+
+/** Same for section 2's session identity header input. */
+function editCustomProviderSessionHeader(root = document) {
+  const form = customProviderAffinityForm(root) || root;
+  const preset = form.querySelector("#cpSessionPreset");
+  if (preset && preset.value !== "custom") {
+    preset.value = "custom";
+    showAffinityPresetNote(form.querySelector("#cpSessionPresetNote"), null);
+  }
+  syncCustomProviderAffinityView(form);
+}
+
+/** Re-apply the view after a draft was written back into a rebuilt custom
+ *  form (refreshProviderOverlay): the restored preset selects get their notes
+ *  and the visibility, read-outs and summary follow the restored values. */
+function resyncCustomProviderAffinityForm(root = document) {
+  const form = customProviderAffinityForm(root) || root;
+  const cachePreset = form.querySelector("#cpCacheAffinityPreset");
+  if (!cachePreset) return;
+  const cacheValue = cachePreset.value;
+  showAffinityPresetNote(
+    form.querySelector("#cpCacheAffinityPresetNote"),
+    cacheValue === "custom" ? null : affinityPresetRowFor(cacheValue, "cache"),
+  );
+  const sessionPreset = form.querySelector("#cpSessionPreset");
+  if (sessionPreset) {
+    const sessionValue = sessionPreset.value;
+    showAffinityPresetNote(
+      form.querySelector("#cpSessionPresetNote"),
+      sessionValue === "custom"
+        ? null
+        : affinityPresetRowFor(sessionValue, "session"),
+    );
+  }
+  refreshCustomProviderAffinityLabels(form);
+  syncCustomProviderAffinityView(form);
 }
 
 function customProviderCacheAffinityValue(root = document) {
@@ -31287,10 +31495,11 @@ const CUSTOM_PROVIDER_FORM_HELP = {
     "that declares nothing for it, without charging it a failure. None ticked " +
     "is a chat-only provider.",
   affinityPreset:
-    "Fills the mode and name fields below from a documented, observed or " +
+    "Fills the mode and name fields from a documented, observed or " +
     "unverified preset (a cache-affinity preset fills the mode with its " +
-    "names; a session preset fills only the session header). Never saves: " +
-    "nothing is sent until you press Save.",
+    "names; a session preset fills only the session header). Off (default) " +
+    "and None (default) send nothing; Custom… lets you set the fields " +
+    "yourself. Never saves: nothing is sent until you press Save.",
   cacheAffinity:
     "Optional worker cache affinity across Chat Completions and Responses. " +
     "Off leaves headers and JSON bodies unchanged; Both sends an opaque " +
@@ -31437,13 +31646,48 @@ function buildCustomProviderSettingsForm(provider) {
   );
   form.appendChild(mediaField);
 
+  // 8.95.0 (UX-S4): the cache-affinity / session controls are the built-in
+  // card panel's two stacked sections and wording (spec §7 S3/S4): 1 · Cache
+  // affinity (preset-driven: mode + header name + body field) and 2 · Session
+  // identity (session header preset + the incoming opt-in at its bottom),
+  // with the live "After Save, MCC will send …" summary above Save. The form
+  // keeps its own element ids and the controls stay the single source of
+  // truth, so submitCustomProviderForm posts the unchanged body.
+  const cacheSection = document.createElement("section");
+  cacheSection.className = "pv-affinity-section cp-affinity-section";
+  cacheSection.dataset.affinitySection = "cache";
+  cacheSection.setAttribute("aria-label", "Cache affinity");
+
+  const cacheTitle = document.createElement("p");
+  cacheTitle.className = "pv-affinity-section-title";
+  cacheTitle.textContent = "1 · Cache affinity";
+  cacheSection.appendChild(cacheTitle);
+
+  const cacheHelp = document.createElement("p");
+  cacheHelp.className = "pv-affinity-section-help";
+  cacheHelp.textContent =
+    "Sends the id in a header, a JSON body field, or both. Pick Both (recommended) unless the provider documents one of the two.";
+  cacheSection.appendChild(cacheHelp);
+
+  // 8.29.0: shown only when the Base URL host is a known Mistral host; it
+  // never changes the selection. 8.95.0: it sits beside the section's preset
+  // row so it stays visible while the preset-driven view hides the mode
+  // select.
+  const affinityHint = document.createElement("div");
+  affinityHint.id = "cpCacheAffinityHint";
+  affinityHint.className = "field-description cp-note";
+  affinityHint.hidden = true;
+  affinityHint.textContent = CUSTOM_PROVIDER_FORM_HELP.cacheAffinityHint;
+  cacheSection.appendChild(affinityHint);
+
   const preset = document.createElement("select");
   preset.id = "cpCacheAffinityPreset";
-  preset.className = "affinity-preset-select";
+  preset.className = "affinity-preset-select pv-affinity-cache-preset";
   preset.setAttribute("aria-describedby", "desc-cpCacheAffinityPreset");
   const presetNote = document.createElement("div");
   presetNote.id = "cpCacheAffinityPresetNote";
-  presetNote.className = "field-description cp-note affinity-preset-note";
+  presetNote.className =
+    "field-description cp-note affinity-preset-note pv-affinity-cache-preset-note";
   presetNote.hidden = true;
   const presetField = field("field", "cpCacheAffinityPresetField");
   presetField.append(
@@ -31452,7 +31696,18 @@ function buildCustomProviderSettingsForm(provider) {
     help("desc-cpCacheAffinityPreset", CUSTOM_PROVIDER_FORM_HELP.affinityPreset),
     presetNote,
   );
-  form.appendChild(presetField);
+  cacheSection.appendChild(presetField);
+
+  const cacheResolved = document.createElement("p");
+  cacheResolved.className = "pv-affinity-resolved pv-affinity-cache-resolved";
+  cacheSection.appendChild(cacheResolved);
+
+  // Custom…: the mode select, the affinity header name and the body field.
+  // Hidden (never disabled) unless Custom… is selected: #cpCacheAffinity
+  // stays present and enabled so a direct value assignment is still
+  // submitted (the jsdom harness contract).
+  const cacheCustom = document.createElement("div");
+  cacheCustom.className = "pv-affinity-custom pv-affinity-cache-custom";
 
   const affinity = document.createElement("select");
   affinity.id = "cpCacheAffinity";
@@ -31468,41 +31723,96 @@ function buildCustomProviderSettingsForm(provider) {
     option.textContent = text;
     affinity.appendChild(option);
   });
-  const affinityHint = document.createElement("div");
-  affinityHint.id = "cpCacheAffinityHint";
-  affinityHint.className = "field-description cp-note";
-  affinityHint.hidden = true;
-  affinityHint.textContent = CUSTOM_PROVIDER_FORM_HELP.cacheAffinityHint;
-  const affinityField = field("field cp-form-wide", "cpCacheAffinityField");
+  const affinityField = field("field", "cpCacheAffinityField");
   affinityField.append(
     labelFor("cpCacheAffinity", "Cache affinity"),
     affinity,
     help("desc-cpCacheAffinity", CUSTOM_PROVIDER_FORM_HELP.cacheAffinity),
-    affinityHint,
   );
-  form.appendChild(affinityField);
+  cacheCustom.appendChild(affinityField);
 
   const headerName = textInput("cpCacheAffinityHeaderName", "x-affinity");
   headerName.setAttribute("aria-describedby", "desc-cpCacheAffinityNames");
   const bodyKey = textInput("cpCacheAffinityBodyKey", "prompt_cache_key");
   bodyKey.setAttribute("aria-describedby", "desc-cpCacheAffinityNames");
-  const sessionHeader = textInput("cpCacheAffinitySessionHeader", "e.g. x-session-id");
-  sessionHeader.setAttribute("aria-describedby", "desc-cpCacheAffinityNames");
-  const namesField = field(
-    "field cp-affinity-names cp-form-wide",
-    "cpCacheAffinityNamesField",
-  );
+  const namesField = field("field cp-affinity-names", "cpCacheAffinityNamesField");
   namesField.append(
     labelFor("cpCacheAffinityHeaderName", "Affinity header name"),
     headerName,
     labelFor("cpCacheAffinityBodyKey", "Affinity body field"),
     bodyKey,
-    labelFor("cpCacheAffinitySessionHeader", "Session identity header (optional)"),
-    sessionHeader,
     help("desc-cpCacheAffinityNames", CUSTOM_PROVIDER_FORM_HELP.affinityNames),
   );
-  form.appendChild(namesField);
+  cacheCustom.appendChild(namesField);
 
+  const bodyNote = document.createElement("p");
+  bodyNote.className = "pv-affinity-body-note";
+  bodyNote.textContent =
+    "No served surface accepts a body field — Body only and Both are disabled, and the body field is never sent (never /messages).";
+  bodyNote.hidden = true;
+  cacheCustom.appendChild(bodyNote);
+  cacheSection.appendChild(cacheCustom);
+  form.appendChild(cacheSection);
+
+  const sessionSection = document.createElement("section");
+  sessionSection.className = "pv-affinity-section cp-affinity-section";
+  sessionSection.dataset.affinitySection = "session";
+  sessionSection.setAttribute("aria-label", "Session identity");
+
+  const sessionTitle = document.createElement("p");
+  sessionTitle.className = "pv-affinity-section-title";
+  sessionTitle.textContent = "2 · Session identity";
+  sessionSection.appendChild(sessionTitle);
+
+  const sessionHelp = document.createElement("p");
+  sessionHelp.className = "pv-affinity-section-help";
+  sessionHelp.textContent =
+    "Optionally send the same id in a session-identity header (never in the body). Only pick a name the provider recognises.";
+  sessionSection.appendChild(sessionHelp);
+
+  const sessionPreset = document.createElement("select");
+  sessionPreset.id = "cpSessionPreset";
+  sessionPreset.className = "affinity-preset-select pv-affinity-session-preset";
+  sessionPreset.setAttribute("aria-describedby", "desc-cpCacheAffinityPreset");
+  const sessionPresetNote = document.createElement("div");
+  sessionPresetNote.id = "cpSessionPresetNote";
+  sessionPresetNote.className =
+    "field-description cp-note affinity-preset-note pv-affinity-session-preset-note";
+  sessionPresetNote.hidden = true;
+  const sessionPresetField = field("field", "cpSessionPresetField");
+  sessionPresetField.append(
+    labelFor("cpSessionPreset", "Session header preset"),
+    sessionPreset,
+    sessionPresetNote,
+  );
+  sessionSection.appendChild(sessionPresetField);
+
+  const sessionResolved = document.createElement("p");
+  sessionResolved.className = "pv-affinity-resolved pv-affinity-session-resolved";
+  sessionSection.appendChild(sessionResolved);
+
+  // Custom… for section 2: the session identity header input.
+  const sessionCustom = document.createElement("div");
+  sessionCustom.className = "pv-affinity-custom pv-affinity-session-custom";
+  const sessionHeader = textInput("cpCacheAffinitySessionHeader", "e.g. x-session-id");
+  sessionHeader.setAttribute("aria-describedby", "desc-cpCacheAffinityNames");
+  const sessionHint = document.createElement("p");
+  sessionHint.className = "pv-affinity-hint";
+  sessionHint.textContent =
+    "Optional: sends the same restart-stable 40-character id in this header. Empty sends no session header.";
+  const sessionField = field("field", "cpCacheAffinitySessionField");
+  sessionField.append(
+    labelFor("cpCacheAffinitySessionHeader", "Session identity header (optional)"),
+    sessionHeader,
+    sessionHint,
+  );
+  sessionCustom.appendChild(sessionField);
+  sessionSection.appendChild(sessionCustom);
+
+  // Preserve incoming session id — bottom of section 2 (owner Q8 A): it
+  // changes the value of every field in the panel, so its sentence says so.
+  // Disabled while the draft is idle (S6); the long help sits behind a
+  // details block.
   const incomingLabel = document.createElement("label");
   incomingLabel.className = "cp-affinity-check";
   incomingLabel.setAttribute("for", "cpCacheAffinityIncoming");
@@ -31513,12 +31823,47 @@ function buildCustomProviderSettingsForm(provider) {
   const incomingText = document.createElement("span");
   incomingText.textContent = "Preserve incoming session id";
   incomingLabel.append(incoming, incomingText);
-  const incomingField = field("field cp-form-wide", "cpCacheAffinityIncomingField");
-  incomingField.append(
-    incomingLabel,
-    help("desc-cpCacheAffinityIncoming", AFFINITY_INCOMING_HELP),
-  );
-  form.appendChild(incomingField);
+
+  const incomingHelp = document.createElement("p");
+  incomingHelp.className = "pv-affinity-hint pv-affinity-incoming-help";
+  incomingHelp.textContent =
+    "Off by default. When on, every field in this panel carries your client's own inbound session id instead of MCC's digest.";
+
+  const incomingBlocked = document.createElement("p");
+  incomingBlocked.className = "pv-affinity-hint pv-affinity-incoming-blocked";
+  incomingBlocked.textContent =
+    "Enable a mode or a session header first — nothing is sent while the panel is idle.";
+  incomingBlocked.hidden = true;
+
+  const incomingDetails = document.createElement("details");
+  incomingDetails.className = "pv-affinity-details";
+  const incomingDetailsLabel = document.createElement("summary");
+  incomingDetailsLabel.textContent = "Details";
+  const incomingHint = document.createElement("p");
+  incomingHint.id = "desc-cpCacheAffinityIncoming";
+  incomingHint.className = "pv-affinity-hint pv-affinity-incoming-hint";
+  incomingHint.textContent = AFFINITY_INCOMING_HELP;
+  incomingDetails.append(incomingDetailsLabel, incomingHint);
+
+  const incomingField = field("field", "cpCacheAffinityIncomingField");
+  incomingField.append(incomingLabel, incomingHelp, incomingBlocked, incomingDetails);
+  sessionSection.appendChild(incomingField);
+  form.appendChild(sessionSection);
+
+  // Footer: the live "After Save, MCC will send …" summary above the form's
+  // own Save / Cancel (Save is still the only write).
+  const affinityFooter = document.createElement("div");
+  affinityFooter.className = "pv-affinity-footer cp-affinity-footer";
+  const affinitySummary = document.createElement("div");
+  affinitySummary.className = "pv-affinity-summary";
+  const affinitySummaryTitle = document.createElement("p");
+  affinitySummaryTitle.className = "pv-affinity-summary-title";
+  affinitySummaryTitle.textContent = "After Save, MCC will send …";
+  const affinitySummaryLines = document.createElement("div");
+  affinitySummaryLines.className = "pv-affinity-summary-lines";
+  affinitySummary.append(affinitySummaryTitle, affinitySummaryLines);
+  affinityFooter.appendChild(affinitySummary);
+  form.appendChild(affinityFooter);
 
   const actions = document.createElement("div");
   actions.className = "cp-form-actions";
@@ -31548,9 +31893,14 @@ function buildCustomProviderSettingsForm(provider) {
 
   baseUrl.addEventListener("input", () => updateCustomProviderCacheAffinityHint(form));
   // 8.89.0: the mode option labels name the configured field names as you type.
+  // 8.95.0 (UX-S4): editing a name while a preset is selected flips that
+  // section's preset select to Custom… with the values kept (spec §5 S4).
   [headerName, bodyKey].forEach((input) => {
-    input.addEventListener("input", () => refreshCustomProviderAffinityLabels(form));
+    input.addEventListener("input", () => editCustomProviderCacheAffinityNames(form));
   });
+  sessionHeader.addEventListener("input", () =>
+    editCustomProviderSessionHeader(form),
+  );
   // Cancel discards: it closes the dialog, and closing clears the body -- the
   // nodes and every unsubmitted value go with it; reopening draws the stored
   // provider. Save is the form's own submit (the button is type="submit").
@@ -31590,6 +31940,9 @@ function restoreCustomProviderFormDraft(body, draft) {
     if (control.type === "checkbox") control.checked = Boolean(value);
     else control.value = value;
   });
+  // 8.95.0 (UX-S4): the rebuilt form drew its affinity sections from the
+  // stored provider, so the preset-driven view follows the restored draft.
+  resyncCustomProviderAffinityForm(body);
 }
 
 /** Build the panel's body for one custom provider, or for a new one.

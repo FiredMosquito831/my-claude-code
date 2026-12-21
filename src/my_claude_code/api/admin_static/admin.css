@@ -5150,6 +5150,16 @@ audio.req-media-preview {
   border-style: dashed;
 }
 
+/* 8.95.0 (UX-S4): the custom-provider form's cache-affinity / session block —
+   the built-in panel's two stacked sections as full-width rows of the
+   .cp-form grid, and the live "After Save, MCC will send …" summary directly
+   above the form's Save / Cancel. */
+.cp-affinity-section,
+.cp-affinity-footer {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
 .req-col-endpoint {
   vertical-align: top;
 }
