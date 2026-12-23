@@ -121,6 +121,7 @@ from my_claude_code.providers.media.media_probe import (
     summarize_media_outcomes,
 )
 from my_claude_code.providers.media.registry import MEDIA_REGISTRY
+from my_claude_code.providers.openai_sdk import ensure_openai_sdk
 from my_claude_code.providers.recovery import (
     FACT_MODEL_WITHHELD,
     SOURCE_PROBE,
@@ -171,37 +172,13 @@ from .usage_timer import UsageRefreshTimer
 
 RestartCallback = Callable[[], Awaitable[None] | None]
 
-#: Heavy third-party modules this server always ends up importing, imported on
-#: a worker thread at the top of startup.
-#:
-#: They are lazy imports everywhere else on purpose -- ``openai`` alone costs
-#: about 3.5 seconds on the reporter's machine, and most ``mcc-*`` commands
-#: never touch it. But the server always does, and before 6.59.0 it did so
-#: from *inside the event loop*, while constructing its first provider. An
-#: import is not a suspension point, so the freshly bound listener spent those
-#: 3.5 seconds accepting connections and answering none of them -- a /health
-#: probe with a 3-second timeout would have timed out against a server that had
-#: already declared itself ready.
-#:
-#: A worker thread fixes it where moving the import earlier does not: an import
-#: is mostly stat and read syscalls, and the GIL is released across every one
-#: of them, so the event loop keeps its slices and the ``starting`` gate keeps
-#: answering while the module loads.
-PREWARM_MODULES = ("openai",)
-
-
-def prewarm_heavy_imports() -> None:
-    """Import :data:`PREWARM_MODULES` now. Best effort, never raises.
-
-    If an import fails, the lazy import at the original call site still runs
-    exactly as it did before -- this is an optimisation, not a dependency.
-    """
-
-    for name in PREWARM_MODULES:
-        try:
-            __import__(name)
-        except Exception:
-            logger.debug("Prewarming {name} failed; it imports lazily.", name=name)
+#: The OpenAI SDK import is owned by one single flight
+#: (``providers.openai_sdk.ensure_openai_sdk``) shared with the request-path
+#: warmup thread and the discovery sweep. Before F-START-1a this start ran a
+#: second, independent ``import openai`` on its own worker thread beside the
+#: warmup thread and the sweep's import on the event loop -- which is how the
+#: concurrent-import ``KeyError``/``_DeadlockError`` race happened. The loop
+#: awaits the shared single flight here; the import itself runs on a worker.
 
 
 async def _flush_request_log() -> None:
@@ -514,11 +491,16 @@ class ApplicationRuntime:
             # requests, and a request can arrive the instant the listener is up.
             self._start_stall_watchdog()
             warn_if_process_auth_token(self.settings)
-            # Start heavy module prewarming concurrently on a worker thread so
-            # it overlaps with disk/store startup work, and await completion
-            # before finalizing readiness (install_listener).
+            # Start the single-owner OpenAI SDK import concurrently on a
+            # worker thread so it overlaps with disk/store startup work, and
+            # await completion before finalizing readiness (install_listener).
+            # F-START-1a: one owner, never a second concurrent importer. The
+            # closure (``openai.resources``) is awaited only when this
+            # configuration has a provider a sweep will build -- a config with
+            # no such provider skips it (lazy where unneeded; the warmup
+            # thread prewarms only the parent ``openai`` package).
             state.mark("prewarm")
-            prewarm_task = asyncio.create_task(asyncio.to_thread(prewarm_heavy_imports))
+            prewarm_task = asyncio.create_task(self._prewarm_sdk_import())
             state.mark("learned-facts")
             self._load_learned_facts()
             # 8.19.0: the Google thought-signature cache, read here for the
@@ -662,6 +644,22 @@ class ApplicationRuntime:
             )
             await self.close()
             raise
+
+    async def _prewarm_sdk_import(self) -> None:
+        """Await the single-owner OpenAI SDK closure when providers will be built.
+
+        F-START-1a: the closure (``openai`` + ``openai.resources.models`` and
+        the resource tree it pulls) is imported once, off the event loop, and
+        readiness waits for it so the startup sweep's provider construction
+        and the first request never import it themselves. A configuration
+        whose settings name no provider a sweep would query skips the closure
+        entirely -- lazy where unneeded; the request-path warmup thread has
+        already prewarmed only the parent ``openai`` package.
+        """
+
+        if not self.provider_manager.has_discoverable_providers():
+            return
+        await ensure_openai_sdk()
 
     async def close(self) -> bool:
         async with self._close_lock:

@@ -177,6 +177,9 @@ async def test_first_request_has_no_import_stall() -> None:
     warmup.start_request_path_warmup()
 
     # The thread is the point: the loop must not be held while it works.
+    # F-START-1a: the warmup prewarms the parent ``openai`` package; the
+    # resources closure is imported on demand by the single owner when the
+    # first OpenAI-compatible client is constructed.
     async with _Heartbeat() as beat:
         deadline = time.monotonic() + 30.0
         while "openai" not in sys.modules and time.monotonic() < deadline:

@@ -477,6 +477,22 @@ class ProviderRuntimeManager:
     def current_settings(self) -> Settings:
         return self._current.settings
 
+    def has_discoverable_providers(self) -> bool:
+        """Whether the current configuration names any provider a sweep builds.
+
+        F-START-1a: the startup prewarm consults this before importing the
+        OpenAI SDK's resources closure -- a configuration with no provider to
+        build does not pay for it. Same selection the discovery sweep makes
+        (``model_list_provider_ids_for_settings``), read before any sweep has
+        run.
+        """
+
+        return bool(
+            model_list_provider_ids_for_settings(
+                self._current.settings, self._connected_provider_ids()
+            )
+        )
+
     def cached_model_ids(self) -> dict[str, frozenset[str]]:
         return self._model_cache.cached_model_ids()
 

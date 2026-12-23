@@ -14,7 +14,6 @@ startup proceeds. A request that arrives before the thread finishes still does
 the work itself and is correct; it simply stops being the common case.
 """
 
-import importlib
 import threading
 import time
 from pathlib import Path
@@ -41,16 +40,19 @@ def _warm_openai_sdk() -> None:
 
     started = time.perf_counter()
     try:
-        importlib.import_module("openai")
+        from my_claude_code.providers.openai_sdk import prewarm_openai_parent_sync
+
+        ensured = prewarm_openai_parent_sync()
     except Exception as exc:
         # A missing or broken SDK is the provider's problem to report, with a
         # message about the provider. It is not a reason for a warmup to shout.
         logger.debug("The OpenAI SDK could not be pre-imported: {}", exc)
         return
-    logger.debug(
-        "WARMUP: openai SDK imported in {:.0f}ms",
-        (time.perf_counter() - started) * 1000.0,
-    )
+    if ensured:
+        logger.debug(
+            "WARMUP: openai SDK imported in {:.0f}ms",
+            (time.perf_counter() - started) * 1000.0,
+        )
 
 
 def _warm_models_dev_indexes(cache_path: Path | None) -> None:
@@ -116,9 +118,16 @@ def _warm_unicode_property_ranges() -> None:
 
 
 def _warm(cache_path: Path | None) -> None:
-    _warm_openai_sdk()
+    # The two request-index builds come first: each is cheap, needed by the
+    # first routed request, and independent of the SDK. The SDK import (one
+    # shared single flight, F-START-1a) is the heavy one -- and this thread may
+    # be only a waiter on another thread's import -- so putting it last keeps
+    # the models.dev indexes and Unicode tables ready before the first request
+    # arrives (measured: doing the SDK first delayed the index build past
+    # /health and added ~0.6 s to the first-request TTFB).
     _warm_models_dev_indexes(cache_path)
     _warm_unicode_property_ranges()
+    _warm_openai_sdk()
 
 
 def _spawn(cache_path: Path | None) -> None:
