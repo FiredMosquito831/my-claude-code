@@ -20,6 +20,16 @@ def test_request_log_env_overrides(monkeypatch) -> None:
     assert settings.request_log_max_rows == 1234
 
 
+def test_request_log_zero_values_survive_settings(monkeypatch) -> None:
+    """0 is a documented value for both settings ("keeps every request" /
+    "stores no text"), not an unset one."""
+    monkeypatch.setenv("REQUEST_LOG_MAX_ROWS", "0")
+    monkeypatch.setenv("REQUEST_LOG_TEXT_MAX_CHARS", "0")
+    settings = Settings()
+    assert settings.request_log_max_rows == 0
+    assert settings.request_log_text_max_chars == 0
+
+
 def test_the_wire_body_cap_defaults_and_overrides(monkeypatch) -> None:
     assert Settings().request_log_wire_body_max_chars == 8000
     monkeypatch.setenv("REQUEST_LOG_WIRE_BODY_MAX_CHARS", "1234")

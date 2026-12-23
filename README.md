@@ -429,7 +429,7 @@ Every setting lives in [.env.example](.env.example) with inline comments and cos
 | `MODEL_HAIKU` | The model Haiku-tier traffic routes to. Blank follows `MODEL`, on a fresh install too. |
 | `MCC_CONFIG_DIR` | Pins the configuration directory. Environment-only — it cannot be set from the dashboard. |
 | `REQUEST_LOG_ENABLED` | Turns the persistent request log, and therefore Analytics, on or off. |
-| `REQUEST_LOG_MAX_ROWS` | The retention cap on that log: oldest rows are pruned periodically, so the database does not grow without bound. Once you hit it the log is a rolling window, and **All time** on Analytics means "all time still stored" — counts and token totals stop rising rather than the dashboard being broken. |
+| `REQUEST_LOG_MAX_ROWS` | The retention cap on that log: oldest rows are pruned periodically, so the database does not grow without bound. Once you hit it the log is a rolling window, and **All time** on Analytics means "all time still stored" — counts and token totals stop rising rather than the dashboard being broken. Set it to `0` to keep every request instead: nothing is pruned and the log grows without bound. |
 | `SERVER_LOG_RETAIN_FILES` | Caps how many server log files are kept. An early install reached 17 GB without it. |
 
 The web search system's research notes are under [research/](research/), and the internals are in [ARCHITECTURE.md](ARCHITECTURE.md).

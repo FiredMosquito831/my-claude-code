@@ -7326,7 +7326,8 @@ TAVILY_CHUNKS_PER_SOURCE=3</code></pre>
                 <h4>When the numbers stop moving</h4>
                 <p>
                   <code>REQUEST_LOG_MAX_ROWS</code> caps stored rows, so once the log is
-                  full one row is deleted for each one that arrives. Everything above
+                  full one row is deleted for each one that arrives; setting it to
+                  <code>0</code> keeps every request instead. Everything above
                   <strong>All time</strong> is therefore a rolling window, and at the cap
                   it stops rising however much traffic you run. Analytics tells you when
                   that happens rather than leaving a frozen counter looking broken.
