@@ -139,27 +139,44 @@ async def _client_family_scoped(
     nowhere below: ``BaseProvider.stream_response`` is a signature every
     provider shares and none of them would read, so it is left in the same
     kind of per-request slot the proxy label and the recovery rung already use
-    (``core/upstream_ladder.py:456-471``). The scope opens before the inner
-    generator's first ``__anext__`` -- so it is set when the provider resolves
-    its surface -- and closes, resetting the slot, when the stream ends or is
-    closed early.
+    (``core/upstream_ladder.py:456-471``). The scope opens before each step of
+    the inner generator -- so it is set when the provider resolves its surface
+    and again on every later step, including a fallback attempt -- and closes
+    in the same step that opened it.
+
+    The scope is per step (8.96.2, F-ST-4), not held across the whole stream.
+    With keepalives off the first frame is prefetched in the handler's task
+    and the rest of the stream is consumed in the streaming response's own
+    task; a ``ContextVar`` token may only be reset in the context that set
+    it, so a scope held across a ``yield`` raised ``ValueError`` in whichever
+    task first ended or cancelled the stream -- after a normal
+    ``message_stop`` as much as on a client disconnect. Opening and closing
+    around each ``anext`` keeps set and reset in one task and one context,
+    whichever task asks for the next frame. ``yield`` sits outside the scope,
+    so suspending the generator never leaves the slot set in a context that
+    will not reset it.
     """
 
-    with client_family_scope(wire_api):
-        try:
-            async for chunk in body:
-                yield chunk
-        finally:
-            # A client hanging up closes this generator at the ``yield``
-            # below, and ``async for`` does not close what it iterates: the
-            # inner body -- and the provider stream under it -- has to be
-            # closed here or a cancelled request leaves its upstream open.
-            await close_stream_input(
-                body,
-                owner="client_family_scoped",
-                source="api",
-                preserved_error=sys.exception(),
-            )
+    iterator = aiter(body)
+    try:
+        while True:
+            with client_family_scope(wire_api):
+                try:
+                    chunk = await anext(iterator)
+                except StopAsyncIteration:
+                    break
+            yield chunk
+    finally:
+        # A client hanging up closes this generator at the ``yield``
+        # above, and ``async for`` does not close what it iterates: the
+        # inner body -- and the provider stream under it -- has to be
+        # closed here or a cancelled request leaves its upstream open.
+        await close_stream_input(
+            body,
+            owner="client_family_scoped",
+            source="api",
+            preserved_error=sys.exception(),
+        )
 
 
 AttemptObserver = Callable[[RoutedMessagesRequest, int], None]
