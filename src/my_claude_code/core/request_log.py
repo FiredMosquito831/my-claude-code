@@ -17336,6 +17336,24 @@ def observed_served_models(
     )
 
 
+def _int_setting_or_default(settings: Any, name: str, default: int) -> int:
+    """Read an integer setting, falling back only when it is absent or ``None``.
+
+    ``getattr(settings, name, default) or default`` could not tell a configured
+    ``0`` from an unset value and handed back the default instead. Two of the
+    request-log settings give 0 a real meaning -- ``REQUEST_LOG_MAX_ROWS=0``
+    keeps every request and ``REQUEST_LOG_TEXT_MAX_CHARS=0`` stores no text --
+    so only an absent attribute or ``None`` counts as unset here. A present
+    value still goes through ``int`` exactly as before, so a malformed one
+    raises the same way it always has.
+    """
+
+    value = getattr(settings, name, None)
+    if value is None:
+        return default
+    return int(value)
+
+
 def retune_request_log_store(settings: Any) -> RequestLogStore | None:
     """Hand a saved configuration to the shared store already open, if any.
 
@@ -17354,10 +17372,9 @@ def retune_request_log_store(settings: Any) -> RequestLogStore | None:
     if store is None or store._closed.is_set():
         return None
     store.retune(
-        max_rows=int(getattr(settings, "request_log_max_rows", 50_000) or 50_000),
-        text_max_chars=int(
-            getattr(settings, "request_log_text_max_chars", MAX_TEXT_CHARS)
-            or MAX_TEXT_CHARS
+        max_rows=_int_setting_or_default(settings, "request_log_max_rows", 50_000),
+        text_max_chars=_int_setting_or_default(
+            settings, "request_log_text_max_chars", MAX_TEXT_CHARS
         ),
         compression_level=int(
             getattr(settings, "request_log_compression_level", _BODY_COMPRESSION_LEVEL)
@@ -17440,10 +17457,9 @@ def store_from_settings(settings: Any) -> RequestLogStore | None:
     # instead would recompute the path from ``config_dir_path()`` and bypass
     # both the registration and the test isolation that depends on it.
     return get_request_log_store(
-        max_rows=int(getattr(settings, "request_log_max_rows", 50_000) or 50_000),
-        text_max_chars=int(
-            getattr(settings, "request_log_text_max_chars", MAX_TEXT_CHARS)
-            or MAX_TEXT_CHARS
+        max_rows=_int_setting_or_default(settings, "request_log_max_rows", 50_000),
+        text_max_chars=_int_setting_or_default(
+            settings, "request_log_text_max_chars", MAX_TEXT_CHARS
         ),
         compression_level=int(
             getattr(settings, "request_log_compression_level", _BODY_COMPRESSION_LEVEL)

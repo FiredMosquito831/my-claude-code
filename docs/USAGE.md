@@ -6327,7 +6327,7 @@ The request detail view shows the outbound body per attempt: sampling and reason
   <p><em>Request log storage, at the bottom of Analytics: what the log keeps is what every table above it can ever show.</em></p>
 </div>
 
-`REQUEST_LOG_MAX_ROWS` caps **stored rows**. Once the table is full, one row is deleted for every row that arrives, so everything computed from those rows is a rolling window:
+`REQUEST_LOG_MAX_ROWS` caps **stored rows**; `0` keeps every request and prunes nothing. Once the table is full, one row is deleted for every row that arrives, so everything computed from those rows is a rolling window:
 
 | Section | Covers | Affected by retention |
 | --- | --- | --- |
@@ -6356,12 +6356,12 @@ Roughly **6× more retention for the same disk**. A body costs ~24 µs to read b
 
 ```bash
 REQUEST_LOG_ENABLED=true
-REQUEST_LOG_MAX_ROWS=700000        # oldest rows pruned beyond this
+REQUEST_LOG_MAX_ROWS=700000        # oldest rows pruned beyond this; 0 keeps every request
 REQUEST_LOG_COMPRESS_BODIES=true   # false stores text inline, as before
 REQUEST_LOG_CAPTURE_BODIES=true    # false drops text entirely, ~77x more rows/GB
 REQUEST_LOG_CAPTURE_FOLDER=true    # the working directory the agent reported
 REQUEST_LOG_CAPTURE_SESSION=true   # the conversation and subagent ids it sent
-REQUEST_LOG_TEXT_MAX_CHARS=10000000 # longer text is truncated before storage
+REQUEST_LOG_TEXT_MAX_CHARS=10000000 # longer text is truncated before storage; 0 stores no text
 REQUEST_LOG_WIRE_BODY_MAX_CHARS=8000  # bounds stored message/tool structure only
 REQUEST_LOG_COMPRESSION_LEVEL=9    # 1-22, new rows only; 3 wrote 3% more, 15 1% less at 4.6x the time
 MEDIA_STORE_ENABLED=false          # also keep generated images, as files beside the log
