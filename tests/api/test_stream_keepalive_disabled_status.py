@@ -18,7 +18,8 @@ Pinned here, through the real ``_client_family_scoped`` /
 ``traced_async_stream`` / ``RequestCapture`` / ``anthropic_sse_streaming_response``
 / ``ManagedStreamingResponse`` over a fake uvicorn-like ASGI transport
 (``spec_version`` 2.3: the streaming response runs in its own task, and
-``receive`` parks until the client hangs up):
+``receive`` parks until the client hangs up) and an in-memory row recorder at
+the store's ``enqueue`` seam (no SQLite writer timing):
 
 * keepalive off + success -> ``status=success``, the exact frame sequence, no
   error event after ``message_stop``;
@@ -37,7 +38,6 @@ Pinned here, through the real ``_client_family_scoped`` /
 import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator
-from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -56,7 +56,7 @@ from my_claude_code.application.execution import _client_family_scoped
 from my_claude_code.core.anthropic import anthropic_failure_payload
 from my_claude_code.core.client_family import ClientFamily, current_client_family
 from my_claude_code.core.failures import ExecutionFailure, FailureKind
-from my_claude_code.core.request_log import RequestLogStore
+from my_claude_code.core.request_log import RequestLogStore, RequestRecord
 from my_claude_code.core.trace import traced_async_stream
 
 #: The shipped policy shape: long enough that a fast scripted stream never sees
@@ -221,9 +221,31 @@ class _Transport:
         ]
 
 
-def _capture(store: RequestLogStore) -> RequestCapture:
+class _RowStore:
+    """In-memory stand-in for ``RequestLogStore``: records the one row.
+
+    Only ``enqueue`` is read by the capture, and skipping the SQLite writer's
+    startup keeps the row assertion deterministic on every platform.
+    """
+
+    def __init__(self) -> None:
+        self.records: list[RequestRecord] = []
+        self._written = asyncio.Event()
+
+    def enqueue(self, record: RequestRecord) -> None:
+        self.records.append(record)
+        self._written.set()
+
+    async def row(self) -> RequestRecord:
+        """The one request row, once its off-loop finalize handed it over."""
+        await asyncio.wait_for(self._written.wait(), timeout=30.0)
+        assert len(self.records) == 1
+        return self.records[0]
+
+
+def _capture(store: _RowStore) -> RequestCapture:
     return RequestCapture(
-        store,
+        cast(RequestLogStore, store),
         request_id="req_keepalive_off",
         endpoint="/v1/messages",
         protocol="anthropic",
@@ -236,7 +258,7 @@ def _capture(store: RequestLogStore) -> RequestCapture:
 
 
 async def _chain(
-    store: RequestLogStore,
+    store: _RowStore,
     body: AsyncIterator[str],
     keepalive: StreamKeepalive | None,
 ) -> tuple[RequestCapture, Response]:
@@ -264,38 +286,20 @@ async def _serve(response: Response, transport: _Transport) -> None:
     await response(_http_scope(), transport.receive, transport.send)
 
 
-async def _row(store: RequestLogStore) -> dict[str, Any]:
-    """Wait for the single request row (finalize runs off the loop)."""
-    for _ in range(200):
-        rows, total = store.list_requests()
-        if total:
-            assert total == 1
-            return rows[0]
-        await asyncio.sleep(0.02)
-    raise AssertionError("the request row was never written")
-
-
-def _open_store(tmp_path: Path, name: str) -> RequestLogStore:
-    return RequestLogStore(tmp_path / name)
-
-
 # --------------------------------------------------------------------------
 # Keepalive off: the three outcomes the old cross-task reset misclassified
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_keepalive_off_success_logs_success_and_no_error_after_message_stop(
-    tmp_path: Path,
-) -> None:
-    store = _open_store(tmp_path, "requests-off.db")
+async def test_keepalive_off_success_logs_success_and_no_error_after_message_stop() -> (
+    None
+):
+    store = _RowStore()
     transport = _Transport()
-    try:
-        capture, response = await _chain(store, _scripted(ANSWER), None)
-        await _serve(response, transport)
-        row = await _row(store)
-    finally:
-        store.close()
+    capture, response = await _chain(store, _scripted(ANSWER), None)
+    await _serve(response, transport)
+    row = await store.row()
 
     events = transport.events()
     assert transport.frames() == [_bare(frame) for frame in ANSWER]
@@ -311,19 +315,17 @@ async def test_keepalive_off_success_logs_success_and_no_error_after_message_sto
     assert events.count("message_stop") == 1
     assert "error" not in events[events.index("message_stop") + 1 :]
     assert capture._saw_terminal_event is True
-    assert row["status"] == "success"
-    assert row["error_kind"] is None
-    assert row["error_message"] is None
-    assert row["tokens_in"] == 222
-    assert row["tokens_out"] == 333
-    assert row["output_chars"] == len("Hello world")
+    assert row.status == "success"
+    assert row.error_kind is None
+    assert row.error_message is None
+    assert row.tokens_in == 222
+    assert row.tokens_out == 333
+    assert row.output_chars == len("Hello world")
 
 
 @pytest.mark.asyncio
-async def test_keepalive_off_mid_stream_disconnect_logs_cancelled(
-    tmp_path: Path,
-) -> None:
-    store = _open_store(tmp_path, "requests-off-disconnect.db")
+async def test_keepalive_off_mid_stream_disconnect_logs_cancelled() -> None:
+    store = _RowStore()
     closed = asyncio.Event()
     endings: list[str] = []
 
@@ -339,12 +341,9 @@ async def test_keepalive_off_mid_stream_disconnect_logs_cancelled(
             closed.set()
 
     transport = _Transport(disconnect_after=3)
-    try:
-        _, response = await _chain(store, stalling(), None)
-        await _serve(response, transport)
-        row = await _row(store)
-    finally:
-        store.close()
+    _, response = await _chain(store, stalling(), None)
+    await _serve(response, transport)
+    row = await store.row()
 
     assert transport.events() == [
         "message_start",
@@ -353,20 +352,20 @@ async def test_keepalive_off_mid_stream_disconnect_logs_cancelled(
     ]
     assert endings == ["cancelled"]
     assert closed.is_set()
-    assert row["status"] == "cancelled"
-    assert row["error_kind"] is None
-    assert row["error_message"] is None
-    assert row["tokens_in"] == 4
-    assert row["tokens_out"] is None
+    assert row.status == "cancelled"
+    assert row.error_kind is None
+    assert row.error_message is None
+    assert row.tokens_in == 4
+    assert row.tokens_out is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keepalive", [None, DEFAULT_KEEPALIVE], ids=["off", "on"])
 async def test_a_genuine_mid_stream_failure_is_still_logged_as_error(
-    tmp_path, keepalive: StreamKeepalive | None
+    keepalive: StreamKeepalive | None,
 ) -> None:
     """The failure reaches the row and the client; the ValueError never did."""
-    store = _open_store(tmp_path, f"requests-error-{keepalive is not None}.db")
+    store = _RowStore()
 
     async def fails_mid_stream() -> AsyncGenerator[str]:
         yield ANSWER[0]
@@ -374,12 +373,9 @@ async def test_a_genuine_mid_stream_failure_is_still_logged_as_error(
         raise _failure()
 
     transport = _Transport()
-    try:
-        _, response = await _chain(store, fails_mid_stream(), keepalive)
-        await _serve(response, transport)
-        row = await _row(store)
-    finally:
-        store.close()
+    _, response = await _chain(store, fails_mid_stream(), keepalive)
+    await _serve(response, transport)
+    row = await store.row()
 
     assert transport.events() == [
         "message_start",
@@ -389,34 +385,29 @@ async def test_a_genuine_mid_stream_failure_is_still_logged_as_error(
     error_frame = transport.frames()[-1]
     assert error_frame.startswith("event: error\n")
     assert "every model on the route failed" in error_frame
-    assert row["status"] == "error"
-    assert row["error_kind"] == FailureKind.UNAVAILABLE.value
-    assert row["error_message"] == "every model on the route failed"
+    assert row.status == "error"
+    assert row.error_kind == FailureKind.UNAVAILABLE.value
+    assert row.error_message == "every model on the route failed"
 
 
 @pytest.mark.asyncio
-async def test_keepalive_off_failure_before_the_first_frame_is_still_error(
-    tmp_path,
-) -> None:
-    store = _open_store(tmp_path, "requests-pre-start-error.db")
+async def test_keepalive_off_failure_before_the_first_frame_is_still_error() -> None:
+    store = _RowStore()
 
     async def fails_first() -> AsyncGenerator[str]:
         raise _failure()
         yield "unreachable"
 
     transport = _Transport()
-    try:
-        _, response = await _chain(store, fails_first(), None)
-        assert isinstance(response, JSONResponse)
-        await _serve(response, transport)
-        row = await _row(store)
-    finally:
-        store.close()
+    _, response = await _chain(store, fails_first(), None)
+    assert isinstance(response, JSONResponse)
+    await _serve(response, transport)
+    row = await store.row()
 
     assert response.status_code == 503
-    assert row["status"] == "error"
-    assert row["error_kind"] == FailureKind.UNAVAILABLE.value
-    assert row["error_message"] == "every model on the route failed"
+    assert row.status == "error"
+    assert row.error_kind == FailureKind.UNAVAILABLE.value
+    assert row.error_message == "every model on the route failed"
 
 
 # --------------------------------------------------------------------------
@@ -425,11 +416,11 @@ async def test_keepalive_off_failure_before_the_first_frame_is_still_error(
 
 
 @pytest.mark.asyncio
-async def test_keepalive_off_client_family_is_visible_to_every_step_and_restored(
-    tmp_path,
-) -> None:
+async def test_keepalive_off_client_family_is_visible_to_every_step_and_restored() -> (
+    None
+):
     """First step in the handler, the rest in the streaming task: all see it."""
-    store = _open_store(tmp_path, "requests-family.db")
+    store = _RowStore()
     seen: list[ClientFamily] = []
 
     async def observing() -> AsyncGenerator[str]:
@@ -438,13 +429,10 @@ async def test_keepalive_off_client_family_is_visible_to_every_step_and_restored
             yield frame
 
     transport = _Transport()
-    try:
-        _, response = await _chain(store, observing(), None)
-        assert current_client_family() is ClientFamily.UNKNOWN
-        await _serve(response, transport)
-        await _row(store)
-    finally:
-        store.close()
+    _, response = await _chain(store, observing(), None)
+    assert current_client_family() is ClientFamily.UNKNOWN
+    await _serve(response, transport)
+    await store.row()
 
     assert transport.frames() == [_bare(frame) for frame in ANSWER]
     assert seen == [ClientFamily.ANTHROPIC] * len(ANSWER)
@@ -457,26 +445,21 @@ async def test_keepalive_off_client_family_is_visible_to_every_step_and_restored
 
 
 @pytest.mark.asyncio
-async def test_keepalive_on_and_off_differ_only_by_pings(tmp_path) -> None:
+async def test_keepalive_on_and_off_differ_only_by_pings() -> None:
     """Same scripted upstream: same frames and row, only the pings added."""
     pauses = {0: 0.15, 3: 0.15}
-    store_off = _open_store(tmp_path, "requests-diff-off.db")
-    store_on = _open_store(tmp_path, "requests-diff-on.db")
-    try:
-        _, response_off = await _chain(store_off, _scripted(ANSWER, pauses), None)
-        transport_off = _Transport()
-        await _serve(response_off, transport_off)
-        row_off = await _row(store_off)
+    store_off = _RowStore()
+    store_on = _RowStore()
 
-        _, response_on = await _chain(
-            store_on, _scripted(ANSWER, pauses), FAST_KEEPALIVE
-        )
-        transport_on = _Transport()
-        await _serve(response_on, transport_on)
-        row_on = await _row(store_on)
-    finally:
-        store_off.close()
-        store_on.close()
+    _, response_off = await _chain(store_off, _scripted(ANSWER, pauses), None)
+    transport_off = _Transport()
+    await _serve(response_off, transport_off)
+    row_off = await store_off.row()
+
+    _, response_on = await _chain(store_on, _scripted(ANSWER, pauses), FAST_KEEPALIVE)
+    transport_on = _Transport()
+    await _serve(response_on, transport_on)
+    row_on = await store_on.row()
 
     frames_off = transport_off.frames()
     frames_on = transport_on.frames()
@@ -486,18 +469,18 @@ async def test_keepalive_on_and_off_differ_only_by_pings(tmp_path) -> None:
     assert ping not in frames_off
     assert pings, "the parked upstream must have produced keepalive pings"
     assert [frame for frame in frames_on if frame != ping] == frames_off
-    assert row_off["status"] == row_on["status"] == "success"
-    assert row_off["error_kind"] is None and row_on["error_kind"] is None
-    for field in ("tokens_in", "tokens_out", "output_chars", "cache_read_tokens"):
-        assert row_off[field] == row_on[field], field
+    assert row_off.status == row_on.status == "success"
+    assert row_off.error_kind is None and row_on.error_kind is None
+    assert row_off.tokens_in == row_on.tokens_in
+    assert row_off.tokens_out == row_on.tokens_out
+    assert row_off.output_chars == row_on.output_chars
+    assert row_off.cache_read_tokens == row_on.cache_read_tokens
 
 
 @pytest.mark.asyncio
-async def test_keepalive_on_heartbeat_leaves_the_parked_upstream_read_running(
-    tmp_path,
-) -> None:
+async def test_keepalive_on_heartbeat_leaves_the_parked_upstream_read_running() -> None:
     """A ping is due while the model is silent; the read is not cancelled."""
-    store = _open_store(tmp_path, "requests-heartbeat.db")
+    store = _RowStore()
     release = asyncio.Event()
     reads: list[str] = []
     cancelled: list[str] = []
@@ -517,29 +500,26 @@ async def test_keepalive_on_heartbeat_leaves_the_parked_upstream_read_running(
         finally:
             closed.append(1)
 
-    try:
-        _, response = await _chain(store, slow_upstream(), FAST_KEEPALIVE)
-        assert isinstance(response, ManagedStreamingResponse)
-        iterator = aiter(response.body_iterator)
-        assert await anext(iterator) == ANSWER[0]
+    _, response = await _chain(store, slow_upstream(), FAST_KEEPALIVE)
+    assert isinstance(response, ManagedStreamingResponse)
+    iterator = aiter(response.body_iterator)
+    assert await anext(iterator) == ANSWER[0]
 
-        ping = await asyncio.wait_for(anext(iterator), timeout=5.0)
-        assert ping == PING
-        assert not release.is_set()
-        assert reads == ["parked"], "the upstream read was cancelled for the ping"
-        assert cancelled == []
+    ping = await asyncio.wait_for(anext(iterator), timeout=5.0)
+    assert ping == PING
+    assert not release.is_set()
+    assert reads == ["parked"], "the upstream read was cancelled for the ping"
+    assert cancelled == []
 
-        release.set()
-        rest = [chunk async for chunk in iterator]
-        row = await _row(store)
-        await response.aclose()
-    finally:
-        store.close()
+    release.set()
+    rest = [chunk async for chunk in iterator]
+    row = await store.row()
+    await response.aclose()
 
     content = [chunk for chunk in rest if chunk != PING]
     assert content == ANSWER[1:]
     assert closed == [1]
     assert cancelled == []
-    assert row["status"] == "success"
-    assert row["tokens_out"] == 333
-    assert row["ttft_ms"] is not None
+    assert row.status == "success"
+    assert row.tokens_out == 333
+    assert row.ttft_ms is not None
