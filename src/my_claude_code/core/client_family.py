@@ -26,10 +26,10 @@ Three values, and :data:`UNKNOWN` is the safe one:
   doors its model answers on, and guessing on its behalf would move a door
   nobody asked to move.
 
-The slot is installed in one place, ``application/execution.py``, around the
-provider stream it is about to consume, so it is set before any provider code
-runs and reset when the stream ends. A stream that is never iterated leaves
-nothing behind.
+The slot is installed in one place, ``application/execution.py``, around each
+step of the provider stream it is about to consume, so it is set before any
+provider code runs and reset in the same task and context that set it. A
+stream that is never iterated leaves nothing behind.
 """
 
 from collections.abc import Iterator
