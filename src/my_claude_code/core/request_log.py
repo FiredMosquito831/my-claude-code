@@ -327,6 +327,20 @@ _WRITER_POLL_SECONDS = 0.25
 # the writer parks in a state the status surface can show.
 _WRITER_MAX_RESTARTS = 5
 _WRITER_RESTART_WINDOW_SECONDS = 60.0
+# F-DB-5: ``SQLITE_BUSY`` / ``SQLITE_LOCKED`` means another connection holds
+# SQLite's write lock right now -- transient, because the holder releases it
+# -- not that the rows are bad. The connection's own busy timeout (10 s, see
+# ``_connect``) bounds one attempt; a failed attempt waits this long, doubling
+# to the cap, before trying again. A holder outlives one busy window in
+# production: the one-shot recent-surfaces index build is 5.8 s on a live-size
+# log (see ``_build_attempt_params_index``) and Clear log deletes a multi-GB
+# history in one transaction, so the second attempt is not theoretical. While
+# the store is open the batch is kept; at shutdown ``close`` sets
+# ``_close_deadline`` and the retry counts a batch it could not place by then.
+_WRITER_BUSY_RETRY_START_SECONDS = 0.25
+_WRITER_BUSY_RETRY_MAX_SECONDS = 1.0
+_SQLITE_BUSY = 5
+_SQLITE_LOCKED = 6
 # The search index (7.92.0; ``core/request_search.py``). Its work between
 # requests -- the build the operator asks for, catching up new bodies the
 # writer did not index itself, dropping entries for bodies the log no longer
@@ -3758,6 +3772,32 @@ def _note_dropped_row(error: BaseException | str) -> None:
         _writer_last_drop_at = time.time()
 
 
+def _is_transient_lock_error(error: BaseException) -> bool:
+    """True for SQLite saying "another connection holds the write lock now".
+
+    ``SQLITE_BUSY`` (including its extended codes such as
+    ``SQLITE_BUSY_SNAPSHOT``) and ``SQLITE_LOCKED`` are transient after
+    SQLite's busy handler has waited the connection's timeout: the holder is
+    expected to release the lock and the same batch then commits. Every other
+    ``sqlite3.Error`` -- a malformed row, a full disk, a corrupt schema -- is
+    a batch that really cannot be written. Checked by code first and by the
+    message as a fallback (a test double may raise without SQLite's
+    ``sqlite_errorcode`` attribute).
+    """
+
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED):
+        return True
+    text = str(error).lower()
+    return (
+        "database is locked" in text
+        or "database table is locked" in text
+        or "database is busy" in text
+    )
+
+
 class RequestLogStore:
     """Durable per-request log drained by a single background writer thread."""
 
@@ -3959,6 +3999,11 @@ class RequestLogStore:
         # hashed, so an unchanged array is recognised rather than re-serialised.
         self._tool_fingerprinter = ToolFingerprinter()
         self._closed = threading.Event()
+        # The monotonic moment a flush waiting on another connection's write
+        # lock must stop retrying: set by ``close()`` to its drain deadline, so
+        # shutdown stays bounded while the same wait keeps rows indefinitely
+        # during normal operation (F-DB-5).
+        self._close_deadline: float | None = None
         # The recent-surfaces index builder (8.86.10): started at the end of
         # ``_init_db`` and left ``None`` when the index is already there, so a
         # restart never spawns a thread for a build that has nothing to do.
@@ -9401,7 +9446,6 @@ class RequestLogStore:
                     except Exception as exc:
                         logger.debug("Tool catalogue fingerprint skipped: {}", exc)
                 self._price_record(record)
-            rows = [self._record_to_row(record) for record in batch]
             packed: dict[str, tuple[bytes | None, bytes | None]] = {}
             if self._compress_bodies:
                 for record in batch:
@@ -9410,36 +9454,92 @@ class RequestLogStore:
                         packed[record.id] = blobs
             already_stored: set[str] = set()
             stored_blobs: dict[str, tuple[bytes, str]] = {}
-            with conn:
-                already_stored = self._existing_ids(
-                    conn, [record.id for record in batch]
+            busy_attempts = 0
+            busy_wait_s = _WRITER_BUSY_RETRY_START_SECONDS
+            # F-DB-5: a write refused with SQLITE_BUSY / SQLITE_LOCKED keeps
+            # its batch and tries again -- the transaction rolled back, so
+            # nothing of the failed attempt is stored -- until the lock holder
+            # releases it or ``close`` reaches its drain deadline. Before this,
+            # the first busy timeout (10 s) dropped the whole batch.
+            while True:
+                # Rebuilt per attempt: ``_store_request_values`` swaps some
+                # texts for ids looked up inside the transaction, so a list it
+                # returned belongs to that attempt alone and is never replayed.
+                rows = [self._record_to_row(record) for record in batch]
+                try:
+                    with conn:
+                        already_stored = self._existing_ids(
+                            conn, [record.id for record in batch]
+                        )
+                        if self._compress_bodies:
+                            # Inside the transaction, so no prune of another process
+                            # can delete a value between its lookup and the row naming it.
+                            rows = self._store_request_values(conn, rows)
+                        conn.executemany(_REQUEST_INSERT_SQL, rows)
+                        stored_blobs = self._store_bodies(conn, packed)
+                        self._store_images(conn, batch)
+                        self._store_media(conn, batch)
+                        written = Counter(record.id for record in batch)
+                        self._store_attempts(
+                            conn,
+                            batch,
+                            already_stored
+                            | {
+                                request_id
+                                for request_id, count in written.items()
+                                if count > 1
+                            },
+                        )
+                        # One list, computed once and shared, so the two aggregates
+                        # provably fold in the same set of records.
+                        fresh = [
+                            record
+                            for record in batch
+                            if record.id not in already_stored
+                        ]
+                        self._store_tool_catalogues(conn, batch, fresh)
+                        self._accumulate_totals(conn, fresh)
+                        # Inside the same ``with conn:`` as the rows themselves, so a
+                        # failed batch rolls the rollup back with it and the aggregate
+                        # can never drift ahead of the table it summarises.
+                        self._accumulate_rollup(conn, fresh)
+                    break
+                except sqlite3.Error as exc:
+                    if not _is_transient_lock_error(exc):
+                        raise
+                    busy_attempts += 1
+                    close_deadline = self._close_deadline
+                    if (
+                        close_deadline is not None
+                        and time.monotonic() >= close_deadline
+                    ):
+                        # Shutdown's drain budget is spent: count the batch as
+                        # lost (below) rather than outlive close().
+                        raise
+                    _note_writer_error(exc)
+                    if busy_attempts == 1:
+                        logger.warning(
+                            "Request log write waiting for another connection to"
+                            " release the database lock; keeping {} rows and"
+                            " retrying: {}",
+                            len(batch),
+                            exc,
+                        )
+                    else:
+                        logger.debug(
+                            "Request log write still waiting for the database lock"
+                            " (attempt {}): {}",
+                            busy_attempts,
+                            exc,
+                        )
+                    time.sleep(busy_wait_s)
+                    busy_wait_s = min(busy_wait_s * 2.0, _WRITER_BUSY_RETRY_MAX_SECONDS)
+            if busy_attempts:
+                logger.info(
+                    "Request log write resumed after {} retries: {} rows committed",
+                    busy_attempts,
+                    len(batch),
                 )
-                if self._compress_bodies:
-                    # Inside the transaction, so no prune of another process
-                    # can delete a value between its lookup and the row naming it.
-                    rows = self._store_request_values(conn, rows)
-                conn.executemany(_REQUEST_INSERT_SQL, rows)
-                stored_blobs = self._store_bodies(conn, packed)
-                self._store_images(conn, batch)
-                self._store_media(conn, batch)
-                written = Counter(record.id for record in batch)
-                self._store_attempts(
-                    conn,
-                    batch,
-                    already_stored
-                    | {
-                        request_id for request_id, count in written.items() if count > 1
-                    },
-                )
-                # One list, computed once and shared, so the two aggregates
-                # provably fold in the same set of records.
-                fresh = [record for record in batch if record.id not in already_stored]
-                self._store_tool_catalogues(conn, batch, fresh)
-                self._accumulate_totals(conn, fresh)
-                # Inside the same ``with conn:`` as the rows themselves, so a
-                # failed batch rolls the rollup back with it and the aggregate
-                # can never drift ahead of the table it summarises.
-                self._accumulate_rollup(conn, fresh)
         except sqlite3.Error as exc:
             # The caller clears the batch: these rows will never be written.
             # Count them -- the whole point of 8.86.1 is that this is never a
@@ -9726,15 +9826,19 @@ class RequestLogStore:
         """
         if self._closed.is_set():
             return
+        deadline = time.monotonic() + max(
+            timeout, self._queue.qsize() * _CLOSE_SECONDS_PER_RECORD
+        )
+        # Told to the flush before the stop sentinel is queued: a flush waiting
+        # on another connection's write lock retries only until this moment
+        # (F-DB-5), so close() stays inside the budget it always had.
+        self._close_deadline = deadline
         self._closed.set()
         try:
             self._queue.put_nowait(_STOP)
         except queue.Full:
             with contextlib.suppress(queue.Full):
                 self._queue.put(_STOP, timeout=timeout)
-        deadline = time.monotonic() + max(
-            timeout, self._queue.qsize() * _CLOSE_SECONDS_PER_RECORD
-        )
         while self._writer.is_alive() and time.monotonic() < deadline:
             self._writer.join(timeout=0.5)
         # A dictionary trainer reading samples notices the close between two
