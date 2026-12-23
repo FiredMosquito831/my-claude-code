@@ -27,6 +27,7 @@ from . import models_dev
 from .config import provider_credential
 from .direct_leg import AttributedLeg, DirectFallbackLeg
 from .model_cache import ProviderModelCache
+from .offload import resolve_provider_off_loop
 from .opencode_credentials import (
     OpenCodeCredentialSplitProvider,
     credential_or_public,
@@ -433,15 +434,17 @@ class ProviderModelDiscovery:
         cached_ids = self._model_cache.cached_model_ids()
         for provider_id in provider_ids:
             # Resolving a provider builds an SSL context and an HTTP client --
-            # tens of milliseconds each, entirely synchronous. Without a
-            # suspension point the whole loop is one uninterruptible block on
-            # the event loop: /v1/messages stalls behind it, and the
-            # ``task.cancel()`` in ProviderRuntimeManager._cancel_refresh
-            # cannot land until it finishes, so the next config apply waits
-            # out a sweep it already asked to abandon.
+            # tens of milliseconds each, seconds for the first one while the
+            # OpenAI SDK is cold. Since F-START-1b that construction runs in a
+            # worker thread, so the event loop is never held by it: /v1/messages
+            # keeps answering and a cancel lands at once (a cancelled await
+            # waits for the worker to land before the generation lease is
+            # released; see ``offload.resolve_provider_off_loop``).
             await asyncio.sleep(0)
             try:
-                provider = self._provider_resolver(provider_id)
+                provider = await resolve_provider_off_loop(
+                    self._provider_resolver, provider_id
+                )
             except Exception as exc:
                 failures.append(self._record_discovery_failure(provider_id, exc))
                 failed_provider_ids.append(provider_id)
