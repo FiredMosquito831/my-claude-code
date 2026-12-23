@@ -67,6 +67,7 @@ from my_claude_code.providers.base import BaseProvider
 from my_claude_code.providers.model_listing import set_declared_endpoints_snapshot
 from my_claude_code.providers.runtime import ProviderRuntime
 from my_claude_code.providers.runtime.discovery import (
+    FetchedModelLists,
     ProviderModelDiscovery,
     model_cache_provider_ids_for_settings,
     model_list_provider_ids_for_settings,
@@ -1586,6 +1587,18 @@ class ProviderRuntimeManager:
         tick that lands while a sweep is running is skipped and logged at
         DEBUG, never held.
 
+        F-ST-7a: the *network* half of the sweep runs outside
+        ``_replace_lock``. Holding the lock for the whole fetch made an admin
+        replace, a provider refresh, a connected-account change and close()
+        wait behind the hourly sweep for however long the slowest provider
+        took. The tick still holds a generation lease for its whole run (the
+        generation it started against cannot be cleaned up underneath it); it
+        fetches with no lock, then takes the lock only for the replacement-
+        critical section -- cache, record, publish, store -- and only if that
+        generation is still the current one. A result that raced a replace is
+        discarded, never cached or published (its replacement already chose
+        which providers are available).
+
         The only difference from the manual path is that it is quiet: 57
         "discovery cached" lines an hour would drown the log, so a
         timer-driven sweep speaks only about the providers whose catalogue
@@ -1599,16 +1612,42 @@ class ProviderRuntimeManager:
                 "Periodic model discovery tick skipped: a sweep is already running"
             )
             return ProviderModelRefreshResult()
-        async with self._replace_lock:
-            if self._closing or self._closed:
-                return ProviderModelRefreshResult()
-            await self._cancel_refresh()
-            return await self._refresh_generation(
-                self._current,
-                only_missing=False,
+        generation = self._current
+        if generation.closed:
+            return ProviderModelRefreshResult()
+        # Same lease bookkeeping as _refresh_generation, taken synchronously
+        # with the generation read so nothing can retire and clean it up
+        # before the fetch starts.
+        generation.active_leases += 1
+        generation.drained.clear()
+        self._sweep_in_flight = True
+        try:
+            discovery = ProviderModelDiscovery(
+                generation.settings,
+                generation.runtime.resolve_provider,
+                self._model_cache,
+                self._connected_provider_ids(),
                 quiet=True,
-                skip_provider_ids=skip_provider_ids,
             )
+            provider_ids = discovery.sweep_provider_ids(
+                only_missing=False, skip_provider_ids=skip_provider_ids
+            )
+            fetched = await discovery.fetch_model_lists(provider_ids)
+            async with self._replace_lock:
+                if self._closing or self._closed:
+                    return ProviderModelRefreshResult()
+                if self._current is not generation or generation.retired:
+                    logger.debug(
+                        "Periodic model discovery results discarded: the "
+                        "configuration changed while the sweep was fetching"
+                    )
+                    return ProviderModelRefreshResult()
+                return await self._publish_fetched_generation(
+                    generation, discovery, fetched
+                )
+        finally:
+            self._sweep_in_flight = False
+            await self._release(generation)
 
     async def replace(
         self,
@@ -1817,30 +1856,51 @@ class ProviderRuntimeManager:
                 self._connected_provider_ids(),
                 quiet=quiet,
             )
-            result = await discovery.refresh_model_list_cache(
-                only_missing=only_missing, skip_provider_ids=skip_provider_ids
+            fetched = await discovery.fetch_model_lists(
+                discovery.sweep_provider_ids(
+                    only_missing=only_missing, skip_provider_ids=skip_provider_ids
+                )
             )
-            self._last_refresh_at = time.time()
-            self._catalogue_from_store = False
-            self._record_discovery_results(result, at=self._last_refresh_at)
-            await self._publish_model_catalog_async(
-                "publishing the model catalogue (a discovery sweep)"
+            return await self._publish_fetched_generation(
+                generation, discovery, fetched
             )
-            # On a worker thread: a 1 MB document written under the event loop
-            # is a stall on every configured provider's behalf, and nothing
-            # waits for this.
-            await asyncio.to_thread(self._store_catalogue, self._last_refresh_at)
-            # OpenRouter's live list rides on the sweep's cadence (7.84.0):
-            # fetched in the background when due, never awaited here.
-            self.schedule_openrouter_live_refresh(generation.settings)
-            # So does LiteLLM's price table while its source is on (7.97.0).
-            self.schedule_litellm_refresh(generation.settings)
-            # And a keyed marketplace's market snapshot (7.109.0).
-            self.schedule_market_snapshot_refresh(generation.settings)
-            return result
         finally:
             self._sweep_in_flight = False
             await self._release(generation)
+
+    async def _publish_fetched_generation(
+        self,
+        generation: _ProviderGeneration,
+        discovery: ProviderModelDiscovery,
+        fetched: FetchedModelLists,
+    ) -> ProviderModelRefreshResult:
+        """Cache, record, publish and store one sweep's fetched listings.
+
+        The replacement-critical section of a sweep (F-ST-7a): the periodic
+        tick calls it under ``_replace_lock`` after checking its generation is
+        still current; the manual/background paths call it from
+        ``_refresh_generation`` exactly where they always did.
+        """
+
+        result = await discovery.cache_fetched_model_lists(fetched)
+        self._last_refresh_at = time.time()
+        self._catalogue_from_store = False
+        self._record_discovery_results(result, at=self._last_refresh_at)
+        await self._publish_model_catalog_async(
+            "publishing the model catalogue (a discovery sweep)"
+        )
+        # On a worker thread: a 1 MB document written under the event loop
+        # is a stall on every configured provider's behalf, and nothing
+        # waits for this.
+        await asyncio.to_thread(self._store_catalogue, self._last_refresh_at)
+        # OpenRouter's live list rides on the sweep's cadence (7.84.0):
+        # fetched in the background when due, never awaited here.
+        self.schedule_openrouter_live_refresh(generation.settings)
+        # So does LiteLLM's price table while its source is on (7.97.0).
+        self.schedule_litellm_refresh(generation.settings)
+        # And a keyed marketplace's market snapshot (7.109.0).
+        self.schedule_market_snapshot_refresh(generation.settings)
+        return result
 
     async def _refresh_generation_in_background(
         self,

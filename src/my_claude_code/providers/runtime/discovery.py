@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 
 import httpx
 from loguru import logger
@@ -364,6 +365,29 @@ def model_list_provider_ids_for_settings(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderSweepOutcome:
+    """One provider's place in a sweep: its listing, or why it has none."""
+
+    provider_id: str
+    listing: frozenset[ProviderModelInfo] | None = None
+    failure: ProviderDiscoveryFailure | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FetchedModelLists:
+    """One sweep's network results, before any cache write or publication.
+
+    F-ST-7a: the periodic discovery tick runs the fetch outside the manager's
+    replacement lock and caches/publishes this only if its generation is still
+    the current one, so an admin replace never waits behind the network and a
+    result that raced a replacement is discarded instead of published.
+    """
+
+    outcomes: tuple[ProviderSweepOutcome, ...]
+    previous_ids: dict[str, frozenset[str]]
+
+
 class ProviderModelDiscovery:
     """Refresh provider model-list metadata for one provider runtime."""
 
@@ -389,18 +413,21 @@ class ProviderModelDiscovery:
             tuple(referenced_provider_ids(self._settings))
         )
 
-    async def refresh_model_list_cache(
+    def sweep_provider_ids(
         self,
         *,
         only_missing: bool = False,
         skip_provider_ids: frozenset[str] = frozenset(),
-    ) -> ProviderModelRefreshResult:
-        """Best-effort refresh of model lists for usable providers.
+    ) -> tuple[str, ...]:
+        """The providers one sweep queries for this settings snapshot.
 
+        Pure selection -- no network, no cache write -- so the periodic tick
+        can compute its selection before it starts fetching (F-ST-7a).
         ``skip_provider_ids`` is the periodic sweep's back-off list: a
         provider that answered 401 or 403 is left alone for a few ticks
         instead of being asked again on the hour.
         """
+
         provider_ids = model_list_provider_ids_for_settings(
             self._settings, self._connected_provider_ids
         )
@@ -416,22 +443,45 @@ class ProviderModelDiscovery:
                 for provider_id in provider_ids
                 if not self._model_cache.has_provider(provider_id)
             )
-        return await self._refresh_model_infos(provider_ids)
+        return provider_ids
+
+    async def refresh_model_list_cache(
+        self,
+        *,
+        only_missing: bool = False,
+        skip_provider_ids: frozenset[str] = frozenset(),
+    ) -> ProviderModelRefreshResult:
+        """Best-effort refresh of model lists for usable providers."""
+
+        return await self._refresh_model_infos(
+            self.sweep_provider_ids(
+                only_missing=only_missing, skip_provider_ids=skip_provider_ids
+            )
+        )
 
     async def refresh_provider(self, provider_id: str) -> ProviderModelRefreshResult:
         """Refresh exactly one dynamically changed provider."""
 
         return await self._refresh_model_infos((provider_id,))
 
-    async def _refresh_model_infos(
+    async def fetch_model_lists(
         self, provider_ids: tuple[str, ...]
-    ) -> ProviderModelRefreshResult:
-        failed_provider_ids: list[str] = []
-        failures: list[ProviderDiscoveryFailure] = []
+    ) -> FetchedModelLists:
+        """Resolve every provider and query its model list -- nothing cached.
+
+        F-ST-7a: the network half of a sweep, separable from
+        :meth:`cache_fetched_model_lists` so the periodic tick runs it outside
+        the manager's replacement lock. Outcomes are kept in the sweep's own
+        order (resolution failures first -- they never reached a task -- then
+        one entry per task result in selection order) so the result built by
+        the cache half is identical to the single-pass sweep's.
+        """
+
+        outcomes: list[ProviderSweepOutcome] = []
         tasks: dict[str, asyncio.Task[frozenset[ProviderModelInfo]]] = {}
         # Read before anything is fetched: the diff below is against what the
         # catalogue held when this sweep started, not against itself.
-        cached_ids = self._model_cache.cached_model_ids()
+        previous_ids = self._model_cache.cached_model_ids()
         for provider_id in provider_ids:
             # Resolving a provider builds an SSL context and an HTTP client --
             # tens of milliseconds each, seconds for the first one while the
@@ -446,14 +496,17 @@ class ProviderModelDiscovery:
                     self._provider_resolver, provider_id
                 )
             except Exception as exc:
-                failures.append(self._record_discovery_failure(provider_id, exc))
-                failed_provider_ids.append(provider_id)
+                outcomes.append(
+                    ProviderSweepOutcome(
+                        provider_id=provider_id,
+                        failure=self._record_discovery_failure(provider_id, exc),
+                    )
+                )
                 continue
             tasks[provider_id] = asyncio.create_task(
                 list_model_infos_with_fallback(provider)
             )
 
-        refreshed_provider_ids: list[str] = []
         if tasks:
             results = await asyncio.gather(*tasks.values(), return_exceptions=True)
             for (provider_id, _task), result in zip(
@@ -462,34 +515,66 @@ class ProviderModelDiscovery:
                 if isinstance(result, BaseException):
                     if isinstance(result, asyncio.CancelledError):
                         raise result
-                    failures.append(self._record_discovery_failure(provider_id, result))
-                    failed_provider_ids.append(provider_id)
-                    continue
-                previous_ids = cached_ids.get(provider_id)
-                # One yield per provider, for the same reason there is one
-                # before each resolve above: enriching and caching a catalogue
-                # is synchronous work, and a sweep of two dozen providers must
-                # hand the loop back between them rather than publish all of
-                # them in one uninterruptible block.
-                await asyncio.sleep(0)
-                try:
-                    await cache_enriched_model_infos(
-                        provider_id,
-                        result,
-                        self._model_cache.cache_model_infos,
-                        previous_ids=previous_ids,
-                        quiet=self._quiet,
+                    outcomes.append(
+                        ProviderSweepOutcome(
+                            provider_id=provider_id,
+                            failure=self._record_discovery_failure(provider_id, result),
+                        )
                     )
-                except CatalogueShrankError as exc:
-                    failures.append(self._record_discovery_failure(provider_id, exc))
-                    failed_provider_ids.append(provider_id)
                     continue
-                refreshed_provider_ids.append(provider_id)
+                outcomes.append(
+                    ProviderSweepOutcome(provider_id=provider_id, listing=result)
+                )
+        return FetchedModelLists(
+            outcomes=tuple(outcomes), previous_ids=dict(previous_ids)
+        )
+
+    async def cache_fetched_model_lists(
+        self, fetched: FetchedModelLists
+    ) -> ProviderModelRefreshResult:
+        """Enrich and cache what :meth:`fetch_model_lists` fetched."""
+
+        refreshed_provider_ids: list[str] = []
+        failed_provider_ids: list[str] = []
+        failures: list[ProviderDiscoveryFailure] = []
+        for outcome in fetched.outcomes:
+            provider_id = outcome.provider_id
+            if outcome.failure is not None or outcome.listing is None:
+                if outcome.failure is not None:
+                    failures.append(outcome.failure)
+                failed_provider_ids.append(provider_id)
+                continue
+            previous_ids = fetched.previous_ids.get(provider_id)
+            # One yield per provider: enriching and caching a catalogue is
+            # synchronous work, and a sweep of two dozen providers must hand
+            # the loop back between them rather than publish all of them in
+            # one uninterruptible block.
+            await asyncio.sleep(0)
+            try:
+                await cache_enriched_model_infos(
+                    provider_id,
+                    outcome.listing,
+                    self._model_cache.cache_model_infos,
+                    previous_ids=previous_ids,
+                    quiet=self._quiet,
+                )
+            except CatalogueShrankError as exc:
+                failures.append(self._record_discovery_failure(provider_id, exc))
+                failed_provider_ids.append(provider_id)
+                continue
+            refreshed_provider_ids.append(provider_id)
 
         return ProviderModelRefreshResult(
             refreshed_provider_ids=tuple(refreshed_provider_ids),
             failed_provider_ids=tuple(failed_provider_ids),
             failures=tuple(failures),
+        )
+
+    async def _refresh_model_infos(
+        self, provider_ids: tuple[str, ...]
+    ) -> ProviderModelRefreshResult:
+        return await self.cache_fetched_model_lists(
+            await self.fetch_model_lists(provider_ids)
         )
 
     def _record_discovery_failure(
