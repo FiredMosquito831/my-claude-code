@@ -1861,6 +1861,24 @@ class ProviderRuntimeManager:
                     only_missing=only_missing, skip_provider_ids=skip_provider_ids
                 )
             )
+            # F-ST-7b: a refreshed task abandoned at the stop deadline may
+            # still land its fetch after the configuration was replaced (or
+            # while the runtime is closing). Its lease kept the generation out
+            # of cleanup, so nothing it touched was closed underneath it --
+            # but a retired or closing generation's results are not published:
+            # the replacement has already chosen which providers are available
+            # and cleanup is about to close this generation's clients.
+            if (
+                generation.retired
+                or self._current is not generation
+                or self._closing
+                or self._closed
+            ):
+                logger.debug(
+                    "Provider model discovery results discarded: the "
+                    "generation was retired while the sweep was finishing"
+                )
+                return ProviderModelRefreshResult()
             return await self._publish_fetched_generation(
                 generation, discovery, fetched
             )
@@ -1919,12 +1937,45 @@ class ProviderRuntimeManager:
             )
 
     async def _cancel_refresh(self) -> None:
+        """Cancel the in-flight background sweep and wait for it to stop.
+
+        Ownership first (F-ST-7b): the task holds its own generation lease
+        for its whole run and releases it in its ``finally`` -- only after any
+        in-flight provider construction has landed
+        (``offload.resolve_provider_off_loop``) and only after the cancelled
+        task has stopped here. So a task this method gives up waiting for is
+        still leased: its generation cannot be cleaned up underneath it, and
+        ``_refresh_generation`` discards its results if the generation was
+        retired or the runtime is closing by the time its fetch lands.
+
+        In ordinary operation (no stop requested) the wait has no timeout on
+        purpose: waiting is what makes a replace deterministic, and there is no
+        deadline to bound against. Once a stop has been requested, the wait is
+        bounded by the shared teardown deadline; a task that outlives it is
+        logged, and the lease it still holds keeps its generation unclosed, so
+        ``close()`` reports the incomplete shutdown and stays retryable.
+        """
+
         task = self._refresh_task
         self._refresh_task = None
         if task is None or task.done():
             return
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        deadline = stop_deadline()
+        if not deadline.requested:
+            await asyncio.gather(task, return_exceptions=True)
+            return
+        done, _still_running = await asyncio.wait(
+            {task}, timeout=deadline.teardown_remaining()
+        )
+        if task in done:
+            if not task.cancelled():
+                task.exception()
+            return
+        logger.warning(
+            "Provider model discovery task did not stop within the graceful "
+            "shutdown budget; its generation lease is still held."
+        )
 
     async def _cancel_openrouter_live(self) -> None:
         task = self._openrouter_live_task
