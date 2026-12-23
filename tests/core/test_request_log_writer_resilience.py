@@ -321,6 +321,12 @@ def test_a_busy_flush_past_the_close_deadline_is_counted_not_hung(
         health = store.writer_health()
         assert health["dropped_rows"] == 1
         assert "locked" in str(health["last_error"])
+        # Let the writer finish its shutdown path before the test returns: a
+        # thread still running after the per-test home redirect is restored
+        # would resolve the developer's real config path on the next test.
+        assert _wait_for(lambda: not store._writer.is_alive(), timeout=5.0), (
+            "the writer did not stop after counting the batch"
+        )
     finally:
         if holder is not None:
             holder.execute("ROLLBACK")
