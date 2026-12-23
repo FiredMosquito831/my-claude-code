@@ -17,10 +17,18 @@ What is pinned here, one test per promise:
   what the dashboard's indicator reads;
 * a batch that cannot be written is counted, both as a batch and as its rows;
 * a record the full queue refuses moves the row counter only;
-* the widened ``_flush`` catch keeps the writer alive on a non-SQLite error.
+* the widened ``_flush`` catch keeps the writer alive on a non-SQLite error;
+* a flush refused by SQLite's busy timeout -- another connection holds the
+  write lock -- keeps its batch and retries until the lock is released, so a
+  long holder loses nothing (F-DB-5);
+* only ``SQLITE_BUSY`` / ``SQLITE_LOCKED`` are retried; every other SQLite
+  error is still a dropped batch, counted exactly as before;
+* at shutdown the retry stops at ``close()``'s drain deadline and counts what
+  it could not write, so close stays inside its budget.
 """
 
 import queue
+import sqlite3
 import threading
 import time
 from typing import Any
@@ -76,6 +84,44 @@ def _wait_for(predicate, *, timeout: float = _TIMEOUT_SECONDS) -> bool:
             return True
         time.sleep(0.02)
     return predicate()
+
+
+def _writer_ready(db_path) -> bool:
+    """The writer session exists and no clean-shutdown claim is pending."""
+
+    try:
+        conn = sqlite3.connect(db_path, timeout=2)
+        try:
+            claim = conn.execute(
+                "SELECT 1 FROM request_log_meta WHERE key = 'clean_shutdown_v1'"
+            ).fetchone()
+            sessions = conn.execute("SELECT COUNT(*) FROM server_sessions").fetchone()[
+                0
+            ]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return claim is None and int(sessions) > 0
+
+
+def _shrink_writer_busy_timeout(monkeypatch, *, ms: int = 100) -> None:
+    """Make only the writer thread's connection give up on a lock quickly.
+
+    The shipped connection waits 10 s for SQLite's busy handler (``_connect``);
+    a test that holds a lock for a second would otherwise pay that 10 s on the
+    first attempt. Everything else about ``_connect`` stays the real one.
+    """
+
+    original = RequestLogStore._connect
+
+    def connect(self: RequestLogStore):
+        conn = original(self)
+        if threading.current_thread().name == "mcc-request-log-writer":
+            conn.execute(f"PRAGMA busy_timeout={int(ms)}")
+        return conn
+
+    monkeypatch.setattr(RequestLogStore, "_connect", connect)
 
 
 def _fail_writer_thread_connects(monkeypatch, *, failures: int | None) -> list[int]:
@@ -197,3 +243,120 @@ def test_a_non_sqlite_flush_error_keeps_the_writer_alive(
     assert health["dropped_rows"] == 1
     assert str(health["last_error"]).startswith("TypeError")
     assert store._writer.is_alive(), "a bad record must not end the writer thread"
+
+
+def test_a_busy_flush_keeps_its_rows_until_the_write_lock_is_released(
+    tmp_path, monkeypatch
+) -> None:
+    """F-DB-5: the busy timeout is not a failed write.
+
+    Another connection holding SQLite's write lock made ``_flush`` give up at
+    its 10 s busy timeout and drop the whole batch (reproduced: 50 rows lost).
+    The batch now stays in the writer's hands and commits once the lock is
+    released, with nothing counted as dropped.
+    """
+
+    _shrink_writer_busy_timeout(monkeypatch)
+    monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_START_SECONDS", 0.05)
+    monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_MAX_SECONDS", 0.1)
+    db_path = tmp_path / "requests.db"
+    store = RequestLogStore(db_path, max_rows=100)
+    holder = None
+    try:
+        assert _wait_for(lambda: _writer_ready(db_path))
+        holder = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        store.enqueue(_record("r1"))
+        assert _wait_for(
+            lambda: "locked" in str(store.writer_health()["last_error"]), timeout=10.0
+        ), "the writer never met the held write lock"
+        health = store.writer_health()
+        assert health["dropped_batches"] == 0
+        assert health["dropped_rows"] == 0
+        assert health["last_drop_at"] is None
+        holder.execute("ROLLBACK")
+        holder.close()
+        holder = None
+        assert _wait_for(lambda: store.get_request("r1") is not None), (
+            "the busy flush did not write its row after the lock was released"
+        )
+        health = store.writer_health()
+        assert health["dropped_batches"] == 0
+        assert health["dropped_rows"] == 0
+        assert health["last_drop_at"] is None
+        assert health["writer_alive"] is True
+    finally:
+        if holder is not None:
+            holder.execute("ROLLBACK")
+            holder.close()
+        store.close()
+
+
+def test_a_busy_flush_past_the_close_deadline_is_counted_not_hung(
+    tmp_path, monkeypatch
+) -> None:
+    """Shutdown stays bounded: a lock held past the drain deadline is counted."""
+
+    _shrink_writer_busy_timeout(monkeypatch, ms=50)
+    monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_START_SECONDS", 0.02)
+    monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_MAX_SECONDS", 0.05)
+    db_path = tmp_path / "requests.db"
+    store = RequestLogStore(db_path, max_rows=100)
+    holder = None
+    try:
+        assert _wait_for(lambda: _writer_ready(db_path))
+        holder = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        store.enqueue(_record("r1"))
+        assert _wait_for(
+            lambda: "locked" in str(store.writer_health()["last_error"]), timeout=10.0
+        )
+        started = time.monotonic()
+        store.close(timeout=0.5)
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0, f"close() waited {elapsed:.1f}s on the held lock"
+        assert _wait_for(
+            lambda: store.writer_health()["dropped_batches"] == 1, timeout=5.0
+        ), "a batch lost past the shutdown deadline was not counted"
+        health = store.writer_health()
+        assert health["dropped_rows"] == 1
+        assert "locked" in str(health["last_error"])
+    finally:
+        if holder is not None:
+            holder.execute("ROLLBACK")
+            holder.close()
+        store.close()
+
+
+def test_a_non_busy_sqlite_flush_error_is_still_a_dropped_batch(
+    store: RequestLogStore, monkeypatch
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> set[str]:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "_existing_ids", broken)
+    conn = store._connect()
+    try:
+        store._flush([_record("r1")], conn)
+    finally:
+        conn.close()
+    health = store.writer_health()
+    assert health["dropped_batches"] == 1
+    assert health["dropped_rows"] == 1
+    assert "disk I/O error" in str(health["last_error"])
+
+
+def test_only_busy_and_locked_sqlite_errors_are_transient() -> None:
+    def check(error: BaseException) -> bool:
+        return request_log_module._is_transient_lock_error(error)
+
+    assert check(sqlite3.OperationalError("database is locked"))
+    assert check(sqlite3.OperationalError("database table is locked"))
+    assert check(sqlite3.OperationalError("database is busy"))
+    snapshot = sqlite3.OperationalError("database is locked")
+    snapshot.sqlite_errorcode = 517  # SQLITE_BUSY_SNAPSHOT
+    assert check(snapshot)
+    assert not check(sqlite3.OperationalError("no such table: requests"))
+    assert not check(sqlite3.OperationalError("disk I/O error"))
+    assert not check(sqlite3.DatabaseError("database is locked"))
+    assert not check(RuntimeError("database is locked"))
