@@ -23,6 +23,97 @@ def _safe_usage_int(value: object) -> int:
     return value if isinstance(value, int) else 0
 
 
+class _JsonScanState:
+    """F-ST-3b: a cheap incremental completeness scan for one JSON object.
+
+    The Task-argument buffer used to call ``json.loads`` on the whole growing
+    string after every delta, which is quadratic (64 KB in 64-character deltas
+    took 41 ms). This tracks just enough -- whether the top-level value is an
+    object, how many braces/brackets are open, and whether the cursor is inside
+    a string (with backslash escapes) -- to know when the object has closed and
+    only trailing JSON whitespace remains. It is deliberately conservative: a
+    ``True`` only schedules the single deciding ``json.loads`` (which still
+    rejects any invalid JSON); a ``False`` never hides a complete object.
+    """
+
+    __slots__ = ("_bad", "_closed", "_depth", "_escape", "_in_string", "_started")
+
+    def __init__(self) -> None:
+        self._depth = 0
+        self._in_string = False
+        self._escape = False
+        self._started = False
+        self._closed = False
+        self._bad = False
+
+    @property
+    def complete(self) -> bool:
+        return (
+            self._started
+            and self._closed
+            and not self._in_string
+            and not self._escape
+            and not self._bad
+        )
+
+    def feed(self, text: str) -> None:
+        if self._bad:
+            return
+        depth = self._depth
+        in_string = self._in_string
+        escape = self._escape
+        started = self._started
+        closed = self._closed
+        bad = False
+        for ch in text:
+            if closed:
+                if ch not in " \t\n\r":
+                    bad = True
+                    break
+                continue
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                started = True
+                depth += 1
+            elif ch == "[":
+                if not started:
+                    bad = True
+                    break
+                depth += 1
+            elif ch == "}" or ch == "]":
+                if not started or depth == 0:
+                    bad = True
+                    break
+                depth -= 1
+                if depth == 0:
+                    closed = True
+            elif not started and ch not in " \t\n\r":
+                bad = True
+                break
+        self._depth = depth
+        self._in_string = in_string
+        self._escape = escape
+        self._started = started
+        self._closed = closed
+        self._bad = bad
+
+
+def json_object_complete(text: str) -> bool:
+    """Whether ``text`` holds one complete top-level JSON object (cheap scan)."""
+    scan = _JsonScanState()
+    scan.feed(text)
+    return scan.complete
+
+
 @dataclass
 class ToolBlockState:
     """State for one streamed tool call."""
@@ -32,9 +123,25 @@ class ToolBlockState:
     name: str
     extra_content: dict[str, Any] | None = None
     started: bool = False
-    task_arg_buffer: str = ""
+    task_arg_parts: list[str] = field(default_factory=list)
+    task_arg_scan: _JsonScanState = field(
+        default_factory=_JsonScanState, repr=False, compare=False
+    )
     task_args_emitted: bool = False
     pre_start_args: str = ""
+
+    @property
+    def task_arg_buffer(self) -> str:
+        """The buffered arguments as one string, joined only when read."""
+        return "".join(self.task_arg_parts)
+
+    @task_arg_buffer.setter
+    def task_arg_buffer(self, value: str) -> None:
+        self.task_arg_parts = [value] if value else []
+        scan = _JsonScanState()
+        if value:
+            scan.feed(value)
+        self.task_arg_scan = scan
 
 
 @dataclass
@@ -109,7 +216,10 @@ class StreamBlockLedger:
         if state is None or state.task_args_emitted:
             return None
 
-        state.task_arg_buffer += args
+        state.task_arg_parts.append(args)
+        state.task_arg_scan.feed(args)
+        if not state.task_arg_scan.complete:
+            return None
         try:
             args_json = json.loads(state.task_arg_buffer)
         except Exception:
@@ -125,23 +235,24 @@ class StreamBlockLedger:
     def flush_task_arg_buffers(self) -> list[tuple[int, str]]:
         results: list[tuple[int, str]] = []
         for tool_index, state in list(self.tool_states.items()):
-            if not state.task_arg_buffer or state.task_args_emitted:
+            buffer = state.task_arg_buffer
+            if not buffer or state.task_args_emitted:
                 continue
 
             out = "{}"
             try:
-                args_json = json.loads(state.task_arg_buffer)
+                args_json = json.loads(buffer)
                 if isinstance(args_json, dict):
                     _normalize_task_run_in_background(args_json)
                     out = json.dumps(args_json)
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 digest = hashlib.sha256(
-                    state.task_arg_buffer.encode("utf-8", errors="replace")
+                    buffer.encode("utf-8", errors="replace")
                 ).hexdigest()[:16]
                 logger.warning(
                     "Task args invalid JSON (id={} len={} buffer_sha256_prefix={}): {}",
                     state.tool_id or "unknown",
-                    len(state.task_arg_buffer),
+                    len(buffer),
                     digest,
                     exc,
                 )
