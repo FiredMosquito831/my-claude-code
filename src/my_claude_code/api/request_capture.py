@@ -83,6 +83,7 @@ from my_claude_code.core.request_origin import (
     origin_inputs,
     resolve_origin,
 )
+from my_claude_code.core.sse_buffer import SseFrameScanner
 from my_claude_code.core.trace import trace_event
 from my_claude_code.core.upstream_ladder import (
     DEFAULT_LADDER_BODY_MAX_CHARS,
@@ -1152,7 +1153,15 @@ class RequestCapture:
         return True
 
     async def _observe(self, body: AsyncIterator[str]) -> AsyncIterator[str]:
-        buffer = ""
+        # F-ST-2: linear SSE framing. The stream used to be held in one string
+        # and re-split on every chunk (``self._consume_buffer(buffer + chunk)``),
+        # which is quadratic in an unterminated frame -- 59 ms for 1 MB, 919 ms
+        # for 4 MB of 8 KiB chunks with no blank line. SseFrameScanner keeps
+        # the pending text as the chunks it arrived in and searches only the
+        # new chunk and its junction, so the same frames come out in linear
+        # time. ``normalize_crlf=False`` keeps the byte-for-byte framing the
+        # old loop had (it never normalised CR/LF).
+        scanner = SseFrameScanner(normalize_crlf=False)
         status: Literal["success", "error", "cancelled"] = "success"
         saw_chunk = False
         try:
@@ -1161,7 +1170,8 @@ class RequestCapture:
                     self._ttft_ms = (time.perf_counter() - self._start) * 1000
                     self._first_byte_mono = time.monotonic()
                 saw_chunk = True
-                buffer = self._consume_buffer(buffer + chunk)
+                for frame in scanner.feed(chunk):
+                    self._parse_frame(frame)
                 if self._first_content_mono is None and (
                     self._output_chars or self._thinking_chars or self._tool_blocks
                 ):
@@ -1229,13 +1239,6 @@ class RequestCapture:
         if self._error is not None:
             return "error"
         return "success" if self._saw_terminal_event else "cancelled"
-
-    def _consume_buffer(self, buffer: str) -> str:
-        """Parse complete SSE frames from the buffer; return the remainder."""
-        while "\n\n" in buffer:
-            frame, buffer = buffer.split("\n\n", 1)
-            self._parse_frame(frame)
-        return buffer
 
     def _parse_frame(self, frame: str) -> None:
         data_lines: list[str] = [
