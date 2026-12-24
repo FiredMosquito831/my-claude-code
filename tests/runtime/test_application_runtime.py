@@ -1042,7 +1042,7 @@ async def test_composition_publishes_startup_notice_after_runtime_and_repair() -
 async def test_startup_overlaps_prewarm_and_reuses_settled_proxy_chains(
     monkeypatch, tmp_path
 ) -> None:
-    """ApplicationRuntime.start overlaps prewarm_heavy_imports, runs proxy arms in parallel, and reuses settled_chains."""
+    """ApplicationRuntime.start overlaps the shared SDK import single-flight, runs proxy arms in parallel, and reuses settled_chains."""
 
     import threading
 
@@ -1061,9 +1061,13 @@ async def test_startup_overlaps_prewarm_and_reuses_settled_proxy_chains(
     feed_stores: list[object] = []
     arm_barrier = threading.Barrier(2, timeout=2.0)
 
-    def fake_prewarm() -> None:
+    async def fake_prewarm() -> bool:
+        # F-START-1a: the prewarm is the single-owner, awaitable OpenAI SDK
+        # closure import (``providers.openai_sdk.ensure_openai_sdk``), awaited
+        # because this configuration has providers to discover.
         events.append("prewarm.start")
         prewarm_started.set()
+        return True
 
     def fake_settle_proxy_chains():
         assert prewarm_started.wait(timeout=2.0), (
@@ -1089,7 +1093,7 @@ async def test_startup_overlaps_prewarm_and_reuses_settled_proxy_chains(
     async def noop_async(*_args, **_kwargs):
         return None
 
-    monkeypatch.setattr(app_mod, "prewarm_heavy_imports", fake_prewarm)
+    monkeypatch.setattr(app_mod, "ensure_openai_sdk", fake_prewarm)
     monkeypatch.setattr(app_mod, "settle_proxy_chains", fake_settle_proxy_chains)
     monkeypatch.setattr(app_mod, "arm_refusals_from_store", fake_arm_refusals)
     monkeypatch.setattr(app_mod, "arm_health_from_store", fake_arm_health)

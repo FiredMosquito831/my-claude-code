@@ -396,6 +396,14 @@ def test_the_startup_warm_up_builds_the_tables() -> None:
 def test_the_warm_up_thread_runs_the_table_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """F-START-1a: the two cheap request-index builds go before the SDK step.
+
+    The warmup thread used to import the (then bare) OpenAI SDK first; once
+    that step became the full single-owner closure (openai + the resources
+    tree) and could be only a wait on another thread's import, doing it first
+    pushed the Unicode-table and models.dev index builds past /health and the
+    first routed request waited on them (+0.6-0.9 s first-request TTFB).
+    """
     ran: list[str] = []
     monkeypatch.setattr(warmup, "_warm_openai_sdk", lambda: ran.append("sdk"))
     monkeypatch.setattr(
@@ -405,7 +413,7 @@ def test_the_warm_up_thread_runs_the_table_build(
         warmup, "_warm_unicode_property_ranges", lambda: ran.append("unicode")
     )
     warmup._warm(None)
-    assert ran == ["sdk", "models", "unicode"]
+    assert ran == ["models", "unicode", "sdk"]
 
 
 def test_a_request_without_a_property_escape_never_builds_the_tables() -> None:

@@ -1247,14 +1247,27 @@ def test_preflight_stream_passes_the_policy_to_the_body_builder(
     assert calls == [policy]
 
 
-def test_stream_response_passes_the_policy_to_the_body_builder(
+class _ProbeStop(BaseException):
+    """Ends a probe stream right after the body is built, past every handler."""
+
+
+@pytest.mark.asyncio
+async def test_stream_response_passes_the_policy_to_the_body_builder(
     chatgpt_oauth_provider, monkeypatch
 ):
     calls: list = []
     _record_body_builder(monkeypatch, calls)
     policy = ReasoningPolicy.off()
 
-    chatgpt_oauth_provider.stream_response(_reasoning_request(), reasoning=policy)
+    async def _stop(**_kwargs: object) -> None:
+        raise _ProbeStop
+
+    monkeypatch.setattr(chatgpt_oauth_provider, "_send_stream_request", _stop)
+    with pytest.raises(_ProbeStop):
+        async for _chunk in chatgpt_oauth_provider.stream_response(
+            _reasoning_request(), reasoning=policy
+        ):
+            pass
 
     assert calls == [policy]
 

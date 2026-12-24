@@ -166,6 +166,7 @@ from .conversion import (
 )
 from .credentials import (
     CODEX_OAUTH_ORIGINATOR,
+    ChatGPTOAuthCredentials,
     ChatGPTOAuthError,
     chatgpt_s1_discovery_accounts,
     force_refresh_managed_chatgpt_oauth_credentials,
@@ -723,6 +724,20 @@ WIRE_SURFACE = ResolvedResponseSurface(
     ResponseSurfaceSource.DEFAULT,
     "the Codex backend serves one endpoint",
 ).label
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamPrologue:
+    """What the worker-built prologue hands back to ``stream_response`` (F-ST-6)."""
+
+    credentials: ChatGPTOAuthCredentials
+    body: dict[str, Any]
+    declared_marker: dict[str, str]
+    name_limit: int | None
+    origin: ReplayOrigin | None
+    affinity_enabled: bool
+    session_id: str
+    thread_id: str | None
 
 
 class ChatGPTOAuthProvider(BaseProvider):
@@ -1455,34 +1470,38 @@ class ChatGPTOAuthProvider(BaseProvider):
             status_code,
         )
 
-    def stream_response(
+    def _build_request_prologue(
         self,
         request: MessagesRequest,
-        input_tokens: int = 0,
+        reasoning: ReasoningPolicy,
         *,
-        request_id: str | None = None,
-        reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
-    ) -> AsyncIterator[str]:
-        tag = "CHATGPT_OAUTH"
-        req_tag = f" request_id={request_id}" if request_id else ""
-        logger.debug("{}_STREAM: starting{}", tag, req_tag)
+        access_token: str | None,
+        account_id: str | None,
+        pinned_account_id: str | None,
+    ) -> _StreamPrologue:
+        """The blocking half of ``stream_response``: credential load + body build.
 
-        # 7.69.1 (rule 7): a client request may refresh a credential shared
-        # with Codex; the describe side call's background scope may not.
-        purpose = stream_purpose()
-        try:
-            # 7.79.2 (C-4): a refresh this needs leaves through this leg's
-            # own exit -- the proxy its request goes out through, or this
-            # computer's address on a Direct leg or with no proxy at all.
-            with claimed_scope(purpose), refresh_exit(self._config.proxy):
-                credentials = load_chatgpt_oauth_credentials(
-                    access_token=self._api_key or None,
-                    account_id=self._account_id or None,
-                    pinned_account_id=self._pinned_account_id or None,
-                )
-        except ChatGPTOAuthError as exc:
-            logger.error("{}_ERROR:{} {}", tag, req_tag, exc)
-            raise ApplicationUnavailableError(str(exc)) from exc
+        F-ST-6. ``stream_response`` runs this on a worker thread with
+        ``asyncio.to_thread``, which copies the caller's context: the
+        ``claimed_scope`` and ``refresh_exit`` contexts it sets around the
+        await still reach ``load_chatgpt_oauth_credentials`` here, so the
+        purpose (a shared credential is only refreshed for a real request), the
+        proxy the refresh leaves through, the per-account threading lock, the
+        native file lock, token persistence/CAS and every failure path are the
+        same as when this ran on the loop. The body build is pure CPU against
+        the same inputs and produces byte-identical output; the reasoning
+        adaptation it records writes to the request's shared trace slot.
+
+        A ``ChatGPTOAuthError`` from the load propagates unchanged; the caller
+        logs it and wraps it as ``ApplicationUnavailableError`` exactly as
+        before.
+        """
+
+        credentials = load_chatgpt_oauth_credentials(
+            access_token=access_token,
+            account_id=account_id,
+            pinned_account_id=pinned_account_id,
+        )
 
         # What the declared dialect took out at conversion, recorded on every
         # row this request writes -- the swept body is what every attempt
@@ -1542,6 +1561,60 @@ class ChatGPTOAuthProvider(BaseProvider):
             ),
         )
         self._apply_learned_reasoning_guard(request.model, body)
+        return _StreamPrologue(
+            credentials=credentials,
+            body=body,
+            declared_marker=declared_marker,
+            name_limit=name_limit,
+            origin=origin,
+            affinity_enabled=affinity_enabled,
+            session_id=session_id,
+            thread_id=thread_id,
+        )
+
+    async def stream_response(
+        self,
+        request: MessagesRequest,
+        input_tokens: int = 0,
+        *,
+        request_id: str | None = None,
+        reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
+    ) -> AsyncIterator[str]:
+        tag = "CHATGPT_OAUTH"
+        req_tag = f" request_id={request_id}" if request_id else ""
+        logger.debug("{}_STREAM: starting{}", tag, req_tag)
+
+        # 7.69.1 (rule 7): a client request may refresh a credential shared
+        # with Codex; the describe side call's background scope may not.
+        purpose = stream_purpose()
+        try:
+            # 7.79.2 (C-4): a refresh this needs leaves through this leg's
+            # own exit -- the proxy its request goes out through, or this
+            # computer's address on a Direct leg or with no proxy at all.
+            # F-ST-6: the credential load and the body build run on a worker
+            # thread (the context managers reach it through to_thread's context
+            # copy); the event loop is free while they wait.
+            with claimed_scope(purpose), refresh_exit(self._config.proxy):
+                prologue = await asyncio.to_thread(
+                    self._build_request_prologue,
+                    request,
+                    reasoning,
+                    access_token=self._api_key or None,
+                    account_id=self._account_id or None,
+                    pinned_account_id=self._pinned_account_id or None,
+                )
+        except ChatGPTOAuthError as exc:
+            logger.error("{}_ERROR:{} {}", tag, req_tag, exc)
+            raise ApplicationUnavailableError(str(exc)) from exc
+
+        credentials = prologue.credentials
+        body = prologue.body
+        declared_marker = prologue.declared_marker
+        name_limit = prologue.name_limit
+        origin = prologue.origin
+        affinity_enabled = prologue.affinity_enabled
+        session_id = prologue.session_id
+        thread_id = prologue.thread_id
         url = f"{self._base_url}/codex/responses"
 
         def _build_attempt_headers(
@@ -1948,7 +2021,8 @@ class ChatGPTOAuthProvider(BaseProvider):
                     )
                     raise failure from error
 
-        return _stream()
+        async for chunk in _stream():
+            yield chunk
 
     def _learned_schema_refusals(self) -> tuple[SchemaKeywordRefusal, ...]:
         """Every schema-keyword class this host has been proven to refuse.

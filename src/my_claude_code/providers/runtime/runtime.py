@@ -1,6 +1,7 @@
 """One closable generation of lazily constructed provider clients."""
 
 import asyncio
+import threading
 from collections.abc import MutableMapping
 
 from my_claude_code.config.settings import Settings
@@ -19,6 +20,12 @@ class ProviderRuntime:
     ) -> None:
         self.settings = settings
         self._providers = providers if providers is not None else {}
+        # F-START-1b: construction can run in a worker thread (discovery, the
+        # configured-model validator) while the event loop resolves the same
+        # provider for a request. One owner builds it; everyone else takes the
+        # built object -- never two clients for one id, one of which no
+        # generation holds and cleanup could never close.
+        self._construction_lock = threading.Lock()
 
     def is_cached(self, provider_id: str) -> bool:
         """Return whether a provider for this id is already cached."""
@@ -26,9 +33,14 @@ class ProviderRuntime:
 
     def resolve_provider(self, provider_id: str) -> BaseProvider:
         """Return an existing provider or create it lazily."""
-        if provider_id not in self._providers:
-            self._providers[provider_id] = create_provider(provider_id, self.settings)
-        return self._providers[provider_id]
+        if provider_id in self._providers:
+            return self._providers[provider_id]
+        with self._construction_lock:
+            if provider_id not in self._providers:
+                self._providers[provider_id] = create_provider(
+                    provider_id, self.settings
+                )
+            return self._providers[provider_id]
 
     def cached_providers(self) -> dict[str, BaseProvider]:
         """A snapshot of every provider this generation holds right now."""

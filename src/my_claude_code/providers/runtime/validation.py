@@ -20,6 +20,7 @@ from my_claude_code.providers.model_listing import ModelListResponseError
 
 from . import models_dev
 from .model_cache import ProviderModelCache
+from .offload import resolve_provider_off_loop
 
 ProviderResolver = Callable[[str], BaseProvider]
 
@@ -71,7 +72,14 @@ class ConfiguredModelValidator:
         tasks: dict[str, asyncio.Task[frozenset[ProviderModelInfo]]] = {}
         for provider_id, provider_refs in refs_by_provider.items():
             try:
-                provider = self._provider_resolver(provider_id)
+                # F-START-1b: provider construction runs in a worker thread.
+                # The validator holds a generation lease for its whole run
+                # (``ProviderRuntimeManager.validate_configured_models``), so a
+                # cancelled validator waits for an in-flight construction to
+                # land before that lease is released.
+                provider = await resolve_provider_off_loop(
+                    self._provider_resolver, provider_id
+                )
             except Exception as exc:
                 failures.extend(
                     self._format_provider_query_failures(provider_refs, exc)

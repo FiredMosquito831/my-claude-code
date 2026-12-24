@@ -118,6 +118,7 @@ from my_claude_code.providers.model_listing import (
     record_with_declared,
     validate_model_list_page,
 )
+from my_claude_code.providers.openai_sdk import ensure_openai_sdk_sync
 from my_claude_code.providers.proxy_keepalive import leg_pool_kwargs
 from my_claude_code.providers.rate_limit import ProviderRateLimiter
 from my_claude_code.providers.raw_upstream import (
@@ -259,6 +260,10 @@ def _async_openai_client_class() -> type[AsyncOpenAI]:
     try:
         return AsyncOpenAI
     except NameError:
+        # The single owner imports the SDK closure (``openai`` and the resources
+        # tree ``client.models``/``client.chat`` lazy-import) before any client
+        # is built, so no thread ever races a package mid-import (F-START-1a).
+        ensure_openai_sdk_sync()
         from openai import AsyncOpenAI
 
         return AsyncOpenAI
@@ -297,6 +302,7 @@ def _proxied_http_client(
     long an idle connection lives changes. ``None`` adds no argument at all.
     """
 
+    ensure_openai_sdk_sync()
     from openai import DEFAULT_CONNECTION_LIMITS, DefaultAsyncHttpxClient
 
     return bound_socks_handshake(
