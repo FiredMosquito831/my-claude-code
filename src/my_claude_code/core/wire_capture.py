@@ -273,7 +273,22 @@ def redact_wire_value(value: Any, *, known_ids: frozenset[str] = frozenset()) ->
     JWT, ``Bearer x``).
 
     ``known_ids`` reaches every string leaf; see :func:`redact_string_value`.
+
+    R7e: leaves with the same text are redacted once per call (a per-call
+    memo, never a cross-call cache) -- one stripped body repeats short leaves
+    like ``text``/``user`` and parameter names many times. The memo key also
+    carries the configured-credential digest set, so a config reload on
+    another thread mid-call can never reuse an answer from the old set.
     """
+    return _redact_wire_value(value, known_ids=known_ids, memo={})
+
+
+def _redact_wire_value(
+    value: Any,
+    *,
+    known_ids: frozenset[str],
+    memo: dict[tuple[Any, ...], str],
+) -> Any:
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for raw_key, item in value.items():
@@ -281,13 +296,21 @@ def redact_wire_value(value: Any, *, known_ids: frozenset[str] = frozenset()) ->
             out[key] = (
                 REDACTED
                 if _is_secret_key(key)
-                else redact_wire_value(item, known_ids=known_ids)
+                else _redact_wire_value(item, known_ids=known_ids, memo=memo)
             )
         return out
     if isinstance(value, str):
-        return redact_string_value(value, known_ids=known_ids)
+        cache_key = (value, known_ids, _CREDENTIAL_DIGESTS)
+        cached = memo.get(cache_key)
+        if cached is not None:
+            return cached
+        redacted = redact_string_value(value, known_ids=known_ids)
+        memo[cache_key] = redacted
+        return redacted
     if isinstance(value, list | tuple):
-        return [redact_wire_value(item, known_ids=known_ids) for item in value]
+        return [
+            _redact_wire_value(item, known_ids=known_ids, memo=memo) for item in value
+        ]
     return value
 
 

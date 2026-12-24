@@ -170,22 +170,61 @@ def _prefilter_keyword(text: str) -> bool:
 
 
 _AUTHORIZATION_WORD_RE = re.compile(r"(?i)authorization")
+_BEARER_WORD_RE = re.compile(r"(?i)bearer")
+_SHAPE_PREFIXES: tuple[str, ...] = (
+    "sk-",
+    "nvapi-",
+    "hf_",
+    "gsk_",
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "aiza",
+    "csk-",
+    "xai-",
+    "fw_",
+)
+
+
+def _prefilter_bearer(text: str) -> bool:
+    return _BEARER_WORD_RE.search(text) is not None
+
+
+def _prefilter_token_shapes(text: str) -> bool:
+    lowered = text.lower()
+    return any(prefix in lowered for prefix in _SHAPE_PREFIXES)
+
+
+def _prefilter_ya29(text: str) -> bool:
+    return "ya29." in text
+
+
+def _prefilter_akia(text: str) -> bool:
+    return "AKIA" in text or "ASIA" in text
+
+
+def _prefilter_jwt(text: str) -> bool:
+    return "eyJ" in text
+
 
 #: Cheap necessary-condition prefilter per pass, in the same order as
 #: ``_SECRET_TEXT_REPLACEMENTS``. ``None`` means always run. A prefilter may
 #: only answer "this pattern cannot match anywhere here"; it never decides a
-#: match, so the output is byte-identical (F-HP-4b keeps the added patterns
-#: from scanning prose and JSON bodies that cannot contain them).
+#: match, so the output is byte-identical (F-HP-4b / R7e keep the added shapes
+#: from scanning prose, JSON bodies and short leaves that cannot contain them).
 _PASS_PREFILTERS: tuple[Callable[[str], bool] | None, ...] = (
     _prefilter_quote,  # quoted credential values
     _prefilter_authorization_word,  # unquoted Authorization value
     _prefilter_url,  # URL userinfo
     _prefilter_keyword,  # keyword-led unquoted values
-    None,
-    None,
-    None,
-    None,
-    None,
+    _prefilter_bearer,  # Bearer blanket
+    _prefilter_token_shapes,  # sk-/nvapi-/hf_/gsk_/github_pat_/gh*_/AIza/csk-/xai-/fw_
+    _prefilter_ya29,  # Google OAuth access token
+    _prefilter_akia,  # AWS access key id
+    _prefilter_jwt,  # JSON Web Token
 )
 
 
