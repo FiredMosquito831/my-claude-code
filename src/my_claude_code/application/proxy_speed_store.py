@@ -142,6 +142,16 @@ def flush_speed() -> bool:
     return True
 
 
+def speed_flush_pending() -> bool:
+    """Whether the speed ledger has samples the next ``flush_speed`` would write.
+
+    Cheap and side-effect-free, for the 30 s health tick to skip dispatching
+    a write it knows is a no-op.
+    """
+
+    return bool(PROXY_SPEED.dirty)
+
+
 def _untested() -> dict[str, Any]:
     return {
         "setup_ms": None,
@@ -164,5 +174,6 @@ __all__ = [
     "flush_speed",
     "load_speed",
     "record_check",
+    "speed_flush_pending",
     "speed_payload",
 ]
