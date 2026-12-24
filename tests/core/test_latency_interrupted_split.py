@@ -113,10 +113,14 @@ def test_the_split_is_a_projection_not_a_filter() -> None:
         "CASE WHEN a.error_kind = 'interrupted' THEN 'interrupted' ELSE a.outcome END"
     )
     source = inspect.getsource(RequestLogStore.latency_by_model)
+    # F-DB-2: the all-time sample pull is its own function now (the rowid
+    # band); both pulls and the aggregate still take the two constants, so
+    # their buckets cannot drift apart.
+    source += inspect.getsource(request_log_module._latency_samples_all_time)
     # Both queries, or the aggregate's buckets and the percentile pull's would
     # not line up and every interrupted row would come back without one.
-    assert source.count("_LATENCY_OUTCOME_GROUP_SQL") == 3
-    assert source.count("_LATENCY_OUTCOMES_SQL") == 2
+    assert source.count("_LATENCY_OUTCOME_GROUP_SQL") == 4
+    assert source.count("_LATENCY_OUTCOMES_SQL") == 3
 
 
 def test_an_interrupted_attempt_does_not_move_the_models_failed_p50(store) -> None:

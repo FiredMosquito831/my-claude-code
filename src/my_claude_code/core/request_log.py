@@ -518,6 +518,13 @@ def _note_exit(tried: list[str], label: Any) -> None:
 # without limit; when it bites, the payload says ``p50_source = "sampled"``
 # rather than presenting a truncated answer as a complete one.
 _LATENCY_SAMPLE_ROWS = 20_000
+# F-DB-2: the rowid width of the first band the all-time sample pull reads.
+# A band starts at the newest rowid and widens backwards until the pull's
+# ``_LATENCY_SAMPLE_ROWS + 1`` rows are inside it, because every row outside
+# the band is older than every row inside it. Sized from what the log holds
+# in a few thousand requests' retries of one model; the first statement
+# still returns the exact same ordered rows whenever the newest rows match.
+_LATENCY_BAND_WIDTH = 32_768
 
 # ------------------------------------------------------------ stats rollup --
 #
@@ -3172,6 +3179,71 @@ _LATENCY_OUTCOME_GROUP_SQL = (
     f"CASE WHEN a.error_kind = '{INTERRUPTED_ERROR_KIND}'"
     f" THEN '{LATENCY_INTERRUPTED_OUTCOME}' ELSE a.outcome END"
 )
+
+
+def _latency_samples_all_time(
+    conn: sqlite3.Connection, limit: int = _LATENCY_SAMPLE_ROWS + 1
+) -> list[sqlite3.Row]:
+    """The newest measured attempts of the whole log, in the pull's own order.
+
+    F-DB-2: the all-time sample pull reads the newest
+    ``_LATENCY_SAMPLE_ROWS + 1`` rows in ``rowid`` order. As one statement
+    over the whole table that reads every matching attempt when the newest
+    rows do not match, which on a large log is the whole pull's cost. A rowid
+    band from the newest rowid down answers with exactly the same ordered
+    rows: every row outside the band is older than every row inside it, so
+    once the band holds ``limit`` matching rows they are the newest ones.
+
+    Every statement runs inside one read transaction -- the one snapshot a
+    single reference statement has -- so a row another connection commits
+    during the pull is invisible to it and is picked up by the next call. The
+    band never goes below rowid 0, and it widens by at least half its own
+    width each time, so reaching the start of the table is bounded.
+
+    Used for the all-time window only (no ``since``): a dated window's rows
+    are sparse in rowid order and the reference statement's own index seeks
+    them faster than widening a band would.
+    """
+
+    conn.execute("BEGIN")
+    try:
+        hi = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(rowid), 0) FROM request_attempts"
+            ).fetchone()[0]
+        )
+        if hi <= 0:
+            return []
+        sql = (
+            "SELECT a.model_ref AS model_ref,"
+            f" {_LATENCY_OUTCOME_GROUP_SQL} AS outcome,"
+            " a.ttft_ms AS ttft_ms"
+            " FROM request_attempts a"
+            " WHERE a.rowid >= ? AND a.model_ref IS NOT NULL"
+            f" AND {_LATENCY_OUTCOMES_SQL}"
+            " AND a.ttft_ms IS NOT NULL"
+            " ORDER BY a.rowid DESC LIMIT ?"
+        )
+        lo = max(0, hi - _LATENCY_BAND_WIDTH + 1)
+        while True:
+            rows = conn.execute(sql, (lo, limit)).fetchall()
+            if len(rows) >= limit or lo <= 0:
+                return rows
+            # How far back the rows still needed are expected to be at this
+            # band's density (with headroom); the widening never shrinks below
+            # half the band it just read, so matches clustered at the newest
+            # end cannot make the walk crawl one narrow step per statement.
+            span = hi - lo + 1
+            got = len(rows)
+            if got:
+                needed = limit - got
+                excess = int(needed * (span / got) * 1.3) + (_LATENCY_BAND_WIDTH // 32)
+            else:
+                excess = span * 2
+            lo = max(0, lo - max(span // 2, excess))
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            conn.rollback()
 
 
 @dataclass(frozen=True, slots=True)
@@ -13192,8 +13264,18 @@ class RequestLogStore:
                 # without it, for a percentile block that could only ever have
                 # come back empty.
                 measured = any(int(row["ttft_measured"] or 0) for row in rows)
-                samples = (
-                    conn.execute(
+                if not measured:
+                    samples = []
+                elif since is None:
+                    # F-DB-2: the all-time pull has no window to seek, so it
+                    # reads the newest band of rowids that holds the sample
+                    # (the same ordered rows as the reference statement, one
+                    # snapshot). A dated window keeps the reference statement
+                    # below: its rows are sparse in rowid order and its index
+                    # seek is the faster plan.
+                    samples = _latency_samples_all_time(conn)
+                else:
+                    samples = conn.execute(
                         "SELECT a.model_ref AS model_ref,"
                         f" {_LATENCY_OUTCOME_GROUP_SQL} AS outcome,"
                         " a.ttft_ms AS ttft_ms"
@@ -13206,9 +13288,6 @@ class RequestLogStore:
                         " LIMIT ?",
                         [*args, _LATENCY_SAMPLE_ROWS + 1],
                     ).fetchall()
-                    if measured
-                    else []
-                )
         except sqlite3.Error as exc:
             # A readout, not a control: an unavailable log means "no
             # measurement", never an error banner over the page that asked.
