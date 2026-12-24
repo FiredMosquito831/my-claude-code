@@ -353,11 +353,11 @@ def test_single_message_object_and_content_identity_are_preserved() -> None:
 
 def test_the_output_is_independent_of_mutating_the_callers_original_parts() -> None:
     for fn in (_coalesce_openai_user_messages, _reference_coalesce):
-        messages = [
+        messages: list[dict[str, Any]] = [
             {"role": "user", "content": [{"type": "image", "source": {"data": "AA"}}]},
             {"role": "user", "content": "b"},
         ]
-        original_parts = messages[0]["content"]
+        original_parts: Any = messages[0]["content"]
         result = fn(messages)
         original_parts[0]["source"]["data"] = "MUTATED"
         assert result[0]["content"][0]["source"]["data"] == "AA"

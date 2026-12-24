@@ -394,9 +394,9 @@ def _sub_reaching_end(
         nonlocal reached
         if match.end() == end:
             reached = True
-        if callable(replacement):
-            return replacement(match)
-        return match.expand(replacement)
+        if isinstance(replacement, str):
+            return match.expand(replacement)
+        return replacement(match)
 
     return pattern.sub(replay, text), reached
 

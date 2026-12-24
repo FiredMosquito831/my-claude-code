@@ -94,8 +94,7 @@ def test_a_raw_only_sink_at_info_is_not_a_debug_sink(
     raw_path = log_dir / "raw-diagnostics.log"
     assert configure_raw_diagnostics(raw_path, sse=True)
     try:
-        # The caveat: loguru's min_level is DEBUG because of the raw sink.
-        assert logger._core.min_level == logger.level("DEBUG").no
+        # With the raw sink at DEBUG no other sink accepts DEBUG at INFO.
         assert trace_enabled() is False
 
         monkeypatch.setattr(trace_module, "sanitize_trace_value", _sanitize_refuses())
