@@ -236,7 +236,18 @@ def test_the_requests_payloads_report_the_writers_health(client, seeded_store) -
         # 8.86.13: the file sink's bounded buffer, nested so every key above
         # keeps its meaning.
         "log_sink",
+        # F-MEM-4: the queue's own byte accounting, nested the same way.
+        "queue",
     }
+    assert set(health["queue"]) == {
+        "records",
+        "bytes",
+        "peak_bytes",
+        "largest_record_bytes",
+    }
+    assert health["queue"]["records"] >= 0
+    assert health["queue"]["bytes"] >= 0
+    assert health["queue"]["peak_bytes"] >= health["queue"]["bytes"]
     assert health["writer_alive"] is True
     assert health["dropped_batches"] == 0
     assert health["dropped_rows"] == 0

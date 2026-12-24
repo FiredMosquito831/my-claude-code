@@ -11,6 +11,7 @@ import os
 import queue
 import sqlite3
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -3933,6 +3934,72 @@ def _note_dropped_row(error: BaseException | str) -> None:
         _writer_last_drop_at = time.time()
 
 
+#: F-MEM-4: how far the queue's byte accounting walks one record's object
+#: graph. A record's heavy fields are text, tool calls, and the tools tuple
+#: the client sent; the walk stops past this many objects (or levels) so a
+#: pathological structure cannot turn the request path's accounting into a
+#: full traversal -- what it saw so far is what it reports.
+_RECORD_BYTES_WALK_MAX_OBJECTS = 20_000
+_RECORD_BYTES_WALK_MAX_DEPTH = 12
+
+
+def record_retained_bytes(record: RequestRecord) -> int:
+    """Approximately the Python bytes one queued record keeps alive.
+
+    Counts ``sys.getsizeof`` over the record's own fields, recursing into
+    mappings, sequences, sets and dataclass-like objects (__dict__ and slots)
+    and skipping scalars and callables. It is an accounting figure for the
+    writer-health surface, not a measurement of allocator overhead.
+    """
+
+    seen: set[int] = set()
+    budget = [_RECORD_BYTES_WALK_MAX_OBJECTS]
+
+    def walk(value: object, depth: int) -> int:
+        if value is None or isinstance(value, bool | int | float):
+            return 0
+        if isinstance(value, str | bytes | bytearray):
+            return sys.getsizeof(value)
+        if depth >= _RECORD_BYTES_WALK_MAX_DEPTH or budget[0] <= 0:
+            return 0
+        identifier = id(value)
+        if identifier in seen:
+            return 0
+        seen.add(identifier)
+        budget[0] -= 1
+        total = sys.getsizeof(value)
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                total += walk(key, depth + 1) + walk(item, depth + 1)
+            return total
+        if isinstance(value, list | tuple | set | frozenset):
+            for item in value:
+                total += walk(item, depth + 1)
+            return total
+        if callable(value) or isinstance(value, type):
+            return total
+        attrs: dict[str, object] = {}
+        raw = getattr(value, "__dict__", None)
+        if isinstance(raw, dict):
+            attrs.update(raw)
+        for klass in type(value).__mro__:
+            slots = getattr(klass, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for name in slots:
+                if name in ("__dict__", "__weakref__") or name in attrs:
+                    continue
+                try:
+                    attrs[name] = getattr(value, name)
+                except AttributeError:
+                    continue
+        for item in attrs.values():
+            total += walk(item, depth + 1)
+        return total
+
+    return walk(record, 0)
+
+
 def _is_transient_lock_error(error: BaseException) -> bool:
     """True for SQLite saying "another connection holds the write lock now".
 
@@ -4104,6 +4171,17 @@ class RequestLogStore:
         self._chunk_marker: threading.Thread | None = None
         self._chunk_mark_lock = threading.Lock()
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._queue_max_size)
+        # F-MEM-4: what the queue holds right now (bytes and records), the peak
+        # it has reached and the largest single record seen -- reported by
+        # writer_health. The sizes ride in a side map keyed by id(record)
+        # (a slotted RequestRecord stays unmodified and, being alive in the
+        # queue, its id cannot be reused while listed).
+        self._queue_ledger_lock = threading.Lock()
+        self._queued_sizes: dict[int, int] = {}
+        self._queued_records = 0
+        self._queued_bytes = 0
+        self._peak_queued_bytes = 0
+        self._largest_record_bytes = 0
         self._inserts_since_prune = 0
         # Session-level "stop asking": set when the historical cost backfill
         # finishes, when its marker is already there, or when it gave up. The
@@ -4223,9 +4301,19 @@ class RequestLogStore:
         process-global, so a reopened store still reports them.
         """
 
+        with self._queue_ledger_lock:
+            queue = {
+                "records": self._queued_records,
+                "bytes": self._queued_bytes,
+                "peak_bytes": self._peak_queued_bytes,
+                "largest_record_bytes": self._largest_record_bytes,
+            }
         return {
             "writer_alive": bool(self._writer.is_alive()),
             **request_log_writer_health(),
+            # F-MEM-4: what is queued now and what the worst record held --
+            # additive, beside every pre-existing key.
+            "queue": queue,
         }
 
     def retune(
@@ -8160,7 +8248,16 @@ class RequestLogStore:
         # the persisted per-row limit.
         record.input_text = cap_text(record.input_text, self._text_max_chars)
         record.output_text = cap_text(record.output_text, self._text_max_chars)
+        # F-MEM-4: thinking_text follows the same documented text cap as the
+        # two above. The flush already capped it identically (_pack_record and
+        # _record_to_row both call cap_text with this same limit), so the
+        # persisted row is byte-for-byte what it was; only the queue copy is
+        # bounded. tool_calls has no persisted cap, so none is added here: it
+        # is accounted in bytes instead (see record_retained_bytes and
+        # writer_health's queue block) rather than silently truncated.
+        record.thinking_text = cap_text(record.thinking_text, self._text_max_chars)
         record.error_message = cap_text(record.error_message, MAX_ERROR_CHARS)
+        size = record_retained_bytes(record)
         try:
             self._queue.put_nowait(record)
         except queue.Full:
@@ -8168,6 +8265,25 @@ class RequestLogStore:
             # until 8.86.1 it moved no number anywhere (R6(c)).
             _note_dropped_row("the request-log queue was full")
             logger.warning("Request log queue full; dropping record {}", record.id)
+            return
+        with self._queue_ledger_lock:
+            self._queued_sizes[id(record)] = size
+            self._queued_records += 1
+            self._queued_bytes += size
+            if self._queued_bytes > self._peak_queued_bytes:
+                self._peak_queued_bytes = self._queued_bytes
+            if size > self._largest_record_bytes:
+                self._largest_record_bytes = size
+
+    def _note_dequeued(self, item: Any) -> None:
+        """F-MEM-4: one record the writer took out of the queue."""
+
+        with self._queue_ledger_lock:
+            size = self._queued_sizes.pop(id(item), None)
+            if size is None:
+                return
+            self._queued_records = max(0, self._queued_records - 1)
+            self._queued_bytes = max(0, self._queued_bytes - size)
 
     def touch_session_soon(self) -> None:
         """Ask the writer to rewrite this session's row now, not at the next beat.
@@ -8318,6 +8434,10 @@ class RequestLogStore:
                     item = self._queue.get(timeout=_WRITER_POLL_SECONDS)
                 except queue.Empty:
                     item = None
+                if item is not None:
+                    # F-MEM-4: the record is the writer's now; the queue's own
+                    # bytes drop so writer_health reports what is waiting.
+                    self._note_dequeued(item)
                 if item is None:
                     if pending:
                         self._flush(pending, conn)
@@ -8375,6 +8495,7 @@ class RequestLogStore:
                     item = self._queue.get_nowait()
                 except queue.Empty:
                     break
+                self._note_dequeued(item)
                 if item is not None and item is not _STOP and item is not _TOUCH:
                     pending.append(item)
             if pending:
