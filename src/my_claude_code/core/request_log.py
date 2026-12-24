@@ -431,6 +431,20 @@ _TOUCH = object()
 _CLOSE_TIMEOUT_SECONDS = 10.0
 _CLOSE_SECONDS_PER_RECORD = 0.01
 _STATS_CACHE_TTL_SECONDS = 5.0
+# F-DB-6c: the count/pulse answers live in the same dict but keep their own
+# freshness, because they are the Requests page's 15-second poll. With the
+# five-second TTL every tick missed (the poll arrived 15 s after the compute):
+# measured 0.47-0.76 s of SQLite every 15 s on the live 1.03M-row log, 1.9-3.0
+# s of CPU a minute, and 0.62-0.76 s per tick on a 700k log. At 30 s a cached
+# answer is served to the default 15 s poll (the poll arriving 15 s after the
+# compute; the one 30 s after it recomputes), so the pulse runs at most once
+# every 30 s -- and once every 15 s at most for the 30 s option. What that
+# costs is detection lag, and it is visible: a cached answer is at most 30 s
+# old, and a row written just after a cached compute is first seen on the
+# first poll after the entry expires, at most TTL + one poll interval (30 s +
+# 15 s = 45 s at the default 15 s poll). The answer is still the exact payload
+# the statement produced; only its freshness changes.
+_COUNT_PULSE_CACHE_TTL_SECONDS = 30.0
 # Memory-mapped reads hand SQLite the operating system's page cache directly
 # instead of copying every page into the connection's own buffer. On the 4.5 GB
 # log this was measured against, that is the largest single win available
@@ -10194,14 +10208,16 @@ class RequestLogStore:
 
         Freshness only: what is stored is the exact payload the query
         produced. A dict is copied out, so a caller (the pulse route adds its
-        own fields) can never edit the cached copy.
+        own fields) can never edit the cached copy. The count/pulse answers
+        keep ``_COUNT_PULSE_CACHE_TTL_SECONDS`` (F-DB-6c), not the statistics
+        methods' five seconds: they are the Requests page's 15 s poll.
         """
         now = time.monotonic()
         with self._stats_lock:
             cached = self._stats_cache.get(cache_key)
             if cached is None:
                 return _CACHE_MISS
-            if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
+            if now - cached[0] < _COUNT_PULSE_CACHE_TTL_SECONDS:
                 self._stats_cache.move_to_end(cache_key)
                 value = cached[1]
                 return dict(value) if isinstance(value, dict) else value
@@ -10353,11 +10369,12 @@ class RequestLogStore:
         # One more row than the page, so "is there a next page" is answered
         # without a count. It is discarded before anything is rendered.
         fetch = limit if include_total else limit + 1
-        # 8.86.20: the page's own count joins the five-second stats cache. The
-        # cached value is the exact number the statement produced; only its
-        # freshness changes. A search's count (a body scan per row) and a
-        # search's matched rows are left out -- the search machinery already
-        # owns those answers and hands them to the page incrementally.
+        # 8.86.20: the page's own count joins the stats cache (the count/pulse
+        # entries keep F-DB-6c's 30 s TTL). The cached value is the exact
+        # number the statement produced; only its freshness changes. A search's
+        # count (a body scan per row) and a search's matched rows are left out
+        # -- the search machinery already owns those answers and hands them to
+        # the page incrementally.
         cacheable = include_total and matched is None and not (q or "").strip()
         count_key: str | None = None
         total: int | None = None
@@ -14849,11 +14866,13 @@ class RequestLogStore:
             exit=exit,
             matched=matched,
         )
-        # 8.86.20: the heartbeat joins the five-second stats cache -- the
-        # statement §5.3 measured at 364 ms warm, fired on every auto-refresh
-        # tick. The cached value is the exact payload the query produced, so
-        # only its freshness changes. A search's pulse is left to the search
-        # machinery, which hands it the new rows incrementally.
+        # 8.86.20: the heartbeat joins the stats cache -- the statement §5.3
+        # measured at 364 ms warm, fired on every auto-refresh tick. The cached
+        # value is the exact payload the query produced, so only its freshness
+        # changes; since F-DB-6c the count/pulse entries keep
+        # ``_COUNT_PULSE_CACHE_TTL_SECONDS`` (30 s) so the 15 s poll hits the
+        # cache instead of missing it every tick. A search's pulse is left to
+        # the search machinery, which hands it the new rows incrementally.
         cacheable = matched is None and not (q or "").strip()
         pulse_key: str | None = None
         if cacheable:
