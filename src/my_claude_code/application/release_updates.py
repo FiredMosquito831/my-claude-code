@@ -59,6 +59,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from contextlib import suppress
@@ -133,6 +134,7 @@ __all__ = [
     "active_update",
     "current_version",
     "get_release_status",
+    "get_release_status_cached",
     "perform_upgrade",
     "update_progress",
     "update_progress_path",
@@ -305,28 +307,95 @@ class _ReleaseCache:
         self._payload: dict[str, Any] | None = None
         self._checked_at: float | None = None
         self._error: str | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
         self.restart_required = False
         # True when the install was staged for shutdown rather than applied.
         self.staged_install = False
+
+    def is_fresh(self) -> bool:
+        """Whether the cached answer is inside the release cache's TTL."""
+
+        checked_at = self._checked_at
+        return checked_at is not None and time.time() - checked_at < _CACHE_TTL_SECONDS
+
+    def snapshot(self) -> tuple[dict[str, Any] | None, float | None, str | None]:
+        """The cached release answer as it stands, without waiting for a fetch."""
+
+        return self._payload, self._checked_at, self._error
+
+    def _store_fetch(
+        self,
+        payload: dict[str, Any] | None,
+        error: str | None,
+        *,
+        was_fresh: bool,
+    ) -> None:
+        if payload is not None or not was_fresh:
+            # Keep the last good payload when a refresh fails, so a
+            # transient network problem does not blank the version panel.
+            self._payload = payload if payload is not None else self._payload
+            self._checked_at = time.time()
+            self._error = error
 
     async def get(
         self, *, force: bool
     ) -> tuple[dict[str, Any] | None, float | None, str | None]:
         async with self._lock:
-            fresh = (
-                self._checked_at is not None
-                and time.time() - self._checked_at < _CACHE_TTL_SECONDS
-            )
+            fresh = self.is_fresh()
             if fresh and not force:
                 return self._payload, self._checked_at, self._error
             payload, error = await _fetch_latest_release()
-            if payload is not None or not fresh:
-                # Keep the last good payload when a refresh fails, so a
-                # transient network problem does not blank the version panel.
-                self._payload = payload if payload is not None else self._payload
-                self._checked_at = time.time()
-                self._error = error
+            self._store_fetch(payload, error, was_fresh=fresh)
             return self._payload, self._checked_at, self._error
+
+    def request_refresh(self) -> None:
+        """Start one background refresh when the cache is stale; never waits.
+
+        The refresh runs as a task on the running loop, at most one at a time,
+        and takes the same lock ``get`` holds, so it collapses with a forced
+        check instead of racing it. A fresh cache starts nothing. The update
+        rule is ``get``'s own: a failed fetch records the error (and keeps any
+        previous payload) rather than blanking the version panel.
+        """
+
+        if self.is_fresh():
+            return
+        current = self._refresh_task
+        if current is not None and not current.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._refresh_task = loop.create_task(self._refresh())
+
+    async def _refresh(self) -> None:
+        current = asyncio.current_task()
+        try:
+            async with self._lock:
+                fresh = self.is_fresh()
+                if fresh:
+                    return
+                payload, error = await _fetch_latest_release()
+                self._store_fetch(payload, error, was_fresh=fresh)
+        except asyncio.CancelledError:
+            raise
+        except (
+            Exception
+        ) as exc:  # pragma: no cover - _fetch_latest_release never raises
+            logger.debug("Background release refresh failed: {}", type(exc).__name__)
+        finally:
+            if self._refresh_task is current:
+                self._refresh_task = None
+
+    def cancel_refresh(self) -> None:
+        """Drop a pending background refresh (test reset, or a discarded cache)."""
+
+        task = self._refresh_task
+        self._refresh_task = None
+        if task is not None and not task.done():
+            with suppress(RuntimeError):
+                task.cancel()
 
 
 _CACHE = _ReleaseCache()
@@ -355,44 +424,88 @@ async def _fetch_latest_release() -> tuple[dict[str, Any] | None, str | None]:
     return payload, None
 
 
+#: Serialises one status build (the local metadata, receipt and settings reads,
+#: plus the consume-once deferred-upgrade receipt). ``_build_release_status``
+#: runs on a worker thread for every caller, so without this two concurrent
+#: requests could both read the pending receipt before either cleared it.
+_STATUS_LOCK = threading.Lock()
+
+
+def _build_release_status(
+    payload: dict[str, Any] | None,
+    checked_at: float | None,
+    error: str | None,
+) -> ReleaseStatus:
+    """Assemble the status document from the running package and a cached answer.
+
+    Synchronous and file-/metadata-bound, so callers run it in ``to_thread``.
+    ``payload`` is the last fetched release document or ``None`` when no
+    release is known: then ``latest`` stays ``None`` and ``update_available``
+    is never set -- an unknown latest is not reported as the running version
+    being current.
+    """
+
+    with _STATUS_LOCK:
+        running = current_version()
+        pending = pending_upgrade_result()
+        status = ReleaseStatus(
+            current=running,
+            checked_at=checked_at,
+            error=error,
+            restart_required=_CACHE.restart_required,
+            staged_install=_CACHE.staged_install,
+            pending_upgrade=pending,
+        )
+        _apply_desktop_shell_state(status)
+        # Track the real handoff cost: install budget + the operator's
+        # configured graceful-drain budget + a startup margin, so the
+        # dashboard's reconnect window follows the live setting rather than the
+        # default constant.
+        status.dashboard_reconnect_timeout_seconds = (
+            _UPGRADE_TIMEOUT_SECONDS
+            + get_settings().server_graceful_shutdown_seconds
+            + _DASHBOARD_RECONNECT_STARTUP_MARGIN_SECONDS
+        )
+        # A deferred helper writes this after the old process has exited. The
+        # first version-status response from the relaunched server carries the
+        # outcome to the dashboard, then consumes it so a historical success or
+        # failure does not become a permanent banner.
+        if pending is not None:
+            clear_pending_upgrade_result()
+        if payload is None:
+            return status
+        latest = str(payload.get("tag_name") or "").lstrip("vV") or None
+        status.latest = latest
+        status.release_url = payload.get("html_url")
+        status.release_name = payload.get("name")
+        status.release_notes = _release_notes(payload.get("body"))
+        status.published_at = payload.get("published_at")
+        status.update_available = is_newer(latest, running)
+        return status
+
+
 async def get_release_status(*, force: bool = False) -> ReleaseStatus:
     """Current version plus the latest published release, best effort."""
-    running = current_version()
     payload, checked_at, error = await _CACHE.get(force=force)
-    pending = pending_upgrade_result()
-    status = ReleaseStatus(
-        current=running,
-        checked_at=checked_at,
-        error=error,
-        restart_required=_CACHE.restart_required,
-        staged_install=_CACHE.staged_install,
-        pending_upgrade=pending,
-    )
-    _apply_desktop_shell_state(status)
-    # Track the real handoff cost: install budget + the operator's configured
-    # graceful-drain budget + a startup margin, so the dashboard's reconnect
-    # window follows the live setting rather than the default constant.
-    status.dashboard_reconnect_timeout_seconds = (
-        _UPGRADE_TIMEOUT_SECONDS
-        + get_settings().server_graceful_shutdown_seconds
-        + _DASHBOARD_RECONNECT_STARTUP_MARGIN_SECONDS
-    )
-    # A deferred helper writes this after the old process has exited. The first
-    # version-status response from the relaunched server carries the outcome to
-    # the dashboard, then consumes it so a historical success or failure does
-    # not become a permanent banner.
-    if pending is not None:
-        clear_pending_upgrade_result()
-    if payload is None:
-        return status
-    latest = str(payload.get("tag_name") or "").lstrip("vV") or None
-    status.latest = latest
-    status.release_url = payload.get("html_url")
-    status.release_name = payload.get("name")
-    status.release_notes = _release_notes(payload.get("body"))
-    status.published_at = payload.get("published_at")
-    status.update_available = is_newer(latest, running)
-    return status
+    return await asyncio.to_thread(_build_release_status, payload, checked_at, error)
+
+
+async def get_release_status_cached() -> ReleaseStatus:
+    """Answer the version panel now; refresh a stale release feed afterwards.
+
+    What ``GET /admin/api/version`` calls. The status is built from the running
+    package and whatever the release cache holds right now -- the running
+    version, the last fetched ``latest`` and its ``checked_at``, or ``latest``
+    ``None`` when nothing has been fetched yet, never the running version
+    passed off as the latest. When the cache is empty or older than its TTL a
+    single background refresh is started and this call does not wait for it;
+    the next request (or the forced check, which keeps awaiting its fetch)
+    sees the refreshed answer. The static and receipt reads happen on a worker.
+    """
+
+    _CACHE.request_refresh()
+    payload, checked_at, error = _CACHE.snapshot()
+    return await asyncio.to_thread(_build_release_status, payload, checked_at, error)
 
 
 def _apply_desktop_shell_state(status: ReleaseStatus) -> None:
@@ -1470,7 +1583,9 @@ async def perform_upgrade(*, no_restart: bool = False) -> UpgradeResult:
 def reset_cache_for_tests() -> None:
     """Clear cached release state so tests start from a known point."""
     global _CACHE
+    previous = _CACHE
     _CACHE = _ReleaseCache()
+    previous.cancel_refresh()
     reset_process_handoff_for_tests()
 
 

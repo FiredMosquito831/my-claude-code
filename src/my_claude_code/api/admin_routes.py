@@ -105,6 +105,7 @@ from my_claude_code.application.model_metadata import (
 )
 from my_claude_code.application.release_updates import (
     get_release_status,
+    get_release_status_cached,
     perform_upgrade,
 )
 from my_claude_code.application.search_jobs import (
@@ -6861,9 +6862,20 @@ async def clear_image_descriptions(
 
 @router.get("/admin/api/version")
 async def read_version(request: Request):
-    """Running version plus the latest published release, if reachable."""
+    """Running version now, plus the latest published release when it is known.
+
+    Answers from the release cache without waiting on the network (F-SW-5).
+    The first call of a process, or one after the cache's 6-hour TTL, used to
+    await a GitHub fetch -- 2.37 s in the dead-proxy probe -- while also doing
+    the running-version metadata lookup, the desktop-app receipt read and the
+    settings read on the event loop. Those reads now run on a worker, the
+    answer is built from the cache as it stands, and a stale cache starts one
+    background refresh. ``latest`` is null until a release has actually been
+    fetched; the running version is never reported as the latest.
+    """
+
     require_loopback_admin(request)
-    status = await get_release_status()
+    status = await get_release_status_cached()
     return status.as_dict()
 
 
