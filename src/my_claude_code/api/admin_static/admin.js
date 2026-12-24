@@ -530,7 +530,10 @@ async function apiWithTimeout(path, timeoutMs, options = {}) {
    - one tab per browser polls, and the others paint what it shares;
    - a poll never overlaps itself, gives up after twice its interval, and
      waits twice as long (capped) after a busy answer, an error or no answer,
-     until a clean answer puts it back on its interval. */
+     until a clean answer puts it back on its interval;
+   - the in-flight poll stays on the chosen interval while the server reports
+     rows in flight, and doubles it up to 10 s while it reports none (F-FE-2c);
+     the off-view badge keeps its 10 s. */
 const POLL_BUSY_HEADER = "x-mcc-busy";
 // Doubling stops here, unless the chosen interval is already longer.
 const POLL_BACKOFF_CAP_MS = 60000;
@@ -594,15 +597,33 @@ function pollBackoffDelay(base, failures) {
   return Math.min(Math.max(POLL_BACKOFF_CAP_MS, base), base * 2 ** Math.min(failures, 16));
 }
 
+// F-FE-2c: an idle-aware poll (the in-flight panel while nothing is in
+// flight) doubles its wait from the chosen interval up to this cap -- 10 s for
+// the 3 s default, never slower than a chosen longer interval. It only
+// applies to a clean answer that says `idle`; an active answer, an error, a
+// busy answer or a restart puts it back on the chosen interval.
+const POLL_IDLE_BACKOFF_MS = 10000;
+
+function pollIdleDelay(base, idleCount) {
+  if (idleCount <= 0) return base;
+  return Math.min(
+    Math.max(POLL_IDLE_BACKOFF_MS, base),
+    base * 2 ** Math.min(idleCount, 16),
+  );
+}
+
 /** A poll that schedules its next tick only after its answer.
  *
  * `intervalMs()` is read on every tick (0 means off); `run(timeoutMs)` makes
- * one poll and resolves `{ clean }`. Scheduling from the answer rather than on
- * a fixed clock is what makes overlap impossible: a server that holds a request
- * for twenty seconds used to collect six more from each tab, all answered in
- * the same second. A busy answer, an error or a timeout doubles the wait. */
+ * one poll and resolves `{ clean }`, plus `{ idle: true }` when a clean answer
+ * says there is nothing to follow right now. Scheduling from the answer rather
+ * than on a fixed clock is what makes overlap impossible: a server that holds
+ * a request for twenty seconds used to collect six more from each tab, all
+ * answered in the same second. A busy answer, an error or a timeout doubles
+ * the wait; a clean `idle` answer doubles it from the chosen interval up to
+ * the 10 s cap until something is active again. */
 function createPoller(intervalMs, run, options = {}) {
-  const poller = { timer: null, pending: false, failures: 0, delay: 0 };
+  const poller = { timer: null, pending: false, failures: 0, idle: 0, delay: 0 };
   const isLeader =
     typeof options.isLeader === "function"
       ? options.isLeader
@@ -624,26 +645,34 @@ function createPoller(intervalMs, run, options = {}) {
     }
     poller.pending = true;
     let clean = false;
+    let idle = false;
     try {
       const outcome = await run(Math.max(POLL_TIMEOUT_FLOOR_MS, 2 * base));
       clean = Boolean(outcome && outcome.clean);
+      idle = clean && Boolean(outcome && outcome.idle);
     } catch (_) {
       clean = false;
     } finally {
       poller.pending = false;
     }
     poller.failures = clean ? 0 : poller.failures + 1;
+    poller.idle = idle ? poller.idle + 1 : 0;
     // Re-armed while this one was out (a new interval, a new view): that
     // schedule stands.
     if (poller.timer != null) return;
     const next = intervalMs();
-    if (next > 0) schedule(pollBackoffDelay(next, poller.failures));
+    if (next > 0) {
+      let delay = pollBackoffDelay(next, poller.failures);
+      if (idle) delay = Math.max(delay, pollIdleDelay(next, poller.idle));
+      schedule(delay);
+    }
   }
   /** Back on the interval as it is now: a new setting, view or leader. */
   poller.restart = () => {
     if (poller.timer != null) window.clearTimeout(poller.timer);
     poller.timer = null;
     poller.failures = 0;
+    poller.idle = 0;
     const base = intervalMs();
     if (base > 0) schedule(base);
   };
@@ -49787,7 +49816,17 @@ async function pollInflight({ timeoutMs = 0 } = {}) {
   if (loadId !== inflightState.loadId) return { clean: !answer.busy };
   pollLeadership.share("inflight", { report: answer.data, limit });
   adoptInflightReport(answer.data, ownLimit);
-  return { clean: !answer.busy };
+  // F-FE-2c (owner Q10): on the Requests view, a clean reading with nothing
+  // in flight is idle -- the poller halves its pace up to 10 s until a row
+  // appears, and stays on the chosen interval while any row is active (or on
+  // the 10 s off-view badge, which is never idle-stretched).
+  const report = answer.data;
+  const active =
+    Boolean(report && report.enabled === true) &&
+    ((Number(report.total) || 0) > 0 ||
+      (Array.isArray(report.rows) && report.rows.length > 0));
+  const idle = state.activeView === "requests" && !active;
+  return { clean: !answer.busy, idle };
 }
 
 /** Another tab's reading, painted here as if this tab had asked for it. */

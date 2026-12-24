@@ -702,6 +702,72 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
       quietAfter: since(agentDoneMark, AGENT_JOB).length,
     };
 
+    /* ------------------------------ F-FE-2c: idle-aware in-flight poll */
+    // Back on Analytics with the default 3 s interval and nothing in flight:
+    // the panel's poller stretches 3 s -> 6 s -> 10 s -> 10 s.
+    SERVER.inflightRows = 0;
+    nav("requests");
+    await clock.advance(300);
+    mark = LOG.length;
+    await clock.advance(36000);
+    const idleInflight = since(mark, INFLIGHT);
+    out.inflightIdle = {
+      requests: brief(idleInflight),
+      gaps: idleInflight.slice(1).map((entry, index) => entry.t - idleInflight[index].t),
+      urls: [...new Set(idleInflight.map((entry) => entry.url))],
+    };
+
+    // Rows appear: back on the chosen 3 s immediately, and it stays there
+    // while any row is active.
+    SERVER.inflightRows = 3;
+    mark = LOG.length;
+    await clock.advance(13000);
+    const activeInflight = since(mark, INFLIGHT);
+    out.inflightActive = {
+      requests: brief(activeInflight),
+      gaps: activeInflight.slice(1).map((entry, index) => entry.t - activeInflight[index].t),
+    };
+
+    // Nothing in flight again: 3 s -> 6 s -> 10 s once more.
+    SERVER.inflightRows = 0;
+    mark = LOG.length;
+    await clock.advance(26000);
+    const idleAgain = since(mark, INFLIGHT);
+    out.inflightIdleAgain = {
+      requests: brief(idleAgain),
+      gaps: idleAgain.slice(1).map((entry, index) => entry.t - idleAgain[index].t),
+    };
+
+    // Hidden: 0 requests. Shown: one at once, then the idle cadence.
+    setHidden(true);
+    mark = LOG.length;
+    await clock.advance(12000);
+    const inflightHidden = since(mark, INFLIGHT).length;
+    const inflightShownAt = clock.elapsed();
+    setHidden(false);
+    await clock.advance(50);
+    const inflightAfterShow = since(mark, INFLIGHT).find(
+      (entry) => entry.t >= inflightShownAt,
+    );
+    out.inflightHidden = {
+      hidden: inflightHidden,
+      shownMs: inflightAfterShow ? inflightAfterShow.t - inflightShownAt : null,
+    };
+    await clock.advance(4000);
+
+    // Off the Requests view the badge keeps its 10 s even with nothing in
+    // flight (the idle stretch is the panel's, not the badge's).
+    nav("limits");
+    await clock.advance(100);
+    mark = LOG.length;
+    await clock.advance(31000);
+    const badgeIdle = since(mark, INFLIGHT);
+    out.inflightBadgeIdle = {
+      requests: brief(badgeIdle),
+      gaps: badgeIdle.slice(1).map((entry, index) => entry.t - badgeIdle[index].t),
+      urls: [...new Set(badgeIdle.map((entry) => entry.url))],
+    };
+
     out.scriptErrors = [...scriptErrors];
     out.consoleErrors = [...consoleErrors];
     out.clockErrors = clock.errors;

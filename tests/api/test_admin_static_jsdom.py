@@ -18277,3 +18277,47 @@ def test_a_failed_agent_job_read_keeps_its_three_second_retry_and_the_end_is_qui
     assert error["starts"][1] - error["starts"][0] == 3000
     assert _gaps(error["starts"]) == [3000] * (len(error["starts"]) - 1)
     assert adaptive_polls["agentDone"]["quietAfter"] == 0
+
+
+# ------------------------------------- F-FE-2c idle-aware in-flight poll
+
+
+def test_the_inflight_poll_stretches_while_idle_and_returns_to_three_seconds_when_active(
+    adaptive_polls,
+) -> None:
+    """F-FE-2c: the chosen 3 s interval is NOT replaced by a blanket slower
+    one. With nothing in flight the panel's poll doubles from 3 s to 6 s and
+    then 10 s; the moment a row is in flight it is back on 3 s."""
+
+    idle = adaptive_polls["inflightIdle"]
+    assert len(idle["requests"]) == 4
+    assert idle["gaps"] == [6000, 10000, 10000]
+    assert idle["urls"] == ["/admin/api/requests/in-flight?limit=50"]
+    assert all(request["concurrent"] == 1 for request in idle["requests"])
+
+    active = adaptive_polls["inflightActive"]
+    assert len(active["requests"]) == 4
+    assert active["gaps"] == [3000, 3000, 3000]
+    assert all(request["outcome"] == "ok" for request in active["requests"])
+
+    again = adaptive_polls["inflightIdleAgain"]
+    assert len(again["requests"]) == 3
+    assert again["gaps"] == [6000, 10000]
+
+
+def test_the_inflight_poll_is_zero_when_hidden_and_back_at_once_when_shown(
+    adaptive_polls,
+) -> None:
+    hidden = adaptive_polls["inflightHidden"]
+    assert hidden["hidden"] == 0
+    assert hidden["shownMs"] is not None
+    assert hidden["shownMs"] <= 50
+
+
+def test_the_inflight_badge_off_the_requests_view_keeps_its_ten_seconds(
+    adaptive_polls,
+) -> None:
+    badge = adaptive_polls["inflightBadgeIdle"]
+    assert len(badge["requests"]) == 3
+    assert badge["gaps"] == [10000, 10000]
+    assert badge["urls"] == ["/admin/api/requests/in-flight?limit=1"]
