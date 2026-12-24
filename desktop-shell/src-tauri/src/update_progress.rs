@@ -20,6 +20,43 @@
 
 use std::path::{Path, PathBuf};
 
+/// Thread-local read counters, compiled in only for this crate's tests.
+///
+/// The F-SH-1 changes are about how many times the tick reads the receipt and
+/// the installer transcript. A fake clock cannot show that; these counters do,
+/// per test thread, so parallel tests cannot see one another's reads. They are
+/// not in a release build.
+#[cfg(test)]
+pub(crate) mod test_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RECEIPT_READS: Cell<usize> = const { Cell::new(0) };
+        static LOG_TAIL_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        RECEIPT_READS.with(|count| count.set(0));
+        LOG_TAIL_READS.with(|count| count.set(0));
+    }
+
+    pub(crate) fn receipt_reads() -> usize {
+        RECEIPT_READS.with(Cell::get)
+    }
+
+    pub(crate) fn log_tail_reads() -> usize {
+        LOG_TAIL_READS.with(Cell::get)
+    }
+
+    pub(super) fn note_receipt_read() {
+        RECEIPT_READS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn note_log_tail_read() {
+        LOG_TAIL_READS.with(|count| count.set(count.get() + 1));
+    }
+}
+
 /// The directory the helper stages an update in, inside the configuration
 /// directory, as `application/release_updates.py` spells it.
 pub const STAGE_DIRNAME: &str = "updates";
@@ -248,6 +285,8 @@ pub fn tail_of(text: &str, max: usize) -> Vec<String> {
 pub fn read_log_tail(path: &str, max: usize) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
 
+    #[cfg(test)]
+    test_probe::note_log_tail_read();
     let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
     };
@@ -473,6 +512,17 @@ pub fn active_helper_in(
     contents: &str,
     alive: impl Fn(i64) -> Option<bool>,
 ) -> Option<ActiveHelper> {
+    active_helper_at(contents, alive, unix_now_secs())
+}
+
+/// The same, with the clock supplied so one tick can read the receipt once and
+/// derive both the helper fact and the narration from the same contents and
+/// the same instant.
+fn active_helper_at(
+    contents: &str,
+    alive: impl Fn(i64) -> Option<bool>,
+    now_secs: Option<i64>,
+) -> Option<ActiveHelper> {
     let value = latest_record(contents)?;
     // The helper's own word for "I have finished", written on every terminal
     // stage. The fast path for the ordinary ending.
@@ -495,13 +545,7 @@ pub fn active_helper_in(
     }
     let started = value.get("started_at").and_then(serde_json::Value::as_i64);
     let elapsed = started.and_then(|started| {
-        let now = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_secs(),
-        )
-        .ok()?;
+        let now = now_secs?;
         u64::try_from(now - started).ok()
     });
     Some(ActiveHelper {
@@ -519,6 +563,104 @@ pub fn active_helper_in(
 /// Read the receipt in `config_dir` and report a helper that is still working.
 pub fn active_helper(config_dir: &str) -> Option<ActiveHelper> {
     active_helper_in(&read_receipt(config_dir)?, pid_is_running)
+}
+
+/// The helper fact one read of the receipt yields, before it is mirrored into
+/// `controller::Helper`.
+///
+/// Mirrored for the same reason `Narration` is: `controller::step` is a pure
+/// function of plain data and knows nothing of files.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HelperReading {
+    /// No receipt, or a receipt that says nothing finished.
+    None,
+    /// A helper process is alive right now; this is its `describe()` sentence.
+    Alive { stage: String },
+    /// The helper wrote a terminal stage and is gone; this is that stage's
+    /// `describe()` sentence and how long ago the record was written.
+    Finished {
+        stage: String,
+        seconds_ago: Option<f64>,
+    },
+}
+
+/// The helper reading `contents` describes, identical to what
+/// `active_helper_in` followed by `read_stage_with_age` derived from two reads
+/// of the same bytes.
+fn helper_reading_at(
+    contents: Option<&str>,
+    alive: impl Fn(i64) -> Option<bool>,
+    now_unix: Option<f64>,
+    now_secs: Option<i64>,
+    age_fallback: impl FnOnce() -> Option<f64>,
+) -> HelperReading {
+    let Some(contents) = contents else {
+        return HelperReading::None;
+    };
+    if let Some(helper) = active_helper_at(contents, &alive, now_secs) {
+        return HelperReading::Alive {
+            stage: helper.describe(),
+        };
+    }
+    let Some(stage) = latest_stage(contents) else {
+        return HelperReading::None;
+    };
+    if !stage.is_terminal() {
+        return HelperReading::None;
+    }
+    let seconds_ago = seconds_since_last_record_at(contents, now_unix).or_else(age_fallback);
+    HelperReading::Finished {
+        stage: stage.describe(),
+        seconds_ago,
+    }
+}
+
+/// One read of the update receipt, and everything a fresh tick derives from
+/// it: the helper fact and the narration.
+///
+/// The fresh tick used to read `progress.json` two or three times (the liveness
+/// check, the stage-and-age check, and the narration each opened the file).
+/// The bytes were the same file a millisecond apart, so the tick now opens it
+/// once and derives all of it from the one snapshot. The answers are the same
+/// as the separate readers gave for the same contents; `helper_reading_at` and
+/// `narration` are what the tests hold to that.
+pub struct ReceiptSnapshot {
+    contents: Option<String>,
+    now_unix: Option<f64>,
+    now_secs: Option<i64>,
+}
+
+impl ReceiptSnapshot {
+    /// Read the receipt in `config_dir` once.
+    pub fn read(config_dir: &str) -> Self {
+        let (now_unix, now_secs) = unix_clock();
+        Self {
+            contents: read_receipt(config_dir),
+            now_unix,
+            now_secs,
+        }
+    }
+
+    /// The helper fact, from this snapshot's one read.
+    pub fn helper(&self, config_dir: &str) -> HelperReading {
+        helper_reading_at(
+            self.contents.as_deref(),
+            pid_is_running,
+            self.now_unix,
+            self.now_secs,
+            || receipt_age_seconds(config_dir),
+        )
+    }
+
+    /// The narration, from this snapshot's one read.
+    pub fn narration(&self) -> Narration {
+        let Some(contents) = self.contents.as_deref() else {
+            return Narration::default();
+        };
+        narration_of(contents, self.now_unix, |path| {
+            read_log_tail(path, LOG_TAIL_LINES)
+        })
+    }
 }
 
 /// Everything the window needs to narrate an update, read once per tick.
@@ -651,11 +793,16 @@ pub fn read_stage_with_age(config_dir: &str) -> Option<(Stage, Option<f64>)> {
 /// and never a negative number: a clock that has moved backwards would
 /// otherwise read as a helper that finishes in the future.
 pub fn seconds_since_last_record(contents: &str) -> Option<f64> {
+    seconds_since_last_record_at(contents, unix_now())
+}
+
+/// The same, with the clock supplied so a snapshot and a separate reader agree.
+fn seconds_since_last_record_at(contents: &str, now: Option<f64>) -> Option<f64> {
     let stamp = latest_record(contents)?
         .get("at")
         .and_then(serde_json::Value::as_str)
         .and_then(parse_iso8601_utc)?;
-    let now = unix_now()?;
+    let now = now?;
     Some((now - stamp).max(0.0))
 }
 
@@ -676,10 +823,30 @@ fn receipt_age_seconds(config_dir: &str) -> Option<f64> {
 
 /// Now, as seconds since the Unix epoch.
 fn unix_now() -> Option<f64> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|since| since.as_secs_f64())
+    unix_clock().0
+}
+
+/// Now, as both the fractional seconds the narration measures and the whole
+/// seconds the helper's elapsed count uses, from one reading of the clock.
+fn unix_clock() -> (Option<f64>, Option<i64>) {
+    let Ok(since) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return (None, None);
+    };
+    (
+        Some(since.as_secs_f64()),
+        i64::try_from(since.as_secs()).ok(),
+    )
+}
+
+/// Now, as whole seconds since the Unix epoch.
+fn unix_now_secs() -> Option<i64> {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+    .ok()
 }
 
 /// Parse the one timestamp shape the helper writes: round-trip ISO 8601 in
@@ -784,6 +951,8 @@ fn days_from_civil(year: i32, month: i32, day: i32) -> i32 {
 fn read_receipt(config_dir: &str) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
+    #[cfg(test)]
+    test_probe::note_receipt_read();
     let path = progress_path(config_dir);
     let mut file = std::fs::File::open(&path).ok()?;
     let metadata = file.metadata().ok()?;
@@ -1374,5 +1543,278 @@ mod tests {
             narration(&directory.to_string_lossy()),
             Narration::default()
         );
+    }
+
+    // -- F-SH-1a: one read of the receipt per fresh tick --------------------
+
+    /// The old two-read derivation, kept as the oracle: `active_helper`, then
+    /// `read_stage_with_age`, both at the same fixed clock.
+    fn oracle_helper_reading(
+        contents: Option<&str>,
+        alive: impl Fn(i64) -> Option<bool>,
+        now_unix: Option<f64>,
+        now_secs: Option<i64>,
+        age_fallback: impl FnOnce() -> Option<f64>,
+    ) -> HelperReading {
+        let Some(contents) = contents else {
+            return HelperReading::None;
+        };
+        if let Some(helper) = active_helper_at(contents, &alive, now_secs) {
+            return HelperReading::Alive {
+                stage: helper.describe(),
+            };
+        }
+        let Some(stage) = latest_stage(contents) else {
+            return HelperReading::None;
+        };
+        if !stage.is_terminal() {
+            return HelperReading::None;
+        }
+        let age = seconds_since_last_record_at(contents, now_unix).or_else(age_fallback);
+        HelperReading::Finished {
+            stage: stage.describe(),
+            seconds_ago: age,
+        }
+    }
+
+    #[test]
+    fn the_snapshot_helper_is_the_two_read_derivation_on_every_receipt_shape() {
+        let now = 1_789_085_000.0;
+        let now_secs = 1_789_085_000;
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "live helper",
+                format!(
+                    "{{\"stage\":\"installing\",\"message\":\"Installing the new version.\",\
+                     \"helper_pid\":4242,\"helper_done\":false,\"version\":\"6.58.3\",\
+                     \"started_at\":{}}}",
+                    now_secs - 42
+                ),
+            ),
+            (
+                "live helper, pid cannot be checked",
+                "{\"stage\":\"installing\",\"helper_pid\":9999,\"helper_done\":false}".to_owned(),
+            ),
+            (
+                "dead pid mid-install is not a finished helper",
+                "{\"stage\":\"installing\",\"helper_pid\":5050,\"helper_done\":false}".to_owned(),
+            ),
+            (
+                "terminal with a stamp",
+                "{\"stage\":\"done\",\"message\":\"6.73.0 is installed.\",\
+                 \"helper_pid\":4242,\"helper_done\":true,\"at\":\"2020-01-01T00:00:00Z\"}"
+                    .to_owned(),
+            ),
+            (
+                "terminal without a stamp",
+                "{\"stage\":\"recovered\",\"helper_pid\":4242,\"helper_done\":true}".to_owned(),
+            ),
+            (
+                "non-terminal stage with no pid",
+                "{\"stage\":\"installing\",\"message\":\"Installing.\"}".to_owned(),
+            ),
+            ("no stage", "{\"message\":\"no stage here\"}".to_owned()),
+            ("garbage", "not json".to_owned()),
+            ("empty", String::new()),
+        ];
+        for (what, contents) in cases {
+            let pid_alive = |pid: i64| match pid {
+                4242 => Some(true),
+                5050 => Some(false),
+                _ => None,
+            };
+            let snapshot = helper_reading_at(
+                Some(&contents),
+                pid_alive,
+                Some(now),
+                Some(now_secs),
+                || Some(12.5),
+            );
+            let oracle = oracle_helper_reading(
+                Some(&contents),
+                pid_alive,
+                Some(now),
+                Some(now_secs),
+                || Some(12.5),
+            );
+            assert_eq!(snapshot, oracle, "{what}");
+        }
+        // ...and no receipt is no helper, with the age fallback never asked.
+        let none = helper_reading_at(
+            None,
+            |_| Some(true),
+            Some(now),
+            Some(now_secs),
+            || panic!("no receipt has no file age to ask about"),
+        );
+        assert_eq!(none, HelperReading::None);
+    }
+
+    fn scratch_config(name: &str) -> (std::path::PathBuf, String) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after 1970")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("mcc-shell-{name}-{stamp}"));
+        std::fs::create_dir_all(directory.join(STAGE_DIRNAME)).expect("scratch directory");
+        let path = directory.to_string_lossy().into_owned();
+        (directory, path)
+    }
+
+    #[test]
+    fn one_snapshot_reads_the_receipt_once_and_feeds_both_facts() {
+        let (directory, config_dir) = scratch_config("snapshot-once");
+        let log = directory.join("install.log");
+        std::fs::write(
+            &log,
+            "Resolved 101 packages\nPreparing packages\nInstalling\n",
+        )
+        .expect("wrote the transcript");
+        let log_path = log.to_string_lossy().replace('\\', "/");
+        let receipt = format!(
+            "{{\"stage\":\"installing\",\"message\":\"Installing 6.71.0.\",\
+             \"helper_pid\":{},\"helper_done\":false,\"version\":\"6.71.0\",\
+             \"started_at\":1,\"log\":\"{log_path}\"}}\n",
+            std::process::id()
+        );
+        std::fs::write(
+            directory.join(STAGE_DIRNAME).join(PROGRESS_FILENAME),
+            receipt,
+        )
+        .expect("wrote the receipt");
+
+        test_probe::reset();
+        let snapshot = ReceiptSnapshot::read(&config_dir);
+        assert_eq!(test_probe::receipt_reads(), 1, "one read opens the receipt");
+        let helper = snapshot.helper(&config_dir);
+        let narration = snapshot.narration();
+        assert_eq!(
+            test_probe::receipt_reads(),
+            1,
+            "deriving the helper and the narration must not read again"
+        );
+        assert_eq!(test_probe::log_tail_reads(), 1);
+        assert!(matches!(helper, HelperReading::Alive { .. }), "{helper:?}");
+        assert_eq!(narration.stages.len(), 1);
+        assert_eq!(narration.log_path.as_deref(), Some(log_path.as_str()));
+        assert_eq!(narration.log_tail.len(), 3, "{:?}", narration.log_tail);
+        assert_eq!(
+            narration.log_tail.last().map(String::as_str),
+            Some("Installing")
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn the_snapshot_agrees_with_the_separate_readers_on_disk() {
+        let (directory, config_dir) = scratch_config("snapshot-agrees");
+        let log = directory.join("install.log");
+        std::fs::write(&log, "first line\nlast line\n").expect("wrote the transcript");
+        let log_path = log.to_string_lossy().replace('\\', "/");
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "live helper",
+                format!(
+                    "{{\"stage\":\"installing\",\"message\":\"Installing the new version.\",\
+                     \"helper_pid\":{},\"helper_done\":false,\"version\":\"6.71.0\",\
+                     \"log\":\"{log_path}\"}}\n",
+                    std::process::id()
+                ),
+            ),
+            (
+                "old terminal record",
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"6.71.0 is installed.\",\
+                     \"helper_pid\":{},\"helper_done\":true,\
+                     \"at\":\"2020-01-01T00:00:00Z\",\"log\":\"{log_path}\"}}\n",
+                    std::process::id()
+                ),
+            ),
+            (
+                "undated recent terminal record (mtime age)",
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"6.71.0 is installed.\",\
+                     \"helper_pid\":{},\"helper_done\":true,\"log\":\"{log_path}\"}}\n",
+                    std::process::id()
+                ),
+            ),
+        ];
+        for (what, receipt) in cases {
+            std::fs::write(
+                directory.join(STAGE_DIRNAME).join(PROGRESS_FILENAME),
+                &receipt,
+            )
+            .expect("wrote the receipt");
+            let snapshot = ReceiptSnapshot::read(&config_dir);
+            let helper = snapshot.helper(&config_dir);
+            let snap_narration = snapshot.narration();
+
+            let old_helper = match active_helper(&config_dir) {
+                Some(helper) => HelperReading::Alive {
+                    stage: helper.describe(),
+                },
+                None => match read_stage_with_age(&config_dir) {
+                    Some((stage, age)) if stage_is_terminal(&stage) => HelperReading::Finished {
+                        stage: stage.describe(),
+                        seconds_ago: age,
+                    },
+                    _ => HelperReading::None,
+                },
+            };
+            match (&helper, &old_helper) {
+                (HelperReading::Alive { stage: a }, HelperReading::Alive { stage: b }) => {
+                    // The elapsed count is a whole second taken from the
+                    // clock; the two readings can straddle a tick boundary.
+                    assert!(
+                        a.starts_with("Updating to 6.71.0... (installer running"),
+                        "{what}: {a}"
+                    );
+                    assert!(
+                        b.starts_with("Updating to 6.71.0... (installer running"),
+                        "{what}: {b}"
+                    );
+                }
+                (
+                    HelperReading::Finished {
+                        stage: a,
+                        seconds_ago: aga,
+                    },
+                    HelperReading::Finished {
+                        stage: b,
+                        seconds_ago: agb,
+                    },
+                ) => {
+                    assert_eq!(a, b, "{what}");
+                    match (aga, agb) {
+                        (Some(x), Some(y)) => assert!((x - y).abs() < 5.0, "{what}: {x} vs {y}"),
+                        (None, None) => {}
+                        other => panic!("{what}: age disagrees {other:?}"),
+                    }
+                }
+                (a, b) => assert_eq!(a, b, "{what}"),
+            }
+            let old_narration = narration(&config_dir);
+            assert_eq!(snap_narration.stages, old_narration.stages, "{what}");
+            assert_eq!(snap_narration.log_path, old_narration.log_path, "{what}");
+            assert_eq!(snap_narration.log_tail, old_narration.log_tail, "{what}");
+            assert_eq!(
+                snap_narration.helper_pid, old_narration.helper_pid,
+                "{what}"
+            );
+            match (
+                snap_narration.elapsed_seconds,
+                old_narration.elapsed_seconds,
+            ) {
+                (Some(x), Some(y)) => assert!((x - y).abs() < 2.0, "{what}: {x} vs {y}"),
+                (None, None) => {}
+                other => panic!("{what}: elapsed disagrees {other:?}"),
+            }
+        }
+        // No receipt at all.
+        std::fs::remove_file(directory.join(STAGE_DIRNAME).join(PROGRESS_FILENAME)).ok();
+        let snapshot = ReceiptSnapshot::read(&config_dir);
+        assert_eq!(snapshot.helper(&config_dir), HelperReading::None);
+        assert_eq!(snapshot.narration(), Narration::default());
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

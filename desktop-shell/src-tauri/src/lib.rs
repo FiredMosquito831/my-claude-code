@@ -1603,7 +1603,13 @@ impl Lifecycle {
             .map(|status| status.config_dir.clone())
             .or_else(last_config_dir);
         if let Some(directory) = directory {
-            self.helper = helper_state(&directory);
+            // F-SH-1a: one read of the receipt feeds both facts the tick
+            // needs. It used to be read two or three times per fresh tick --
+            // once for liveness, again for the stage and age, and again for
+            // the narration -- and the shell only ever meant "what does
+            // progress.json say now".
+            let snapshot = update_progress::ReceiptSnapshot::read(&directory);
+            self.helper = helper_from_reading(snapshot.helper(&directory));
             // And everything the update is saying about itself, on the same
             // tick and from the same file. 6.71.0: the window shows the stage
             // timeline and the installer's own last lines rather than one
@@ -1611,7 +1617,7 @@ impl Lifecycle {
             // progress document -- rather than through `--print-status`, which
             // is the command that cannot answer during the very minutes this
             // exists to narrate (spec F9, decision Q7).
-            self.update = update_narration(&directory);
+            self.update = update_narration_of(snapshot.narration());
         }
     }
 
@@ -1887,8 +1893,7 @@ fn status_server_pid(status: &Status) -> Option<i64> {
 /// Mirrored into the controller's own plain types rather than handed over as
 /// the reader module's, for the same reason `ChildExit` is: `controller::step`
 /// is a pure function of plain data.
-fn update_narration(config_dir: &str) -> controller::UpdateNarration {
-    let narration: update_progress::Narration = update_progress::narration(config_dir);
+fn update_narration_of(narration: update_progress::Narration) -> controller::UpdateNarration {
     controller::UpdateNarration {
         stages: narration
             .stages
@@ -1904,6 +1909,22 @@ fn update_narration(config_dir: &str) -> controller::UpdateNarration {
         log_tail: narration.log_tail,
         helper_pid: narration.helper_pid,
         elapsed_seconds: narration.elapsed_seconds,
+    }
+}
+
+/// The controller's helper fact from update_progress's reading of the receipt.
+fn helper_from_reading(reading: update_progress::HelperReading) -> controller::Helper {
+    match reading {
+        update_progress::HelperReading::None => controller::Helper::None,
+        update_progress::HelperReading::Alive { stage } => {
+            controller::Helper::Alive { stage: Some(stage) }
+        }
+        update_progress::HelperReading::Finished { stage, seconds_ago } => {
+            controller::Helper::Finished {
+                stage: Some(stage),
+                seconds_ago,
+            }
+        }
     }
 }
 
@@ -2768,5 +2789,110 @@ mod tests {
             )),
             Some(4242)
         );
+    }
+
+    // -- F-SH-1a / F-SH-1b: the fresh tick's receipt and transcript reads ---
+
+    /// A Lifecycle attached to a scratch configuration directory holding
+    /// `receipt` and an installer transcript the receipt names.
+    fn lifecycle_with_receipt(
+        name: &str,
+        receipt: impl FnOnce(&str) -> String,
+        transcript: &str,
+    ) -> (std::path::PathBuf, String, Lifecycle) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after 1970")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("mcc-shell-lib-{name}-{stamp}"));
+        let updates = directory.join("updates");
+        std::fs::create_dir_all(&updates).expect("scratch updates directory");
+        let log = updates.join("install-test.log");
+        std::fs::write(&log, transcript).expect("scratch transcript");
+        let log_path = log.to_string_lossy().replace('\\', "/");
+        let config_dir = directory.to_string_lossy().into_owned();
+        std::fs::write(updates.join("progress.json"), receipt(&log_path)).expect("scratch receipt");
+        let mut document = status::sample_json();
+        document["config_dir"] = serde_json::json!(config_dir);
+        document["server_log"] = serde_json::json!(log_path);
+        let status = status::parse_status(&document.to_string()).expect("sample parses");
+        let mut life = Lifecycle::new();
+        life.status = Some(status);
+        (directory, log_path, life)
+    }
+
+    #[test]
+    fn a_fresh_tick_with_a_live_helper_reads_the_receipt_once_and_still_tails_the_log() {
+        let (directory, _log_path, mut life) = lifecycle_with_receipt(
+            "alive",
+            |log| {
+                format!(
+                    "{{\"stage\":\"installing\",\"message\":\"Installing the new version.\",\
+                     \"helper_pid\":{},\"helper_done\":false,\"version\":\"8.96.13\",\
+                     \"log\":\"{log}\"}}\n",
+                    std::process::id()
+                )
+            },
+            "Resolved 101 packages\nInstalling\n",
+        );
+        update_progress::test_probe::reset();
+        life.refresh_helper();
+        assert_eq!(
+            update_progress::test_probe::receipt_reads(),
+            1,
+            "the fresh tick opens progress.json once, not once per reader"
+        );
+        assert_eq!(update_progress::test_probe::log_tail_reads(), 1);
+        assert!(
+            matches!(life.helper, controller::Helper::Alive { .. }),
+            "{:?}",
+            life.helper
+        );
+        assert_eq!(
+            life.update.log_tail,
+            vec!["Resolved 101 packages".to_owned(), "Installing".to_owned()]
+        );
+        assert_eq!(life.update.stages.len(), 1);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_fresh_tick_with_a_finished_helper_reads_the_receipt_once() {
+        let (directory, _log_path, mut life) = lifecycle_with_receipt(
+            "finished",
+            |log| {
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"8.96.13 is installed.\",\
+                     \"helper_pid\":{},\"helper_done\":true,\
+                     \"at\":\"2020-01-01T00:00:00Z\",\"log\":\"{log}\"}}\n",
+                    std::process::id()
+                )
+            },
+            "Resolved 101 packages\n",
+        );
+        update_progress::test_probe::reset();
+        life.refresh_helper();
+        assert_eq!(
+            update_progress::test_probe::receipt_reads(),
+            1,
+            "three separate readers became one snapshot read"
+        );
+        assert!(
+            matches!(
+                life.helper,
+                controller::Helper::Finished {
+                    seconds_ago: Some(_),
+                    ..
+                }
+            ),
+            "{:?}",
+            life.helper
+        );
+        assert_eq!(life.update.stages.len(), 1);
+        assert!(
+            life.update.log_path.as_deref().is_some(),
+            "the narration still names the transcript"
+        );
+        std::fs::remove_dir_all(&directory).ok();
     }
 }
