@@ -33,6 +33,7 @@ from my_claude_code.core.keepalive_tally import (
     current_keepalive_tally,
 )
 from my_claude_code.core.request_tasks import note_serving_task, note_stream_chunk
+from my_claude_code.core.sse_buffer import SseFrameScanner
 from my_claude_code.core.stop_deadline import stop_deadline
 from my_claude_code.core.trace import close_stream_input, trace_event
 
@@ -105,10 +106,10 @@ class _OpenBlockTracker:
     stream.
     """
 
-    __slots__ = ("_frame", "_in_message", "_tail")
+    __slots__ = ("_frame", "_in_message", "_scanner")
 
     def __init__(self) -> None:
-        self._tail = ""
+        self._scanner = SseFrameScanner(normalize_crlf=False)
         self._in_message = False
         self._frame: str | None = None
 
@@ -119,15 +120,16 @@ class _OpenBlockTracker:
         return self._frame
 
     def feed(self, chunk: str) -> None:
-        text = self._tail + chunk if self._tail else chunk
-        if "\r" in text:
-            text = text.replace("\r\n", "\n").replace("\r", "\n")
-        end = text.rfind("\n\n")
-        if end < 0:
-            self._tail = text
-            return
-        self._tail = text[end + 2 :]
-        for frame in text[:end].split("\n\n"):
+        # F-ST-3: frames mode only. The old loop concatenated ``self._tail + chunk``
+        # and re-ran two CR replacements, ``rfind`` and ``split`` over the whole
+        # pending tail on every chunk -- quadratic in an unterminated frame
+        # (65 ms per MB of 8 KiB chunks on this machine). The old tail was always
+        # LF-only (it was normalised before being stored), so a CRLF pair can
+        # never straddle the boundary and each chunk normalises on its own; the
+        # framing then goes through SseFrameScanner, linear in the bytes.
+        if "\r" in chunk:
+            chunk = chunk.replace("\r\n", "\n").replace("\r", "\n")
+        for frame in self._scanner.feed(chunk):
             frame = frame.strip("\n")
             if frame:
                 self._observe(frame)
