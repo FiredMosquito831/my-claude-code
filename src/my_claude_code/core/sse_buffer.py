@@ -62,10 +62,27 @@ class SseFrameScanner:
         """Append one chunk and return the frames it completed, in order."""
         if not text:
             return []
+        delimiter = self._delimiter
+        if not self._normalize_crlf and not self._parts:
+            # F-ST-2b: the common shape -- no pending text, one or more whole
+            # frames (or plain text) in this chunk. There is no junction for a
+            # delimiter to finish at, so a single C-level split reproduces the
+            # old string loop exactly: every piece before the last delimiter is
+            # a frame, and a trailing remainder is kept as the pending text.
+            # This is the path a frame-per-chunk stream takes for every event;
+            # the general scanner below was ~1.2 us/event slower on it.
+            pieces = text.split(delimiter)
+            if len(pieces) == 1:
+                self._parts.append(text)
+                return []
+            frames = pieces[:-1]
+            remainder = pieces[-1]
+            if remainder:
+                self._parts.append(remainder)
+            return frames
         if self._normalize_crlf:
             self._join_split_crlf(text)
             text = text.replace("\r\n", "\n")
-        delimiter = self._delimiter
         # A delimiter can finish at the junction when the pending text ends
         # with the delimiter's head and this chunk supplies only its tail --
         # which may be shorter than the whole delimiter (a one-byte chunk that

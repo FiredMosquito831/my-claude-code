@@ -446,6 +446,35 @@ def test_every_reader_is_linear_on_an_unterminated_frame() -> None:
     assert relay_ms < 2000, f"the relay took {relay_ms:.0f} ms at 4 MiB"
 
 
+def test_whole_chunk_fast_path_keeps_the_old_split_semantics() -> None:
+    """F-ST-2b: with no pending text a chunk is split in one C-level call."""
+    scanner = SseFrameScanner()
+    assert scanner.feed("a\n\nb\n\n") == ["a", "b"]
+    assert scanner.pending == ""
+    assert scanner.feed("\n\n") == [""]
+    assert scanner.pending == ""
+    assert scanner.feed("c\n\ntail") == ["c"]
+    assert scanner.pending == "tail"
+    # A pending remainder goes through the general junction scan.
+    assert scanner.feed(" more\n\n") == ["tail more"]
+    assert scanner.pending == ""
+    assert scanner.feed("p\n\nq") == ["p"]
+    assert scanner.feed("\n\nr") == ["q"]
+    assert scanner.pending == "r"
+    assert scanner.feed("\n\n") == ["r"]
+    assert scanner.pending == ""
+    # A one-newline delimiter takes the same fast path.
+    lines = SseFrameScanner("\n")
+    assert lines.feed("line1\nline2\n") == ["line1", "line2"]
+    assert lines.pending == ""
+    assert lines.feed("line3") == []
+    assert lines.feed("\nline4\n") == ["line3", "line4"]
+    # CRLF normalisation must not take the raw fast path.
+    crlf = SseFrameScanner(normalize_crlf=True)
+    assert crlf.feed("a\r\nb\r\n\r\n") == ["a\nb"]
+    assert crlf.pending == ""
+
+
 # ------------------------------------------------------------------ helpers
 
 
