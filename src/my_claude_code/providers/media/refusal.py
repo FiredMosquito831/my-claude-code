@@ -28,6 +28,7 @@ from my_claude_code.providers.base import ProviderConfig
 from my_claude_code.providers.runtime.masked_refusal import masked_refusal_failure
 
 from .leaf import MediaLeaf, surfaces_serve
+from .leases import MediaLeases, leased_stream
 
 
 class _RefusedMedia:
@@ -61,6 +62,8 @@ class MediaRefusalNode:
         self._config = config
         self._surfaces = surfaces
         self._message = message
+        # F-MEM-3: owns no client, but the registry retires every node alike.
+        self._leases = MediaLeases(self.cleanup, name=f"media:{provider_id}")
 
     @property
     def provider_id(self) -> str:
@@ -87,7 +90,7 @@ class MediaRefusalNode:
     def execute(
         self, attempt: MediaAttempt, *, request_id: str | None = None
     ) -> AsyncIterator[MediaChunk]:
-        return _RefusedMedia(self._message)
+        return leased_stream(self._leases, _RefusedMedia(self._message))
 
     def leaf_for(self, key_index: int, proxy_label: str | None) -> MediaLeaf | None:
         return None

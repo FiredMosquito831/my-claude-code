@@ -41,6 +41,7 @@ from my_claude_code.providers.credential_rotation import (
 from my_claude_code.providers.http import maybe_await_aclose
 
 from .leaf import MediaLeaf, MediaNode
+from .leases import MediaLeases, leased_stream
 
 
 class MediaKeyPool:
@@ -62,6 +63,10 @@ class MediaKeyPool:
         self._key_labels = tuple(key_labels)
         self._provider_id = provider_id
         self._routes_around_model = routes_around_model
+        # F-MEM-3: retired by the registry; closed once no stream holds a lease.
+        self._leases = MediaLeases(
+            self.cleanup, name=f"media-pool:{provider_id or 'unknown'}"
+        )
 
     @property
     def credential_label(self) -> str | None:
@@ -128,7 +133,9 @@ class MediaKeyPool:
     def execute(
         self, attempt: MediaAttempt, *, request_id: str | None = None
     ) -> AsyncIterator[MediaChunk]:
-        return self._execute_with_rotation(attempt, request_id=request_id)
+        return leased_stream(
+            self._leases, self._execute_with_rotation(attempt, request_id=request_id)
+        )
 
     async def _execute_with_rotation(
         self, attempt: MediaAttempt, *, request_id: str | None

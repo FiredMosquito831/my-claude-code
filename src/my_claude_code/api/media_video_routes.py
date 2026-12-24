@@ -665,6 +665,8 @@ async def retrieve_video(
             )
         except Exception as exc:
             return _failure_response(exc)
+        finally:
+            await client.release()
         return JSONResponse(video_object(updated, upstream))
     finally:
         await lease.release()
@@ -709,6 +711,8 @@ async def delete_video(
                 )
             except Exception as exc:
                 return _failure_response(exc)
+            finally:
+                await client.release()
         await asyncio.to_thread(store.delete_media_job, video_id)
     finally:
         await lease.release()
@@ -718,20 +722,28 @@ async def delete_video(
 # ------------------------------------------------------------------ content
 
 
-async def _abandon(download: MediaDownload, tee: MediaFileTee | None) -> None:
+async def _abandon(
+    download: MediaDownload,
+    tee: MediaFileTee | None,
+    release: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     """A download that did not finish: close the host, drop the partial copy."""
     try:
         await download.close()
     except Exception as exc:
         logger.debug("MEDIA JOB: download close failed: {}", type(exc).__name__)
-    if tee is not None:
-        await asyncio.to_thread(tee.abort)
+    finally:
+        if tee is not None:
+            await asyncio.to_thread(tee.abort)
+        if release is not None:
+            await release()
 
 
 async def _content_body(
     download: MediaDownload,
     tee: MediaFileTee | None,
     finished: Callable[[MediaFileTee], Awaitable[None]],
+    release: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncIterator[bytes]:
     """Forward the host's bytes as they come; hash (and keep) them off the loop.
 
@@ -756,17 +768,21 @@ async def _content_body(
         complete = True
     finally:
         if complete:
-            await download.close()
-            if tee is not None:
-                try:
-                    await finished(tee)
-                except Exception as exc:
-                    logger.warning(
-                        "MEDIA JOB: could not record the downloaded video: {}",
-                        type(exc).__name__,
-                    )
+            try:
+                await download.close()
+                if tee is not None:
+                    try:
+                        await finished(tee)
+                    except Exception as exc:
+                        logger.warning(
+                            "MEDIA JOB: could not record the downloaded video: {}",
+                            type(exc).__name__,
+                        )
+            finally:
+                if release is not None:
+                    await release()
         else:
-            asyncio.ensure_future(_abandon(download, tee))
+            asyncio.ensure_future(_abandon(download, tee, release))
 
 
 async def _open_download(
@@ -880,50 +896,60 @@ async def _content(
     client = _client_for(settings, media, job, wire)
     if isinstance(client, JSONResponse):
         return client
-    opened = await _open_download(
-        store,
-        client,
-        job,
-        variant=variant,
-        query=query,
-        request_id=request_id,
-        wire=wire,
-        pricing=media_pricing(settings),
-    )
-    if isinstance(opened, JSONResponse):
-        return opened
-    download = opened
-    mime = _base_type(download.content_type)
-    tee: MediaFileTee | None = None
-    if variant == "video":
-        keep = bool(getattr(settings, "media_store_enabled", False))
-        root = media_root(store.db_path) if keep else None
-        try:
-            tee = await asyncio.to_thread(MediaFileTee, root)
-        except OSError as exc:
-            logger.warning("MEDIA STORE: cannot keep the video: {}", exc)
-            tee = await asyncio.to_thread(MediaFileTee, None)
-
-    cap = media_store_cap_bytes(settings)
-
-    async def finished(done: MediaFileTee) -> None:
-        sha256, stored = await asyncio.to_thread(done.finish, mime)
-        record = MediaOutputRecord(
-            sha256=sha256, mime=mime, bytes=done.size, stored=stored
+    handed_to_stream = False
+    try:
+        opened = await _open_download(
+            store,
+            client,
+            job,
+            variant=variant,
+            query=query,
+            request_id=request_id,
+            wire=wire,
+            pricing=media_pricing(settings),
         )
-        await asyncio.to_thread(
-            store.record_media_job_content,
-            video_id,
-            str(job["request_id"]),
-            record,
-            at=time.time(),
-        )
-        if stored and cap > 0:
-            await asyncio.to_thread(store.trim_media_store, cap)
+        if isinstance(opened, JSONResponse):
+            return opened
+        download = opened
+        mime = _base_type(download.content_type)
+        tee: MediaFileTee | None = None
+        if variant == "video":
+            keep = bool(getattr(settings, "media_store_enabled", False))
+            root = media_root(store.db_path) if keep else None
+            try:
+                tee = await asyncio.to_thread(MediaFileTee, root)
+            except OSError as exc:
+                logger.warning("MEDIA STORE: cannot keep the video: {}", exc)
+                tee = await asyncio.to_thread(MediaFileTee, None)
 
-    return ManagedStreamingResponse(
-        _content_body(download, tee, finished), media_type=download.content_type
-    )
+        cap = media_store_cap_bytes(settings)
+
+        async def finished(done: MediaFileTee) -> None:
+            sha256, stored = await asyncio.to_thread(done.finish, mime)
+            record = MediaOutputRecord(
+                sha256=sha256, mime=mime, bytes=done.size, stored=stored
+            )
+            await asyncio.to_thread(
+                store.record_media_job_content,
+                video_id,
+                str(job["request_id"]),
+                record,
+                at=time.time(),
+            )
+            if stored and cap > 0:
+                await asyncio.to_thread(store.trim_media_store, cap)
+
+        response = ManagedStreamingResponse(
+            _content_body(download, tee, finished, release=client.release),
+            media_type=download.content_type,
+        )
+        handed_to_stream = True
+        return response
+    finally:
+        # F-MEM-3: an error before the stream owns the lease gives it back now;
+        # a stream returns it from ``_content_body``'s cleanup instead.
+        if not handed_to_stream:
+            await client.release()
 
 
 @router.get(VIDEOS_ENDPOINT + "/{video_id}/content")

@@ -117,10 +117,13 @@ async def inline_url_pictures(
         return answer
     client, model = answer_client(media, settings, capture)
     fetched: dict[int, bytes] = {}
-    for position, url in urls:
-        data, _content_type = await fetch_answer_file(
-            client, url, model=model, request_id=capture.request_id
-        )
-        fetched[position] = data
+    try:
+        for position, url in urls:
+            data, _content_type = await fetch_answer_file(
+                client, url, model=model, request_id=capture.request_id
+            )
+            fetched[position] = data
+    finally:
+        await client.release()
     body = await asyncio.to_thread(inline_image_urls, answer.body, fetched)
     return dataclasses.replace(answer, body=body)

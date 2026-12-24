@@ -69,6 +69,7 @@ from .chatgpt_oauth import ChatGPTOAuthMediaNode, normalize_chatgpt_oauth_base_u
 from .jobs import PinnedMediaClient
 from .key_pool import MediaKeyPool
 from .leaf import MediaLeaf, MediaNode
+from .leases import MediaLeases, MediaStackClosedError
 from .proxy_pool import MediaProxyPool, MediaProxyRotationState
 from .refusal import MediaRefusalNode
 
@@ -150,6 +151,8 @@ class MediaRegistry:
         # stack is keyed on; a static provider's never change.
         self._declared: dict[str, tuple[MediaSurface, ...]] = {}
         self._oauth_accounts: dict[str, tuple[str, ...]] = {}
+        # F-MEM-3: nodes replaced by a rebuild, kept only until their last
+        # lease is given back and the node has closed (or ``close()`` runs).
         self._retired: list[MediaNode] = []
         self._latest_settings: Settings | None = None
 
@@ -185,7 +188,7 @@ class MediaRegistry:
             return entry[1]
         node = self._build(descriptor, config, settings, account_ids=account_ids)
         if entry is not None:
-            self._retired.append(entry[1])
+            self._retire(entry[1])
         self._entries[provider_id] = (config, node)
         self._declared[provider_id] = descriptor.media_surfaces
         self._oauth_accounts[provider_id] = account_ids
@@ -221,11 +224,22 @@ class MediaRegistry:
         leaf = node.leaf_for(index, proxy_label)
         if leaf is None:
             return None
+        # F-MEM-3: a pinned job keeps the stack it was accepted on open, across
+        # a rebuild, until the route that used it calls ``release``.
+        leases = _node_leases(node)
+        release = None
+        if leases is not None:
+            try:
+                leases.acquire()
+            except MediaStackClosedError:
+                return None
+            release = leases.release
         return PinnedMediaClient(
             leaf,
             key_index=index,
             state=node.state if isinstance(node, MediaKeyPool) else None,
             health=media_route_health_registry(settings),
+            release=release,
         )
 
     def node(self, provider_id: str) -> MediaNode | None:
@@ -243,16 +257,62 @@ class MediaRegistry:
         self._retired = []
 
     async def close(self) -> None:
-        nodes = [node for _config, node in self._entries.values()] + self._retired
+        nodes = [node for _config, node in self._entries.values()] + list(self._retired)
         self._entries.clear()
         self._declared.clear()
         self._oauth_accounts.clear()
         self._retired = []
+        seen: set[int] = set()
         for node in nodes:
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            leases = _node_leases(node)
+            if leases is not None:
+                await leases.close()
+                continue
             try:
                 await node.cleanup()
             except Exception as exc:
                 logger.debug("Media stack close failed: {}", type(exc).__name__)
+
+    def _retire(self, node: MediaNode) -> None:
+        """Mark a replaced stack retired and keep it only while still in use.
+
+        F-MEM-3: a retired node closes now when nothing holds a lease on it;
+        otherwise its last lease holder closes it. Nodes already closed are
+        dropped from the list so a long-lived registry holds no reference to
+        them.
+        """
+
+        self._retired = [item for item in self._retired if not _node_closed(item)]
+        leases = _node_leases(node)
+        if leases is None:
+            # A node type without leases (a test double): keep the old
+            # shutdown-only behaviour rather than closing it blind.
+            self._retired.append(node)
+            return
+        leases.retire()
+        if not leases.closed:
+            self._retired.append(node)
+
+    async def drain_retired(self) -> int:
+        """Close every retired stack no lease uses now; drop closed ones.
+
+        Returns how many nodes closed in this call. A retired node whose
+        lease is still held stays listed and closes when that lease is given
+        back (or at ``close``).
+        """
+
+        closed_now = 0
+        for node in list(self._retired):
+            leases = _node_leases(node)
+            if leases is None:
+                continue
+            if await leases.settle():
+                closed_now += 1
+        self._retired = [item for item in self._retired if not _node_closed(item)]
+        return closed_now
 
     def _current_settings(self) -> Settings:
         return (
@@ -502,6 +562,18 @@ class MediaRegistry:
             provider_id=descriptor.provider_id,
             routes_around_model=config.routes_around_model,
         )
+
+
+def _node_leases(node: object) -> MediaLeases | None:
+    """The lease book of a media node, or ``None`` for a test double."""
+
+    leases = getattr(node, "_leases", None)
+    return leases if isinstance(leases, MediaLeases) else None
+
+
+def _node_closed(node: object) -> bool:
+    leases = _node_leases(node)
+    return leases is None or leases.closed
 
 
 #: The one registry the running server uses. Tests build their own.

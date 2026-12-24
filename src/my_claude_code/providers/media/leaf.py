@@ -126,6 +126,7 @@ from my_claude_code.providers.recovery import learned_fact_store
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .adapters import _NIM_RIVA_USED, WireBody, _audio_upload, build_wire_body
+from .leases import MediaLeases, leased_stream
 from .param_refusal import note_param_refusal
 from .recovery import (
     apply_media_preflight,
@@ -258,6 +259,9 @@ class MediaLeaf:
                     **leg_pool_kwargs(config.http_keepalive_expiry),
                 )
             )
+        # F-MEM-3: the registry retires and closes this stack once no stream or
+        # pinned job client holds a lease on it.
+        self._leases = MediaLeases(self.cleanup, name=f"media:{provider_id}")
 
     @property
     def credential_label(self) -> str | None:
@@ -311,7 +315,9 @@ class MediaLeaf:
     ) -> AsyncIterator[MediaChunk]:
         if self._proxy_label:
             record_proxy(self._dial_label())
-        return self._execute(attempt, request_id=request_id)
+        return leased_stream(
+            self._leases, self._execute(attempt, request_id=request_id)
+        )
 
     def _dial_label(self) -> str:
         if self._proxy_label != DIRECT_PROXY_LABEL:
