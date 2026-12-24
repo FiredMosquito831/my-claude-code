@@ -1307,13 +1307,35 @@ def _bounded_query(
 
 @router.get("/admin/api/providers/local-status")
 async def local_provider_status(request: Request):
+    """Probe every local provider at once, on one reused client.
+
+    Three probes that used to run one after another, each with a client of its
+    own -- on Windows a refused connection on a closed loopback port takes
+    ~1.2 s, so three of them made this route ~3.9 s and the page waited for it.
+    The config read (sync, ~7-107 ms) ran on the event loop too. Now the config
+    is read on a worker, one ``httpx.AsyncClient`` per request -- the same
+    ``timeout=1.5`` it always had, no cut -- is entered once and shared by the
+    three probes running concurrently; they answer in the order they always
+    did, with the same shapes.
+    """
+
     require_loopback_admin(request)
-    config = load_config_response()
+    config = await asyncio.to_thread(load_config_response)
     values = {field["key"]: field["value"] for field in config["fields"]}
-    checks = []
-    for provider_id, path in LOCAL_PROVIDER_PATHS.items():
-        base_url = _local_provider_url(provider_id, values)
-        checks.append(await _check_local_provider(provider_id, base_url, path))
+    async with httpx.AsyncClient(timeout=1.5) as client:
+        checks = list(
+            await asyncio.gather(
+                *(
+                    _check_local_provider(
+                        client,
+                        provider_id,
+                        _local_provider_url(provider_id, values),
+                        path,
+                    )
+                    for provider_id, path in LOCAL_PROVIDER_PATHS.items()
+                )
+            )
+        )
     return {"providers": checks}
 
 
@@ -3899,7 +3921,7 @@ def _local_provider_url(provider_id: str, values: dict[str, str]) -> str:
 
 
 async def _check_local_provider(
-    provider_id: str, base_url: str, path: str
+    client: httpx.AsyncClient, provider_id: str, base_url: str, path: str
 ) -> dict[str, Any]:
     clean_url = base_url.strip().rstrip("/")
     if not clean_url:
@@ -3912,8 +3934,7 @@ async def _check_local_provider(
 
     url = f"{clean_url}{path}"
     try:
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            response = await client.get(url)
+        response = await client.get(url)
         ok = 200 <= response.status_code < 300
         return {
             "provider_id": provider_id,
