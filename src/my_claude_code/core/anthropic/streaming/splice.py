@@ -45,7 +45,7 @@ from typing import Any
 from my_claude_code.core.sse_buffer import SseFrameScanner
 
 from ..stream_contracts import SSEEvent, parse_sse_text
-from ..tokens import count_text_tokens
+from ..tokens import count_text_tokens, count_text_tokens_async
 from .emitter import format_sse_event
 from .truncation import TRUNCATED_STOP_REASON, CommittedStreamTracker
 
@@ -119,7 +119,9 @@ class SpliceFreeze:
     output_tokens: int
 
 
-def freeze_stream(tracker: CommittedStreamTracker) -> SpliceFreeze:
+def freeze_stream(
+    tracker: CommittedStreamTracker, *, resolved_output_tokens: int | None = None
+) -> SpliceFreeze:
     """Read a :class:`SpliceFreeze` off the frames already forwarded."""
     open_blocks = tracker.open_blocks
     open_text_index: int | None = None
@@ -137,6 +139,11 @@ def freeze_stream(tracker: CommittedStreamTracker) -> SpliceFreeze:
             state = SpliceState.IN_TEXT
         elif kind in _THINKING_BLOCK_TYPES and state is SpliceState.IDLE:
             state = SpliceState.IN_THINKING
+    output_tokens = (
+        tracker.consumed_output_tokens
+        if resolved_output_tokens is None
+        else resolved_output_tokens
+    )
     return SpliceFreeze(
         state=state,
         open_indexes=tuple(sorted(open_blocks)),
@@ -146,8 +153,24 @@ def freeze_stream(tracker: CommittedStreamTracker) -> SpliceFreeze:
         prefix_thinking=tracker.thinking_prefix,
         chars=tracker.chars,
         input_tokens=tracker.input_tokens,
-        output_tokens=tracker.consumed_output_tokens,
+        output_tokens=output_tokens,
     )
+
+
+async def freeze_stream_async(tracker: CommittedStreamTracker) -> SpliceFreeze:
+    """F-ST-3c: ``freeze_stream`` with the one-shot token count off the loop.
+
+    A committed stream that died before its ``message_delta`` carries no
+    reported output tokens; the freeze then estimates them over everything the
+    reader saw, which used to run tiktoken synchronously on the event loop
+    (~228 ms per MB). The estimate is the identical ``count_text_tokens`` over
+    the identical text, run on the ``mcc-tokens`` pool; when the upstream did
+    report a count nothing is counted and no await happens.
+    """
+    if tracker.output_tokens is not None:
+        return freeze_stream(tracker)
+    counted = await count_text_tokens_async(tracker.output_prefix)
+    return freeze_stream(tracker, resolved_output_tokens=counted)
 
 
 def close_frames(freeze: SpliceFreeze, *, keep_text_open: bool) -> tuple[str, ...]:

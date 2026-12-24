@@ -45,7 +45,7 @@ from my_claude_code.core.anthropic.streaming.splice import (
     SpliceFreeze,
     SpliceState,
     close_frames,
-    freeze_stream,
+    freeze_stream_async,
 )
 from my_claude_code.core.anthropic.streaming.truncation import (
     CommittedStreamTracker,
@@ -1231,7 +1231,7 @@ class ProviderExecutor:
                     # a pre-commit fallback calls, so a resume is one more turn
                     # of this loop rather than a second routing policy.
                     freeze = (
-                        freeze_stream(tracker)
+                        await freeze_stream_async(tracker)
                         if self._can_resume(committed_failure, tracker, wire_api)
                         else None
                     )
@@ -1289,7 +1289,7 @@ class ProviderExecutor:
                     # short answer beats an API error printed under a
                     # half-written one, and it is where every unusable
                     # continuation lands too.
-                    truncation = self._truncate_after_commit(
+                    truncation = await self._truncate_after_commit(
                         tracker, committed_failure, wire_api
                     )
                     if splicer is not None:
@@ -1516,7 +1516,7 @@ class ProviderExecutor:
             extra=stream_trace,
         )
 
-    def _truncate_after_commit(
+    async def _truncate_after_commit(
         self, tracker: CommittedStreamTracker, exc: Exception, wire_api: WireApi
     ) -> StreamTruncation | None:
         """How a stream the client is already reading should end when it fails.
@@ -1556,7 +1556,7 @@ class ProviderExecutor:
             tracker.chars,
             failure_kind_name(exc),
         )
-        return tracker.close(reason=failure_kind_name(exc))
+        return await tracker.close_async(reason=failure_kind_name(exc))
 
     def _charge_failure(self, model_ref: str, exc: Exception) -> None:
         """Count one attempt's failure against the model, exactly once.
