@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from my_claude_code.application.catalogue_snapshot import current_catalogue_records
 from my_claude_code.application.remote_ports import (
+    PtySubscriberOverflow,
     RemoteConflictError,
     RemoteControlError,
     RemoteDisabledError,
@@ -1147,10 +1148,20 @@ async def rc_ws_session_pty(websocket: WebSocket, session_id: str) -> None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        overflowed_stream = False
         for task in done:
-            with contextlib.suppress(
-                WebSocketDisconnect, asyncio.CancelledError, Exception
-            ):
+            try:
                 task.result()
+            except PtySubscriberOverflow:
+                # F-MEM-4: the viewer fell behind the bounded PTY queue; the
+                # terminal output it missed is reported, not silently dropped.
+                # The client reconnects on a non-1008 close and replays the
+                # scrollback.
+                overflowed_stream = True
+            except WebSocketDisconnect, asyncio.CancelledError, Exception:
+                pass
+        if overflowed_stream:
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1013)
     finally:
         unregister()

@@ -28,6 +28,23 @@ class RemoteConflictError(RemoteControlError):
     """Raised on invalid state transitions or duplicate concurrent actions."""
 
 
+class PtySubscriberOverflow(Exception):
+    """A terminal stream outran its bounded subscriber queue (F-MEM-4).
+
+    Carries how many bytes never reached the viewer. Raised by the PTY and
+    sidecar subscriber streams instead of ending silently after dropped output;
+    the websocket route closes with code 1013 so the client reconnects and
+    replays the scrollback.
+    """
+
+    def __init__(self, dropped_bytes: int) -> None:
+        self.dropped_bytes = dropped_bytes
+        super().__init__(
+            "terminal output outran its subscriber queue "
+            f"({dropped_bytes} bytes were not delivered)"
+        )
+
+
 class RemoteSessionPort(Protocol):
     """Runtime capabilities consumed by `/rc/*` and `/admin/api/rc/*` routes."""
 

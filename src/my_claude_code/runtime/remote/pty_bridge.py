@@ -11,6 +11,10 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any
 
+from loguru import logger
+
+from my_claude_code.application.remote_ports import PtySubscriberOverflow
+
 if sys.platform != "win32":
     import fcntl
     import pty
@@ -20,6 +24,124 @@ if sys.platform != "win32":
 
 _SCROLLBACK_MAX_BYTES = 256 * 1024
 _READ_CHUNK_SIZE = 4096
+
+#: F-MEM-4: one attached terminal viewer's output queue is bounded by chunks.
+#: The PTY reader produces ``_READ_CHUNK_SIZE`` chunks; 1,024 of them is about
+#: 4 MiB of headroom (far more than a live terminal needs to keep up) and
+#: finite where the queue used to be unbounded. A viewer that falls further
+#: behind is NEVER silently truncated: its stream ends with
+#: ``PtySubscriberOverflow`` (carrying the undelivered byte count), the overflow
+#: is counted and logged, and the client can reconnect to replay scrollback.
+_SUBSCRIBER_QUEUE_MAX_CHUNKS = 1024
+
+
+class _Subscriber:
+    """One attached viewer: a bounded chunk queue and its overflow state."""
+
+    __slots__ = ("dropped_bytes", "finished", "overflowed", "queue")
+
+    def __init__(self, max_chunks: int) -> None:
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=max_chunks)
+        self.overflowed = False
+        self.finished = False
+        self.dropped_bytes = 0
+
+
+class PtySubscribers:
+    """Bounded per-subscriber output queues for one PTY, with explicit overflow.
+
+    Shared by ``PtySession`` (the reader thread posts to the loop) and
+    ``SidecarPtyClient`` (its reader runs on the loop). Registration is guarded
+    by a thread lock; ``offer``/``finish``/``stream`` run on the owner's loop.
+    """
+
+    def __init__(self, *, max_chunks: int = _SUBSCRIBER_QUEUE_MAX_CHUNKS) -> None:
+        self._lock = threading.Lock()
+        self._subs: set[_Subscriber] = set()
+        self._max_chunks = max(1, int(max_chunks))
+        #: A viewer's chunks refused because its queue was full (each counted
+        #: once as an overflow event when it first happens, plus its bytes).
+        self.overflow_events = 0
+        self.overflow_bytes = 0
+
+    def register(self) -> _Subscriber:
+        sub = _Subscriber(self._max_chunks)
+        with self._lock:
+            self._subs.add(sub)
+        return sub
+
+    def discard(self, sub: _Subscriber) -> None:
+        with self._lock:
+            self._subs.discard(sub)
+
+    def _snapshot(self) -> list[_Subscriber]:
+        with self._lock:
+            return list(self._subs)
+
+    def offer(self, chunk: bytes) -> None:
+        """Offer one chunk to every live subscriber without blocking (on the loop)."""
+        for sub in self._snapshot():
+            if sub.overflowed:
+                sub.dropped_bytes += len(chunk)
+                self.overflow_bytes += len(chunk)
+                continue
+            try:
+                sub.queue.put_nowait(chunk)
+            except asyncio.QueueFull:
+                sub.overflowed = True
+                sub.dropped_bytes += len(chunk)
+                self.overflow_events += 1
+                self.overflow_bytes += len(chunk)
+                logger.warning(
+                    "PTY subscriber fell behind its {}-chunk queue; its terminal "
+                    "stream ends with an explicit overflow after {} undelivered bytes",
+                    self._max_chunks,
+                    sub.dropped_bytes,
+                )
+
+    def finish(self) -> None:
+        """Signal end-of-stream to every subscriber (best effort if a queue is full)."""
+        for sub in self._snapshot():
+            sub.finished = True
+            with contextlib.suppress(asyncio.QueueFull):
+                sub.queue.put_nowait(None)
+
+    def mark_overflowed(self, dropped_bytes: int) -> None:
+        """Tell every subscriber its stream lost bytes (e.g. an upstream sidecar gap)."""
+        for sub in self._snapshot():
+            if sub.overflowed:
+                continue
+            sub.overflowed = True
+            sub.dropped_bytes += max(0, int(dropped_bytes))
+            self.overflow_events += 1
+            self.overflow_bytes += max(0, int(dropped_bytes))
+            # Wake a viewer waiting on an empty queue so it sees the gap now.
+            with contextlib.suppress(asyncio.QueueFull):
+                sub.queue.put_nowait(None)
+
+    async def stream(self, sub: _Subscriber) -> AsyncIterator[bytes]:
+        """Yield a subscriber's queued chunks, then raise on any gap.
+
+        Every chunk that did make it into the bounded queue is still delivered;
+        once the queue is empty a flagged overflow raises
+        ``PtySubscriberOverflow`` with the undelivered byte count, and a normal
+        end returns. A gap is therefore never mistaken for a clean end.
+        """
+        try:
+            while True:
+                if sub.queue.empty():
+                    if sub.overflowed:
+                        raise PtySubscriberOverflow(sub.dropped_bytes)
+                    if sub.finished:
+                        return
+                item = await sub.queue.get()
+                if item is None:
+                    if sub.overflowed:
+                        raise PtySubscriberOverflow(sub.dropped_bytes)
+                    return
+                yield item
+        finally:
+            self.discard(sub)
 
 
 def win_exec_argv(argv: Sequence[str]) -> list[str]:
@@ -205,7 +327,8 @@ class PtySession:
         self._on_exit: Callable[[int], None] | None = None
         self._scrollback: deque[bytes] = deque()
         self._scrollback_bytes = 0
-        self._subscribers: set[asyncio.Queue[bytes | None]] = set()
+        #: F-MEM-4: bounded per-viewer queues; see PtySubscribers.
+        self._subscribers = PtySubscribers()
         self._lock = threading.Lock()
         self._reader_thread: threading.Thread | None = None
         self._waiter_thread: threading.Thread | None = None
@@ -241,40 +364,27 @@ class PtySession:
             while self._scrollback_bytes > _SCROLLBACK_MAX_BYTES and self._scrollback:
                 dropped = self._scrollback.popleft()
                 self._scrollback_bytes -= len(dropped)
-            subs = list(self._subscribers)
         loop = self._loop
         if loop is not None and not loop.is_closed():
-            for queue in subs:
-                loop.call_soon_threadsafe(queue.put_nowait, chunk)
+            # Bounded queues and the overflow state live on the owner's loop.
+            loop.call_soon_threadsafe(self._subscribers.offer, chunk)
 
     def _finish_subscribers(self) -> None:
-        with self._lock:
-            subs = list(self._subscribers)
         loop = self._loop
         if loop is not None and not loop.is_closed():
-            for queue in subs:
-                loop.call_soon_threadsafe(queue.put_nowait, None)
+            loop.call_soon_threadsafe(self._subscribers.finish)
 
     async def subscribe(self) -> AsyncIterator[bytes]:
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         with self._lock:
             initial = b"".join(self._scrollback)
             already_closed = self._closed
-            if not already_closed:
-                self._subscribers.add(queue)
+            sub = None if already_closed else self._subscribers.register()
         if initial:
             yield initial
-        if already_closed:
+        if already_closed or sub is None:
             return
-        try:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield item
-        finally:
-            with self._lock:
-                self._subscribers.discard(queue)
+        async for item in self._subscribers.stream(sub):
+            yield item
 
     async def spawn(
         self,
