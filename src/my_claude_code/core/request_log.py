@@ -4054,6 +4054,12 @@ def _is_transient_lock_error(error: BaseException) -> bool:
 class RequestLogStore:
     """Durable per-request log drained by a single background writer thread."""
 
+    #: Once the database is large enough for ``_mmap_size`` to return the
+    #: cap, that answer can no longer change on growth and is cached here for
+    #: the store's lifetime (see ``_mmap_size``). A smaller database is still
+    #: sized from a fresh stat on each connection, so growth is reflected.
+    _mmap_size_capped: int | None = None
+
     def __init__(
         self,
         db_path: Path | str,
@@ -4401,14 +4407,27 @@ class RequestLogStore:
         ``min(size * headroom, cap)``, and zero when the file is not there yet
         or cannot be stat'ed -- zero is the pragma's own "do not map" value, so
         a missing file costs nothing and raises nothing.
+
+        Once a file is large enough to reach ``_MMAP_MAX_BYTES`` the answer is
+        the cap and cannot change on further growth, so the cap is remembered
+        and later connections do not stat the multi-GB database again. A file
+        below the cap is still stat'ed, keeping the value exact as it grows.
+        A larger mapping than the file is harmless; the cached value is only
+        ever used while it equals the current cap.
         """
+        cached = self._mmap_size_capped
+        if cached is not None and cached == _MMAP_MAX_BYTES:
+            return cached
         try:
             size = self._db_path.stat().st_size
         except OSError:
             return 0
         if size <= 0:
             return 0
-        return min(int(size * _MMAP_HEADROOM), _MMAP_MAX_BYTES)
+        value = min(int(size * _MMAP_HEADROOM), _MMAP_MAX_BYTES)
+        if value == _MMAP_MAX_BYTES:
+            self._mmap_size_capped = value
+        return value
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path, timeout=10)
