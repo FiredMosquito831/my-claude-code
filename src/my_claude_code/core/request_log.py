@@ -18299,6 +18299,31 @@ class ServedModelObservation:
     last_ts_iso: str
 
 
+#: How long one observed-served-models answer may be reused.
+#:
+#: The readout is evidence for a model listing, not a request-path answer: a
+#: new success can take this long to appear in a listing, and a listing is
+#: refreshed far less often than that anyway (hourly sweep, startup, a manual
+#: Models refresh). Short enough that a model that has just answered is seen
+#: on the next operator refresh; long enough that the startup validation and
+#: the sweep it precedes share one query instead of paying it twice.
+_OBSERVED_SERVED_MODELS_TTL_SECONDS = 60.0
+
+#: Bound on the provider/path entries this in-memory memo may hold.
+_OBSERVED_SERVED_MODELS_CACHE_MAX_ENTRIES = 64
+
+_observed_served_models_cache: OrderedDict[
+    tuple[str, str, int], tuple[float, tuple[ServedModelObservation, ...]]
+] = OrderedDict()
+_observed_served_models_cache_lock = threading.Lock()
+
+
+def _observed_served_models_monotonic() -> float:
+    """Clock seam for the memo's TTL (tests advance it deterministically)."""
+
+    return time.monotonic()
+
+
 def observed_served_models(
     provider_id: str,
     *,
@@ -18312,6 +18337,15 @@ def observed_served_models(
     must not keep a handle open. Every failure -- no log registered, no file,
     a schema older than the columns below, a lock -- returns an empty tuple,
     because a rung that cannot answer declines rather than emptying a picker.
+
+    A successful read is memoised for
+    :data:`_OBSERVED_SERVED_MODELS_TTL_SECONDS` by database path, provider and
+    limit, so the startup validation and the sweep beside it (or a repeated
+    listing) do not each run the per-provider aggregate. The staleness bound
+    is that TTL: a model that succeeds after the memo was written appears on
+    the first call once the TTL has passed, never later. A missing file or a
+    failed query is not memoised, so a log that appears or recovers answers
+    immediately.
     """
     if not provider_id.strip():
         return ()
@@ -18321,6 +18355,16 @@ def observed_served_models(
         return ()
     if not path.is_file():
         return ()
+    cache_key = (os.path.abspath(os.fspath(path)), provider_id, int(limit))
+    now = _observed_served_models_monotonic()
+    with _observed_served_models_cache_lock:
+        cached = _observed_served_models_cache.get(cache_key)
+        if cached is not None:
+            expires_at, value = cached
+            if now < expires_at:
+                _observed_served_models_cache.move_to_end(cache_key)
+                return value
+            del _observed_served_models_cache[cache_key]
     # ``mode=ro`` first, then ``immutable=1``. A WAL database needs a shared
     # -shm segment even to be read, and a reader that cannot get one would
     # otherwise decline outright; ``immutable=1`` reads the main file alone,
@@ -18355,7 +18399,7 @@ def observed_served_models(
     finally:
         with contextlib.suppress(sqlite3.Error):
             conn.close()
-    return tuple(
+    result = tuple(
         ServedModelObservation(
             model_id=str(row[0]),
             successes=int(row[1] or 0),
@@ -18364,6 +18408,18 @@ def observed_served_models(
         for row in rows
         if str(row[0]).strip()
     )
+    expires_at = (
+        _observed_served_models_monotonic() + _OBSERVED_SERVED_MODELS_TTL_SECONDS
+    )
+    with _observed_served_models_cache_lock:
+        _observed_served_models_cache[cache_key] = (expires_at, result)
+        _observed_served_models_cache.move_to_end(cache_key)
+        while (
+            len(_observed_served_models_cache)
+            > _OBSERVED_SERVED_MODELS_CACHE_MAX_ENTRIES
+        ):
+            _observed_served_models_cache.popitem(last=False)
+    return result
 
 
 def _int_setting_or_default(settings: Any, name: str, default: int) -> int:
