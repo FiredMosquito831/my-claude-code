@@ -45,7 +45,7 @@ async def websearch_stats(
 
     require_loopback_admin(request)
     # SQLite work is synchronous; keep it off the event loop.
-    return await asyncio.to_thread(
+    payload = await asyncio.to_thread(
         store.stats,
         period,
         provider=provider,
@@ -58,6 +58,10 @@ async def websearch_stats(
         since_epoch=_parse_iso_bound(since, "since"),
         until_epoch=_parse_iso_bound(until, "until"),
     )
+    # F-MEM-4: the analytics writer's liveness/restart/drop counters ride beside
+    # the rollups (additive; every pre-existing key is untouched).
+    payload["writer"] = store.writer_health()
+    return payload
 
 
 @router.get("/admin/api/websearch/requests")
