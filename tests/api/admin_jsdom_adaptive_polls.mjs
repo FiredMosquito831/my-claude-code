@@ -837,6 +837,104 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
     await clock.advance(400);
     out.modelsAfterReload = measureModels();
 
+    /* ------------------------------ F-FE-2e: fitStatValues, batched */
+    // jsdom has no layout, so the probe replaces computed style and the two
+    // width readings with a model whose figure width scales with its size:
+    // scrollWidth = ceil(widthAtBase * size / base). The batched pass must
+    // reach exactly the sizes the single-element loop (kept here as the
+    // reference) reaches, including the 11 px floor, the note, and a stale
+    // inline size that has to be cleared before the base size is read.
+    out.fitStat = window.eval(`(() => {
+      const realGCS = window.getComputedStyle;
+      const specs = [
+        { text: "123", base: 18, box: 100, widthAtBase: 80 },
+        { text: "4,050.2926 ms", base: 18, box: 100, widthAtBase: 116 },
+        { text: "123,456,789,012,345", base: 18, box: 118, widthAtBase: 220 },
+        { text: "tiny", base: 12, box: 100, widthAtBase: 200 },
+        { text: "—", base: 18, box: 100, widthAtBase: 300, note: true },
+        { text: "stale", base: 18, box: 100, widthAtBase: 101, stale: "10px" },
+      ];
+      const computed = (el) => {
+        if (el.__probeBase == null) return null;
+        const size = parseFloat(el.style.fontSize) || el.__probeBase;
+        return { fontSize: size + "px" };
+      };
+      const make = (spec) => {
+        const el = document.createElement("strong");
+        el.textContent = spec.text;
+        if (spec.note) el.className = "stat-value-note";
+        el.__probeBase = spec.base;
+        el.__widthAtBase = spec.widthAtBase;
+        el.__floor = 11;
+        if (spec.stale) el.style.fontSize = spec.stale;
+        Object.defineProperty(el, "scrollWidth", {
+          configurable: true,
+          get: () => {
+            const size = parseFloat(el.style.fontSize) || spec.base;
+            return Math.ceil(spec.widthAtBase * size / spec.base);
+          },
+        });
+        Object.defineProperty(el, "clientWidth", {
+          configurable: true,
+          get: () => spec.box,
+        });
+        return el;
+      };
+      const reference = (el, spec) => {
+        if (el.style.fontSize) el.style.fontSize = "";
+        let size = parseFloat(el.style.fontSize) || spec.base;
+        const fits = () => Math.ceil(spec.widthAtBase * size / spec.base) <= spec.box + 1;
+        while (!fits() && size > 11) {
+          size -= 1;
+          el.style.fontSize = size + "px";
+        }
+        return el.style.fontSize;
+      };
+      let gcsCalls = 0;
+      window.getComputedStyle = function (el, ...rest) {
+        const probe = computed(el);
+        if (probe) {
+          gcsCalls += 1;
+          return probe;
+        }
+        return realGCS.call(window, el, ...rest);
+      };
+      try {
+        const container = document.createElement("div");
+        const batch = specs.map((spec) => {
+          const el = make(spec);
+          container.appendChild(el);
+          return el;
+        });
+        fitStatValues(container);
+        const batched = batch.map((el) => el.style.fontSize);
+        const callsForBatch = gcsCalls;
+        // The single-element path, on fresh copies of the same figures.
+        const singles = specs.map((spec) => {
+          const el = make(spec);
+          fitStatValue(el);
+          return el.style.fontSize;
+        });
+        const expected = specs.map((spec) => {
+          const el = make(spec);
+          return reference(el, spec);
+        });
+        // A second pass over the already-fitted band changes nothing.
+        fitStatValues(container);
+        const secondPass = batch.map((el) => el.style.fontSize);
+        return {
+          batched,
+          singles,
+          expected,
+          secondPass,
+          callsForBatch,
+          figures: specs.filter((spec) => !spec.note).length,
+        };
+      } finally {
+        window.getComputedStyle = realGCS;
+      }
+    })()`);
+
     out.scriptErrors = [...scriptErrors];
     out.consoleErrors = [...consoleErrors];
     out.clockErrors = clock.errors;

@@ -41779,8 +41779,19 @@ const STAT_VALUE_MIN_PX = 11;
  * the figure really does not fit, so a tile that fits carries no inline style.
  */
 function fitStatValue(el) {
-  el.style.fontSize = "";
-  let size = parseFloat(getComputedStyle(el).fontSize);
+  shrinkStatValue(el, statValueBaseSize(el));
+}
+
+/** The size a figure fits from: its CSS size with any inline override gone.
+ *  The inline size is written back to "" only when there is one to clear --
+ *  a fresh render has none, and setting it anyway would dirty the style. */
+function statValueBaseSize(el) {
+  if (el.style.fontSize) el.style.fontSize = "";
+  return parseFloat(getComputedStyle(el).fontSize);
+}
+
+/** Shrink one figure, one pixel at a time, until it fits (or hits the floor). */
+function shrinkStatValue(el, size) {
   if (!Number.isFinite(size)) return;
   while (el.scrollWidth > el.clientWidth + 1 && size > STAT_VALUE_MIN_PX) {
     size -= 1;
@@ -41788,9 +41799,30 @@ function fitStatValue(el) {
   }
 }
 
-/** Fit every figure in one stats band (ANALYTICS-OVERFLOW). */
+/** Fit every figure in one stats band (ANALYTICS-OVERFLOW).
+ *
+ * F-FE-2e: the same pass, batched. Every inline size is cleared first (one
+ * write phase), then each figure's base size is read (one style pass), then
+ * the figures are measured with no writes in between (one layout) -- only a
+ * figure that really does not fit is then shrunk, one pixel at a time,
+ * exactly as `fitStatValue` did. A band whose figures fit (the common case)
+ * costs one style read and one layout for the whole band instead of a write,
+ * a style recalc and a layout per figure. Each figure's box is the card's own
+ * content width, so figures do not affect one another's fit. */
 function fitStatValues(container) {
-  container.querySelectorAll("strong:not(.stat-value-note)").forEach(fitStatValue);
+  const figures = Array.from(
+    container.querySelectorAll("strong:not(.stat-value-note)"),
+  );
+  figures.forEach((el) => {
+    if (el.style.fontSize) el.style.fontSize = "";
+  });
+  const bases = figures.map((el) => parseFloat(getComputedStyle(el).fontSize));
+  const overflows = figures.map((el, index) =>
+    Number.isFinite(bases[index]) ? el.scrollWidth > el.clientWidth + 1 : false,
+  );
+  figures.forEach((el, index) => {
+    if (overflows[index]) shrinkStatValue(el, bases[index]);
+  });
 }
 
 /** Re-fit a stats band whenever its own box changes size (ANALYTICS-OVERFLOW).

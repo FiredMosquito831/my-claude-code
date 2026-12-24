@@ -18371,3 +18371,29 @@ def test_the_models_lookup_index_rebuilds_when_the_payload_is_replaced(
     assert after["summary"] == before["summary"]
     assert after["visibility"] == before["visibility"]
     assert after["bar"] == before["bar"]
+
+
+# ------------------------------------------ F-FE-2e batched stat fitting
+
+
+def test_the_batched_stat_fit_reaches_the_single_element_sizes(adaptive_polls) -> None:
+    """F-FE-2e: the batched pass clears stale inline sizes first, reads each
+    figure's base size once, measures every figure before writing anything,
+    and shrinks only what really overflows -- reaching exactly the sizes the
+    single-element loop reaches, floor and note included."""
+
+    fit = adaptive_polls["fitStat"]
+    specs = 6  # 5 figures + 1 sentence note
+    assert len(fit["batched"]) == specs
+    assert fit["batched"] == fit["secondPass"], "a second pass must change nothing"
+    # The single-element path is the old loop, figure by figure.
+    assert fit["singles"] == fit["expected"]
+    assert fit["singles"] == ["", "15px", "11px", "11px", "11px", ""]
+    # The batched pass skips the sentence note and matches every figure.
+    assert fit["batched"][4] == "", "the sentence note is not a figure"
+    for index in (0, 1, 2, 3, 5):
+        assert fit["batched"][index] == fit["expected"][index], index
+    # One computed-style read per figure for the whole band (the stale inline
+    # size is cleared before its base size is read: it fits at 18 px -> "").
+    assert fit["callsForBatch"] == fit["figures"] == 5
+    assert fit["batched"][5] == ""
