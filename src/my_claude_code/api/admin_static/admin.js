@@ -654,6 +654,11 @@ function createPoller(intervalMs, run, options = {}) {
     poller.timer = null;
     tick();
   };
+  /** Stop asking until `restart()` or `now()` arms it again. */
+  poller.stop = () => {
+    if (poller.timer != null) window.clearTimeout(poller.timer);
+    poller.timer = null;
+  };
   return poller;
 }
 
@@ -850,6 +855,9 @@ function kickDashboardPollers() {
   inflightPoller.now();
   requestsPoller.now();
   webSearchPoller.now();
+  // A proxy fetch watcher that has re-attached polls now too; when no fetch
+  // is being watched its interval reads 0 and `now()` is a no-op.
+  proxyFetchPoller.now();
 }
 
 function applySavedDashboardControls(savedState) {
@@ -2799,11 +2807,16 @@ const proxyState = {
      A fetch reads the lists and then TESTS every address they offered, which
      for eight hundred addresses is minutes of work. So the press starts a job
      on the server and this page asks after it: `fetch` is the last status it
-     was handed, `fetchPoll` is the interval asking for the next one.
+     was handed, and `proxyFetchPoller` (below, through `createPoller`) asks
+     for the next one -- hidden tabs and non-leader tabs ask nothing, a poll
+     never overlaps the one still out, and a failed answer doubles the wait.
      Both are rebuilt from the server on load, which is what lets a reload
-     re-attach to a sweep that is still running instead of losing it. */
+     re-attach to a sweep that is still running instead of losing it.
+     `statusDigest` is the JSON of the last status payload this page rendered:
+     a poll whose payload is identical (the counter did not move) skips the
+     full `renderProxying()` rebuild. */
   fetch: null,
-  fetchPoll: 0,
+  statusDigest: "",
   // 7.90.0: which Tor source's form is open -- a source id, "new" for the
   // add form, or "" for none. Never holds a typed control password.
   torEditing: "",
@@ -2828,6 +2841,21 @@ const proxyState = {
   anchor: null,
   arrowRange: [],
 };
+
+/* How often the proxy fetch watcher asks how the sweep is getting on, kept as
+   a `createPoller` interval: 0 when nothing is being watched, the 1.5 s
+   cadence while a fetch runs. It is created here, after `pollLeadership`, so
+   its default leader check is the same one-tab-per-browser rule as the other
+   dashboard polls. */
+function proxyFetchPollMs() {
+  return proxyState.fetch && proxyState.fetch.state === "running"
+    ? PROXY_FETCH_POLL_MS
+    : 0;
+}
+
+const proxyFetchPoller = createPoller(proxyFetchPollMs, (timeoutMs) =>
+  readProxyFetchStatus(timeoutMs),
+);
 
 /* Where the selection and the filters are kept between visits. Best-effort
    throughout: a browser with storage switched off gets the same page without
@@ -2883,6 +2911,7 @@ async function loadProxying() {
     proxyState.fetch = payload.fetch || null;
     proxyState.drafts.clear();
     rememberSavedFeeds();
+    proxyState.statusDigest = JSON.stringify(payload);
   } finally {
     proxyState.loading = false;
   }
@@ -3653,6 +3682,7 @@ async function ingestProxyFeeds(button) {
     proxyState.fetch = proxyState.data.fetch || null;
     proxyState.outcomes = new Map();
     rememberSavedFeeds();
+    proxyState.statusDigest = JSON.stringify(proxyState.data);
     renderProxying();
     announceProxy(proxyFetchSentence());
     watchProxyFetch();
@@ -3666,41 +3696,51 @@ async function ingestProxyFeeds(button) {
 
 /* ------------------------------------------------------------ the fetch job
 
-   One timer, asking the server how the sweep is getting on. It is started by a
-   press and by a page load that finds one already running, and it is stopped
+   One poller, asking the server how the sweep is getting on. It is started by
+   a press and by a page load that finds one already running, and it is stopped
    by the job ending -- never by navigating away from the page, because the job
-   lives on the server and coming back has to find it. */
+   lives on the server and coming back has to find it. It runs through
+   `createPoller`, so a hidden tab and a tab another tab polls for ask nothing,
+   a slow answer is never overlapped, and a failed answer waits twice as long
+   (capped) until a clean one puts it back on the 1.5 s cadence. */
 function watchProxyFetch() {
-  if (proxyState.fetchPoll) return;
-  proxyState.fetchPoll = window.setInterval(readProxyFetchStatus, PROXY_FETCH_POLL_MS);
+  proxyFetchPoller.restart();
 }
 
 function unwatchProxyFetch() {
-  if (!proxyState.fetchPoll) return;
-  window.clearInterval(proxyState.fetchPoll);
-  proxyState.fetchPoll = 0;
+  proxyFetchPoller.stop();
 }
 
-async function readProxyFetchStatus() {
-  let payload;
+/* One status read. Returns what `createPoller` reads: `clean` is false for a
+   timeout, a busy answer or an error (which doubles the next wait).
+   `timeoutMs` is 0 for the direct call, which leaves the request unbounded as
+   every other read on this page is. */
+async function readProxyFetchStatus(timeoutMs = 0) {
+  let answer;
   try {
-    payload = await api("/admin/api/proxy-chains/ingest/status");
+    answer = await pollApi("/admin/api/proxy-chains/ingest/status", timeoutMs);
   } catch (_) {
     // A poll that could not be answered is not a failed fetch. The sweep is on
-    // the server and the next poll will find it; saying so would be inventing
+    // the server and a later poll will find it; saying so would be inventing
     // an outcome the server never reported.
-    return;
+    return { clean: false };
   }
+  const payload = answer.data;
   const previous = proxyState.fetch ? proxyState.fetch.state : "";
   proxyState.data = payload;
   proxyState.fetch = payload.fetch || null;
   rememberSavedFeeds();
-  renderProxying();
+  const digest = JSON.stringify(payload);
+  if (digest !== proxyState.statusDigest) {
+    proxyState.statusDigest = digest;
+    renderProxying();
+  }
   const state = proxyState.fetch ? proxyState.fetch.state : "idle";
-  if (state === "running") return;
+  if (state === "running") return { clean: !answer.busy };
   unwatchProxyFetch();
   // Announce the end once, not on every poll after it.
   if (previous === "running") announceProxy(proxyFetchSentence());
+  return { clean: !answer.busy };
 }
 
 async function stopProxyFetch() {
@@ -3713,6 +3753,7 @@ async function stopProxyFetch() {
     proxyState.data = payload;
     proxyState.fetch = payload.fetch || null;
     rememberSavedFeeds();
+    proxyState.statusDigest = JSON.stringify(payload);
     renderProxying();
   } catch (error) {
     announceProxy(error.message);

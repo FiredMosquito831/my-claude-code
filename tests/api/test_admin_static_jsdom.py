@@ -18038,3 +18038,112 @@ def test_jsdom_sidebar_nav_paints_synchronously_and_boots_parallel(
     assert "/admin/api/onboarding" in boot["firstFetchesBeforeResolve"]
     assert "/admin/api/config-dir" in boot["firstFetchesBeforeResolve"]
     assert "/admin/api/config" in boot["firstFetchesBeforeResolve"]
+
+
+# ------------------------------------ F-FE-2 adaptive polling (WP6)
+#
+# One run of admin_jsdom_adaptive_polls.mjs (MCC_JSDOM_SCENARIO=adaptive_polls):
+# the real admin.js on a manual clock, one tab, a manual visibility state and
+# a one-member BroadcastChannel stand-in, against the same payload. The
+# scenario drives the timers WP6 changed and records every request with its
+# clock time, concurrency and outcome.
+
+PROXY_STATUS_PATH = "/admin/api/proxy-chains/ingest/status"
+
+
+@pytest.fixture(scope="module")
+def adaptive_polls() -> dict:
+    return _run(MCC_JSDOM_SCENARIO="adaptive_polls")
+
+
+def test_the_adaptive_poll_scenario_runs_clean(adaptive_polls) -> None:
+    assert adaptive_polls["fatal"] is None
+    assert adaptive_polls["scriptErrors"] == []
+    assert adaptive_polls["consoleErrors"] == []
+    assert adaptive_polls["clockErrors"] == []
+
+
+def test_the_proxy_fetch_watcher_polls_on_its_cadence_while_running(
+    adaptive_polls,
+) -> None:
+    """F-FE-2a: the sweep status is read as the same GET on the 1.5 s cadence,
+    one at a time, through createPoller (no overlap), and an unchanged
+    payload does not rebuild the page."""
+
+    attach = adaptive_polls["proxyAttach"]
+    assert attach["statusRequests"] == [PROXY_STATUS_PATH]
+    assert attach["renderedOnce"] == 1
+
+    steady = adaptive_polls["proxySteady"]
+    assert len(steady["requests"]) == 4
+    assert steady["gaps"] == [1500, 1500, 1500]
+    for request in steady["requests"]:
+        assert request["method"] == "GET"
+        assert request["url"] == PROXY_STATUS_PATH
+        assert request["concurrent"] == 1
+        assert request["outcome"] == "ok"
+    # Same payload every poll: four polls, zero renderProxying rebuilds.
+    assert steady["renders"] == 0
+
+
+def test_a_moved_proxy_counter_rebuilds_once_and_the_end_stops_the_watcher(
+    adaptive_polls,
+) -> None:
+    changed = adaptive_polls["proxyChanged"]
+    assert changed["requests"] == 1
+    assert changed["renders"] == 1
+    assert "Tested 40 of 100" in changed["line"]
+
+    ended = adaptive_polls["proxyEnded"]
+    assert ended["endPolls"] == 1
+    assert ended["renders"] == 1
+    assert "Tested 100 of 100" in ended["line"]
+    # The sweep is done: the watcher stops asking (zero over the next 6 s).
+    assert ended["quietAfterEnd"] == 0
+
+
+def test_the_proxy_watcher_reattaches_pauses_when_hidden_and_reads_at_once_when_shown(
+    adaptive_polls,
+) -> None:
+    # Leaving and re-entering the view while the server still says running
+    # re-arms the same poller (the reload path).
+    assert adaptive_polls["proxyReattach"]["statusRequests"] == 1
+    hidden = adaptive_polls["proxyHidden"]
+    assert hidden["hiddenPolls"] == 0
+    assert hidden["firstAfterShow"] is not None
+    assert hidden["firstAfterShow"] <= 50
+
+
+def test_a_held_proxy_poll_is_never_overlapped(adaptive_polls) -> None:
+    held = adaptive_polls["proxyHeld"]
+    # One request out for 4 s of held answer, nothing beside it, then the
+    # next tick after the answer (1.5 s) is the only other request.
+    assert len(held["requests"]) == 1
+    assert held["pendingWhileHeld"] == 1
+    assert held["maxConcurrent"] == 1
+    assert held["totalRequests"] == 2
+    assert all(request["concurrent"] == 1 for request in held["requests"])
+
+
+def test_a_failed_proxy_status_doubles_the_wait_and_a_clean_one_resets_it(
+    adaptive_polls,
+) -> None:
+    errors = adaptive_polls["proxyErrors"]
+    starts = errors["starts"]
+    assert len(starts) == 4
+    assert _gaps(starts) == [3000, 6000, 12000]
+    assert set(errors["outcomes"]) == {"http 500"}
+
+    recovery = errors["recovery"]
+    assert recovery["outcomes"][0] == "ok"
+    assert set(recovery["outcomes"]) == {"ok"}
+    assert recovery["starts"] and set(_gaps(recovery["starts"])) == {1500}
+
+
+def test_a_busy_proxy_answer_backs_off_like_an_error(adaptive_polls) -> None:
+    busy = adaptive_polls["proxyErrors"]["busy"]
+    assert busy["busy"][:4] == [True, True, True, True]
+    assert _gaps(busy["starts"][:4]) == [3000, 6000, 12000]
+    assert busy["calmStarts"]
+    assert set(busy["calmBusy"]) == {False}
+    assert set(_gaps(busy["calmStarts"])) == {1500}

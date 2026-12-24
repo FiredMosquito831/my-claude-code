@@ -4832,6 +4832,16 @@ if (process.env.MCC_JSDOM_SCENARIO === "pause_polls") {
   const { preparePausePollScenario } = await import("./admin_jsdom_pause_polls.mjs");
   scenario = preparePausePollScenario({ window, html, script: scriptSource, ROUTES });
 }
+/* MCC_JSDOM_SCENARIO=adaptive_polls (F-FE-2): the proxy fetch watcher and the
+   background-job pollers on a manual clock -- hidden and off-view pauses,
+   non-overlap, error backoff, the digest skip and the idle-aware in-flight
+   cadence (admin_jsdom_adaptive_polls.mjs). */
+if (process.env.MCC_JSDOM_SCENARIO === "adaptive_polls") {
+  const { prepareAdaptivePollScenario } = await import(
+    "./admin_jsdom_adaptive_polls.mjs"
+  );
+  scenario = prepareAdaptivePollScenario({ window, html, script: scriptSource, ROUTES });
+}
 /* MCC_JSDOM_SCENARIO=search_page (7.91.2): the Requests page's half of the
    search stopgap -- a saved search restored but not run, the progress line,
    aborted superseded loads -- on a manual clock (admin_jsdom_search_page.mjs). */
