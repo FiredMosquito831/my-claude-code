@@ -4,16 +4,33 @@ Renders common Markdown into Telegram MarkdownV2 format.
 Used by the message handler and Telegram platform adapter.
 """
 
-from markdown_it import MarkdownIt
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
 from .markdown_tables import normalize_gfm_tables
+
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
 
 MDV2_SPECIAL_CHARS = set("\\_*[]()~`>#+-=|{}.!")
 MDV2_LINK_ESCAPE = set("\\)")
 
-_MD = MarkdownIt("commonmark", {"html": False, "breaks": False})
-_MD.enable("strikethrough")
-_MD.enable("table")
+
+@lru_cache(maxsize=1)
+def _parser() -> MarkdownIt:
+    """The shared CommonMark parser, built on the first render (F-START-4).
+
+    Constructed at import it put markdown-it-py (~110 ms / ~100 modules cold)
+    on every server start, because ``messaging.workflow`` imports this module
+    through ``rendering.profiles`` even when no messaging platform is enabled.
+    """
+
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt("commonmark", {"html": False, "breaks": False})
+    parser.enable("strikethrough")
+    parser.enable("table")
+    return parser
 
 
 def escape_md_v2(text: str) -> str:
@@ -55,7 +72,7 @@ def render_markdown_to_mdv2(text: str) -> str:
         return ""
 
     text = normalize_gfm_tables(text)
-    tokens = _MD.parse(text)
+    tokens = _parser().parse(text)
 
     def render_inline_table_plain(children) -> str:
         out: list[str] = []

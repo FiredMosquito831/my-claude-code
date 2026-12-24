@@ -4,8 +4,6 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-import jsonschema
-
 
 def schema_type(schema: Mapping[str, Any]) -> str | None:
     """Resolve one useful non-null JSON type from a simple or union schema."""
@@ -83,6 +81,10 @@ def arguments_match_schema(
     arguments: dict[str, Any], schema: Mapping[str, Any]
 ) -> bool:
     """Return whether arguments satisfy a valid JSON Schema."""
+    # Deferred: jsonschema (~170 ms / ~200 modules cold) is only needed when
+    # arguments are actually validated (F-START-4).
+    import jsonschema
+
     try:
         validator_type = jsonschema.validators.validator_for(schema)
         validator_type.check_schema(schema)

@@ -45,6 +45,7 @@ import asyncio
 import json
 import os
 from collections.abc import Generator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from loguru import logger
@@ -99,6 +100,23 @@ from my_claude_code.config.settings import Settings
 from my_claude_code.providers.runtime.models_dev import pinned_models_dev_generation
 
 
+@dataclass(slots=True)
+class _HarnessPublication:
+    """One harness document the sliced walk has decided to write.
+
+    The walk (the ladder, the models.dev pin and the shared/per-harness model
+    tuples) stays on the caller's thread; the step itself -- serialising and
+    every read/write of the harness's document -- is handed to the driver so
+    the event-loop path can run it on a worker thread (F-SW-7 / R15).
+    """
+
+    spec: HarnessSpec
+    path: Path
+    models: tuple[CatalogueModel, ...]
+    proxy_root_url: str
+    settings: Settings
+
+
 class HarnessCatalogueFanoutPublisher:
     """Refresh every already-materialised harness catalogue from the ladder."""
 
@@ -139,17 +157,46 @@ class HarnessCatalogueFanoutPublisher:
     def _drain(self, runtime: RequestRuntimePort) -> None:
         """Run every step without yielding -- a caller with no loop to protect."""
 
-        for _ in self._publish_steps(runtime):
-            pass
+        settings = runtime.current_settings()
+        proxy_root_url, targets = self._plan(settings)
+        for step in self._publish_steps(runtime, settings, proxy_root_url, targets):
+            if isinstance(step, _HarnessPublication):
+                self._publish_one(
+                    step.spec,
+                    step.path,
+                    step.models,
+                    step.proxy_root_url,
+                    step.settings,
+                )
 
     async def _publish_sliced(self, runtime: RequestRuntimePort) -> None:
-        steps = self._publish_steps(runtime)
+        # Settings first: a merge target's write is gated on whether the file
+        # already names *this* server, which is a read of the user's document.
+        # Both that check and every per-harness document read/write run on a
+        # worker thread here (F-SW-7 / R15): one ``asyncio.to_thread`` per
+        # harness, a loop turn after each, so a slow or shared config file
+        # cannot hold the event loop -- and the documents are still written
+        # one at a time, in registry order, byte for byte as before.
+        settings = runtime.current_settings()
+        proxy_root_url, targets = await asyncio.to_thread(self._plan, settings)
+        if not targets:
+            return
+        steps = self._publish_steps(runtime, settings, proxy_root_url, targets)
         try:
             while True:
                 try:
-                    next(steps)
+                    step = next(steps)
                 except StopIteration:
                     return
+                if isinstance(step, _HarnessPublication):
+                    await asyncio.to_thread(
+                        self._publish_one,
+                        step.spec,
+                        step.path,
+                        step.models,
+                        step.proxy_root_url,
+                        step.settings,
+                    )
                 await asyncio.sleep(0)
         finally:
             # A cancelled publication must run the generator's own cleanup --
@@ -158,11 +205,9 @@ class HarnessCatalogueFanoutPublisher:
             # context set in this task for the rest of its life.
             steps.close()
 
-    def _publish_steps(self, runtime: RequestRuntimePort) -> Generator[None]:
-        # Settings first: a merge target's write is gated on whether the file
-        # already names *this* server, which cannot be asked without knowing
-        # this server's own proxy root.
-        settings = runtime.current_settings()
+    def _plan(self, settings: Settings) -> tuple[str, list[tuple[HarnessSpec, Path]]]:
+        """This server's proxy root and the harnesses it may write right now."""
+
         proxy_root_url = local_proxy_root_url(settings)
         targets = [
             (spec, path)
@@ -170,6 +215,15 @@ class HarnessCatalogueFanoutPublisher:
             if (path := self._path_for(spec)) is not None
             and self._is_writable_target(spec, path, proxy_root_url)
         ]
+        return proxy_root_url, targets
+
+    def _publish_steps(
+        self,
+        runtime: RequestRuntimePort,
+        settings: Settings,
+        proxy_root_url: str,
+        targets: list[tuple[HarnessSpec, Path]],
+    ) -> Generator[_HarnessPublication | None]:
         if not targets:
             return
 
@@ -212,11 +266,17 @@ class HarnessCatalogueFanoutPublisher:
                     )
             else:
                 per_harness = models
-            self._publish_one(spec, path, per_harness, proxy_root_url, settings)
             # One document per slice as well: serialising and writing thirteen
             # harness files back to back is tens of milliseconds of work that
-            # would otherwise land in one hold after the last model.
-            yield None
+            # would otherwise land in one hold after the last model. The
+            # driver runs this step on a worker for the loop path (F-SW-7).
+            yield _HarnessPublication(
+                spec=spec,
+                path=path,
+                models=per_harness,
+                proxy_root_url=proxy_root_url,
+                settings=settings,
+            )
 
     def _is_writable_target(
         self, spec: HarnessSpec, path: Path, proxy_root_url: str

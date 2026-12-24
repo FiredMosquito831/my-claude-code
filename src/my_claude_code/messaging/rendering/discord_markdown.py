@@ -4,16 +4,33 @@ Discord uses standard markdown: **bold**, *italic*, `code`, ```code block```.
 Used by the message handler and Discord platform adapter.
 """
 
-from markdown_it import MarkdownIt
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
 from .markdown_tables import normalize_gfm_tables
+
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
 
 # Discord escapes: \ * _ ` ~ | >
 DISCORD_SPECIAL = set("\\*_`~|>")
 
-_MD = MarkdownIt("commonmark", {"html": False, "breaks": False})
-_MD.enable("strikethrough")
-_MD.enable("table")
+
+@lru_cache(maxsize=1)
+def _parser() -> MarkdownIt:
+    """The shared CommonMark parser, built on the first render (F-START-4).
+
+    Constructed at import it put markdown-it-py (~110 ms / ~100 modules cold)
+    on every server start, because ``messaging.workflow`` imports this module
+    through ``rendering.profiles`` even when no messaging platform is enabled.
+    """
+
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt("commonmark", {"html": False, "breaks": False})
+    parser.enable("strikethrough")
+    parser.enable("table")
+    return parser
 
 
 def escape_discord(text: str) -> str:
@@ -58,7 +75,7 @@ def render_markdown_to_discord(text: str) -> str:
         return ""
 
     text = normalize_gfm_tables(text)
-    tokens = _MD.parse(text)
+    tokens = _parser().parse(text)
 
     def render_inline_table_plain(children) -> str:
         out: list[str] = []

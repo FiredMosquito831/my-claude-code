@@ -47,7 +47,6 @@ from my_claude_code.core.websearch.models import (
 )
 from my_claude_code.providers.chatgpt_oauth.credentials import load_chatgpt_accounts
 
-from .adapters import ADAPTER_CLASSES
 from .base import BaseWebSearchProvider, KeyChargeJudge, WebSearchProviderConfig
 from .errors import WebSearchConfigError, WebSearchError
 from .options import option_enabled, read_websearch_options
@@ -213,6 +212,12 @@ def build_provider(settings: Settings, provider_id: str) -> BaseWebSearchProvide
         base_url = _descriptor_base_url(descriptor, settings)
         rotation = _resolve_rotation_policy(descriptor, len(keys))
         proxy = resolve_websearch_proxy()
+    # Deferred: importing the adapter package pulls ddgs/primp and every
+    # search adapter (~1 s / ~860 modules cold), which neither a server start
+    # nor the admin routes that import this registry need until a provider
+    # object is actually built (F-START-4).
+    from .adapters import ADAPTER_CLASSES
+
     adapter_cls = ADAPTER_CLASSES[provider_id]
     return adapter_cls(
         WebSearchProviderConfig(
