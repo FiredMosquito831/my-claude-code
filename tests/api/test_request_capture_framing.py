@@ -19,7 +19,7 @@ What is pinned here:
 
 import random
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from itertools import pairwise
 from typing import Any
 
@@ -84,7 +84,7 @@ _MIXED = (
 )
 
 
-async def _agen(chunks: list[str]) -> AsyncIterator[str]:
+async def _agen(chunks: Sequence[str]) -> AsyncIterator[str]:
     for chunk in chunks:
         yield chunk
 

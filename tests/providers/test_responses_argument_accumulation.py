@@ -19,7 +19,7 @@ Pinned here:
 
 import json
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import pytest
@@ -62,7 +62,7 @@ def _delta_payload(events: list[tuple[str, dict[str, Any]]]) -> str:
 
 
 def _function_frames(
-    item_id: str, chunks: list[str], done_arguments: Any
+    item_id: str, chunks: Sequence[str], done_arguments: Any
 ) -> list[dict[str, Any]]:
     item = {
         "type": "function_call",
@@ -134,7 +134,7 @@ def test_function_call_done_emits_only_the_missing_suffix() -> None:
     assert _delta_payload(events) == full
 
 
-def _custom_frames(chunks: list[str], done_input: Any) -> list[dict[str, Any]]:
+def _custom_frames(chunks: Sequence[str], done_input: Any) -> list[dict[str, Any]]:
     item = {
         "type": "custom_tool_call",
         "id": "ct_1",
