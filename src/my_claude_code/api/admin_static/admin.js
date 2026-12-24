@@ -49949,9 +49949,27 @@ function updateInflightTimer() {
   } else if (ms > 0 && inflightState.ticker == null) {
     inflightState.ticker = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      if (state.activeView === "requests") tickInflightTimers();
+      if (state.activeView === "requests" && inflightTimersNeeded()) {
+        tickInflightTimers();
+      }
     }, 1000);
   }
+}
+
+/** Whether the 1 Hz in-flight ticker has anything to move.
+ *
+ * F-FE-2 (1 Hz ticker): with no live row, no finishing row, no collapsed
+ * "oldest" reading and no open detail there is nothing to tick, so the second
+ * returns without touching the DOM at all (the old ticker walked the panel,
+ * the modal and the rows every second and rewrote the oldest label even when
+ * the list said "Nothing in flight"). */
+function inflightTimersNeeded() {
+  return Boolean(
+    inflightState.rows.size ||
+      inflightState.finishing.size ||
+      inflightState.oldestMs != null ||
+      inflightState.detailId,
+  );
 }
 
 function setInflightCollapsed(collapsed) {

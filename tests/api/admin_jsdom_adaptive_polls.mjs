@@ -721,11 +721,22 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
     };
 
     /* ------------------------------ F-FE-2c: idle-aware in-flight poll */
+    // Count every tickInflightTimers() call (the 1 Hz ticker's and the
+    // render paths') so the idle ticker's DOM work is observable.
+    window.eval(`
+      window.__tickCalls = 0;
+      window.__origTickInflightTimers = tickInflightTimers;
+      tickInflightTimers = function (...args) {
+        window.__tickCalls += 1;
+        return window.__origTickInflightTimers.apply(this, args);
+      };
+    `);
     // Back on Analytics with the default 3 s interval and nothing in flight:
     // the panel's poller stretches 3 s -> 6 s -> 10 s -> 10 s.
     SERVER.inflightRows = 0;
     nav("requests");
     await clock.advance(300);
+    window.__tickCalls = 0;
     mark = LOG.length;
     await clock.advance(36000);
     const idleInflight = since(mark, INFLIGHT);
@@ -733,28 +744,38 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
       requests: brief(idleInflight),
       gaps: idleInflight.slice(1).map((entry, index) => entry.t - idleInflight[index].t),
       urls: [...new Set(idleInflight.map((entry) => entry.url))],
+      tickCalls: window.__tickCalls,
     };
 
     // Rows appear: back on the chosen 3 s immediately, and it stays there
     // while any row is active.
     SERVER.inflightRows = 3;
+    window.__tickCalls = 0;
     mark = LOG.length;
     await clock.advance(13000);
     const activeInflight = since(mark, INFLIGHT);
     out.inflightActive = {
       requests: brief(activeInflight),
       gaps: activeInflight.slice(1).map((entry, index) => entry.t - activeInflight[index].t),
+      tickCalls: window.__tickCalls,
     };
 
     // Nothing in flight again: 3 s -> 6 s -> 10 s once more.
     SERVER.inflightRows = 0;
+    window.__tickCalls = 0;
     mark = LOG.length;
     await clock.advance(26000);
     const idleAgain = since(mark, INFLIGHT);
     out.inflightIdleAgain = {
       requests: brief(idleAgain),
       gaps: idleAgain.slice(1).map((entry, index) => entry.t - idleAgain[index].t),
+      tickCalls: window.__tickCalls,
     };
+    // A second of nothing in flight between polls: the 1 Hz ticker does no
+    // DOM work at all (0 calls; the finishing rows are long gone).
+    const tickMark = window.__tickCalls;
+    await clock.advance(1000);
+    out.inflightIdleAgain.tickCallsInQuietSecond = window.__tickCalls - tickMark;
 
     // Hidden: 0 requests. Shown: one at once, then the idle cadence.
     setHidden(true);

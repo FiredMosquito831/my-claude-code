@@ -18397,3 +18397,27 @@ def test_the_batched_stat_fit_reaches_the_single_element_sizes(adaptive_polls) -
     # size is cleared before its base size is read: it fits at 18 px -> "").
     assert fit["callsForBatch"] == fit["figures"] == 5
     assert fit["batched"][5] == ""
+
+
+# ------------------------------------------ F-FE-2 (1 Hz) in-flight ticker
+
+
+def test_the_inflight_one_hertz_ticker_does_no_dom_work_when_nothing_is_listed(
+    adaptive_polls,
+) -> None:
+    """With no row listed, no finishing row, no collapsed 'oldest' and no open
+    detail, the 1 Hz ticker returns before touching the DOM; while rows are
+    listed it keeps ticking every second."""
+
+    idle = adaptive_polls["inflightIdle"]
+    assert len(idle["requests"]) == 4
+    # 36 s with the panel saying "nothing in flight": the only calls are the
+    # four poll-driven renders (one tickInflightTimers each); the ticker adds
+    # none. Before the guard this was 4 + 36.
+    assert idle["tickCalls"] == len(idle["requests"])
+
+    active = adaptive_polls["inflightActive"]
+    assert active["tickCalls"] >= 13, "the ticker is off while rows are listed"
+
+    again = adaptive_polls["inflightIdleAgain"]
+    assert again["tickCallsInQuietSecond"] == 0
