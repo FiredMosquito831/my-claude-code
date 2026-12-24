@@ -306,9 +306,10 @@ _LOG_SINK_BUFFER_CHARS = 8 * 1024 * 1024
 
 #: How long a record may sit in the buffer before the flusher writes it.
 #:
-#: The flusher polls on this cadence. The emitter does not wake it: an extra
-#: shared primitive per record is exactly what this change removes, and 50 ms
-#: is prompt for a file a person reads.
+#: The flusher is event-driven: an enqueue wakes it and it sleeps with no
+#: timeout while the buffer is empty (no idle wakeups). While a record is
+#: buffered this value remains the maximum wait before the flusher writes it,
+#: so the same 50 ms bound holds.
 _LOG_SINK_FLUSH_SECONDS = 0.05
 
 #: The most a sink close waits for its final drain, on the closing thread.
@@ -676,6 +677,11 @@ class _BufferedLogSink:
                 if dropped:
                     self._drops_since_summary += dropped
                 self._idle.clear()
+                # Event-driven flusher: a record wakes it instead of the
+                # thread polling for one twenty times a second while idle.
+                # Set under the same lock as the append so a wake can never
+                # race the flusher's clear in the other direction.
+                self._wake.set()
         if closing:
             _note_records_dropped(1, "the sink was closing")
             return
@@ -735,17 +741,33 @@ class _BufferedLogSink:
                 return False
             self._idle.wait(min(remaining, _LOG_SINK_FLUSH_SECONDS))
 
+    def _flush_wait_timeout(self, pending: bool) -> float | None:
+        """How long the flusher waits for its wake: the 50 ms latch or none."""
+
+        return _LOG_SINK_FLUSH_SECONDS if pending else None
+
     def _run(self) -> None:
         while True:
-            self._wake.wait(_LOG_SINK_FLUSH_SECONDS)
-            self._wake.clear()
+            with self._lock:
+                if self._stopping:
+                    break
+                pending = bool(self._buffer)
+                if not pending:
+                    # Event-driven: clear while holding the lock the emitter
+                    # sets the wake under, then sleep until a record arrives.
+                    # No timeout is needed with nothing buffered, so an idle
+                    # sink makes no wakeups at all.
+                    self._wake.clear()
+            # A buffered record still has a bounded wait (the same 50 ms latch
+            # as before): the enqueue has normally set the wake already, and
+            # the timeout guarantees a flush within that bound even if a
+            # notification were ever missed. With nothing buffered `wait(None)`
+            # blocks until the next enqueue or stop.
+            self._wake.wait(self._flush_wait_timeout(pending))
             # Nothing in a log path may end this thread: the next pass retries,
             # and a record that cannot be written is counted.
             with suppress(BaseException):
                 self._drain(closing=False)
-            with self._lock:
-                if self._stopping:
-                    break
         with suppress(BaseException):
             self._drain(closing=True)
         with suppress(BaseException):
