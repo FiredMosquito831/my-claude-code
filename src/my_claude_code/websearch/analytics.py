@@ -21,7 +21,8 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from compression import zstd
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1485,7 +1486,7 @@ class WebSearchLogStore:
 
     def _connect_reader(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._db_path)
-        decoded_cache: dict[object, bytes | None] = {}
+        decoded_cache = _DecodedPayloadCache()
         _CONNECTION_PAYLOAD_CACHE[id(connection)] = decoded_cache
         try:
             connection.row_factory = sqlite3.Row
@@ -1909,7 +1910,79 @@ def _payload_text(stored: object) -> str | None:
         return None
 
 
-_CONNECTION_PAYLOAD_CACHE: dict[int, dict[object, bytes | None]] = {}
+#: F-MEM-4: the q= filter's decoded-payload cache is bounded by decoded bytes.
+#: One row's decoded payload can be up to ~2 MB (the default content cap), so
+#: the old unbounded dict per reader connection could hold every matched row
+#: decoded. 32 MiB keeps ~16 worst-case rows or thousands of ordinary ones;
+#: the least recently used rows are evicted past it and a single row larger
+#: than the whole budget is used for the current question but not kept. A miss
+#: re-decodes the row to the identical bytes, so every answer is unchanged.
+_DECODED_PAYLOAD_CACHE_MAX_BYTES = 32 * 1024 * 1024
+#: F-MEM-4: the per-connection (row, needle) -> bool memo beside it is capped
+#: the same way (small entries; 65,536 of them is a dozen needles over a few
+#: thousand rows).
+_MATCH_SEEN_MAX_ENTRIES = 65_536
+
+
+class _DecodedPayloadCache(MutableMapping[object, bytes | None]):
+    """Byte-bounded LRU of decoded search payloads for one reader connection.
+
+    Values are the decoded payload bytes (or ``None`` for a row that does not
+    decode), keyed by row id. A row's payload never changes once written and
+    ids are never reused, so a hit can never be stale; eviction only costs a
+    re-decode of the same bytes.
+    """
+
+    def __init__(self, max_bytes: int | None = None) -> None:
+        limit = _DECODED_PAYLOAD_CACHE_MAX_BYTES if max_bytes is None else max_bytes
+        self._max_bytes = max(1, int(limit))
+        self._entries: OrderedDict[object, bytes | None] = OrderedDict()
+        self._bytes = 0
+
+    @property
+    def held_bytes(self) -> int:
+        return self._bytes
+
+    @staticmethod
+    def _size(value: bytes | None) -> int:
+        return 0 if value is None else len(value)
+
+    def __getitem__(self, key: object) -> bytes | None:
+        value = self._entries[key]
+        self._entries.move_to_end(key)
+        return value
+
+    def __setitem__(self, key: object, value: bytes | None) -> None:
+        if key in self._entries:
+            self._bytes -= self._size(self._entries.pop(key))
+        size = self._size(value)
+        if size > self._max_bytes:
+            # Bigger than the whole budget: decoded for this question only,
+            # never kept (storing it would evict everything else and still
+            # exceed the budget).
+            return
+        self._entries[key] = value
+        self._bytes += size
+        while self._bytes > self._max_bytes and len(self._entries) > 1:
+            _old_key, old_value = self._entries.popitem(last=False)
+            self._bytes -= self._size(old_value)
+
+    def __delitem__(self, key: object) -> None:
+        self._bytes -= self._size(self._entries.pop(key))
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._entries
+
+
+#: One decoded-payload cache per open reader connection (removed by
+#: ``_close_reader``), so what it remembers lives as long as one call.
+_CONNECTION_PAYLOAD_CACHE: dict[int, _DecodedPayloadCache] = {}
 
 
 def _close_reader(connection: sqlite3.Connection) -> None:
@@ -1919,7 +1992,7 @@ def _close_reader(connection: sqlite3.Connection) -> None:
 
 
 def _payload_matcher(
-    decoded_cache: dict[object, bytes | None] | None = None,
+    decoded_cache: _DecodedPayloadCache | None = None,
 ) -> Callable[[object, object, object], int]:
     """A fresh SQL ``mcc_websearch_match(id, output_json, needle)`` for one reader.
 
@@ -1937,7 +2010,7 @@ def _payload_matcher(
     Total, because an exception in a SQL function fails the whole query:
     anything undecodable holds nothing, as the detail shows no payload.
     """
-    seen: dict[tuple[object, str], int] = {}
+    seen: OrderedDict[tuple[object, str], int] = OrderedDict()
 
     def match(row_id: object, value: object, needle: object) -> int:
         if not isinstance(value, bytes) or not isinstance(needle, str):
@@ -1964,6 +2037,10 @@ def _payload_matcher(
                         decoded_cache[row_id] = data
                     found = int(needle.encode("utf-8").lower() in data.lower())
             seen[key] = found
+            if len(seen) > _MATCH_SEEN_MAX_ENTRIES:
+                seen.popitem(last=False)
+        else:
+            seen.move_to_end(key)
         return found
 
     return match
