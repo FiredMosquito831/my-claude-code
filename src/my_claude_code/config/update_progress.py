@@ -54,6 +54,15 @@ UPDATE_STAGE_DIRNAME = "updates"
 #: One JSON object per line. See the module docstring for why it is lines.
 UPDATE_PROGRESS_FILENAME = "progress.json"
 
+#: How much of the end of an append-only receipt ``read_update_progress``
+#: reads. From 6.73.0 the receipt is never truncated, so a machine that has
+#: updated many times grows it without bound (470 KiB on the developer's
+#: machine on 2026-12-24); the last parseable line is always in the last few
+#: KiB. The desktop shell's own reader (``desktop-shell``'s
+#: ``update_progress.rs``) has always read only the last 64 KiB of the same
+#: file; Python now reads the same window (F-SH-1e).
+_PROGRESS_TAIL_BYTES = 64 * 1024
+
 #: The stages the helper reports, in the order it reports them. Readers show
 #: whatever string they find rather than switching on this tuple -- a second
 #: copy of the list in the desktop shell would be a second source of truth --
@@ -385,18 +394,13 @@ def last_episode_records(path: Path | None = None) -> list[dict[str, Any]]:
     return records
 
 
-def read_update_progress() -> dict[str, Any] | None:
-    """The most recent stage the deferred helper reported, if any.
+def _last_record_in(raw: str) -> dict[str, Any] | None:
+    """The last parseable JSON object in ``raw``, reading lines from the end.
 
-    The last parseable line wins. A trailing line that is still being written
-    is skipped rather than treated as the end of the story, because the stage
-    before it is still true.
+    A trailing line that is still being written is skipped rather than treated
+    as the end of the story, because the stage before it is still true.
     """
 
-    try:
-        raw = update_progress_path().read_text(encoding="utf-8-sig")
-    except OSError:
-        return None
     for line in reversed(raw.splitlines()):
         stripped = line.strip()
         if not stripped:
@@ -408,6 +412,45 @@ def read_update_progress() -> dict[str, Any] | None:
         if isinstance(parsed, dict):
             return parsed
     return None
+
+
+def read_update_progress() -> dict[str, Any] | None:
+    """The most recent stage the deferred helper reported, if any.
+
+    The last parseable line wins. A trailing line that is still being written
+    is skipped rather than treated as the end of the story, because the stage
+    before it is still true.
+
+    A receipt larger than :data:`_PROGRESS_TAIL_BYTES` is read from its end
+    (binary, bounded) rather than whole: the helper appends forever, and only
+    the tail can hold the newest record. A read that starts mid-file starts
+    mid-line, so the first partial line (up to its newline) is dropped, as
+    ``desktop-shell``'s reader drops it. When the window contains no parseable
+    record at all -- an oversized torn final line, or a file with no newline
+    in the window -- the old whole-file read answers instead, so the result is
+    unchanged for such a file. A receipt that fits in the window is read
+    exactly as before.
+    """
+
+    target = update_progress_path()
+    try:
+        size = target.stat().st_size
+        if size <= _PROGRESS_TAIL_BYTES:
+            return _last_record_in(target.read_text(encoding="utf-8-sig"))
+        with target.open("rb") as handle:
+            handle.seek(size - _PROGRESS_TAIL_BYTES)
+            tail = handle.read(_PROGRESS_TAIL_BYTES)
+    except OSError:
+        return None
+    newline = tail.find(b"\n")
+    if newline != -1:
+        record = _last_record_in(tail[newline + 1 :].decode("utf-8"))
+        if record is not None:
+            return record
+    try:
+        return _last_record_in(target.read_text(encoding="utf-8-sig"))
+    except OSError:
+        return None
 
 
 #: ``PROCESS_QUERY_LIMITED_INFORMATION``: enough to ask whether a process
