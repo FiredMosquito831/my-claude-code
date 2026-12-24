@@ -237,6 +237,22 @@ async def close_token_pool() -> None:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+async def count_text_tokens_async(text: str) -> int:
+    """Run :func:`count_text_tokens` on the token pool and await the same integer.
+
+    F-ST-3c: a committed stream that fails before any ``message_delta`` reports
+    ``output_tokens`` has its truncation usage estimated with the same
+    ``count_text_tokens`` the synchronous property uses -- 228 ms/MB of
+    tiktoken on the event loop. The arithmetic and the encoder are unchanged;
+    only the thread is, through the ``mcc-tokens`` pool the async token counts
+    already use. The context is copied the way ``count_tokens_async`` copies it.
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _executor(), contextvars.copy_context().run, count_text_tokens, text
+    )
+
+
 async def count_tokens_async(
     token_counter: Callable[..., int],
     messages: list[Message],

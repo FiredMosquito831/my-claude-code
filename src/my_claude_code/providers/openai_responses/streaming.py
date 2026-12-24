@@ -455,8 +455,12 @@ class ResponsesStreamConverter:
                     "client_id": tool_id,
                     "kind": item_type,
                     "name": name,
-                    "arguments": "",
-                    "raw_input": "",
+                    # F-ST-3a: accumulated as a list of pieces and joined only
+                    # where the whole string is needed. `arguments += delta`
+                    # and `raw_input += delta` copied the growing string on
+                    # every delta -- quadratic at 675 ms for 1 MB of arguments.
+                    "argument_parts": [],
+                    "raw_input_parts": [],
                     "input_started": False,
                     "index": len(self._active_tool_calls),
                 }
@@ -480,7 +484,7 @@ class ResponsesStreamConverter:
                 and tool.get("kind") == "function_call"
                 and isinstance(delta, str)
             ):
-                tool["arguments"] += delta
+                tool["argument_parts"].append(delta)
                 yield self._ledger.emit_tool_delta(tool["index"], delta)
             return
 
@@ -497,7 +501,7 @@ class ResponsesStreamConverter:
                 if not tool["input_started"]:
                     yield self._ledger.emit_tool_delta(tool["index"], '{"input":"')
                     tool["input_started"] = True
-                tool["raw_input"] += delta
+                tool["raw_input_parts"].append(delta)
                 yield self._ledger.emit_tool_delta(
                     tool["index"], json.dumps(delta, ensure_ascii=False)[1:-1]
                 )
@@ -537,30 +541,29 @@ class ResponsesStreamConverter:
                 tool = self._active_tool_calls.get(tool_id)
                 if tool is not None:
                     # Ensure the complete argument object has been emitted.
-                    full_args = item.get("arguments") or tool.get("arguments") or "{}"
+                    emitted_args = "".join(tool["argument_parts"])
+                    full_args = item.get("arguments") or emitted_args or "{}"
                     if (
                         isinstance(full_args, str)
-                        and full_args != tool["arguments"]
-                        and (
-                            not tool["arguments"]
-                            or full_args.startswith(tool["arguments"])
-                        )
+                        and full_args != emitted_args
+                        and (not emitted_args or full_args.startswith(emitted_args))
                     ):
-                        remaining = full_args[len(tool["arguments"]) :]
+                        remaining = full_args[len(emitted_args) :]
                         if remaining:
                             yield self._ledger.emit_tool_delta(tool["index"], remaining)
-                            tool["arguments"] = full_args
+                            tool["argument_parts"] = [full_args]
                     yield self._ledger.stop_tool_block(tool["index"])
                 return
             if item_type == "custom_tool_call":
                 tool_id = item.get("id")
                 tool = self._active_tool_calls.get(tool_id)
                 if tool is not None:
+                    emitted_raw_input = "".join(tool["raw_input_parts"])
                     raw_item_input = item.get("input")
                     full_input = (
                         raw_item_input
                         if isinstance(raw_item_input, str)
-                        else tool["raw_input"]
+                        else emitted_raw_input
                     )
                     if not tool["input_started"]:
                         yield self._ledger.emit_tool_delta(
@@ -568,10 +571,10 @@ class ResponsesStreamConverter:
                             json.dumps({"input": full_input}, ensure_ascii=False),
                         )
                     else:
-                        if full_input != tool["raw_input"] and full_input.startswith(
-                            tool["raw_input"]
+                        if full_input != emitted_raw_input and full_input.startswith(
+                            emitted_raw_input
                         ):
-                            remaining = full_input[len(tool["raw_input"]) :]
+                            remaining = full_input[len(emitted_raw_input) :]
                             if remaining:
                                 yield self._ledger.emit_tool_delta(
                                     tool["index"],

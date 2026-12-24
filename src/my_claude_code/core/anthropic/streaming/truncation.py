@@ -25,7 +25,7 @@ from typing import Any
 from my_claude_code.core.sse_buffer import SseFrameScanner
 
 from ..stream_contracts import SSEEvent, parse_sse_text
-from ..tokens import count_text_tokens
+from ..tokens import count_text_tokens, count_text_tokens_async
 from .emitter import format_sse_event
 
 #: Sent as the ``stop_reason`` of a truncated message. The Anthropic protocol
@@ -253,14 +253,23 @@ class CommittedStreamTracker:
             and not self.incomplete_tool_use
         )
 
-    def close(self, *, reason: str) -> StreamTruncation:
+    def close(
+        self, *, reason: str, resolved_output_tokens: int | None = None
+    ) -> StreamTruncation:
         """Build the frames that end the message, in protocol order.
 
         Every open block is closed first -- ``stream_contracts`` rejects a
         message with an unclosed block -- then exactly one ``message_delta``
         carrying the truncation stop reason and the usage actually consumed,
-        then ``message_stop``.
+        then ``message_stop``. ``resolved_output_tokens`` lets the async caller
+        pass a count already computed on the token pool; ``None`` keeps the
+        synchronous estimate for direct callers and tests.
         """
+        output_tokens = (
+            self.consumed_output_tokens
+            if resolved_output_tokens is None
+            else resolved_output_tokens
+        )
         frames = [
             format_sse_event(
                 "content_block_stop", {"type": "content_block_stop", "index": index}
@@ -278,7 +287,7 @@ class CommittedStreamTracker:
                     },
                     "usage": {
                         "input_tokens": self.input_tokens,
-                        "output_tokens": self.consumed_output_tokens,
+                        "output_tokens": output_tokens,
                     },
                 },
             )
@@ -292,6 +301,18 @@ class CommittedStreamTracker:
             stop_reason_sent=TRUNCATED_STOP_REASON,
             ended_cleanly=True,
         )
+
+    async def close_async(self, *, reason: str) -> StreamTruncation:
+        """F-ST-3c: ``close`` with the one-shot token count off the event loop.
+
+        The frames and flags are exactly ``close``'s: when the upstream reported
+        ``output_tokens`` nothing is counted and no await happens; otherwise
+        the identical ``count_text_tokens`` runs on the ``mcc-tokens`` pool.
+        """
+        if self.output_tokens is not None:
+            return self.close(reason=reason)
+        counted = await count_text_tokens_async(self.output_prefix)
+        return self.close(reason=reason, resolved_output_tokens=counted)
 
     def abandoned(self, *, reason: str) -> StreamTruncation:
         """Record a committed stream that could *not* be ended cleanly.
@@ -325,6 +346,11 @@ class CommittedStreamTracker:
         )
 
     @property
+    def output_prefix(self) -> str:
+        """Every character the truncation usage estimate is counted over."""
+        return "".join(self._output_parts)
+
+    @property
     def consumed_output_tokens(self) -> int:
         """What the model actually produced, as far as anything can know.
 
@@ -336,4 +362,10 @@ class CommittedStreamTracker:
         """
         if self.output_tokens is not None:
             return self.output_tokens
-        return count_text_tokens("".join(self._output_parts))
+        return count_text_tokens(self.output_prefix)
+
+    async def consumed_output_tokens_async(self) -> int:
+        """The same integer as :attr:`consumed_output_tokens`, counted on the pool."""
+        if self.output_tokens is not None:
+            return self.output_tokens
+        return await count_text_tokens_async(self.output_prefix)
