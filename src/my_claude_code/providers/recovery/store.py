@@ -556,6 +556,13 @@ class LearnedFactStore:
         )
         for key, _fact in ordered[:surplus]:
             del self._facts[key]
+        # F-MEM-4: an evicted row must stop being applied too. Before this the
+        # handed-out RecoveryMemory kept the evicted fact (a cap, a refused
+        # field, a set membership) until a forget or a restart, while the store
+        # no longer held the row it came from. Rebuild the memories from what
+        # remains -- the same resync forget already runs, so every non-evicted
+        # fact answers exactly as a freshly populated memory does.
+        self._resync_memories()
         logger.warning(
             "LEARNED FACTS: at the {}-row ceiling; evicted {} least recently "
             "confirmed row(s)",

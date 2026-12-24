@@ -260,6 +260,41 @@ def test_document_is_capped_and_evicts_oldest_first(tmp_path) -> None:
     assert len(store.all_facts()) == MAX_FACT_ROWS
 
 
+def test_eviction_reaches_the_live_memory_and_keeps_the_rest_answering() -> None:
+    """F-MEM-4: an evicted fact stops being applied, not only stops being kept.
+
+    Reproduced before this: at the MAX_FACT_ROWS ceiling the oldest rows were
+    dropped from the store while a RecoveryMemory already handed to a provider
+    kept applying them (``model-old`` stayed in ``output_caps`` and in
+    ``stream_usage_unsupported``) until a forget or a restart.
+    """
+
+    store = LearnedFactStore(flush_debounce_seconds=0.0)
+    provider = "custom_x"
+    store.record(provider, "model-old", FACT_OUTPUT_CAP, 1024)
+    store.record(provider, "model-old", FACT_STREAM_USAGE_UNSUPPORTED, True)
+    memory = store.memory_for(provider)
+    assert memory.cap_for("model-old") == 1024
+    assert memory.stream_usage_refused("model-old") is True
+
+    for index in range(MAX_FACT_ROWS + 5):
+        store.record(provider, f"model-new-{index:05d}", FACT_OUTPUT_CAP, 2048 + index)
+
+    alive = {fact.model_id for fact in store.facts_for_provider(provider)}
+    assert "model-old" not in alive
+    assert len(alive) == MAX_FACT_ROWS
+    # The evicted fact is no longer applied to the live memory.
+    assert memory.cap_for("model-old") is None
+    assert memory.stream_usage_refused("model-old") is False
+    # Every non-evicted fact answers exactly as a freshly populated memory.
+    fresh = RecoveryMemory()
+    store._populate_memory(provider, fresh)
+    assert memory.output_caps == fresh.output_caps
+    assert memory.stream_usage_unsupported == fresh.stream_usage_unsupported
+    assert memory.cap_for("model-new-00040") == fresh.cap_for("model-new-00040")
+    assert memory.cap_for("model-new-00040") == 2048 + 40
+
+
 @pytest.mark.asyncio
 async def test_flush_is_debounced_and_runs_on_shutdown(tmp_path) -> None:
     path = tmp_path / "learned_facts.json"
