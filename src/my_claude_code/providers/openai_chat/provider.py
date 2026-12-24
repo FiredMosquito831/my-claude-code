@@ -1093,15 +1093,20 @@ class OpenAIChatProvider(BaseProvider):
         # R7b: resolve the shared policy here once and hold it for this
         # request's stream_response (same request object), so a logical
         # request stats the policy store once rather than in preflight and
-        # again when the stream starts.
-        affinity_policy = remember_preflight_affinity_policy(request, self._provider_id)
-        self._build_request_body(
-            request,
-            reasoning=reasoning,
-            affinity=self._affinity_for_surface(
-                ResponseSurface.CHAT_COMPLETIONS, affinity_policy.policy
-            ),
-        )
+        # again when the stream starts. A test double built with ``__new__``
+        # and no provider id keeps the plain builder call.
+        provider_id = getattr(self, "_provider_id", None)
+        if isinstance(provider_id, str) and provider_id:
+            affinity_policy = remember_preflight_affinity_policy(request, provider_id)
+            self._build_request_body(
+                request,
+                reasoning=reasoning,
+                affinity=self._affinity_for_surface(
+                    ResponseSurface.CHAT_COMPLETIONS, affinity_policy.policy
+                ),
+            )
+        else:
+            self._build_request_body(request, reasoning=reasoning)
         if self._profile.marketplace is not None:
             # 7.109.0: a ceiling that cannot be computed, or that the market
             # snapshot already shows nothing under, refuses here -- before any
