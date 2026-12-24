@@ -30,6 +30,7 @@ import base64
 import hashlib
 import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -341,16 +342,27 @@ def _memo_key(
     return (digest, max_long_edge, _token_budget_binds(family), jpeg_quality)
 
 
+_MEMO_IDLE_RELEASE_SECONDS = 600.0
+
+
 class _ShrinkMemo:
     """Finished shrinks by content, bounded by the bytes they hold.
 
-    The bound is not a number anyone chose. The memo holds at most what the
-    largest single request it has served needed at once -- the shrunk copies
-    of that request's images, for every target its chain asked for -- because
-    that is what makes every rung after the first a hit. Memory therefore
-    follows the largest request, never the amount of traffic: a long-running
-    server that has seen ten thousand screenshots holds no more than one
-    request's worth of them.
+    The bound is not a number anyone chose. The memo holds what the current
+    request it is serving needs at once -- the shrunk copies of its images, for
+    every target its chain asked for -- because that is what makes every rung
+    after the first a hit. Memory therefore follows one request's images, never
+    the amount of traffic.
+
+    F-MEM-4: the bound used to be the LARGEST request ever served, monotonic --
+    one huge request pinned the memo at its size for the rest of the process,
+    and a later small request only evicted the old screenshots once their bytes
+    passed that old ceiling. Now a call over a different set of images starts
+    the next request and the bound becomes that request's own need (the old
+    request's entries are evicted at once when over it), and after
+    _IDLE_RELEASE_SECONDS with no call the whole memo -- entries and bound -- is
+    released on the next access. Answers never depend on the memo: an evicted
+    image is shrunk again to the identical bytes.
 
     Consecutive calls over the same set of images are one request (its rungs);
     a call over a different set starts the next one. Entries the current
@@ -374,17 +386,28 @@ class _ShrinkMemo:
         self._request_keys: set[_Key] = set()
         self._hits = 0
         self._misses = 0
+        self._last_activity = time.monotonic()
 
     def reset(self) -> None:
         with self._lock:
-            self._entries.clear()
-            self._sizes.clear()
-            self._held = 0
-            self._bound = 0
-            self._request_sources = frozenset()
-            self._request_keys = set()
+            self._release_all_locked()
             self._hits = 0
             self._misses = 0
+            self._last_activity = time.monotonic()
+
+    def _release_all_locked(self) -> None:
+        self._entries.clear()
+        self._sizes.clear()
+        self._held = 0
+        self._bound = 0
+        self._request_sources = frozenset()
+        self._request_keys = set()
+
+    def _release_if_idle_locked(self, now: float) -> None:
+        """F-MEM-4: let an idle memo go -- entries and the old request's bound."""
+
+        if now - self._last_activity >= _MEMO_IDLE_RELEASE_SECONDS:
+            self._release_all_locked()
 
     def info(self) -> DownscaleCacheInfo:
         with self._lock:
@@ -397,7 +420,10 @@ class _ShrinkMemo:
             )
 
     def get(self, key: _Key) -> _Outcome | None:
+        now = time.monotonic()
         with self._lock:
+            self._release_if_idle_locked(now)
+            self._last_activity = now
             outcome = self._entries.get(key)
             if outcome is None:
                 self._misses += 1
@@ -408,7 +434,10 @@ class _ShrinkMemo:
 
     def put(self, key: _Key, outcome: _Outcome) -> None:
         size = _entry_size(key, outcome)
+        now = time.monotonic()
         with self._lock:
+            self._release_if_idle_locked(now)
+            self._last_activity = now
             if key in self._entries:
                 self._entries.move_to_end(key)
                 return
@@ -417,12 +446,20 @@ class _ShrinkMemo:
             self._held += size
 
     def settle(self, keys: Sequence[_Key]) -> None:
-        """Record one call's images, raise the bound to fit them, evict past it."""
+        """Record one call's images, set the bound to its need, evict past it."""
         sources = frozenset(key[0] for key in keys)
+        now = time.monotonic()
         with self._lock:
+            self._release_if_idle_locked(now)
+            self._last_activity = now
             if sources != self._request_sources:
+                # F-MEM-4: a different request is being served. Its bound is
+                # its own need, not the largest request ever: the previous
+                # request's bound is released with this line and its entries
+                # are evicted below unless the new request also needs them.
                 self._request_sources = sources
                 self._request_keys = set()
+                self._bound = 0
             self._request_keys.update(keys)
             needed = sum(self._sizes.get(key, 0) for key in self._request_keys)
             self._bound = max(self._bound, needed)

@@ -170,3 +170,49 @@ def test_an_image_already_inside_the_budget_is_remembered_without_bytes() -> Non
     assert info.hits == 2
     # No pixels are kept for an image that leaves as it came.
     assert info.held_bytes < len(small)
+
+
+def test_the_bound_follows_the_current_request_not_the_largest_ever() -> None:
+    """F-MEM-4: one big request no longer pins the memo's bound for good."""
+
+    big = tuple(_picture(seed) for seed in range(500, 506))
+    _chain(big, ("anthropic",))
+    big_info = image_downscale_cache_info()
+    assert big_info.entries == 6
+    assert big_info.held_bytes <= big_info.bound_bytes
+
+    small = (_picture(600),)
+    _chain(small, ("anthropic",))
+    small_info = image_downscale_cache_info()
+    # The earlier request's entries and its larger bound are released at once.
+    assert small_info.entries == 1
+    assert small_info.held_bytes <= small_info.bound_bytes
+    assert small_info.bound_bytes < big_info.bound_bytes
+
+    other = tuple(_picture(seed) for seed in range(700, 702))
+    _chain(other, ("anthropic",))
+    third = image_downscale_cache_info()
+    assert third.entries == 2
+    assert third.held_bytes <= third.bound_bytes
+    assert third.bound_bytes < big_info.bound_bytes
+
+
+def test_an_idle_memo_releases_its_entries_and_bound() -> None:
+    """F-MEM-4: after a long idle the next access lets the old entries go."""
+
+    images = tuple(_picture(seed) for seed in range(410, 413))
+    _chain(images, ("anthropic",))
+    before = image_downscale_cache_info()
+    assert before.entries == 3
+    assert before.bound_bytes > 0
+    assert before.held_bytes > 0
+
+    memo = image_downscale._MEMO
+    memo._last_activity -= image_downscale._MEMO_IDLE_RELEASE_SECONDS + 1.0
+    # Re-shrinking the same images after the idle interval finds nothing kept.
+    _chain(images, ("anthropic",))
+    after = image_downscale_cache_info()
+    assert after.misses == before.misses + 3
+    assert after.hits == before.hits
+    assert after.entries == 3
+    assert after.held_bytes <= after.bound_bytes
