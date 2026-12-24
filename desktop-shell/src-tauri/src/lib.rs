@@ -1609,7 +1609,16 @@ impl Lifecycle {
             // the narration -- and the shell only ever meant "what does
             // progress.json say now".
             let snapshot = update_progress::ReceiptSnapshot::read(&directory);
-            self.helper = helper_from_reading(snapshot.helper(&directory));
+            let helper = helper_from_reading(snapshot.helper(&directory));
+            // F-SH-1b: the installer transcript's last lines are only ever
+            // shown on the `Updating` page, and the controller only paints
+            // that page while a helper is running or within
+            // HELPER_SETTLE_SECONDS of its terminal record
+            // (`controller::helper_may_be_replacing`). On every other tick --
+            // the ordinary attached tick, and any tick with only an old
+            // `done` record -- the tail used to be read and dropped.
+            let with_tail = controller::helper_may_be_replacing(&helper);
+            self.helper = helper;
             // And everything the update is saying about itself, on the same
             // tick and from the same file. 6.71.0: the window shows the stage
             // timeline and the installer's own last lines rather than one
@@ -1617,7 +1626,7 @@ impl Lifecycle {
             // progress document -- rather than through `--print-status`, which
             // is the command that cannot answer during the very minutes this
             // exists to narrate (spec F9, decision Q7).
-            self.update = update_narration_of(snapshot.narration());
+            self.update = update_narration_of(snapshot.narration(with_tail));
         }
     }
 
@@ -2892,6 +2901,52 @@ mod tests {
         assert!(
             life.update.log_path.as_deref().is_some(),
             "the narration still names the transcript"
+        );
+        assert_eq!(
+            update_progress::test_probe::log_tail_reads(),
+            0,
+            "an old terminal record cannot show the transcript, so it is not read"
+        );
+        assert!(life.update.log_tail.is_empty());
+        assert!(!controller::helper_may_be_replacing(&life.helper));
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_helper_inside_the_settle_window_still_gets_its_transcript_tail() {
+        // The environment-replaced page shown while a just-finished helper
+        // settles carries the installer's last lines; that tick must still
+        // read them.
+        let (directory, _log_path, mut life) = lifecycle_with_receipt(
+            "settling",
+            |log| {
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"8.96.13 is installed.\",\
+                     \"helper_pid\":{},\"helper_done\":true,\"log\":\"{log}\"}}\n",
+                    std::process::id()
+                )
+            },
+            "Resolved 101 packages\nInstalling\n",
+        );
+        update_progress::test_probe::reset();
+        life.refresh_helper();
+        assert_eq!(update_progress::test_probe::receipt_reads(), 1);
+        assert_eq!(update_progress::test_probe::log_tail_reads(), 1);
+        assert!(
+            matches!(
+                life.helper,
+                controller::Helper::Finished {
+                    seconds_ago: Some(age),
+                    ..
+                } if age < controller::HELPER_SETTLE_SECONDS
+            ),
+            "{:?}",
+            life.helper
+        );
+        assert!(controller::helper_may_be_replacing(&life.helper));
+        assert_eq!(
+            life.update.log_tail,
+            vec!["Resolved 101 packages".to_owned(), "Installing".to_owned()]
         );
         std::fs::remove_dir_all(&directory).ok();
     }

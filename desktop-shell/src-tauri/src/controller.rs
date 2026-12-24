@@ -1055,7 +1055,18 @@ pub fn may_rescue(observation: &Observation) -> bool {
 /// page for the rest of the machine's life, which is a worse bug than the one
 /// being fixed.
 pub fn environment_may_be_replaced(observation: &Observation) -> bool {
-    match &observation.helper {
+    helper_may_be_replacing(&observation.helper)
+}
+
+/// Whether a helper fact of this shape means the environment may be being
+/// replaced right now: a helper is alive, or one wrote a terminal stage less
+/// than [`HELPER_SETTLE_SECONDS`] ago.
+///
+/// One definition, two readers: the controller's decision above, and the
+/// shell's `log_tail_needed` (F-SH-1b), which reads the installer transcript
+/// only when a page this state can paint shows it.
+pub fn helper_may_be_replacing(helper: &Helper) -> bool {
+    match helper {
         Helper::Alive { .. } => true,
         Helper::Finished { seconds_ago, .. } => {
             seconds_ago.is_some_and(|age| age < HELPER_SETTLE_SECONDS)
@@ -4743,6 +4754,39 @@ mod tests {
         assert!(!environment_may_be_replaced(&undated));
         let (_, effects) = step(&State::Booting, &undated, 1.0);
         assert!(effects.contains(&Effect::Install), "{effects:?}");
+    }
+
+    #[test]
+    fn the_transcript_tail_predicate_is_the_environment_replacement_predicate() {
+        // F-SH-1b: the shell reads the installer transcript only when this
+        // predicate holds, because that is the only case in which a page it
+        // can paint carries the tail.
+        for helper in [
+            Helper::None,
+            Helper::Alive {
+                stage: Some("installing".to_owned()),
+            },
+            Helper::Finished {
+                stage: Some("done".to_owned()),
+                seconds_ago: Some(HELPER_SETTLE_SECONDS - 0.1),
+            },
+            Helper::Finished {
+                stage: Some("done".to_owned()),
+                seconds_ago: Some(HELPER_SETTLE_SECONDS + 0.1),
+            },
+            Helper::Finished {
+                stage: Some("done".to_owned()),
+                seconds_ago: None,
+            },
+        ] {
+            let mut case = observation(Health::Absent);
+            case.helper = helper.clone();
+            assert_eq!(
+                helper_may_be_replacing(&helper),
+                environment_may_be_replaced(&case),
+                "{helper:?}"
+            );
+        }
     }
 
     #[test]

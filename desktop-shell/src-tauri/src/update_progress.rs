@@ -653,14 +653,27 @@ impl ReceiptSnapshot {
     }
 
     /// The narration, from this snapshot's one read.
-    pub fn narration(&self) -> Narration {
+    ///
+    /// `with_tail` is false when no page this tick can paint shows the
+    /// installer transcript: the transcript's tail is then not read at all
+    /// (F-SH-1b). The stages, the path and the clocks are still derived, so
+    /// the narration a caller gets is otherwise the same object.
+    pub fn narration(&self, with_tail: bool) -> Narration {
         let Some(contents) = self.contents.as_deref() else {
             return Narration::default();
         };
-        narration_of(contents, self.now_unix, |path| {
-            read_log_tail(path, LOG_TAIL_LINES)
-        })
+        if with_tail {
+            narrate(contents, self.now_unix, Some(installer_log_tail))
+        } else {
+            narrate(contents, self.now_unix, None::<fn(&str) -> Vec<String>>)
+        }
     }
+}
+
+/// The transcript's last [`LOG_TAIL_LINES`] lines, the one tail reader every
+/// caller of [`narrate`] passes.
+fn installer_log_tail(path: &str) -> Vec<String> {
+    read_log_tail(path, LOG_TAIL_LINES)
 }
 
 /// Everything the window needs to narrate an update, read once per tick.
@@ -703,9 +716,7 @@ pub fn narration(config_dir: &str) -> Narration {
     let Some(contents) = read_receipt(config_dir) else {
         return Narration::default();
     };
-    narration_of(&contents, unix_now(), |path| {
-        read_log_tail(path, LOG_TAIL_LINES)
-    })
+    narration_of(&contents, unix_now(), installer_log_tail)
 }
 
 /// The narration `contents` describes, as of `now_unix`, with the transcript
@@ -716,9 +727,24 @@ pub fn narration_of(
     now_unix: Option<f64>,
     tail: impl Fn(&str) -> Vec<String>,
 ) -> Narration {
+    narrate(contents, now_unix, Some(tail))
+}
+
+/// The assembly both [`narration_of`] and [`ReceiptSnapshot::narration`] use.
+/// `tail` is `None` when the transcript is not to be read at all: the path is
+/// still named, the stages and clocks are still derived, and `log_tail` is
+/// empty exactly as it is for a receipt that names no transcript.
+fn narrate(
+    contents: &str,
+    now_unix: Option<f64>,
+    tail: Option<impl Fn(&str) -> Vec<String>>,
+) -> Narration {
     let stages = timeline_in(contents, MAX_TIMELINE);
     let log_path = log_path_in(contents);
-    let log_tail = log_path.as_deref().map(tail).unwrap_or_default();
+    let log_tail = match (tail, log_path.as_deref()) {
+        (Some(tail), Some(path)) => tail(path),
+        _ => Vec::new(),
+    };
     let record = latest_record(contents);
     let started = record
         .as_ref()
@@ -1687,7 +1713,7 @@ mod tests {
         let snapshot = ReceiptSnapshot::read(&config_dir);
         assert_eq!(test_probe::receipt_reads(), 1, "one read opens the receipt");
         let helper = snapshot.helper(&config_dir);
-        let narration = snapshot.narration();
+        let narration = snapshot.narration(true);
         assert_eq!(
             test_probe::receipt_reads(),
             1,
@@ -1747,7 +1773,7 @@ mod tests {
             .expect("wrote the receipt");
             let snapshot = ReceiptSnapshot::read(&config_dir);
             let helper = snapshot.helper(&config_dir);
-            let snap_narration = snapshot.narration();
+            let snap_narration = snapshot.narration(true);
 
             let old_helper = match active_helper(&config_dir) {
                 Some(helper) => HelperReading::Alive {
@@ -1814,7 +1840,72 @@ mod tests {
         std::fs::remove_file(directory.join(STAGE_DIRNAME).join(PROGRESS_FILENAME)).ok();
         let snapshot = ReceiptSnapshot::read(&config_dir);
         assert_eq!(snapshot.helper(&config_dir), HelperReading::None);
-        assert_eq!(snapshot.narration(), Narration::default());
+        assert_eq!(snapshot.narration(true), Narration::default());
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    // -- F-SH-1b: the transcript tail is read only when a page shows it ------
+
+    #[test]
+    fn a_narration_without_the_tail_is_the_same_narration_with_an_empty_tail() {
+        let contents = episode("C:/x/install-1.log");
+        let now = Some(1_789_085_000.0 + 150.0);
+        let with_tail = narration_of(&contents, now, |path| {
+            assert_eq!(path, "C:/x/install-1.log");
+            vec!["Resolved 101 packages".to_owned()]
+        });
+        let without_tail = narrate(&contents, now, None::<fn(&str) -> Vec<String>>);
+        assert_eq!(without_tail.stages, with_tail.stages);
+        assert_eq!(without_tail.log_path, with_tail.log_path);
+        assert_eq!(without_tail.helper_pid, with_tail.helper_pid);
+        assert_eq!(without_tail.elapsed_seconds, with_tail.elapsed_seconds);
+        assert_eq!(without_tail.log_tail, Vec::<String>::new());
+        assert_eq!(with_tail.log_tail, vec!["Resolved 101 packages"]);
+        // No clock and no transcript at all: still the same empty answer.
+        let empty = narrate(
+            "",
+            now,
+            Some(|_: &str| -> Vec<String> { panic!("no receipt names no transcript to tail") }),
+        );
+        assert_eq!(empty, Narration::default());
+    }
+
+    #[test]
+    fn a_snapshot_asked_for_no_tail_does_not_open_the_transcript() {
+        let (directory, config_dir) = scratch_config("snapshot-no-tail");
+        let log = directory.join("install.log");
+        std::fs::write(&log, "Resolved 101 packages\nInstalling\n").expect("transcript");
+        let log_path = log.to_string_lossy().replace('\\', "/");
+        let receipt = format!(
+            "{{\"stage\":\"done\",\"message\":\"8.96.13 is installed.\",\
+             \"helper_pid\":4242,\"helper_done\":true,\"at\":\"2020-01-01T00:00:00Z\",\
+             \"log\":\"{log_path}\"}}\n"
+        );
+        std::fs::write(
+            directory.join(STAGE_DIRNAME).join(PROGRESS_FILENAME),
+            receipt,
+        )
+        .expect("receipt");
+        test_probe::reset();
+        let snapshot = ReceiptSnapshot::read(&config_dir);
+        let narration = snapshot.narration(false);
+        assert_eq!(test_probe::receipt_reads(), 1);
+        assert_eq!(
+            test_probe::log_tail_reads(),
+            0,
+            "a tick that cannot show the transcript must not open it"
+        );
+        assert_eq!(narration.log_path.as_deref(), Some(log_path.as_str()));
+        assert_eq!(narration.stages.len(), 1);
+        assert!(narration.log_tail.is_empty());
+
+        // The same snapshot asked for the tail reads it and returns the lines.
+        let with_tail = snapshot.narration(true);
+        assert_eq!(test_probe::log_tail_reads(), 1);
+        assert_eq!(
+            with_tail.log_tail,
+            vec!["Resolved 101 packages".to_owned(), "Installing".to_owned()]
+        );
         std::fs::remove_dir_all(&directory).ok();
     }
 }
