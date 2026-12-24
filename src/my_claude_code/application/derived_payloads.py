@@ -62,16 +62,52 @@ ANALYTICS_MAX_AGE_SECONDS = 60.0
 #: filters must not grow a dictionary for the life of the process.
 RECENT_ANSWERS_MAX_ENTRIES = 64
 
-#: Longest a second caller waits, in seconds, for an Analytics answer someone
-#: else is already computing (7.91.1). Past it, it computes its own beside
-#: theirs: the same answer, so nothing changes but the cost. These answers
-#: take 0.1-5 s; the bound is what keeps one worker from ever waiting on
-#: another without end. A free-text search never waits here at all -- it waits
-#: on its own pass (``application.search_jobs``).
+#: Longest one wait of a second caller for an Analytics answer someone else is
+#: already computing (7.91.1). A follower waits in slices of this and re-checks
+#: the flight after each: it never computes the same answer beside the leader
+#: (F-DB-6b), and a flight always ends by setting its event, in the leader's
+#: ``finally``, so a follower can never wait on a thread that has exited. A
+#: leader that raised removes itself, and the follower then takes over the
+#: computation and sees the same exception. A free-text search never waits here
+#: at all -- it waits on its own pass (``application.search_jobs``).
 RECENT_ANSWER_WAIT_SECONDS = 30.0
 
+
+class _Flight:
+    """One computation some caller or worker is already running."""
+
+    __slots__ = ("error", "event")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.error: BaseException | None = None
+
+
+class _RefreshJob:
+    """A derived payload's wanted refresh: which key, how, compact or not."""
+
+    __slots__ = ("compact", "compute", "key")
+
+    def __init__(
+        self, key: str, compute: Callable[[], dict[str, Any]], compact: bool
+    ) -> None:
+        self.key = key
+        self.compute = compute
+        self.compact = compact
+
+
 _refresh_lock = threading.Lock()
-_refreshing: set[str] = set()
+#: The refresh wanted per name (the newest key asked for), and the one worker
+#: thread per name running it. A dict, not a set, since F-DB-6b: a newer key
+#: asked for while an older refresh runs replaces the job the worker takes next
+#: instead of being dropped (the older answer is discarded). Membership tests
+#: (``name in _refreshing``) still say whether a refresh is in flight.
+_refreshing: dict[str, _RefreshJob] = {}
+_refresh_workers: dict[str, threading.Thread] = {}
+#: Cold misses being computed right now, by ``(name, key)``: the first caller
+#: computes, later callers for the same entry wait for that answer instead of
+#: each running the same computation (F-DB-6b).
+_cold_flights: dict[tuple[str, str], _Flight] = {}
 
 
 def derived_cache() -> DerivedCache:
@@ -106,36 +142,91 @@ def _start_refresh(
     compute: Callable[[], dict[str, Any]],
     cache: DerivedCache,
     compact: bool,
-) -> None:
-    """Recompute ``name`` on a worker thread, at most one at a time.
+) -> bool:
+    """Recompute ``name`` on its one worker thread; ``True`` when it is refreshing.
 
-    At most one because the page polls: without the guard, three refreshes of a
-    twelve-second payload would be in flight at once after a single reload, all
-    of them computing the same answer.
+    One worker per name, because the page polls: without it three refreshes of
+    a twelve-second payload would be in flight at once after a single reload,
+    all computing the same answer. The worker is handed the newest key asked
+    for: a caller arriving with the same key the refresh is already computing
+    only says so, and a caller arriving with a newer key (the data mark moved
+    while an older refresh ran) replaces the job the worker takes next -- the
+    older answer is discarded unwritten, and the newer question is answered
+    without waiting for a later call (F-DB-6b). A failed refresh leaves the
+    stored answer alone and clears the job, so the next call asks again.
     """
 
+    job = _RefreshJob(key, compute, compact)
     with _refresh_lock:
-        if name in _refreshing:
-            return
-        _refreshing.add(name)
-
-    def run() -> None:
-        try:
-            payload = compute()
-            cache.write(
-                name,
-                key=key,
-                payload=payload,
-                computed_at=time.time(),
-                compact=compact,
+        current = _refreshing.get(name)
+        if current is not None and current.key == key:
+            return True
+        _refreshing[name] = job
+        if _refresh_workers.get(name) is None:
+            worker = threading.Thread(
+                target=_refresh_worker,
+                args=(name, cache),
+                name=f"mcc-derived-{name}",
+                daemon=True,
             )
-        except Exception as exc:
-            logger.warning("Derived payload {} could not be refreshed: {}", name, exc)
-        finally:
-            with _refresh_lock:
-                _refreshing.discard(name)
+            _refresh_workers[name] = worker
+            worker.start()
+    return True
 
-    threading.Thread(target=run, name=f"mcc-derived-{name}", daemon=True).start()
+
+def _refresh_worker(name: str, cache: DerivedCache) -> None:
+    """The one worker of ``name``: compute the wanted job, write, repeat if replaced."""
+
+    active: _RefreshJob | None = None
+    try:
+        while True:
+            with _refresh_lock:
+                job = _refreshing.get(name)
+                if job is None:
+                    active = None
+                    return
+                active = job
+            payload: dict[str, Any] | None = None
+            failed = False
+            try:
+                payload = job.compute()
+            except Exception as exc:
+                failed = True
+                logger.warning(
+                    "Derived payload {} could not be refreshed: {}", name, exc
+                )
+            if payload is not None:
+                # Written while the job is still registered, so a caller asking
+                # for the same key during the write coalesces with it instead of
+                # queueing a second computation.
+                cache.write(
+                    name,
+                    key=job.key,
+                    payload=payload,
+                    computed_at=time.time(),
+                    compact=job.compact,
+                )
+            with _refresh_lock:
+                # Claim the job only while it is still the one wanted. A newer
+                # key asked for while this one computed replaced it; the loop
+                # takes the newer job next. (An answer of an older key already
+                # written is overwritten by the newer job's answer.)
+                current = _refreshing.get(name) is job
+                if current:
+                    _refreshing.pop(name, None)
+                    active = None
+            if failed or not current:
+                # Failed: the job is cleared, so the loop exits unless a newer
+                # job was asked for meanwhile. Replaced: loop, take the newer.
+                continue
+    finally:
+        with _refresh_lock:
+            if _refresh_workers.get(name) is threading.current_thread():
+                _refresh_workers.pop(name, None)
+            # A worker that died inside a computation (a BaseException) must
+            # not leave the job it held claiming a refresh is running.
+            if active is not None and _refreshing.get(name) is active:
+                _refreshing.pop(name, None)
 
 
 def cached_payload(
@@ -166,33 +257,62 @@ def cached_payload(
     starts a recomputation. Zero is every release before 7.69.4: a key that
     moves on every insert recomputed back to back for as long as requests
     flowed. A younger stale answer is served as it is, saying so.
+
+    A cold entry -- nothing stored, or nothing usable -- is computed once for
+    its ``(name, key)`` while the other callers for that same entry wait for
+    that answer instead of each running the computation beside it (F-DB-6b).
+    A stored answer being refreshed is still served immediately, as above.
     """
 
     store = derived_cache() if cache is None else cache
-    entry = store.read(name)
-    if entry is not None and entry.matches(key) and isinstance(entry.payload, dict):
-        return _mark_fresh(dict(entry.payload), entry)
-    if serve_stale and entry is not None and isinstance(entry.payload, dict):
-        # Something changed. The stored answer is still an answer -- it was
-        # true at ``computed_at`` -- and the page says so rather than making
-        # the reader wait twelve seconds for a number that moved by one
-        # request.
-        payload = _mark_stale(dict(entry.payload), entry)
-        if time.time() - entry.computed_at < min_age_seconds:
-            payload["refreshing"] = False
+    while True:
+        entry = store.read(name)
+        if entry is not None and entry.matches(key) and isinstance(entry.payload, dict):
+            return _mark_fresh(dict(entry.payload), entry)
+        if serve_stale and entry is not None and isinstance(entry.payload, dict):
+            # Something changed. The stored answer is still an answer -- it was
+            # true at ``computed_at`` -- and the page says so rather than making
+            # the reader wait twelve seconds for a number that moved by one
+            # request.
+            payload = _mark_stale(dict(entry.payload), entry)
+            if time.time() - entry.computed_at < min_age_seconds:
+                payload["refreshing"] = False
+                return payload
+            payload["refreshing"] = _start_refresh(name, key, compute, store, compact)
             return payload
-        _start_refresh(name, key, compute, store, compact)
-        payload["refreshing"] = True
-        return payload
-    payload = compute()
-    computed_at = time.time()
-    store.write(
-        name, key=key, payload=payload, computed_at=computed_at, compact=compact
-    )
-    result = dict(payload)
-    result["stale"] = False
-    result["computed_at"] = computed_at
-    return result
+        flight_key = (name, key)
+        with _refresh_lock:
+            flight = _cold_flights.get(flight_key)
+            if flight is None:
+                flight = _Flight()
+                _cold_flights[flight_key] = flight
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            # Someone else is computing this exact entry: wait for their answer
+            # and read it back. If their computation failed the flight is gone,
+            # and this caller takes over and sees its own error.
+            flight.event.wait()
+            continue
+        try:
+            payload = compute()
+            computed_at = time.time()
+            store.write(
+                name, key=key, payload=payload, computed_at=computed_at, compact=compact
+            )
+            result = dict(payload)
+            result["stale"] = False
+            result["computed_at"] = computed_at
+            return result
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with _refresh_lock:
+                if _cold_flights.get(flight_key) is flight:
+                    _cold_flights.pop(flight_key, None)
+            flight.event.set()
 
 
 def cost_breakdown_cache_key(store: RequestLogStore, **filters: Any) -> str:
@@ -294,9 +414,15 @@ class RecentAnswers:
     replaced under it (the store is part of the key).
 
     One computation per key at a time: a second caller for the same key waits
-    for the first answer instead of running the same scans beside it -- for at
-    most ``wait_seconds`` (7.91.1), never without a bound. Called on a worker
-    thread (``asyncio.to_thread``), never on the event loop.
+    for the first answer instead of running the same scans beside it. The wait
+    is made of slices of at most ``wait_seconds`` (7.91.1) and never ends in a
+    duplicate computation (F-DB-6b): a follower re-checks the flight after each
+    slice -- fresh answer when the leader kept one, and it takes the computation
+    over when the leader raised and removed itself. Every flight removes itself
+    and sets its event in ``finally``, so a follower never waits on a thread
+    that has exited. Searches, the unbounded scans the bound guarded against in
+    7.91.1, do not come through here at all. Called on a worker thread
+    (``asyncio.to_thread``), never on the event loop.
     """
 
     def __init__(
@@ -335,12 +461,12 @@ class RecentAnswers:
                     running = threading.Event()
                     self._computing[full_key] = running
                     break
-            # Someone else is computing this very answer: wait for theirs, up
-            # to the bound. Past it, compute it beside them -- the same answer,
-            # and a worker that waited on another without end held the server
-            # on 2026-10-09.
-            if not running.wait(self._wait_seconds):
-                return self.keep(owner, key, compute())
+            # Someone else is computing this very answer: wait for theirs, in
+            # slices of ``wait_seconds``, and re-read when the slice ends. A
+            # leader that finished left its answer; a leader that raised
+            # removed itself and set the event, so the next pass adopts this
+            # caller as the leader. No duplicate computation (F-DB-6b).
+            running.wait(self._wait_seconds)
         try:
             return self.keep(owner, key, compute())
         finally:

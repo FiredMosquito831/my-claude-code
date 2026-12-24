@@ -21,10 +21,6 @@ from my_claude_code.application.derived_payloads import (
 from my_claude_code.core.derived_cache import DerivedCache
 from my_claude_code.core.request_log import RequestLogStore, RequestRecord
 
-#: How early a bounded wait may read back on Windows, whose system timer ticks
-#: every 15.6 ms (WORKING-NOTES IX.3), rounded up.
-_CLOCK_GRANULARITY_SECONDS = 0.02
-
 
 def _record(request_id: str, **overrides: Any) -> RequestRecord:
     defaults: dict[str, Any] = {
@@ -394,42 +390,95 @@ def test_one_computation_per_question_at_a_time() -> None:
     assert len({result["computed_at"] for result in results}) == 1
 
 
-def test_a_second_caller_waits_for_the_first_only_up_to_the_bound() -> None:
-    """7.91.1: no worker waits on another without end.
+def test_a_second_caller_waits_for_the_first_and_never_computes_beside_it() -> None:
+    """7.91.1 + F-DB-6b: the wait is sliced, and never a duplicate compute.
 
-    The first caller is stuck; the second gives up waiting at the bound and
-    computes the same answer itself, and the first still finishes its own.
+    The leader is held past the bound. The follower is still waiting (its wait
+    is a slice of ``wait_seconds``, re-checked), one computation has run, and
+    releasing the leader gives both callers its answer.
     """
 
     answers = derived_payloads.RecentAnswers(max_age_seconds=60.0, wait_seconds=0.2)
     owner = object()
     computing = threading.Event()
     release = threading.Event()
+    runs: list[int] = []
 
     def stuck() -> dict[str, Any]:
+        runs.append(1)
         computing.set()
         release.wait(10.0)
         return {"total": 7}
 
     first: list[dict[str, Any]] = []
+    second: list[dict[str, Any]] = []
     holder = threading.Thread(
         target=lambda: first.append(answers.answer(owner, ("stats",), stuck))
     )
     holder.start()
-    # The first caller is computing -- not "probably, after 0.1 s".
     assert computing.wait(10.0)
-    started = time.perf_counter()
-    second = answers.answer(owner, ("stats",), lambda: {"total": 7})
-    waited = time.perf_counter() - started
+    follower = threading.Thread(
+        target=lambda: second.append(answers.answer(owner, ("stats",), stuck))
+    )
+    follower.start()
+    # Well past the 0.2 s slice the follower is still waiting, not computing.
+    time.sleep(0.2 + 0.5)
+    assert follower.is_alive()
+    assert runs == [1]
     release.set()
     holder.join(10.0)
+    follower.join(10.0)
 
-    assert second["total"] == 7
-    # A wait bounded at exactly 0.2 s read back 0.19994 s on a Windows runner
-    # (v7.110.0 suite): the timer under the bound ticks every ~15.6 ms there,
-    # so the lower bound allows one tick early. The upper bound is unchanged.
-    assert 0.2 - _CLOCK_GRANULARITY_SECONDS <= waited < 1.0
-    assert first and first[0]["total"] == 7
+    assert runs == [1]
+    assert first and second
+    assert first[0]["total"] == 7 and second[0]["total"] == 7
+    assert first[0]["computed_at"] == second[0]["computed_at"]
+
+
+def test_a_follower_takes_over_when_the_leader_raises() -> None:
+    """A leader that raised removes itself; the follower then computes its own."""
+
+    answers = derived_payloads.RecentAnswers(max_age_seconds=60.0, wait_seconds=10.0)
+    owner = object()
+    computing = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+    leader_result: list[str] = []
+
+    def explode() -> dict[str, Any]:
+        calls.append("leader")
+        computing.set()
+        release.wait(10.0)
+        raise RuntimeError("the log went away")
+
+    def run_leader() -> None:
+        try:
+            answers.answer(owner, ("stats",), explode)
+        except RuntimeError as exc:
+            leader_result.append(str(exc))
+
+    holder = threading.Thread(target=run_leader)
+    holder.start()
+    assert computing.wait(10.0)
+    follower_result: list[dict[str, Any]] = []
+
+    def follower_compute() -> dict[str, Any]:
+        calls.append("follower")
+        return {"total": 3}
+
+    def run_follower() -> None:
+        follower_result.append(answers.answer(owner, ("stats",), follower_compute))
+
+    follower = threading.Thread(target=run_follower)
+    follower.start()
+    time.sleep(0.2)
+    release.set()
+    holder.join(10.0)
+    follower.join(10.0)
+
+    assert leader_result == ["the log went away"]
+    assert calls == ["leader", "follower"]
+    assert follower_result and follower_result[0]["total"] == 3
 
 
 def test_recent_and_keep_never_wait_or_compute() -> None:
@@ -471,3 +520,186 @@ def test_the_recent_answers_keep_a_bounded_number_of_questions() -> None:
         answers.answer(owner, ("q", index), lambda index=index: {"v": index})
 
     assert len(answers._entries) == 3
+
+
+# --------------------------------------------- F-DB-6b: single flights
+
+
+def _cold_thread(payloads: list[dict[str, Any]], **kwargs: Any) -> threading.Thread:
+    def target() -> None:
+        payloads.append(cached_payload(**kwargs))
+
+    return threading.Thread(target=target)
+
+
+def test_concurrent_cold_callers_compute_the_entry_once(tmp_path: Path) -> None:
+    """A cold entry is computed once for its (name, key); the rest wait for it."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def compute() -> dict[str, Any]:
+        calls.append(1)
+        started.set()
+        release.wait(10.0)
+        return {"total": 5}
+
+    results: list[dict[str, Any]] = []
+    threads = [
+        _cold_thread(results, name="thing", key="k1", compute=compute, cache=cache)
+        for _ in range(3)
+    ]
+    for thread in threads:
+        thread.start()
+    assert started.wait(10.0)
+    time.sleep(0.2)
+    release.set()
+    for thread in threads:
+        thread.join(10.0)
+
+    assert calls == [1]
+    assert [answer["total"] for answer in results] == [5, 5, 5]
+    assert all(answer["stale"] is False for answer in results)
+    assert len({answer["computed_at"] for answer in results}) == 1
+    with derived_payloads._refresh_lock:
+        assert derived_payloads._cold_flights == {}
+
+
+def test_two_cold_keys_compute_independently(tmp_path: Path) -> None:
+    cache = DerivedCache(tmp_path / "derived")
+    calls: list[str] = []
+
+    def run(key: str) -> None:
+        cached_payload(
+            "thing",
+            key=key,
+            compute=lambda: calls.append(key) or {"key": key},
+            cache=cache,
+        )
+
+    threads = [threading.Thread(target=run, args=(key,)) for key in ("k1", "k2")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10.0)
+    assert sorted(calls) == ["k1", "k2"]
+
+
+def test_a_failed_cold_compute_hands_the_entry_to_the_next_caller(
+    tmp_path: Path,
+) -> None:
+    """The leader's error reaches the leader; a waiting caller computes instead."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+    leader: list[str] = []
+    follower: list[dict[str, Any]] = []
+
+    def explode() -> dict[str, Any]:
+        calls.append("leader")
+        started.set()
+        release.wait(10.0)
+        raise RuntimeError("boom")
+
+    def run_leader() -> None:
+        try:
+            cached_payload("thing", key="k1", compute=explode, cache=cache)
+        except RuntimeError as exc:
+            leader.append(str(exc))
+
+    holder = threading.Thread(target=run_leader)
+    holder.start()
+    assert started.wait(10.0)
+    second = threading.Thread(
+        target=lambda: follower.append(
+            cached_payload(
+                "thing",
+                key="k1",
+                compute=lambda: calls.append("follower") or {"total": 9},
+                cache=cache,
+            )
+        )
+    )
+    second.start()
+    time.sleep(0.2)
+    release.set()
+    holder.join(10.0)
+    second.join(10.0)
+
+    assert leader == ["boom"]
+    assert calls == ["leader", "follower"]
+    assert follower[0]["total"] == 9 and follower[0]["stale"] is False
+    stored = cache.read("thing")
+    assert stored is not None and stored.payload == {"total": 9}
+    with derived_payloads._refresh_lock:
+        assert derived_payloads._cold_flights == {}
+
+
+def test_a_new_key_during_a_refresh_replaces_the_refresh_job(tmp_path: Path) -> None:
+    """A newer key is answered by the refresh already running, not the next call."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    cached_payload("thing", key="k1", compute=lambda: {"total": 1}, cache=cache)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    started: list[str] = []
+
+    def slow() -> dict[str, Any]:
+        started.append("k2")
+        first_started.set()
+        release_first.wait(10.0)
+        return {"total": 2}
+
+    def fast() -> dict[str, Any]:
+        started.append("k3")
+        return {"total": 3}
+
+    answer_k2 = cached_payload("thing", key="k2", compute=slow, cache=cache)
+    assert first_started.wait(10.0)
+    assert answer_k2["stale"] is True and answer_k2["refreshing"] is True
+    # The data mark moved again while k2 was refreshing: k3 is the new job the
+    # one worker takes next, and the caller is told it is being refreshed.
+    answer_k3 = cached_payload("thing", key="k3", compute=fast, cache=cache)
+    assert answer_k3["stale"] is True and answer_k3["refreshing"] is True
+    release_first.set()
+    _settle("thing")
+
+    stored = cache.read("thing")
+    assert stored is not None and stored.key == "k3"
+    assert stored.payload == {"total": 3}
+    fresh = cached_payload("thing", key="k3", compute=fast, cache=cache)
+    assert fresh["stale"] is False and fresh["total"] == 3
+    assert started == ["k2", "k3"]
+
+
+def test_a_superseded_refresh_is_replaced_by_the_newer_answer(
+    tmp_path: Path,
+) -> None:
+    """The older compute lands after the newer one: its result is dropped."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    cached_payload("thing", key="k1", compute=lambda: {"total": 1}, cache=cache)
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def slow() -> dict[str, Any]:
+        first_started.set()
+        release_first.wait(10.0)
+        return {"total": "old"}
+
+    def fast() -> dict[str, Any]:
+        return {"total": "new"}
+
+    cached_payload("thing", key="k2", compute=slow, cache=cache)
+    assert first_started.wait(10.0)
+    cached_payload("thing", key="k3", compute=fast, cache=cache)
+    # Fast k3 is computed (or queued) before the old k2 returns.
+    release_first.set()
+    _settle("thing")
+    stored = cache.read("thing")
+    assert stored is not None
+    assert stored.key == "k3" and stored.payload == {"total": "new"}
