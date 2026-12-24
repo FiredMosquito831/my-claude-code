@@ -14,6 +14,7 @@ from typing import Any
 from loguru import logger
 
 from my_claude_code.core.async_iterators import try_close_async_iterator
+from my_claude_code.core.diagnostics import redact_registered_sensitive_values
 
 TRACE_PAYLOAD_BINDING = "trace_payload"
 
@@ -55,6 +56,11 @@ def sanitize_trace_value(obj: Any) -> Any:
         return out
     if isinstance(obj, tuple | list):
         return [sanitize_trace_value(x) for x in obj]
+    if isinstance(obj, str):
+        # F-HP-4b: a request-scoped registered sensitive value (the forwarded
+        # incoming session id, 8.91.0) must not reach the trace snapshot
+        # either. With nothing registered this is the same string object.
+        return redact_registered_sensitive_values(obj)
     return obj
 
 
