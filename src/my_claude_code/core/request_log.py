@@ -312,6 +312,25 @@ _SWEEP_CHUNK = 500
 # on a capped log ``prune`` runs every hundred inserts; the tables it cleans are
 # a few megabytes over a lifetime, so an hour of lag costs nothing.
 _TOOL_SWEEP_INTERVAL_SECONDS = 3600.0
+# F-DB-4a: the prune pass hands freed pages back to the filesystem in bounded
+# ``PRAGMA incremental_vacuum(N)`` steps instead of one statement whose whole
+# freelist it never consumed. Two things measured on the 100k copy (after a
+# 10k-row pass freed 12,810 pages) and the 700k log:
+#   - the pragma returns one row per page handed back, and CPython's
+#     ``conn.execute("PRAGMA incremental_vacuum")`` steps the statement only
+#     until the first row: on the copy the shipped statement returned 1 page a
+#     pass (12,810 -> 12,809) instead of the 3.31 s / 57,457 pages a
+#     ``.fetchall()`` reclaims. The loop below consumes every step;
+#   - one step of 512 pages costs about 30-60 ms (26-57 us a page; 1,024 took
+#     0.10 s a step and 0.31 s for three on the copy). A prune spends at most
+#     ``_PRUNE_VACUUM_BUDGET_SECONDS`` in steps and leaves the rest on the
+#     freelist, which is itself durable (it is in the database file); the
+#     writer's idle branch (``_run_prune_vacuum``) and the next prune continue
+#     in slices of the same budget until the freelist is empty. The same pages
+#     are reclaimed and the same rows are deleted -- only when the work
+#     happens moves.
+_PRUNE_VACUUM_STEP_PAGES = 512
+_PRUNE_VACUUM_BUDGET_SECONDS = 0.25
 # ``IN (...)`` lists are chunked well below SQLite's variable limit.
 _SHA_LOOKUP_CHUNK = 500
 _WRITER_BATCH_SIZE = 50
@@ -4077,6 +4096,10 @@ class RequestLogStore:
         # A debt that should not be paid yet, by monotonic deadline: the image
         # sweep's own re-owe is the only one (see ``_IMAGE_SWEEP_REOWE_SECONDS``).
         self._sweep_not_before: dict[str, float] = {}
+        # F-DB-4a: a prune left pages on the freelist for the writer's idle
+        # branch to hand back in bounded steps. In memory only: the freelist
+        # itself is the durable record, and a restart's next prune continues.
+        self._vacuum_owed = False
         # One sweeper at a time. The writer is the only caller in production;
         # this keeps a direct ``prune`` call from another thread (tests, an
         # admin tool) from walking the same plan beside it.
@@ -5357,6 +5380,68 @@ class RequestLogStore:
     @staticmethod
     def _freelist_count(conn: sqlite3.Connection) -> int:
         return int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+
+    def _drain_freelist(self, conn: sqlite3.Connection, deadline: float) -> bool:
+        """Reclaim free pages in bounded steps; True when nothing is left.
+
+        F-DB-4a: one ``PRAGMA incremental_vacuum(N)`` statement hands back at
+        most ``_PRUNE_VACUUM_STEP_PAGES`` pages (measured 26-57 us a page), so
+        the writer is never held for a whole freelist. The pragma yields one
+        row per page handed back, and the ``.fetchall()`` below consumes every
+        step -- the shipped unbounded statement never took a row, so it freed
+        one page a pass. The loop repeats until the freelist is empty
+        (``self._vacuum_owed`` cleared) or ``deadline`` passes (owed set; the
+        writer's idle branch and the next prune continue). Each step is its
+        own statement -- in WAL mode the file shrinks at the next checkpoint,
+        as before. A database not in incremental auto-vacuum mode, or a step
+        that freed nothing, ends the debt as the unbounded pragma would have
+        been a no-op; an SQLite error leaves the debt owed for the idle branch.
+        """
+
+        while True:
+            try:
+                free = self._freelist_count(conn)
+            except sqlite3.Error as exc:
+                logger.warning("Request log incremental vacuum paused: {}", exc)
+                self._vacuum_owed = True
+                return False
+            if free <= 0:
+                self._vacuum_owed = False
+                return True
+            if time.monotonic() >= deadline:
+                self._vacuum_owed = True
+                return False
+            try:
+                conn.execute(
+                    f"PRAGMA incremental_vacuum({int(_PRUNE_VACUUM_STEP_PAGES)})"
+                ).fetchall()
+            except sqlite3.Error as exc:
+                logger.warning("Request log incremental vacuum paused: {}", exc)
+                self._vacuum_owed = True
+                return False
+            try:
+                after = self._freelist_count(conn)
+            except sqlite3.Error:
+                self._vacuum_owed = True
+                return False
+            if after >= free:
+                # Nothing could be handed back (auto-vacuum not incremental, or
+                # the free pages are not at the end of the file): stop rather
+                # than spin, as the unbounded pragma stopped on nothing too.
+                self._vacuum_owed = False
+                return True
+
+    def _run_prune_vacuum(self, conn: sqlite3.Connection, deadline: float) -> bool:
+        """Writer idle branch: continue a prune's bounded incremental vacuum.
+
+        True when no pages are owed (or all are handed back). The writer
+        checks its queue between slices, so a request behind it waits for at
+        most one budget's worth of steps.
+        """
+
+        if not self._vacuum_owed:
+            return True
+        return self._drain_freelist(conn, deadline)
 
     def _drop_unused_attempt_index(self, conn: sqlite3.Connection) -> bool:
         """Drop ``idx_request_attempts_model_v1`` if it exists; once a process.
@@ -8173,6 +8258,11 @@ class RequestLogStore:
                     # this process's own writes waits on (8.86.5).
                     self._run_orphan_sweep(
                         conn, time.monotonic() + _SWEEP_SLICE_SECONDS
+                    )
+                    # F-DB-4a: pages a prune could not hand back in its own
+                    # slice, one budget's worth per idle tick.
+                    self._run_prune_vacuum(
+                        conn, time.monotonic() + _PRUNE_VACUUM_BUDGET_SECONDS
                     )
                     self._ensure_cost_backfill(conn)
                     self._ensure_attempts_ts_backfill(conn)
@@ -15228,6 +15318,12 @@ class RequestLogStore:
         the bodies this pass deleted go in the pass itself
         (``_remove_pruned_index_entries``), so a capped log no longer owes the
         index's whole-file walk every hundred requests.
+
+        F-DB-4a: the pages the pass freed go back to the filesystem in bounded
+        ``PRAGMA incremental_vacuum(N)`` steps (``_drain_freelist``), at most
+        one budget's worth in the pass itself; the rest stays on the freelist
+        -- which is durable, part of the database file -- and the writer's idle
+        branch (``_run_prune_vacuum``) and the next pass finish it.
         """
         if self._max_rows <= 0:
             return 0
@@ -15286,8 +15382,12 @@ class RequestLogStore:
                     self._search_sweep_due = True
                 # Return the freed pages to the filesystem instead of leaving
                 # them on the freelist, where they would grow the file forever.
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("PRAGMA incremental_vacuum")
+                # F-DB-4a: in bounded ``PRAGMA incremental_vacuum(N)`` steps,
+                # within one slice budget; anything still owed stays on the
+                # freelist for the writer's idle branch (and the next pass).
+                self._drain_freelist(
+                    conn, time.monotonic() + _PRUNE_VACUUM_BUDGET_SECONDS
+                )
             return removed
         except sqlite3.Error as exc:
             logger.warning("Request log prune failed: {}", exc)
