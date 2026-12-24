@@ -1486,7 +1486,16 @@ class _CheckLoop:
 
     def start(self) -> None:
         self._thread.start()
-        self._ready.wait()
+        try:
+            self._ready.wait()
+        except BaseException:
+            # This thread now exists: never leave it running without a caller
+            # holding the _CheckLoop that would close it.
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._loop.stop)
+            with contextlib.suppress(RuntimeError):
+                self._thread.join(timeout=2.0)
+            raise
 
     async def run(self, coroutine: Any) -> Any:
         """Await ``coroutine`` on the worker loop from the caller's loop.
@@ -1506,8 +1515,10 @@ class _CheckLoop:
     async def close(self) -> None:
         """Stop the loop and join the thread, never on the caller's loop."""
 
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        await asyncio.to_thread(self._thread.join, 10.0)
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread.is_alive():
+            await asyncio.to_thread(self._thread.join, 10.0)
 
 
 def _persist_checks(outcomes: Mapping[str, ProxyCheckOutcome]) -> None:
@@ -1611,93 +1622,97 @@ async def check_endpoints(
     skipped: dict[str, ProxyCheckOutcome] = {}
     ceiling = max(1, int(max_concurrency))
     limit = asyncio.Semaphore(max(1, min(int(concurrency), ceiling)))
-
-    worker = _CheckLoop() if off_loop and wanted else None
-    if worker is not None:
-        worker.start()
-
-    async def run_one(coroutine: Any) -> ProxyCheckRecord:
-        """One check, here or on the worker loop. Nothing else differs."""
-
-        if worker is None:
-            return await coroutine
-        return await worker.run(coroutine)
-
-    def provider_for(proxy_id: str) -> str:
-        if providers is not None and providers.get(proxy_id):
-            return str(providers[proxy_id])
-        return _first_chain_provider(table, proxy_id)
-
+    # Validate every scalar argument before the worker loop exists. These
+    # conversions used to run after start() and outside the try/finally, so a
+    # bad attempts/spacing raised and leaked the thread and its event loop.
     tries_allowed = max(1, int(attempts))
     gap = max(0.0, float(spacing))
     pause = sleep if sleep is not None else asyncio.sleep
 
-    async def one_try(url: str, destination: str, label: str) -> ProxyCheckRecord:
-        async with limit:
-            checking = check_proxy(
-                url,
-                destination,
-                timeout=timeout,
-                exit_ip_url=exit_ip_url,
-            )
-            if budget is None:
-                return await run_one(checking)
-            try:
-                return await run_one(asyncio.wait_for(checking, budget))
-            except TimeoutError:
-                logger.warning(
-                    "PROXY CHECK: {} did not finish within {:.0f}s -- abandoning it",
-                    label,
-                    budget,
-                )
-                return ProxyCheckRecord(
-                    at=_now(),
-                    ok=False,
-                    tls=TLS_UNKNOWN,
-                    detail=f"did not finish within {budget:.0f}s",
-                    depth=CHECK_DEPTH_REQUEST,
-                    failure=FAILURE_OTHER,
-                )
-
-    async def measure(proxy_id: str) -> None:
-        endpoint = table.endpoint(proxy_id)
-        if endpoint is None:  # pragma: no cover - filtered above
-            return
-        label = table.ledger_label(proxy_id)
-        tried = 0
-        while True:
-            tried += 1
-            # The refusal hold sees every try, so a pass on a refused address
-            # still needs its second pass in a row before anything is lifted.
-            record = hold_refusal(
-                label, await one_try(endpoint.url, destinations[proxy_id], label)
-            )
-            if record.ok or charge_failures:
-                # Every try is a sample: each one is what a live dial would
-                # have met, so a round of three failures is three of them.
-                record_check(label, provider_for(proxy_id), record)
-            if record.ok or record.intercepted or tried >= tries_allowed:
-                break
-            if gap > 0:
-                await pause(gap)
-        if tries_allowed > 1:
-            record = replace(record, tries=tried)
-        if record.ok or record.intercepted or charge_failures:
-            # One application per round: a failure here is every try failing.
-            apply_outcome(label, record)
-            outcomes[proxy_id] = ProxyCheckOutcome(label=label, record=record)
-        else:
-            skipped[proxy_id] = ProxyCheckOutcome(label=label, record=record)
-        # One yield per address. A sweep of a full catalogue is a dozen network
-        # calls and this is what keeps them from sitting in front of a request.
-        await asyncio.sleep(0)
-
+    worker = _CheckLoop() if off_loop and wanted else None
+    worker_started = False
     try:
+        if worker is not None:
+            worker.start()
+            worker_started = True
+
+        async def run_one(coroutine: Any) -> ProxyCheckRecord:
+            """One check, here or on the worker loop. Nothing else differs."""
+
+            if worker is None:
+                return await coroutine
+            return await worker.run(coroutine)
+
+        def provider_for(proxy_id: str) -> str:
+            if providers is not None and providers.get(proxy_id):
+                return str(providers[proxy_id])
+            return _first_chain_provider(table, proxy_id)
+
+        async def one_try(url: str, destination: str, label: str) -> ProxyCheckRecord:
+            async with limit:
+                checking = check_proxy(
+                    url,
+                    destination,
+                    timeout=timeout,
+                    exit_ip_url=exit_ip_url,
+                )
+                if budget is None:
+                    return await run_one(checking)
+                try:
+                    return await run_one(asyncio.wait_for(checking, budget))
+                except TimeoutError:
+                    logger.warning(
+                        "PROXY CHECK: {} did not finish within {:.0f}s -- abandoning it",
+                        label,
+                        budget,
+                    )
+                    return ProxyCheckRecord(
+                        at=_now(),
+                        ok=False,
+                        tls=TLS_UNKNOWN,
+                        detail=f"did not finish within {budget:.0f}s",
+                        depth=CHECK_DEPTH_REQUEST,
+                        failure=FAILURE_OTHER,
+                    )
+
+        async def measure(proxy_id: str) -> None:
+            endpoint = table.endpoint(proxy_id)
+            if endpoint is None:  # pragma: no cover - filtered above
+                return
+            label = table.ledger_label(proxy_id)
+            tried = 0
+            while True:
+                tried += 1
+                # The refusal hold sees every try, so a pass on a refused address
+                # still needs its second pass in a row before anything is lifted.
+                record = hold_refusal(
+                    label, await one_try(endpoint.url, destinations[proxy_id], label)
+                )
+                if record.ok or charge_failures:
+                    # Every try is a sample: each one is what a live dial would
+                    # have met, so a round of three failures is three of them.
+                    record_check(label, provider_for(proxy_id), record)
+                if record.ok or record.intercepted or tried >= tries_allowed:
+                    break
+                if gap > 0:
+                    await pause(gap)
+            if tries_allowed > 1:
+                record = replace(record, tries=tried)
+            if record.ok or record.intercepted or charge_failures:
+                # One application per round: a failure here is every try failing.
+                apply_outcome(label, record)
+                outcomes[proxy_id] = ProxyCheckOutcome(label=label, record=record)
+            else:
+                skipped[proxy_id] = ProxyCheckOutcome(label=label, record=record)
+            # One yield per address. A sweep of a full catalogue is a dozen network
+            # calls and this is what keeps them from sitting in front of a request.
+            await asyncio.sleep(0)
+
         await asyncio.gather(*(measure(proxy_id) for proxy_id in wanted))
     finally:
-        # Always, including on a cancellation: a worker loop that outlived its
-        # sweep is a thread this process never gets back.
-        if worker is not None:
+        # Always, including on a cancellation or an exception: a worker loop
+        # that outlived its sweep is a thread this process never gets back.
+        if worker is not None and worker_started:
             await worker.close()
     # Back into the order asked for: a caller reports these to a person reading
     # a list, and gather finishes them in whatever order the network allows.

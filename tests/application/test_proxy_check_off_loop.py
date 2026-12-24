@@ -27,6 +27,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -276,3 +277,37 @@ async def test_a_wide_sweep_does_not_hold_the_callers_loop(pki, store_path) -> N
         for proxy in proxies:
             proxy.close()
         origin.close()
+
+
+async def test_an_invalid_argument_after_start_does_not_leak_the_worker_thread(
+    store_path,
+) -> None:
+    """The leak guard from C14/R19: every path after start() gives the thread back.
+
+    ``attempts`` used to be converted after ``worker.start()`` and outside the
+    try/finally, so a bad value raised with the event-loop thread still alive.
+    The conversions now happen before the worker exists, and the sweep's
+    finally covers the rest.
+    """
+
+    ids = _seed(["http://127.0.0.1:1"])
+
+    def workers() -> list[str]:
+        return [
+            thread.name
+            for thread in threading.enumerate()
+            if thread.name.startswith("mcc-proxy-check-loop")
+        ]
+
+    with pytest.raises(ValueError):
+        await check_endpoints(
+            ids,
+            dict.fromkeys(ids, "https://example.test"),
+            off_loop=True,
+            attempts=cast(Any, "not-a-number"),
+        )
+
+    deadline = time.monotonic() + 2.0
+    while workers() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert workers() == []
