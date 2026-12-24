@@ -19,6 +19,7 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -274,10 +275,17 @@ _ORPHAN_SWEEP_PREDICATES = {
 # Rows (rowid steps, for the rowid tables) per sweep chunk, and the bounds it
 # adapts between. The step doubles or halves after each chunk to keep one chunk
 # near the slice budget, so a cold cache and a warm one both pay about the same
-# writer block per idle tick.
-_SWEEP_CHUNK_ROWS = 4_096
+# writer block per idle tick. A chunk starts at the minimum for each new table
+# (F-DB-4b): the rate one table's deletes allow says nothing about the next
+# one's row size, and the 700k sweep's 3.30 s slice was a chunk sized for a
+# cheap table carried straight into one with large rows.
+_SWEEP_CHUNK_ROWS = 256
 _SWEEP_CHUNK_ROWS_MIN = 256
-_SWEEP_CHUNK_ROWS_MAX = 65_536
+_SWEEP_CHUNK_ROWS_MAX = 4_096
+# The chunk time each chunk adapts towards: half the slice, so a slice can take
+# a second chunk inside its budget and a single chunk can overrun it by at
+# most its own length.
+_SWEEP_CHUNK_TARGET_SECONDS = 0.125
 # The most one idle tick spends on the sweep. The writer checks its queue
 # between chunks, so a request behind it waits for at most one chunk.
 _SWEEP_SLICE_SECONDS = 0.25
@@ -331,6 +339,47 @@ _TOOL_SWEEP_INTERVAL_SECONDS = 3600.0
 #     happens moves.
 _PRUNE_VACUUM_STEP_PAGES = 512
 _PRUNE_VACUUM_BUDGET_SECONDS = 0.25
+# F-DB-4b: the three whole-table metadata sweeps ``prune`` used to run inside
+# its write transaction -- tool catalogues and their schemas, stored-once
+# request values, skipped-attempt sets -- run on the writer's idle branch as an
+# incremental job, like the orphan sweep. Measured at 100k rows (10k-row prune):
+# tool_catalogues 65.2 ms + 1.1 ms + 0.3 ms, request_values 127.7 ms + 0.1 ms,
+# attempt_skip_sets 20.5 ms + 0.9 ms inside the 3.1 s pass; at 700k they are the
+# whole-table part of the 12.74 s transaction. The two that read ``requests``
+# mark over rowid chunks (one bounded SELECT per step) and then delete in one
+# short transaction under the write lock after a bounded catch-up for the rows
+# written while the mark ran; the skip-set mark walks ``request_attempt_skips``
+# by its text key, takes in-process writes from a hook and falls back to the
+# exact whole mark under the write lock when another store may have written.
+_RETIRED_SWEEP_KEY = "retired_sweep_v1"
+_RETIRED_SWEEP_TABLES = ("tool_catalogues", "request_values", "attempt_skip_sets")
+_RETIRED_SWEEP_ROWS = 4_096
+
+
+class _RetiredKind:
+    """One metadata sweep in flight: which table, its phase and its cursors.
+
+    F-DB-4b. ``phase`` is ``mark`` (collecting the names the retained rows
+    still hold) then ``delete`` (one write transaction that catches the rows
+    written meanwhile up and deletes the unreferenced metadata). ``through``
+    is the mark's cursor (a ``requests`` rowid, or the last
+    ``request_attempt_skips.request_id`` for the skip-set kind); ``hi`` the
+    rowid the mark was opened at; ``covered`` the rowid whose names are in the
+    accumulator. ``started_at`` is the wall time the skip-set mark opened, for
+    judging whether another store may have written since.
+    """
+
+    __slots__ = ("covered", "hi", "kind", "phase", "started_at", "through")
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.phase = "mark"
+        self.through: Any = None
+        self.hi: int | None = None
+        self.covered: int = 0
+        self.started_at: float = 0.0
+
+
 # ``IN (...)`` lists are chunked well below SQLite's variable limit.
 _SHA_LOOKUP_CHUNK = 500
 _WRITER_BATCH_SIZE = 50
@@ -1747,8 +1796,15 @@ _INDEX_WARM_FETCH_ROWS = 20_000
 # The chunk tail is the same kind of document (8.86.9): it records which
 # prompts are stored as chunk lists, and every reader returns those byte for
 # byte, so it must not move the data mark -- a busy log rewrites it every few
-# seconds, which would throw away every derived payload that often.
-_DATA_MARK_IGNORED_KEYS = frozenset({_HISTORY_CONVERSION_KEY, _CHUNK_TAIL_KEY})
+# seconds, which would throw away every derived payload that often. The
+# metadata sweep's progress (F-DB-4b) is the same kind: it removes tool
+# catalogues, stored-once request values and skipped-attempt sets that no row
+# names any more, and no derived payload reads those tables -- only when the
+# work happens, not what any answer is, is recorded there, so the sweep's
+# per-step writes must not move the mark either.
+_DATA_MARK_IGNORED_KEYS = frozenset(
+    {_HISTORY_CONVERSION_KEY, _CHUNK_TAIL_KEY, _RETIRED_SWEEP_KEY}
+)
 # The conversion's parts, in the order they run. Each is one key of the
 # ``_HISTORY_CONVERSION_KEY`` document. A part added by a later release is
 # missing from a document an earlier one finished; the document is then opened
@@ -4093,6 +4149,12 @@ class RequestLogStore:
         self._sweep_through: dict[str, Any] = {}
         self._sweep_hi: dict[str, Any] = {}
         self._sweep_chunk_rows = _SWEEP_CHUNK_ROWS
+        # Which table the chunk size above was adapted on (F-DB-4b).
+        self._sweep_chunk_table: str | None = None
+        # How long this table's last chunk took (F-DB-4b): the slice stops
+        # before starting one that would not fit the budget. Zero at a table
+        # change, so a new table's first (smallest) chunk always runs.
+        self._sweep_last_chunk_seconds = 0.0
         # A debt that should not be paid yet, by monotonic deadline: the image
         # sweep's own re-owe is the only one (see ``_IMAGE_SWEEP_REOWE_SECONDS``).
         self._sweep_not_before: dict[str, float] = {}
@@ -4100,6 +4162,17 @@ class RequestLogStore:
         # branch to hand back in bounded steps. In memory only: the freelist
         # itself is the durable record, and a restart's next prune continues.
         self._vacuum_owed = False
+        # F-DB-4b: the metadata sweeps prune owes (in-memory, merged into the
+        # durable marker when the job opens), the plan in flight (loaded once
+        # per process from the marker), and the names its active mark has
+        # collected (memory only: a restart re-reads them).
+        self._retired_owed: set[str] = set()
+        self._retired_plan: list[_RetiredKind] = []
+        self._retired_loaded = False
+        self._retired_named: set[Any] = set()
+        # The writer's own session row, so the sweep can tell this store's
+        # heartbeat from another store's (``_foreign_session_active``).
+        self._writer_session_id: int | None = None
         # One sweeper at a time. The writer is the only caller in production;
         # this keeps a direct ``prune`` call from another thread (tests, an
         # admin tool) from walking the same plan beside it.
@@ -6286,6 +6359,9 @@ class RequestLogStore:
             [(rowid,) for rowid, _, _ in compact],
         )
         conn.execute("RELEASE history_skip")
+        # F-DB-4b: the conversion's own skip rows are noted for an active
+        # skip-set sweep's mark, as ``_store_skip_packs`` does for the writer.
+        self._retired_note_skip_sets((int(set_id),))
         phase["converted"] += len(compact)
         phase["bytes_before"] += sum(size for _, _, size in compact)
         added.append(
@@ -8216,6 +8292,7 @@ class RequestLogStore:
             # be that one for the claim to hold (8.86.5).
             self._consume_clean_shutdown(conn)
             session_id = self._open_session(conn)
+            self._writer_session_id = session_id
             self._search_start(conn)
             # A pause pressed in an earlier run holds (7.93.0) unless the current
             # session already called Pause/Continue before startup reached here.
@@ -8263,6 +8340,11 @@ class RequestLogStore:
                     # slice, one budget's worth per idle tick.
                     self._run_prune_vacuum(
                         conn, time.monotonic() + _PRUNE_VACUUM_BUDGET_SECONDS
+                    )
+                    # F-DB-4b: the metadata sweeps a prune owed (catalogues,
+                    # request values, skip sets), one bounded slice.
+                    self._run_retired_sweep(
+                        conn, time.monotonic() + _SWEEP_SLICE_SECONDS
                     )
                     self._ensure_cost_backfill(conn)
                     self._ensure_attempts_ts_backfill(conn)
@@ -8316,6 +8398,7 @@ class RequestLogStore:
             raise
         finally:
             conn.close()
+            self._writer_session_id = None
             search_conn, self._search_conn = self._search_conn, None
             self._search_conn_thread = None
             if search_conn is not None:
@@ -8851,6 +8934,9 @@ class RequestLogStore:
         if not packs:
             return rows
         conn.executemany(_SKIP_PACK_INSERT_SQL, [pack for _, pack in packs.values()])
+        # F-DB-4b: a skip-set sweep's key-range mark cannot see a row that lands
+        # in a range it already walked; the sets just named are noted for it.
+        self._retired_note_skip_sets(int(pack[1]) for _indexes, pack in packs.values())
         restored = self._skip_rows(conn, list(packs), cache=False)
         packed: set[int] = set()
         unproven: list[tuple[str]] = []
@@ -15324,6 +15410,12 @@ class RequestLogStore:
         one budget's worth in the pass itself; the rest stays on the freelist
         -- which is durable, part of the database file -- and the writer's idle
         branch (``_run_prune_vacuum``) and the next pass finish it.
+
+        F-DB-4b: the three whole-table metadata sweeps (tool catalogues and
+        their schemas, stored-once request values, skipped-attempt sets) are
+        no longer run in this transaction either. A due pass owes them in its
+        own commit (the ``retired_sweep_v1`` marker row) and the writer's idle
+        branch pays them in bounded steps (``_run_retired_sweep``).
         """
         if self._max_rows <= 0:
             return 0
@@ -15336,6 +15428,7 @@ class RequestLogStore:
             self._startup_sweeps_owed.clear()
             self._full_sweeps_owed.clear()
         committed = False
+        owed_retired = False
         conn = self._connect()
         try:
             with conn:
@@ -15366,9 +15459,14 @@ class RequestLogStore:
                     or now - self._last_tool_sweep >= _TOOL_SWEEP_INTERVAL_SECONDS
                 ):
                     self._last_tool_sweep = now
-                    self._sweep_tool_catalogues(conn)
-                    self._sweep_request_values(conn)
-                    self._sweep_skip_sets(conn)
+                    # F-DB-4b: owed, not run here. The writer's idle job pays
+                    # these three whole-table sweeps in bounded steps outside
+                    # this transaction; the debt is written into this pass's
+                    # own commit (the marker row), so a rollback takes it back
+                    # and the finally re-owes it (even when writing the marker
+                    # itself is what failed).
+                    owed_retired = True
+                    self._owe_retired_sweeps(conn, *_RETIRED_SWEEP_TABLES)
             committed = True
             if removed:
                 # Retention applies to the search index too (7.92.0): this
@@ -15396,6 +15494,10 @@ class RequestLogStore:
             if not committed:
                 # Rolled back: every sweep this pass owed is still owed.
                 self._owe_full_sweeps(*owed)
+                if owed_retired:
+                    # The marker row rolled back with the pass (F-DB-4b): the
+                    # metadata sweeps stay owed for the idle job's next slice.
+                    self._retired_reset(*_RETIRED_SWEEP_TABLES)
             else:
                 if owed:
                     self._owe_full_sweeps(*owed)
@@ -15613,10 +15715,24 @@ class RequestLogStore:
                     if not (self._startup_sweeps_owed or self._full_sweeps_owed):
                         return True
                 self._open_orphan_sweep(conn)
+            ran = False
             while self._sweep_plan:
-                if time.monotonic() >= deadline or not self._queue.empty():
+                now = time.monotonic()
+                if now >= deadline or not self._queue.empty():
+                    return False
+                # F-DB-4b: a chunk whose length is already known (this table's
+                # last one) is not started when it would run the slice past
+                # its budget -- so a slice ends near the budget instead of one
+                # large chunk past it. One chunk always runs per call, however
+                # long the last one was, so the walk always makes progress.
+                if (
+                    ran
+                    and self._sweep_last_chunk_seconds
+                    and (now + self._sweep_last_chunk_seconds > deadline)
+                ):
                     return False
                 self._orphan_sweep_chunk(conn)
+                ran = True
             return True
         except sqlite3.Error as exc:
             # The plan (in memory and in the marker) is where it was; the next
@@ -15652,6 +15768,9 @@ class RequestLogStore:
         self._sweep_through = {}
         self._sweep_hi = {table: self._sweep_high_water(conn, table) for table in plan}
         self._sweep_plan = plan
+        # A fresh plan starts each table at the smallest chunk (F-DB-4b); the
+        # size itself is left as a test or a previous slice set it.
+        self._sweep_chunk_table = None
         if plan:
             self._save_orphan_sweep(conn)
         elif self._meta_get(conn, _ORPHAN_SWEEP_KEY) is not None:
@@ -15669,6 +15788,14 @@ class RequestLogStore:
         if not self._sweep_plan:
             return
         table = self._sweep_plan[0]
+        if self._sweep_chunk_table != table:
+            # F-DB-4b: a new table starts at the smallest chunk. The chunk
+            # size one table's deletes settled on says nothing about the next
+            # table's row size (the 700k sweep's 3.30 s slice was a chunk
+            # sized for a cheap table carried straight into a costly one).
+            self._sweep_chunk_table = table
+            self._sweep_chunk_rows = min(self._sweep_chunk_rows, _SWEEP_CHUNK_ROWS)
+            self._sweep_last_chunk_seconds = 0.0
         key = _ORPHAN_SWEEP_KEYS[table]
         hi = self._sweep_hi.get(table)
         if hi is None:
@@ -15737,11 +15864,12 @@ class RequestLogStore:
             # finding it on every idle tick.
             self._owe_full_sweeps_after(_IMAGE_SWEEP_REOWE_SECONDS, "image_blobs")
         elapsed = time.perf_counter() - started
-        if elapsed > _SWEEP_SLICE_SECONDS:
+        self._sweep_last_chunk_seconds = elapsed
+        if elapsed > _SWEEP_CHUNK_TARGET_SECONDS:
             self._sweep_chunk_rows = max(
                 _SWEEP_CHUNK_ROWS_MIN, self._sweep_chunk_rows // 2
             )
-        elif elapsed < _SWEEP_SLICE_SECONDS / 4:
+        elif elapsed < _SWEEP_CHUNK_TARGET_SECONDS / 2:
             self._sweep_chunk_rows = min(
                 _SWEEP_CHUNK_ROWS_MAX, self._sweep_chunk_rows * 2
             )
@@ -15754,6 +15882,7 @@ class RequestLogStore:
         self._sweep_plan.pop(0)
         self._sweep_through.pop(table, None)
         self._sweep_hi.pop(table, None)
+        self._sweep_last_chunk_seconds = 0.0
         # Own transaction: a bare DELETE here would leave one open and break
         # the next ``BEGIN IMMEDIATE`` on this connection.
         with conn:
@@ -15931,6 +16060,10 @@ class RequestLogStore:
             # A sweep was in flight when the marker was written: impossible by
             # construction, and unreadable as a claim if it ever appears.
             return False
+        if self._meta_get(conn, _RETIRED_SWEEP_KEY) is not None:
+            # A metadata sweep was still owed (F-DB-4b): the claim is refused
+            # and the next start pays it.
+            return False
         newest = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM server_sessions"
         ).fetchone()[0]
@@ -15980,6 +16113,9 @@ class RequestLogStore:
                 and not pending
                 and not self._sweep_plan
                 and self._meta_get(conn, _ORPHAN_SWEEP_KEY) is None
+                and not self._retired_plan
+                and not self._retired_owed
+                and self._meta_get(conn, _RETIRED_SWEEP_KEY) is None
                 # A store that went quiet before this session started is dead;
                 # anything it left was swept at this start. One that beat since
                 # may be writing the log right now.
@@ -16061,6 +16197,10 @@ class RequestLogStore:
     def _sweep_tool_catalogues(conn: sqlite3.Connection) -> None:
         """Drop catalogues no retained request carries, then orphaned definitions.
 
+        F-DB-4b: the whole-table reference statement the incremental
+        ``_run_retired_sweep`` job is checked against (it no longer runs
+        inside ``prune``'s transaction).
+
         Catalogues first, in one pass over ``requests`` (the ``NOT IN``
         subquery is materialised once, not re-run per catalogue). Then the
         definitions, against the members of every surviving catalogue --
@@ -16088,6 +16228,9 @@ class RequestLogStore:
     def _sweep_request_values(conn: sqlite3.Connection) -> None:
         """Drop stored-once values no retained request names any more.
 
+        F-DB-4b: the whole-table reference for the incremental job, as
+        ``_sweep_tool_catalogues``.
+
         Mark and sweep, never a count: one pass over the three ref columns of
         every row collects what is still named, and only the rest goes. A
         mistake here can only leave a value behind, never delete one a row
@@ -16111,6 +16254,9 @@ class RequestLogStore:
     def _sweep_skip_sets(conn: sqlite3.Connection) -> None:
         """Drop skip sets no retained request names any more.
 
+        F-DB-4b: the whole-table reference for the incremental job; its exact
+        mark is also the job's fallback when another store may have written.
+
         Mark and sweep, as ``_sweep_request_values``: one pass over the set ids
         ``request_attempt_skips`` names, then only the rest goes. A mistake can
         only leave a set behind, never delete one a request still names.
@@ -16126,6 +16272,387 @@ class RequestLogStore:
         ]
         if dead:
             conn.executemany("DELETE FROM attempt_skip_sets WHERE id = ?", dead)
+
+    # ------------------------------------------ F-DB-4b: metadata sweep job
+    #
+    # The three helpers above are the whole-table sweeps every prune pass used
+    # to run inside its own write transaction, kept verbatim as the reference
+    # the incremental job below is checked against. In production they no
+    # longer run from ``prune``: a pass that is due owes them (durably, in the
+    # marker written in the pass's own transaction) and the writer's idle
+    # branch pays them in bounded steps through ``_run_retired_sweep``.
+
+    def _owe_retired_sweeps(self, conn: sqlite3.Connection, *kinds: str) -> None:
+        """Owe these metadata sweeps durably, inside the caller's transaction.
+
+        Loads the marker if this process has not yet (its progress resets:
+        the accumulators are in memory only), merges the new kinds into the
+        plan and writes it. A rolled-back pass calls ``_retired_reset`` so
+        what it owed is re-owed by the next slice.
+        """
+
+        if not self._retired_loaded:
+            self._retired_plan = self._read_retired_plan(conn)
+            self._retired_loaded = True
+            self._retired_named.clear()
+            self._retired_owed.update(kinds)
+        present = {kind.kind for kind in self._retired_plan}
+        for name in _RETIRED_SWEEP_TABLES:
+            if name not in present and (name in kinds or name in self._retired_owed):
+                self._retired_plan.append(_RetiredKind(name))
+        self._retired_plan.sort(key=lambda k: _RETIRED_SWEEP_TABLES.index(k.kind))
+        self._retired_owed.clear()
+        self._save_retired_plan(conn)
+
+    def _retired_reset(self, *owed: str) -> None:
+        """Forget the in-memory plan after a rollback; keep what it owed."""
+
+        self._retired_plan = []
+        self._retired_loaded = False
+        self._retired_named.clear()
+        self._retired_owed.update(owed)
+
+    def _retired_plan_state(self) -> dict[str, Any]:
+        return {
+            "v": 1,
+            "plan": [
+                {
+                    "kind": kind.kind,
+                    "phase": kind.phase,
+                    "through": kind.through,
+                    "hi": kind.hi,
+                    "covered": kind.covered,
+                    "started_at": kind.started_at,
+                }
+                for kind in self._retired_plan
+            ],
+        }
+
+    def _save_retired_plan(self, conn: sqlite3.Connection) -> None:
+        """Persist the plan (or clear the marker); inside the caller's transaction."""
+
+        if self._retired_plan:
+            self._meta_set(
+                conn,
+                _RETIRED_SWEEP_KEY,
+                json.dumps(self._retired_plan_state(), sort_keys=True),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM request_log_meta WHERE key = ?", (_RETIRED_SWEEP_KEY,)
+            )
+
+    def _read_retired_plan(self, conn: sqlite3.Connection) -> list[_RetiredKind]:
+        """The durable plan, with its progress reset for a fresh pass.
+
+        Progress (cursors and the collected names) was this process's memory:
+        after a restart every kind starts its mark again from the beginning,
+        which re-reads what is there now. Only the list of kinds owes across a
+        stop -- and a clean stop is never claimed while the marker exists.
+        """
+
+        raw = self._meta_get(conn, _RETIRED_SWEEP_KEY)
+        if raw is None:
+            return []
+        owed: set[str] = set()
+        with contextlib.suppress(ValueError, TypeError):
+            state = json.loads(raw)
+            if isinstance(state, dict) and state.get("v") == 1:
+                entries = state.get("plan")
+                if isinstance(entries, list):
+                    for entry in entries:
+                        name = entry.get("kind") if isinstance(entry, dict) else entry
+                        if name in _RETIRED_SWEEP_TABLES:
+                            owed.add(str(name))
+        return [_RetiredKind(name) for name in _RETIRED_SWEEP_TABLES if name in owed]
+
+    def _run_retired_sweep(self, conn: sqlite3.Connection, deadline: float) -> bool:
+        """Writer idle branch: one bounded slice of the owed metadata sweeps.
+
+        Loads the plan once per process (merging what this process owes),
+        then steps the first kind until the slice's budget is spent or a
+        request is queued. True when nothing is owed any more. F-DB-4b.
+        """
+
+        try:
+            if not self._retired_loaded:
+                self._retired_plan = self._read_retired_plan(conn)
+                self._retired_loaded = True
+                self._retired_named.clear()
+                added = False
+                present = {kind.kind for kind in self._retired_plan}
+                for name in _RETIRED_SWEEP_TABLES:
+                    if name in self._retired_owed and name not in present:
+                        self._retired_plan.append(_RetiredKind(name))
+                        added = True
+                self._retired_plan.sort(
+                    key=lambda k: _RETIRED_SWEEP_TABLES.index(k.kind)
+                )
+                self._retired_owed.clear()
+                if added:
+                    with conn:
+                        self._save_retired_plan(conn)
+            while self._retired_plan:
+                if time.monotonic() >= deadline or not self._queue.empty():
+                    return False
+                kind = self._retired_plan[0]
+                if kind.phase == "mark" and not self._retired_mark_step(conn, kind):
+                    continue
+                if self._retired_delete_step(conn, kind):
+                    self._retired_plan.pop(0)
+                    self._retired_named.clear()
+                    with conn:
+                        self._save_retired_plan(conn)
+                elif kind.phase == "delete":
+                    # The catch-up found more than one step covers: the kind
+                    # is back in its mark and keeps going next step.
+                    continue
+            return True
+        except sqlite3.Error as exc:
+            logger.warning("Request log metadata sweep paused: {}", exc)
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+            return False
+
+    def _retired_mark_step(self, conn: sqlite3.Connection, kind: _RetiredKind) -> bool:
+        """One bounded slice of a kind's mark; True when the mark is complete."""
+
+        if kind.kind == "attempt_skip_sets":
+            if kind.through is None:
+                kind.started_at = time.time()
+                rows = conn.execute(
+                    "SELECT request_id, set_id FROM request_attempt_skips"
+                    " ORDER BY request_id LIMIT ?",
+                    (_RETIRED_SWEEP_ROWS,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT request_id, set_id FROM request_attempt_skips"
+                    " WHERE request_id > ? ORDER BY request_id LIMIT ?",
+                    (kind.through, _RETIRED_SWEEP_ROWS),
+                ).fetchall()
+            for row in rows:
+                self._retired_named.add(int(row[1]))
+            if len(rows) < _RETIRED_SWEEP_ROWS:
+                kind.phase = "delete"
+                complete = True
+            else:
+                kind.through = str(rows[-1][0])
+                complete = False
+        else:
+            if kind.hi is None:
+                kind.hi = int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(rowid), 0) FROM requests"
+                    ).fetchone()[0]
+                )
+                kind.through = 0
+                kind.covered = 0
+                kind.started_at = time.time()
+            through = int(kind.through or 0)
+            if through >= int(kind.hi):
+                kind.phase = "delete"
+                return True
+            if kind.kind == "tool_catalogues":
+                rows = conn.execute(
+                    "SELECT rowid, tool_catalogue_sha FROM requests"
+                    " WHERE rowid > ? AND rowid <= ? AND tool_catalogue_sha IS NOT NULL"
+                    " ORDER BY rowid LIMIT ?",
+                    (through, int(kind.hi), _RETIRED_SWEEP_ROWS),
+                ).fetchall()
+                for row in rows:
+                    if isinstance(row[1], bytes):
+                        self._retired_named.add(bytes(row[1]))
+            else:
+                rows = conn.execute(
+                    "SELECT rowid, headers_ref, route_chain_ref, params_ref"
+                    " FROM requests WHERE rowid > ? AND rowid <= ?"
+                    " AND (headers_ref IS NOT NULL OR route_chain_ref IS NOT NULL"
+                    " OR params_ref IS NOT NULL)"
+                    " ORDER BY rowid LIMIT ?",
+                    (through, int(kind.hi), _RETIRED_SWEEP_ROWS),
+                ).fetchall()
+                for row in rows:
+                    for value in row[1:]:
+                        if value is not None:
+                            self._retired_named.add(int(value))
+            if rows:
+                kind.through = int(rows[-1][0])
+                kind.covered = kind.through
+            if len(rows) < _RETIRED_SWEEP_ROWS:
+                kind.through = int(kind.hi)
+                kind.covered = int(kind.hi)
+            complete = int(kind.through) >= int(kind.hi)
+            if complete:
+                kind.through = int(kind.hi)
+                kind.covered = int(kind.hi)
+                kind.phase = "delete"
+        with conn:
+            self._save_retired_plan(conn)
+        return complete
+
+    def _retired_delete_step(
+        self, conn: sqlite3.Connection, kind: _RetiredKind
+    ) -> bool:
+        """One write transaction: catch the mark up, delete the unreferenced rows.
+
+        Holds the database's write lock from its first read (``BEGIN
+        IMMEDIATE``), so no row can be written between the catch-up and the
+        delete. True when the kind is finished (the caller drops it from the
+        plan); False when the rows written while the mark ran need more than
+        one catch-up step -- the mark is extended and the step is over.
+        """
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if kind.kind == "tool_catalogues":
+                finished = self._retired_delete_tool_catalogues(conn, kind)
+            elif kind.kind == "request_values":
+                finished = self._retired_delete_request_values(conn, kind)
+            else:
+                finished = self._retired_delete_skip_sets(conn, kind)
+            if not finished:
+                self._save_retired_plan(conn)
+            conn.commit()
+            return finished
+        except BaseException:
+            conn.rollback()
+            raise
+
+    def _retired_catch_up_rows(
+        self, conn: sqlite3.Connection, kind: _RetiredKind
+    ) -> int | None:
+        """Mark the rows written since the mark ran; None when more remain.
+
+        Returns the top rowid when the catch-up is complete (nothing left
+        between ``covered`` and now), or None when rows beyond one bounded
+        step were written -- the caller then extends the mark instead.
+        """
+
+        top = int(
+            conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM requests").fetchone()[0]
+        )
+        covered = int(kind.covered)
+        if top <= covered:
+            return top
+        if kind.kind == "tool_catalogues":
+            rows = conn.execute(
+                "SELECT rowid, tool_catalogue_sha FROM requests"
+                " WHERE rowid > ? AND rowid <= ? AND tool_catalogue_sha IS NOT NULL"
+                " ORDER BY rowid LIMIT ?",
+                (covered, top, _RETIRED_SWEEP_ROWS),
+            ).fetchall()
+            for row in rows:
+                if isinstance(row[1], bytes):
+                    self._retired_named.add(bytes(row[1]))
+        else:
+            rows = conn.execute(
+                "SELECT rowid, headers_ref, route_chain_ref, params_ref FROM requests"
+                " WHERE rowid > ? AND rowid <= ? AND (headers_ref IS NOT NULL"
+                " OR route_chain_ref IS NOT NULL OR params_ref IS NOT NULL)"
+                " ORDER BY rowid LIMIT ?",
+                (covered, top, _RETIRED_SWEEP_ROWS),
+            ).fetchall()
+            for row in rows:
+                for value in row[1:]:
+                    if value is not None:
+                        self._retired_named.add(int(value))
+        if rows:
+            covered = max(covered, int(rows[-1][0]))
+            kind.covered = covered
+        if len(rows) == _RETIRED_SWEEP_ROWS and covered < top:
+            kind.through = covered
+            kind.hi = top
+            kind.phase = "mark"
+            return None
+        kind.covered = top
+        return top
+
+    def _retired_delete_tool_catalogues(
+        self, conn: sqlite3.Connection, kind: _RetiredKind
+    ) -> bool:
+        if self._retired_catch_up_rows(conn, kind) is None:
+            return False
+        catalogues = [
+            (bytes(row[0]), bytes(row[1]))
+            for row in conn.execute("SELECT sha, member_shas FROM tool_catalogues")
+        ]
+        dead = [sha for sha, _member in catalogues if sha not in self._retired_named]
+        live: set[bytes] = set()
+        for sha, member in catalogues:
+            if sha in self._retired_named:
+                live.update(split_member_shas(member))
+        dead_schemas = [
+            bytes(row[0])
+            for row in conn.execute("SELECT sha FROM tool_schemas")
+            if bytes(row[0]) not in live
+        ]
+        if dead:
+            conn.executemany(
+                "DELETE FROM tool_catalogues WHERE sha = ?", [(sha,) for sha in dead]
+            )
+        if dead_schemas:
+            conn.executemany(
+                "DELETE FROM tool_schemas WHERE sha = ?",
+                [(sha,) for sha in dead_schemas],
+            )
+        return True
+
+    def _retired_delete_request_values(
+        self, conn: sqlite3.Connection, kind: _RetiredKind
+    ) -> bool:
+        if self._retired_catch_up_rows(conn, kind) is None:
+            return False
+        dead = [
+            (int(row[0]),)
+            for row in conn.execute("SELECT id FROM request_values")
+            if int(row[0]) not in self._retired_named
+        ]
+        if dead:
+            conn.executemany("DELETE FROM request_values WHERE id = ?", dead)
+        return True
+
+    def _retired_delete_skip_sets(
+        self, conn: sqlite3.Connection, kind: _RetiredKind
+    ) -> bool:
+        since = max(0.0, kind.started_at - _SWEEP_FOREIGN_SESSION_SECONDS)
+        if self._foreign_session_active(conn, self._writer_session_id, since=since):
+            # Another store may have written ``request_attempt_skips`` since
+            # the mark ran (its inserts never go through this process's hook):
+            # take the whole mark here, under the write lock -- the exact
+            # statement the sweep has always run.
+            self._retired_named.clear()
+            self._retired_named.update(
+                int(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT set_id FROM request_attempt_skips"
+                )
+            )
+        dead = [
+            (int(row[0]),)
+            for row in conn.execute("SELECT id FROM attempt_skip_sets")
+            if int(row[0]) not in self._retired_named
+        ]
+        if dead:
+            conn.executemany("DELETE FROM attempt_skip_sets WHERE id = ?", dead)
+        return True
+
+    def _retired_note_skip_sets(self, set_ids: Iterable[int]) -> None:
+        """Names ``request_attempt_skips`` just gained, for an active sweep.
+
+        Called on the writer thread right after a skip row is inserted
+        (``_store_skip_packs``; the history conversion's
+        ``_compact_request_skips``), so the key-range mark of
+        ``attempt_skip_sets`` -- which new rows may join anywhere in key order
+        -- still names them when it deletes (F-DB-4b).
+        """
+
+        if not self._retired_plan:
+            return
+        if self._retired_plan[0].kind != "attempt_skip_sets":
+            return
+        for set_id in set_ids:
+            self._retired_named.add(int(set_id))
 
     def clear(self) -> int:
         """Erase the stored history, including the permanent counters.

@@ -322,6 +322,25 @@ def _warm_new_store(path: Path) -> RequestLogStore:
     return store
 
 
+def _pay(store: RequestLogStore) -> None:
+    """Let the writer's idle job pay the metadata sweeps a pass owed (F-DB-4b).
+
+    Since F-DB-4b ``prune`` no longer runs the three whole-table metadata
+    sweeps inside its transaction: a pass that is due owes them durably and
+    the writer's idle job pays them in bounded steps. This drives that job to
+    completion, as the idle branch would between requests.
+    """
+
+    conn = store._connect()
+    try:
+        for _ in range(1_000):
+            if store._run_retired_sweep(conn, time.monotonic() + 30.0):
+                return
+        raise AssertionError("the metadata sweep never finished")
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize(
     ("scenario", "caps"),
     [
@@ -352,6 +371,7 @@ def test_the_new_prune_keeps_exactly_what_the_old_one_kept(
     for cap in caps:
         store._max_rows = cap
         new_removed.append(store.prune())
+        _pay(store)
         # Nothing but this pass deleted anything: the next one owes no sweep.
         assert store._full_sweeps_owed == set()
 
@@ -451,6 +471,7 @@ def test_a_pass_above_the_targeted_bound_sweeps_whole_tables_and_agrees(
     statements = _trace(store, monkeypatch)
     store._max_rows = 20
     assert store.prune() == 20
+    _pay(store)
 
     assert any("NOT EXISTS ( SELECT 1 FROM requests" in sql for sql in statements)
     assert deleted_files == reference_files
@@ -798,6 +819,7 @@ def test_targeted_sweep_keeps_a_fresh_description_of_a_pruned_picture(
     assert store._full_sweeps_owed == set()
     store._max_rows = _RECORDS - 1
     assert store.prune() == 1
+    _pay(store)
 
     new_rows = _dump(new)
     assert [row[0] for row in new_rows["image_blobs"] if row[0] == "img-0"] == ["img-0"]

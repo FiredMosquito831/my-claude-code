@@ -745,3 +745,43 @@ def test_a_rewritten_request_owes_the_blob_sweep_and_the_job_pays_it(
         sql.startswith("DELETE FROM body_blobs")
         for sql in _sweep_statements(user_statements)
     )
+
+
+# ------------------------------------------- F-DB-4b: chunk sizes per table
+
+
+def test_a_new_table_starts_at_the_smallest_chunk(
+    template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The chunk a cheap table's deletes grew to does not carry into the next.
+
+    F-DB-4b: on the 700k sweep the 3.30 s slice was a chunk (32,768 rows) sized
+    for request_bodies carried straight into body_blobs; chunks now start at
+    ``_SWEEP_CHUNK_ROWS`` for each table, adapt towards half the slice, and
+    never exceed ``_SWEEP_CHUNK_ROWS_MAX``.
+    """
+
+    path = _copy(template, tmp_path / "chunk" / "requests.db")
+    _drop_clean_marker(path)
+    _insert_orphans(path)
+    store, _statements = _closed_store(monkeypatch, path)
+    store._sweep_chunk_rows = 4_096
+    store._sweep_chunk_table = "a-cheap-table"
+    conn = store._connect()
+    try:
+        assert store._run_orphan_sweep(conn, time.monotonic()) is False
+        assert store._sweep_plan and store._sweep_plan[0] == "request_bodies"
+        store._orphan_sweep_chunk(conn)
+    finally:
+        conn.close()
+    assert store._sweep_chunk_table == "request_bodies"
+    # Reset to the smallest chunk, then at most one doubling if it was fast.
+    assert store._sweep_chunk_rows <= request_log_module._SWEEP_CHUNK_ROWS * 2
+    assert (
+        request_log_module._SWEEP_CHUNK_ROWS == request_log_module._SWEEP_CHUNK_ROWS_MIN
+    )
+    assert request_log_module._SWEEP_CHUNK_ROWS_MAX <= 4_096
+    assert (
+        request_log_module._SWEEP_CHUNK_TARGET_SECONDS
+        == request_log_module._SWEEP_SLICE_SECONDS / 2
+    )

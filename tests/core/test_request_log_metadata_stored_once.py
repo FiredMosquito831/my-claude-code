@@ -465,6 +465,17 @@ def test_prune_at_the_cap_sweeps_values_with_the_tool_catalogues(
         store.prune()
     finally:
         store.close()
+    # F-DB-4b: the pass owed the metadata sweeps; the writer's idle job pays
+    # them in bounded steps. Drive that job to completion.
+    connection = store._connect()
+    try:
+        for _ in range(1_000):
+            if store._run_retired_sweep(connection, time.monotonic() + 30.0):
+                break
+        else:
+            raise AssertionError("the metadata sweep never finished")
+    finally:
+        connection.close()
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 20
         named = {
