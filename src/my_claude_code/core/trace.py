@@ -17,6 +17,15 @@ from my_claude_code.core.async_iterators import try_close_async_iterator
 
 TRACE_PAYLOAD_BINDING = "trace_payload"
 
+#: Attribute a sink filter carries when its DEBUG-level sink accepts raw
+#: diagnostics only and never a TRACE row. ``config.logging_config``'s raw
+#: filter declares ``mcc_raw_only_sink = True`` (it cannot import this module:
+#: ``config`` is a leaf). ``trace_enabled`` skips such a handler when deciding
+#: whether a DEBUG record could reach any sink -- the raw sink is installed at
+#: DEBUG and lowers loguru's ``min_level`` even at ``LOG_LEVEL=INFO``, which
+#: is exactly the caveat F-HP-1b fixes.
+RAW_ONLY_SINK_FILTER_ATTR = "mcc_raw_only_sink"
+
 _SECRET_VALUE_KEYS = frozenset(
     k.lower()
     for k in (
@@ -53,26 +62,66 @@ def trace_enabled() -> bool:
     """Whether a DEBUG-level trace row would reach a sink.
 
     Loguru drops a record before formatting it when its level sits below the
-    minimum of every sink (``Logger._log``: ``level_no < core.min_level``).
-    Reading the same pair here lets a caller skip building a payload the sink
+    minimum of every sink (``Logger._log``: ``level_no < core.min_level``), but
+    ``min_level`` alone is not the question: the raw-diagnostics sink is
+    installed at DEBUG with a filter that accepts raw markers only, so with
+    one of the ``LOG_RAW_*`` settings on at ``LOG_LEVEL=INFO`` ``min_level``
+    is DEBUG while no sink would keep a TRACE row (F-HP-1b). This walks the
+    live handler table instead: a handler counts when its level admits DEBUG
+    and its filter is not the raw-only one (marked
+    :data:`RAW_ONLY_SINK_FILTER_ATTR`); any unknown filter counts as
+    accepting.
+
+    Reading the live table lets a caller skip building a payload the sink
     would discard -- the whole-request snapshot at
     ``application.execution.ProviderExecutor.stream`` costs 2-126 ms per
     request and is only ever read at DEBUG (INVESTIGATION-HOTPATH-PERFORMANCE
-    P2). The private attribute is pinned by
-    ``tests/application/test_trace_snapshot_guard.py``, which flips the level
-    at runtime; if a loguru release moves it, the answer is "enabled" so trace
-    output never changes.
+    P2), and the raw-only handler is the caveat F-HP-1b records. The private
+    attributes are pinned by ``tests/application/test_trace_snapshot_guard.py``
+    and ``tests/application/test_trace_event_guard.py``, which flip the level
+    at runtime; if a loguru release moves them, the answer is "enabled" so
+    trace output never changes.
     """
 
     core = getattr(logger, "_core", None)
+    if core is None:
+        return True
+    debug_no = logger.level("DEBUG").no
+    handlers = getattr(core, "handlers", None)
+    if handlers is not None:
+        # A record reaches a sink when the sink's level admits DEBUG and its
+        # filter does not reject a TRACE row. The raw-diagnostics sink is
+        # installed at DEBUG but accepts only raw markers (its filter carries
+        # RAW_ONLY_SINK_FILTER_ATTR), so it must not count: at
+        # ``LOG_LEVEL=INFO`` with a raw setting on, loguru's ``min_level`` is
+        # DEBUG while no sink would keep a TRACE record (F-HP-1b). Any other
+        # handler -- no filter, or a filter this module cannot classify -- is
+        # treated as accepting, so trace output never changes.
+        for handler in tuple(handlers.values()):
+            levelno = getattr(handler, "_levelno", None)
+            if not isinstance(levelno, int) or levelno > debug_no:
+                continue
+            filter_ = getattr(handler, "_filter", None)
+            if filter_ is None or not getattr(
+                filter_, RAW_ONLY_SINK_FILTER_ATTR, False
+            ):
+                return True
+        return False
+    # Loguru without a readable handler table: the pre-handler-walk answer so
+    # trace output never changes on a layout this module does not know.
     min_level = getattr(core, "min_level", None)
     if min_level is None:
         return True
-    return logger.level("DEBUG").no >= min_level
+    return debug_no >= min_level
 
 
 def trace_event(*, stage: str, event: str, source: str, **fields: Any) -> None:
     """Emit one structured DEBUG trace row merged into JSON by the log sink."""
+    if not trace_enabled():
+        # F-HP-1b: at a level that discards DEBUG the row was built, sanitized
+        # and handed to loguru only to be dropped. The guard is above the
+        # payload so an untaken trace costs one level check.
+        return
     payload = sanitize_trace_value(
         {
             "stage": stage,
