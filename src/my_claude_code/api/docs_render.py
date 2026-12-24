@@ -24,10 +24,7 @@ only ever assigns it. No markdown is parsed in JavaScript.
 
 import re
 from functools import lru_cache
-from typing import NamedTuple
-
-from markdown_it import MarkdownIt
-from markdown_it.token import Token
+from typing import TYPE_CHECKING, NamedTuple
 
 from my_claude_code.api.docs_content import (
     DOCUMENT_BY_SLUG,
@@ -35,6 +32,10 @@ from my_claude_code.api.docs_content import (
     load_markdown,
     resolve_relative_link,
 )
+
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
+    from markdown_it.token import Token
 
 # Headings deep enough to be worth linking to. h1 is the document's own title
 # and h4+ is detail; a table of contents that lists everything is a wall, and
@@ -164,6 +165,11 @@ def _parser() -> MarkdownIt:
     # enabled: it needs an optional dependency that is not declared, and a
     # preset that quietly turns into a hard import error at startup is a worse
     # bug than a bare URL rendering as text.
+    # Deferred: markdown-it-py (~110 ms / ~120 modules cold) is only needed
+    # when a bundled document is actually rendered, not by every import of
+    # the admin routes (F-START-4). Built once per process, as before.
+    from markdown_it import MarkdownIt
+
     parser = MarkdownIt("commonmark", {"html": False, "breaks": False})
     parser.enable("table")
     parser.enable("strikethrough")

@@ -64,6 +64,23 @@ DEFERRED_UNTIL_FIRST_USE: dict[str, str] = {
         "ES256 signing and RFC 8291 aes128gcm encryption; imported lazily inside "
         "notification helpers on first use so cold startup loads zero cryptography."
     ),
+    "jsonschema": (
+        "Only tool-input validation (``core.anthropic.tool_schema`` and "
+        "``core.anthropic.streaming.recovery``) still needs it since F-START-4 "
+        "moved the import inside the validating function: ~170 ms cold, and "
+        "the server builds its app without asking a schema question."
+    ),
+    "markdown_it": (
+        "Only the dashboard Docs renderer (``api.docs_render``) and the two "
+        "messaging renderers need it since F-START-4: the parser is built on "
+        "the first render, not when the routes or the messaging workflow import."
+    ),
+    "ddgs": (
+        "Only the keyless DuckDuckGo web-search adapter needs it; since "
+        "F-START-4 ``websearch.registry`` imports the adapter package on its "
+        "first provider construction, so the app's import of the registry no "
+        "longer loads ddgs (or its primp client) during startup."
+    ),
 }
 
 _PROBE = "\n".join(

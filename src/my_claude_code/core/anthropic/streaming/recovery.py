@@ -5,7 +5,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-import jsonschema
 from loguru import logger
 
 from ..models import MessagesRequest
@@ -68,6 +67,11 @@ def validate_tool_input(
     tool_schema = schemas.get(tool_name)
     if tool_schema is None:
         return True
+    # Deferred: jsonschema (~170 ms / ~200 modules cold) is only needed when a
+    # tool input is actually validated, not by every import of this module
+    # (F-START-4).
+    import jsonschema
+
     try:
         validator_cls = jsonschema.validators.validator_for(tool_schema.input_schema)
         validator_cls.check_schema(tool_schema.input_schema)
