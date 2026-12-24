@@ -22,7 +22,7 @@ from my_claude_code.core.anthropic import (
     get_token_count,
 )
 from my_claude_code.core.diagnostics import safe_exception_message
-from my_claude_code.core.trace import trace_event
+from my_claude_code.core.trace import trace_enabled, trace_event
 
 
 class TokenCountHandler:
@@ -73,15 +73,18 @@ class TokenCountHandler:
                     provider_model_ref=routed.resolved.provider_model_ref,
                     gateway_model=routed.request.model,
                 )
-                trace_event(
-                    stage="ingress",
-                    event="my_claude_code.api.count_tokens.completed",
-                    source="api",
-                    request_id=request_id,
-                    message_count=len(routed.request.messages),
-                    input_tokens=tokens,
-                    snapshot=anthropic_request_snapshot(routed.request),
-                )
+                # F-HP-1a: the request snapshot is only ever read at DEBUG;
+                # at INFO the record is discarded, so it is not built.
+                if trace_enabled():
+                    trace_event(
+                        stage="ingress",
+                        event="my_claude_code.api.count_tokens.completed",
+                        source="api",
+                        request_id=request_id,
+                        message_count=len(routed.request.messages),
+                        input_tokens=tokens,
+                        snapshot=anthropic_request_snapshot(routed.request),
+                    )
                 return TokenCountResponse(input_tokens=tokens)
             except ApplicationError:
                 raise

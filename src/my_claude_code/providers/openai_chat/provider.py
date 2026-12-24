@@ -90,7 +90,11 @@ from my_claude_code.core.request_log import (
     RECOVERY_SALVAGES,
     record_recovery_event,
 )
-from my_claude_code.core.trace import provider_chat_body_snapshot, trace_event
+from my_claude_code.core.trace import (
+    provider_chat_body_snapshot,
+    trace_enabled,
+    trace_event,
+)
 from my_claude_code.core.upstream_ladder import paused_ladder
 from my_claude_code.core.wire_capture import (
     ResponseShape,
@@ -2651,18 +2655,21 @@ class _OpenAIChatStreamRunner:
             else None
         )
         output_reasoning = self._reasoning.output_enabled
-        trace_event(
-            stage="provider",
-            event="provider.request.sent",
-            source="provider",
-            provider=tag,
-            request_id=self._request_id,
-            gateway_model=self._request.model,
-            downstream_model=body.get("model"),
-            message_count=len(body.get("messages", [])),
-            tool_count=len(body.get("tools", [])),
-            body=provider_chat_body_snapshot(body),
-        )
+        # F-HP-1a: the body snapshot and the trace row are only ever read at
+        # DEBUG; at INFO the record is discarded, so neither is built.
+        if trace_enabled():
+            trace_event(
+                stage="provider",
+                event="provider.request.sent",
+                source="provider",
+                provider=tag,
+                request_id=self._request_id,
+                gateway_model=self._request.model,
+                downstream_model=body.get("model"),
+                message_count=len(body.get("messages", [])),
+                tool_count=len(body.get("tools", [])),
+                body=provider_chat_body_snapshot(body),
+            )
 
         think_parser = ThinkTagParser()
         heuristic_parser = HeuristicToolParser()
