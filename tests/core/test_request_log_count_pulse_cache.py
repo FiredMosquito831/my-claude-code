@@ -1,11 +1,13 @@
-"""The count/pulse five-second cache.
+"""The count/pulse cache.
 
 The dashboard's Requests page counts the whole log on every load and pulses it
-on every auto-refresh tick. Since 8.86.20 both answers join the existing
-five-second stats cache: the cached value is the exact payload the statement
-produced, so only its freshness changes. The cache keys are plain strings, so
-they can never collide with the statistics methods' thirteen-element filter
-tuples.
+on every auto-refresh tick (15 s by default). Since 8.86.20 both answers join
+the stats cache: the cached value is the exact payload the statement produced,
+so only its freshness changes. Since F-DB-6c the count/pulse entries keep their
+own TTL, ``_COUNT_PULSE_CACHE_TTL_SECONDS`` (30 s), instead of the statistics
+methods' five seconds -- with five seconds the 15 s poll missed the cache on
+every tick. The cache keys are plain strings, so they can never collide with
+the statistics methods' thirteen-element filter tuples.
 
 The all-time partial index that was designed beside this cache was removed
 outright in 8.86.21 (owner, 2026-12-11/12): no index is created, no statement
@@ -124,10 +126,12 @@ def test_the_removed_index_code_never_returns() -> None:
     assert not offenders, offenders
 
 
-# ------------------------------------------------------------- the 5 s cache
+# ------------------------------------------------------------- the TTL
 
 
-def test_the_count_and_pulse_are_cached_for_five_seconds(tmp_path, monkeypatch) -> None:
+def test_the_count_and_pulse_are_cached_for_the_poll_interval(
+    tmp_path, monkeypatch
+) -> None:
     db_path = tmp_path / "requests.db"
     store = _open(db_path)
     try:
@@ -137,7 +141,7 @@ def test_the_count_and_pulse_are_cached_for_five_seconds(tmp_path, monkeypatch) 
         first_pulse = store.pulse(local="hide")
         assert first_count == 9
         assert first_pulse["total"] == 9
-        # A row written behind the store's back: invisible for five seconds.
+        # A row written behind the store's back: invisible for the TTL.
         with sqlite3.connect(db_path) as conn:
             conn.execute(
                 "INSERT INTO requests (id, ts_epoch, ts_iso, endpoint, protocol,"
@@ -161,6 +165,44 @@ def test_the_count_and_pulse_are_cached_for_five_seconds(tmp_path, monkeypatch) 
         store.close()
 
 
+def test_a_fifteen_second_poll_hits_the_cache(tmp_path, monkeypatch) -> None:
+    """F-DB-6c: the Requests page's 15 s poll is answered from the cache.
+
+    The entry is aged to 15.1 s -- the poll arriving one tick after the compute
+    (measured 0.47-0.76 s of SQLite a tick on the live log with the old 5 s
+    TTL, which missed every tick). With the count/pulse TTL it is a hit: no
+    statement runs and a row written in between stays invisible until expiry.
+    """
+
+    db_path = tmp_path / "requests.db"
+    store = _open(db_path)
+    try:
+        _seed(store)
+        store._stats_cache.clear()
+        first = store.pulse(local="hide")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO requests (id, ts_epoch, ts_iso, endpoint, protocol,"
+                " status, stream, is_local) VALUES ('later', 2.0, 'then',"
+                " '/v1/messages', 'anthropic', 'success', 0, 0)"
+            )
+        with store._stats_lock:
+            pulse_key = next(iter(store._stats_cache))
+            stamp, value = store._stats_cache[pulse_key]
+            store._stats_cache[pulse_key] = (stamp - 15.1, value)
+        seen = _traced(store, monkeypatch, lambda: store.pulse(local="hide"))
+        assert not any("FROM requests" in sql for sql in seen), seen
+        assert store.pulse(local="hide") == first
+    finally:
+        store.close()
+
+
+def test_the_count_pulse_ttl_is_at_least_the_poll_interval() -> None:
+    assert request_log_module._COUNT_PULSE_CACHE_TTL_SECONDS >= 15.0
+    # The statistics methods keep their own five seconds.
+    assert request_log_module._STATS_CACHE_TTL_SECONDS == 5.0
+
+
 def test_the_cache_expires(tmp_path, monkeypatch) -> None:
     db_path = tmp_path / "requests.db"
     store = _open(db_path)
@@ -174,7 +216,7 @@ def test_the_cache_expires(tmp_path, monkeypatch) -> None:
                 " status, stream, is_local) VALUES ('later', 2.0, 'then',"
                 " '/v1/messages', 'anthropic', 'success', 0, 0)"
             )
-        monkeypatch.setattr(request_log_module, "_STATS_CACHE_TTL_SECONDS", -1.0)
+        monkeypatch.setattr(request_log_module, "_COUNT_PULSE_CACHE_TTL_SECONDS", -1.0)
         assert store.count_requests(local="hide") == first + 1
     finally:
         store.close()

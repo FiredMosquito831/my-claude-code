@@ -18,6 +18,7 @@ What this file pins:
 import json
 import sqlite3
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -113,6 +114,19 @@ def _rows(store: RequestLogStore, sql: str, *args: Any) -> list[tuple]:
     connection = sqlite3.connect(store.db_path)
     try:
         return connection.execute(sql, args).fetchall()
+    finally:
+        connection.close()
+
+
+def _pay(store: RequestLogStore) -> None:
+    """Drive the writer idle job that pays the metadata sweeps a pass owed."""
+
+    connection = store._connect()
+    try:
+        for _ in range(1_000):
+            if store._run_retired_sweep(connection, time.monotonic() + 30.0):
+                return
+        raise AssertionError("the metadata sweep never finished")
     finally:
         connection.close()
 
@@ -404,6 +418,7 @@ class TestRetention:
         store.close()
 
         assert store.prune() == 1
+        _pay(store)
 
         assert _rows(store, "SELECT COUNT(*) FROM tool_catalogues") == [(1,)]
         assert sorted(
@@ -415,22 +430,25 @@ class TestRetention:
 
     def test_the_sweep_is_throttled(self, tmp_path) -> None:
         """``prune`` runs every hundred inserts on a capped log; the sweep reads
-        every row, so it runs at most once an hour."""
+        every row, so a pass owes it at most once an hour (and the writer's
+        idle job pays it -- F-DB-4b)."""
 
         store = RequestLogStore(tmp_path / "requests.db", max_rows=1)
         store.enqueue(_record("a", 0, tools=(_tool("A"),)))
         store.enqueue(_record("b", 1, tools=(_tool("B"),)))
         store.close()
         assert store.prune() == 1
+        _pay(store)
         assert _rows(store, "SELECT name FROM tool_schemas") == [("B",)]
 
         again = RequestLogStore(store.db_path, max_rows=1)
         again._last_tool_sweep = store._last_tool_sweep
         again.enqueue(_record("c", 2, tools=(_tool("C"),)))
         again.close()
-        # A fresh store sweeps on its first prune; this one inherited a
-        # sweep that just happened.
+        # A fresh store owes the sweep on its first prune; this one inherited
+        # a sweep that just happened.
         assert again.prune() == 1
+        _pay(again)
         assert sorted(
             name for (name,) in _rows(again, "SELECT name FROM tool_schemas")
         ) == ["B", "C"]
