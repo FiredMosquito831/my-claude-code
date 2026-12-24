@@ -6,7 +6,7 @@ could insert into the same dict. The snapshot is now taken on the loop and
 passed in, so an insert after the snapshot cannot change or break the store.
 """
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -15,7 +15,10 @@ from my_claude_code.application.model_metadata import (
     ProviderModelRefreshResult,
 )
 from my_claude_code.config.settings import Settings
-from my_claude_code.providers.runtime.discovery import FetchedModelLists
+from my_claude_code.providers.runtime.discovery import (
+    FetchedModelLists,
+    ProviderModelDiscovery,
+)
 from my_claude_code.providers.runtime.model_cache import ProviderModelCache
 from my_claude_code.runtime.catalogue_store import (
     catalogue_scope_key,
@@ -62,7 +65,7 @@ async def test_the_store_worker_writes_the_snapshot_taken_on_the_loop(
     try:
         await manager._publish_fetched_generation(
             manager._current,
-            _Discovery(),
+            cast(ProviderModelDiscovery, _Discovery()),
             FetchedModelLists(outcomes=(), previous_ids={}),
         )
     finally:
