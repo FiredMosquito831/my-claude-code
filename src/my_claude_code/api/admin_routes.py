@@ -3,6 +3,7 @@
 import asyncio
 import dataclasses
 import ipaddress
+import json
 import os
 import sys
 import threading
@@ -25,6 +26,7 @@ from fastapi import (
     Request,
     Response,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -2287,6 +2289,116 @@ def _models_page_payload(services: ApiServices) -> dict[str, Any]:
     )
 
 
+def _render_json_response_body(payload: Any) -> bytes:
+    """The exact body ``JSONResponse.render`` builds for a payload dict."""
+
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=None,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+#: A list or tuple with more entries than this, or holding any container, is
+#: serialised item by item in ``_encode_native_json``; a shorter flat one is
+#: one ``json.dumps`` call. Small enough that no single C call holds the GIL
+#: for more than a few milliseconds on a multi-megabyte page.
+_JSON_CHUNK_SPLIT_AT = 16
+
+
+def _json_piece(value: Any) -> bytes:
+    """One ``json.dumps`` call in the shape ``JSONResponse.render`` uses."""
+
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=None,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _encode_native_json(payload: Any) -> bytes:
+    """Serialise a JSON-native payload in a few ``json.dumps`` pieces.
+
+    Byte-identical to one ``json.dumps(payload, ensure_ascii=False,
+    allow_nan=False, separators=(",", ":"))``, because every piece uses that
+    same encoder and the separators are joined the way the encoder joins them:
+    a top-level dict's entries are split, and a top-level list -- the Models
+    page's ``providers`` -- has each of its entries serialised on its own, so
+    a C call that holds the GIL covers one provider rather than the whole
+    multi-megabyte page. A dict key is quoted the way the encoder quotes it
+    (strings as strings; int, float, bool and None keys as their quoted JSON
+    spelling, which is what ``json.dumps`` does to non-string keys); anything
+    the direct encoder cannot spell (a set, a path, an enum, a dataclass, an
+    unsupported key type) raises ``TypeError`` so the caller falls back to the
+    ``jsonable_encoder`` pass FastAPI runs.
+    """
+
+    if not isinstance(payload, dict) or not payload:
+        return _json_piece(payload)
+    pieces: list[bytes] = []
+    for key, value in payload.items():
+        if type(key) is str:
+            key_json = _json_piece(key)
+        elif key is None or type(key) in (int, bool, float):
+            key_json = b'"' + _json_piece(key) + b'"'
+        else:
+            raise TypeError("keys must be str, int, float, bool or None")
+        if isinstance(value, list | tuple) and (
+            len(value) > _JSON_CHUNK_SPLIT_AT
+            or any(isinstance(item, dict | list | tuple) for item in value)
+        ):
+            value_json = b"[" + b",".join(_json_piece(item) for item in value) + b"]"
+        else:
+            value_json = _json_piece(value)
+        pieces.append(key_json + b":" + value_json)
+    return b"{" + b",".join(pieces) + b"}"
+
+
+def _models_page_json_body(payload: Any) -> bytes:
+    """Encode the Models page payload exactly as FastAPI's default path would.
+
+    FastAPI runs ``jsonable_encoder`` over a handler's returned dict and then
+    ``JSONResponse.render``. For a payload that is already JSON-native that
+    first pass is a no-op except for tuples (which ``json.dumps`` spells the
+    same) and ``_sa``-prefixed keys (which it drops) -- so the direct encoder
+    is byte-identical whenever it succeeds and no ``_sa`` key is present in
+    the text (a plain byte search). Anything else -- a set, path, enum,
+    dataclass, model or bytes value that raises ``TypeError``, or an ``_sa``
+    marker -- takes the same encoder pass FastAPI would run. A NaN or
+    infinity still raises ``ValueError`` from the encoder as the render pass
+    always did.
+    """
+
+    try:
+        body = _encode_native_json(payload)
+    except TypeError:
+        body = None
+    if body is None or b'"_sa' in body:
+        body = _render_json_response_body(jsonable_encoder(payload))
+    return body
+
+
+def _models_page_response(services: ApiServices) -> Response:
+    """The Models page payload as the finished response, built on the worker.
+
+    Runs on a worker thread (see the ``to_thread`` call sites), like the payload
+    itself. Returning the payload dict would leave FastAPI to apply
+    ``jsonable_encoder`` and ``JSONResponse.render`` to it on the event loop --
+    measured at ~442 ms on a 2.78 MB synthetic payload (and ~0.85-0.9 s at the
+    real 5.5 MB), holding the loop for that long. Both passes run here instead,
+    on the exact dict just built (one snapshot), and the loop only awaits the
+    finished ``Response``. The body bytes and the ``application/json`` content
+    type are the ones FastAPI would have sent for the returned dict.
+    """
+
+    body = _models_page_json_body(_models_page_payload(services))
+    return Response(content=body, media_type="application/json")
+
+
 @router.get("/admin/api/model-admin")
 async def model_admin_page(
     request: Request,
@@ -2300,7 +2412,7 @@ async def model_admin_page(
     """
 
     require_loopback_admin(request)
-    return await asyncio.to_thread(_models_page_payload, services)
+    return await asyncio.to_thread(_models_page_response, services)
 
 
 #: The longest model reference the knowledge route reads (7.86.0). Longer than
@@ -2950,7 +3062,7 @@ async def save_model_override_row(
         updates=payload.updates,
     )
     await asyncio.to_thread(save_model_overrides, updated)
-    return await asyncio.to_thread(_models_page_payload, services)
+    return await asyncio.to_thread(_models_page_response, services)
 
 
 @router.post("/admin/api/model-admin/surface")
@@ -2991,7 +3103,7 @@ async def save_model_surface_override(
         current_model_overrides(), key=key, surface=surface
     )
     await asyncio.to_thread(save_model_overrides, updated)
-    return await asyncio.to_thread(_models_page_payload, services)
+    return await asyncio.to_thread(_models_page_response, services)
 
 
 def commit_preferred_surface(
@@ -3054,7 +3166,7 @@ async def save_preferred_surface_override(
         key=payload.key,
         surface=payload.surface,
     )
-    return await asyncio.to_thread(_models_page_payload, services)
+    return await asyncio.to_thread(_models_page_response, services)
 
 
 _HARNESS_SURFACE_WRITE_LOCK = threading.Lock()
