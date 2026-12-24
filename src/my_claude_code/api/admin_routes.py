@@ -3271,8 +3271,17 @@ async def models(
     request: Request,
     services: ApiServices = Depends(get_services),
 ):
+    """The pickers' model list, built on a worker (F-SW-7).
+
+    ``_model_options`` resolves the kind ladder for every configured,
+    discovered and media-rail ref -- pure Python over the catalogue, the kind
+    lookups and the live catalogues -- and used to run inline on the event
+    loop. Same output, same dict, on the worker that builds every other admin
+    payload.
+    """
+
     require_loopback_admin(request)
-    return _model_options(services)
+    return await asyncio.to_thread(_model_options, services)
 
 
 @router.get("/admin/api/models/status")
@@ -3880,7 +3889,7 @@ async def refresh_models(
 ):
     require_loopback_admin(request)
     result = await services.admin.refresh_models()
-    return _model_options(services, refresh_result=result)
+    return await asyncio.to_thread(_model_options, services, refresh_result=result)
 
 
 def _model_options(
