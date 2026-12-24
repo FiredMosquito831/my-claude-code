@@ -90,7 +90,11 @@ from my_claude_code.core.request_log import (
     RECOVERY_SALVAGES,
     record_recovery_event,
 )
-from my_claude_code.core.trace import provider_chat_body_snapshot, trace_event
+from my_claude_code.core.trace import (
+    provider_chat_body_snapshot,
+    trace_enabled,
+    trace_event,
+)
 from my_claude_code.core.upstream_ladder import paused_ladder
 from my_claude_code.core.wire_capture import (
     ResponseShape,
@@ -156,11 +160,13 @@ from .cache_affinity import (
     apply_cache_affinity_body,
     apply_session_identity_header,
     cache_affinity_headers,
+    remember_preflight_affinity_policy,
     request_affinity_policy,
     resolve_affinity_for_surface,
     resolve_affinity_value,
     resolve_session_identity_value,
     session_identity_headers,
+    take_request_affinity_policy,
 )
 from .chunks import adopt_chat_stream
 from .client_identity import ClientIdentity, identity_headers_for_body
@@ -1084,7 +1090,23 @@ class OpenAIChatProvider(BaseProvider):
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
     ) -> None:
         """Validate OpenAI-chat request conversion before streaming."""
-        self._build_request_body(request, reasoning=reasoning)
+        # R7b: resolve the shared policy here once and hold it for this
+        # request's stream_response (same request object), so a logical
+        # request stats the policy store once rather than in preflight and
+        # again when the stream starts. A test double built with ``__new__``
+        # and no provider id keeps the plain builder call.
+        provider_id = getattr(self, "_provider_id", None)
+        if isinstance(provider_id, str) and provider_id:
+            affinity_policy = remember_preflight_affinity_policy(request, provider_id)
+            self._build_request_body(
+                request,
+                reasoning=reasoning,
+                affinity=self._affinity_for_surface(
+                    ResponseSurface.CHAT_COMPLETIONS, affinity_policy.policy
+                ),
+            )
+        else:
+            self._build_request_body(request, reasoning=reasoning)
         if self._profile.marketplace is not None:
             # 7.109.0: a ceiling that cannot be computed, or that the market
             # snapshot already shows nothing under, refuses here -- before any
@@ -1610,8 +1632,10 @@ class OpenAIChatProvider(BaseProvider):
         # The shared per-provider affinity/session policy is read ONCE per
         # logical request (8.89.0) before any surface is chosen: a config
         # save while this request is in flight reaches the next one, never a
-        # retry, recovery continuation or fallback surface of this one.
-        affinity_policy = request_affinity_policy(self._provider_id)
+        # retry, recovery continuation or fallback surface of this one. R7b:
+        # when ProviderExecutor preflighted this same request object, reuse
+        # the policy preflight resolved instead of stat-ing the store again.
+        affinity_policy = take_request_affinity_policy(request, self._provider_id)
         if not self._profile.response_surfaces:
             # Every profile but the two OpenCode ones. One surface, no
             # resolution, no label -- the call this family has always made.
@@ -1999,6 +2023,9 @@ class OpenAIChatProvider(BaseProvider):
                 reasoning=reasoning,
                 surface_label=label,
                 request_id=request_id,
+                # R7b: the Messages surface header hook runs under this same
+                # resolved policy instead of stat-ing the store per attempt.
+                affinity_policy=resolved_affinity_policy,
             )
         if surface is ResponseSurface.RESPONSES:
             wire_notes: dict[str, str] = {}
@@ -2651,18 +2678,21 @@ class _OpenAIChatStreamRunner:
             else None
         )
         output_reasoning = self._reasoning.output_enabled
-        trace_event(
-            stage="provider",
-            event="provider.request.sent",
-            source="provider",
-            provider=tag,
-            request_id=self._request_id,
-            gateway_model=self._request.model,
-            downstream_model=body.get("model"),
-            message_count=len(body.get("messages", [])),
-            tool_count=len(body.get("tools", [])),
-            body=provider_chat_body_snapshot(body),
-        )
+        # F-HP-1a: the body snapshot and the trace row are only ever read at
+        # DEBUG; at INFO the record is discarded, so neither is built.
+        if trace_enabled():
+            trace_event(
+                stage="provider",
+                event="provider.request.sent",
+                source="provider",
+                provider=tag,
+                request_id=self._request_id,
+                gateway_model=self._request.model,
+                downstream_model=body.get("model"),
+                message_count=len(body.get("messages", [])),
+                tool_count=len(body.get("tools", [])),
+                body=provider_chat_body_snapshot(body),
+            )
 
         think_parser = ThinkTagParser()
         heuristic_parser = HeuristicToolParser()

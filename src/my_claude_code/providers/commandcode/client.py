@@ -8,6 +8,7 @@ from typing import Any
 from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.config.prompt_cache_lifetimes import prompt_cache_gateway_family
 from my_claude_code.core.anthropic.models import MessagesRequest
+from my_claude_code.core.async_iterators import try_close_async_iterator
 from my_claude_code.core.reasoning import (
     DEFAULT_REASONING_POLICY,
     ReasoningDialect,
@@ -21,7 +22,10 @@ from my_claude_code.providers.base import BaseProvider, ProviderConfig
 from my_claude_code.providers.openai_chat import (
     COMMANDCODE_CHAT_PROFILE,
     OpenAIChatProvider,
+    RequestAffinityPolicy,
+    affinity_policy_scope,
     merged_affinity_headers,
+    request_affinity_policy,
     session_identity_headers,
 )
 from my_claude_code.providers.openai_responses import (
@@ -103,6 +107,18 @@ def _commandcode_session_headers(
         headers,
         dedicated_session=_PROFILE.session_identity,
     )
+
+
+async def _scoped_messages_stream(
+    policy: RequestAffinityPolicy, stream: AsyncIterator[str]
+) -> AsyncIterator[str]:
+    """Run the native Messages delegate under the request's resolved policy (R7b)."""
+    with affinity_policy_scope(COMMANDCODE_PROVIDER_ID, policy):
+        try:
+            async for event in stream:
+                yield event
+        finally:
+            await try_close_async_iterator(stream)
 
 
 COMMANDCODE_PROVIDER_ID = "commandcode"
@@ -221,12 +237,21 @@ class CommandCodeProvider(BaseProvider):
         request_id: str | None = None,
         reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
     ) -> AsyncIterator[str]:
-        return self._delegate(request.model).stream_response(
+        delegate = self._delegate(request.model)
+        stream = delegate.stream_response(
             request,
             input_tokens=input_tokens,
             request_id=request_id,
             reasoning=reasoning,
         )
+        if isinstance(delegate, AnthropicMessagesProvider):
+            # R7b: the native Messages delegate has no OpenAIChatProvider
+            # stream_response around it; resolve the shared policy once here
+            # and scope the header hook to that answer for every attempt.
+            return _scoped_messages_stream(
+                request_affinity_policy(COMMANDCODE_PROVIDER_ID), stream
+            )
+        return stream
 
     def _delegate(self, model_id: str) -> BaseProvider:
         if commandcode_uses_anthropic_messages(model_id):

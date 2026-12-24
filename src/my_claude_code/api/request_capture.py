@@ -1722,14 +1722,10 @@ class RequestCapture:
         record.cache_write_tokens = self._cache_write_tokens
         record.cache_write_5m_tokens = self._cache_write_5m_tokens
         record.cache_write_1h_tokens = self._cache_write_1h_tokens
-        output_text = "".join(self._output_parts)
-        record.output_chars = self._output_chars
-        if self._capture_bodies:
-            record.output_text = output_text or None
-        elif output_text:
-            record.output_sha256 = _sha256(output_text)
-        tool_calls = self._collected_tool_calls()
-        record.tool_call_count = len(tool_calls) or None
+        # R7f: the output join / hash, the tool-argument join+parse and the
+        # thinking join move to the worker in ``_apply_stream_output_fields``
+        # (same values, same stored row); only the already-counted fields stay
+        # on the loop here.
         # 0 is a measurement ("this stream returned no reasoning"), NULL is
         # the absence of one ("nobody was counting"). Folding them together
         # with ``or None`` made a silent thinking model indistinguishable from
@@ -1742,11 +1738,6 @@ class RequestCapture:
         # model never went quiet inside a block".
         if self._keepalive is not None:
             record.keepalive_frames = self._keepalive.recorded_frames()
-        # Reasoning text and tool arguments are request bodies, so they follow
-        # the same capture switch; the counts above stay either way.
-        if self._capture_bodies:
-            record.thinking_text = "".join(self._thinking_parts) or None
-            record.tool_calls = tool_calls or None
         if self._error is not None:
             record.error_kind, record.error_message = self._error
         record.input_image_count = len(self._images) or None
@@ -1755,15 +1746,41 @@ class RequestCapture:
         self._apply_adapter_tokens(record)
         return record
 
+    def _apply_stream_output_fields(self, record: RequestRecord) -> None:
+        """Join the streamed output/tool/thinking parts (R7f: on the worker).
+
+        Everything here was in ``_begin_finalize`` and ran on the event loop:
+        ``"".join(self._output_parts)`` (and its SHA-256 when bodies are not
+        captured), ``"".join(self._thinking_parts)``, and the per-tool
+        argument join + ``json.loads``. The values, the ``capture_bodies``
+        switch and the resulting stored row are exactly the same; only the
+        thread changed (``_compute_finalize_fields`` runs on the finalize pool
+        for the streaming path).
+        """
+        output_text = "".join(self._output_parts)
+        record.output_chars = self._output_chars
+        if self._capture_bodies:
+            record.output_text = output_text or None
+        elif output_text:
+            record.output_sha256 = _sha256(output_text)
+        tool_calls = self._collected_tool_calls()
+        record.tool_call_count = len(tool_calls) or None
+        # Reasoning text and tool arguments are request bodies, so they follow
+        # the same capture switch; the counts stay either way.
+        if self._capture_bodies:
+            record.thinking_text = "".join(self._thinking_parts) or None
+            record.tool_calls = tool_calls or None
+
     def _compute_finalize_fields(self, record: RequestRecord) -> None:
-        """The expensive half: thumbnails, the token estimate, the price.
+        """The expensive half: joins, thumbnails, the token estimate, the price.
 
         Kept together in one method because it is one hop off the loop, and
-        because all three share the rule that has always governed them -- an
+        because all share the rule that has always governed them -- an
         answered request is never reported as failed because arithmetic about
         it was. ``capture_images`` is the only one that did not already say so
         in code, and it is guarded here for the same reason.
         """
+        self._apply_stream_output_fields(record)
         if self._images:
             try:
                 record.images = capture_images(

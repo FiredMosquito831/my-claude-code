@@ -63,6 +63,7 @@ rather than dressed up. What it changes today is that such a model is
 """
 
 from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -100,7 +101,9 @@ from my_claude_code.providers.recovery import (
 
 from .cache_affinity import (
     CacheAffinitySpec,
+    RequestAffinityPolicy,
     SessionIdentitySpec,
+    affinity_policy_scope,
     merged_affinity_headers,
     session_identity_headers,
 )
@@ -531,6 +534,7 @@ class MessagesTransport:
         reasoning: ReasoningPolicy,
         surface_label: str = "",
         request_id: str | None = None,
+        affinity_policy: RequestAffinityPolicy | None = None,
     ) -> AsyncIterator[str]:
         """Run one Messages request and yield Anthropic SSE.
 
@@ -566,6 +570,7 @@ class MessagesTransport:
             reasoning=reasoning,
             surface_label=surface_label,
             request_id=request_id,
+            affinity_policy=affinity_policy,
         )
 
     async def _stream_with_recovery(
@@ -576,6 +581,7 @@ class MessagesTransport:
         reasoning: ReasoningPolicy,
         surface_label: str,
         request_id: str | None,
+        affinity_policy: RequestAffinityPolicy | None = None,
     ) -> AsyncIterator[str]:
         """Stream one request, answering the two refusals this door recovers.
 
@@ -604,20 +610,29 @@ class MessagesTransport:
                     self._provider_name,
                     current.model,
                 )
-                stream = self._provider.stream_response(
-                    current,
-                    input_tokens,
-                    request_id=request_id,
-                    reasoning=reasoning,
-                    wire_surface=surface_label,
-                    tool_names=codec,
+                # R7b: the request-aware header hook runs inside the policy
+                # scope the logical request already resolved, so the Messages
+                # surface does not stat the policy store again per attempt.
+                policy_scope = (
+                    affinity_policy_scope(self._provider_id, affinity_policy)
+                    if affinity_policy is not None
+                    else nullcontext()
                 )
-                async for event in stream:
-                    if not committed:
-                        committed = True
-                        for learned in pending:
-                            self._remember(current, learned)
-                    yield event
+                with policy_scope:
+                    stream = self._provider.stream_response(
+                        current,
+                        input_tokens,
+                        request_id=request_id,
+                        reasoning=reasoning,
+                        wire_surface=surface_label,
+                        tool_names=codec,
+                    )
+                    async for event in stream:
+                        if not committed:
+                            committed = True
+                            for learned in pending:
+                                self._remember(current, learned)
+                        yield event
                 return
             except Exception as error:
                 if committed:

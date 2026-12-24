@@ -3,7 +3,9 @@
 import hashlib
 import re
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -145,6 +147,75 @@ class RequestAffinityPolicy:
 def request_affinity_policy(provider_id: str) -> RequestAffinityPolicy:
     """Read the stored generic policy for one provider, once, for one request."""
     return RequestAffinityPolicy(effective_affinity_policy(provider_id))
+
+
+#: R7b: the policy ``preflight_stream`` resolved for one request object,
+#: held in the task context until the same logical request's ``stream_response``
+#: takes it. Keyed by ``id(request)`` and provider id so a direct stream call
+#: with a different (or no) preflight always resolves fresh -- a save during a
+#: request reaches the next request, never this one, and nothing is TTL-cached.
+_PREFLIGHT_AFFINITY: ContextVar[tuple[int, str, RequestAffinityPolicy] | None] = (
+    ContextVar("mcc_preflight_affinity_policy", default=None)
+)
+
+#: The policy of the logical request a per-request surface hook runs for (the
+#: Messages surface header hook, CommandCode's native Messages hook). Nested
+#: scopes restore their outer token, so concurrent tasks and interleaved
+#: streams never share an answer.
+_ACTIVE_AFFINITY: ContextVar[tuple[str, RequestAffinityPolicy] | None] = ContextVar(
+    "mcc_active_affinity_policy", default=None
+)
+
+
+def remember_preflight_affinity_policy(
+    request: object, provider_id: str
+) -> RequestAffinityPolicy:
+    """Resolve the policy once in preflight and hold it for this request's stream."""
+    policy = request_affinity_policy(provider_id)
+    _PREFLIGHT_AFFINITY.set((id(request), provider_id, policy))
+    return policy
+
+
+def take_request_affinity_policy(
+    request: object, provider_id: str
+) -> RequestAffinityPolicy:
+    """The policy preflight resolved for this exact request object, else resolve now.
+
+    The preflight entry is consumed: a later logical request (a new request
+    object, or a direct call with no preflight) resolves from the store again.
+    """
+    pending = _PREFLIGHT_AFFINITY.get()
+    if pending is not None:
+        _PREFLIGHT_AFFINITY.set(None)
+        if pending[0] == id(request) and pending[1] == provider_id:
+            return pending[2]
+    return request_affinity_policy(provider_id)
+
+
+@contextmanager
+def affinity_policy_scope(
+    provider_id: str, policy: RequestAffinityPolicy
+) -> Iterator[None]:
+    """Answer :func:`current_request_affinity_policy` with ``policy`` here."""
+    token = _ACTIVE_AFFINITY.set((provider_id, policy))
+    try:
+        yield
+    finally:
+        _ACTIVE_AFFINITY.reset(token)
+
+
+def current_request_affinity_policy(provider_id: str) -> RequestAffinityPolicy:
+    """The logical request's resolved policy, or the stored one now outside a scope."""
+    active = _ACTIVE_AFFINITY.get()
+    if active is not None and active[0] == provider_id:
+        return active[1]
+    return request_affinity_policy(provider_id)
+
+
+def reset_request_affinity_policy_state() -> None:
+    """Clear both per-task slots (test isolation and a second run in-process)."""
+    _PREFLIGHT_AFFINITY.set(None)
+    _ACTIVE_AFFINITY.set(None)
 
 
 def resolve_affinity_for_surface(
@@ -686,7 +757,9 @@ def merged_affinity_headers(
     resolved = resolve_affinity_for_surface(
         provider_id,
         surface,
-        policy=effective_affinity_policy(provider_id),
+        # R7b: a per-request scope carries the policy the logical request
+        # resolved once; outside one (a direct caller) the store is read once.
+        policy=current_request_affinity_policy(provider_id).policy,
         dedicated_affinity=dedicated_affinity,
         dedicated_session=dedicated_session,
     )

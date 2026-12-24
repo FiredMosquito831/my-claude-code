@@ -1422,14 +1422,28 @@ def _raw_marker(record: Any) -> str | None:
     return None
 
 
-def _is_raw_record(record: Any) -> bool:
+class _RawOnlyRecordFilter:
     """The raw sink's filter: everything that is not raw diagnostics stays out.
 
     The server log stays the file for ordinary records, and this one holds
     only what an operator turned a raw setting on to see.
+
+    ``mcc_raw_only_sink`` marks this DEBUG-level handler for
+    ``core.trace.trace_enabled`` (F-HP-1b): with a raw setting on at
+    ``LOG_LEVEL=INFO`` loguru's ``min_level`` is DEBUG, but this filter rejects
+    every TRACE row, so a caller must not treat it as a sink that would keep
+    one. ``core`` cannot import this leaf module, so the attribute name is
+    spelled in both places and pinned by
+    ``tests/application/test_trace_event_guard.py``.
     """
 
-    return _raw_marker(record) is not None
+    mcc_raw_only_sink = True
+
+    def __call__(self, record: Any) -> bool:
+        return _raw_marker(record) is not None
+
+
+_is_raw_record = _RawOnlyRecordFilter()
 
 
 def _format_field(value: str) -> str:

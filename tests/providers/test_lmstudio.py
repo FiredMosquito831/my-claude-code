@@ -117,7 +117,9 @@ def test_preflight_builds_before_context_budget_and_preserves_policy(
     request = make_request()
     calls: list[tuple[str, object]] = []
 
-    def build(request_arg, *, reasoning):
+    def build(request_arg, *, reasoning, affinity=None):
+        # ``affinity`` is part of ``_build_request_body``'s hook contract
+        # (8.89.0); R7b passes the preflight-resolved policy through it.
         assert request_arg is request
         calls.append(("build", reasoning))
         return {}

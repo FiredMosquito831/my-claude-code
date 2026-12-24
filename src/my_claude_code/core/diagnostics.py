@@ -3,7 +3,7 @@
 import json
 import re
 import traceback
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -15,15 +15,88 @@ _MAX_CAUSE_CHAIN_DEPTH = 4
 _UPSTREAM_BODY_ATTR = "_fcc_upstream_error_body"
 _UPSTREAM_BODY_TRUNCATED_ATTR = "_fcc_upstream_error_body_truncated"
 
-_SECRET_TEXT_REPLACEMENTS = (
+#: Unquoted Authorization values (F-HP-4b). An HTTP Authorization header value
+#: can carry more than one whitespace-free word: ``Bearer a b``, Digest's
+#: ``key="value", key=value`` list, AWS SigV4's comma-separated parameters.
+#: After the optional scheme and its first credential token, the patterns
+#: below accept further whitespace-separated token68 words and comma-separated
+#: ``name=value`` auth-params as part of the value. A token68 continuation is
+#: bounded (the first credential token stays unbounded) so an unbroken filler
+#: run on the same line -- diagnostic context after a header -- is not eaten.
+_REDACT_AUTH_CONTINUATION_MAX_CHARS = 4096
+_AUTH_PARAM_RE = r"[A-Za-z0-9_-]+=(?:\"(?:\\.|[^\"\\\n])*\"|[^\s,\"']+)"
+_AUTH_TOKEN68_RE = (
+    r"[A-Za-z0-9\-._~+/]{1,"
+    + str(_REDACT_AUTH_CONTINUATION_MAX_CHARS)
+    + r"}=*(?![A-Za-z0-9\-._~+/=])"
+)
+_AUTH_CONTINUATION_RE = (
+    r"(?:(?:(?:[ \t]+|[ \t]*\r?\n[ \t]+)(?:"
+    + _AUTH_PARAM_RE
+    + r"|"
+    + _AUTH_TOKEN68_RE
+    + r"))|(?:[ \t]*,[ \t]*"
+    + _AUTH_PARAM_RE
+    + r"))*"
+)
+
+
+def _quoted_value_replacement(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    quote = match.group("dq") or match.group("sq")
+    return f"{prefix}{quote}<redacted>{quote}"
+
+
+_SECRET_TEXT_REPLACEMENTS: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = (
+    # Quoted credential values (JSON or a Python repr) for any credential key
+    # or Authorization header (F-HP-4b). The quoted string is one value
+    # whatever it holds: spaces, commas, braces, escaped quotes and escaped or
+    # raw newlines disappear with it. Before this change only a quote-free,
+    # whitespace-free token matched, so `"api_key": "a b"` and
+    # `"api_key": "abc\"def"` (leaving `def"`) stayed readable. One pattern
+    # covers both quote characters and all keys so the prefix scan stays one
+    # pass. An unclosed quote (a truncated body) is redacted to its line end.
+    (
+        re.compile(
+            r"(?i)(?P<prefix>[\"']?(?:authorization|api[_-]?key|"
+            r"access[_-]?token|refresh[_-]?token|token|client[_-]?secret|"
+            r"secret|password)[\"']?\s*[:=]\s*)"
+            r"(?:(?:bearer|basic)\s+)?"
+            r"(?:"
+            r'(?P<dq>")'
+            r'(?:(?:\\[\s\S]|[^"\\])+(?P=dq)|(?:\\.|[^"\\\n])+(?P=dq)?)'
+            r"|"
+            r"(?P<sq>')"
+            r"(?:(?:\\[\s\S]|[^'\\])+(?P=sq)|(?:\\.|[^'\\\n])+(?P=sq)?)"
+            r")"
+        ),
+        _quoted_value_replacement,
+    ),
+    # Authorization header value, unquoted: the scheme plus its credential
+    # words (see _AUTH_CONTINUATION_RE), so `Authorization: Bearer a b`, a
+    # Digest parameter list and a SigV4 Credential/Signature hide whole while
+    # punctuation, quotes and long unbroken filler that end the header value
+    # stay readable (F-HP-4b).
     (
         re.compile(
             r"(?i)(?P<prefix>[\"']?authorization[\"']?\s*[:=]\s*)"
-            r"(?P<quote>[\"']?)(?:(?:bearer|basic)\s+)?"
-            r"[^\"'\s,;&}\]]+(?P=quote)"
+            r"(?![ \t]*[\"'])"
+            r"(?:(?:bearer|basic)[ \t]+)?"
+            r"[^\"'\s,;&}\]]+" + _AUTH_CONTINUATION_RE
         ),
-        r"\g<prefix>\g<quote><redacted>\g<quote>",
+        r"\g<prefix><redacted>",
     ),
+    # URL userinfo (`scheme://user:pass@host`): credentials carried in a URL
+    # (a quoted proxy, a gateway error echoing its address). The scheme and
+    # host stay readable; the userinfo does not (F-HP-4b).
+    (
+        re.compile(r"(?i)(?P<scheme>\b[a-z][a-z0-9+.-]*://)[^/\s@]+@"),
+        r"\g<scheme><redacted>@",
+    ),
+    # Keyword-led unquoted values (the original pattern; quoted values were
+    # handled above).
     (
         re.compile(
             r"(?i)(?P<prefix>[\"']?(?:api[_-]?key|access[_-]?token|"
@@ -73,6 +146,85 @@ _SECRET_TEXT_REPLACEMENTS = (
         ),
         "<redacted>",
     ),
+)
+
+
+def _prefilter_quote(text: str) -> bool:
+    return '"' in text or "'" in text
+
+
+def _prefilter_authorization_word(text: str) -> bool:
+    return _AUTHORIZATION_WORD_RE.search(text) is not None
+
+
+def _prefilter_url(text: str) -> bool:
+    return "://" in text
+
+
+def _prefilter_keyword(text: str) -> bool:
+    lowered = text.lower()
+    return any(
+        keyword in lowered
+        for keyword in ("token", "secret", "password", "api_key", "api-key", "apikey")
+    )
+
+
+_AUTHORIZATION_WORD_RE = re.compile(r"(?i)authorization")
+_BEARER_WORD_RE = re.compile(r"(?i)bearer")
+_SHAPE_PREFIXES: tuple[str, ...] = (
+    "sk-",
+    "nvapi-",
+    "hf_",
+    "gsk_",
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "aiza",
+    "csk-",
+    "xai-",
+    "fw_",
+)
+
+
+def _prefilter_bearer(text: str) -> bool:
+    return _BEARER_WORD_RE.search(text) is not None
+
+
+def _prefilter_token_shapes(text: str) -> bool:
+    lowered = text.lower()
+    return any(prefix in lowered for prefix in _SHAPE_PREFIXES)
+
+
+def _prefilter_ya29(text: str) -> bool:
+    return "ya29." in text
+
+
+def _prefilter_akia(text: str) -> bool:
+    return "AKIA" in text or "ASIA" in text
+
+
+def _prefilter_jwt(text: str) -> bool:
+    return "eyJ" in text
+
+
+#: Cheap necessary-condition prefilter per pass, in the same order as
+#: ``_SECRET_TEXT_REPLACEMENTS``. ``None`` means always run. A prefilter may
+#: only answer "this pattern cannot match anywhere here"; it never decides a
+#: match, so the output is byte-identical (F-HP-4b / R7e keep the added shapes
+#: from scanning prose, JSON bodies and short leaves that cannot contain them).
+_PASS_PREFILTERS: tuple[Callable[[str], bool] | None, ...] = (
+    _prefilter_quote,  # quoted credential values
+    _prefilter_authorization_word,  # unquoted Authorization value
+    _prefilter_url,  # URL userinfo
+    _prefilter_keyword,  # keyword-led unquoted values
+    _prefilter_bearer,  # Bearer blanket
+    _prefilter_token_shapes,  # sk-/nvapi-/hf_/gsk_/github_pat_/gh*_/AIza/csk-/xai-/fw_
+    _prefilter_ya29,  # Google OAuth access token
+    _prefilter_akia,  # AWS access key id
+    _prefilter_jwt,  # JSON Web Token
 )
 
 
@@ -134,24 +286,60 @@ def _token_pattern(value: str) -> re.Pattern[str]:
 
 
 def _redact_registered_values(text: str) -> str:
-    """Replace every registered sensitive value in ``text`` with the marker."""
+    """Replace every registered sensitive value in ``text`` with the marker.
+
+    Each value is removed in every form it can take in diagnostic text (F-HP-4b):
+
+    * verbatim;
+    * JSON-escaped, when the value carries characters a JSON string escapes
+      (``"`` or ``\\``), because a normalized JSON body holds that form and not
+      the literal value;
+    * as the pattern pass leaves it, when the value itself contains something
+      the credential patterns rewrite (``foo token=... bar``); the value is
+      still one sensitive literal even though the pass broke its match.
+    """
     values = _EPHEMERAL_SENSITIVE_VALUES.get()
     if not values or not text:
         return text
     for value in sorted(values, key=len, reverse=True):
-        if len(value) >= _EPHEMERAL_SUBSTRING_MIN_CHARS:
-            text = text.replace(value, REDACTED_VALUE)
-        else:
-            text = _token_pattern(value).sub(REDACTED_VALUE, text)
+        forms = [value]
+        escaped = json.dumps(value, ensure_ascii=False)[1:-1]
+        if escaped != value:
+            forms.append(escaped)
+        rewritten = _apply_secret_patterns(value)
+        if rewritten != value:
+            forms.append(rewritten)
+        for form in forms:
+            if len(value) >= _EPHEMERAL_SUBSTRING_MIN_CHARS:
+                text = text.replace(form, REDACTED_VALUE)
+            else:
+                text = _token_pattern(form).sub(REDACTED_VALUE, text)
+    return text
+
+
+def redact_registered_sensitive_values(text: str) -> str:
+    """Remove request-scoped registered values only, without shape redaction.
+
+    For structured output whose text is intentionally kept verbatim -- the
+    DEBUG trace payload -- so a registered value never reaches a log line while
+    every other character stays byte-identical (F-HP-4b).
+    """
+    return _redact_registered_values(text)
+
+
+def _apply_secret_patterns(text: str) -> str:
+    for (pattern, replacement), prefilter in zip(
+        _SECRET_TEXT_REPLACEMENTS, _PASS_PREFILTERS, strict=True
+    ):
+        if prefilter is not None and not prefilter(text):
+            continue
+        text = pattern.sub(replacement, text)
     return text
 
 
 def redact_sensitive_error_text(text: str) -> str:
     """Redact recognizable credentials while preserving diagnostic context."""
-    sanitized = text
-    for pattern, replacement in _SECRET_TEXT_REPLACEMENTS:
-        sanitized = pattern.sub(replacement, sanitized)
-    return _redact_registered_values(sanitized)
+    return _redact_registered_values(_apply_secret_patterns(text))
 
 
 #: How much of an oversized diagnostic body the bounded redaction reads.
@@ -170,7 +358,7 @@ _REDACT_MAX_TRAILING_RUN_CHARS = 64
 #: Starts of every construct the redaction patterns can match. A marker in the
 #: tail window means a match could begin before the cut and finish after it.
 _REDACT_TAIL_MARKER_RE = re.compile(
-    r"(?i)authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"(?i)://|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret|secret|password|token|bearer|"
     r"sk-|nvapi-|hf_|gsk_|github_pat_|gh[pousr]_|aiza|csk-|xai-|fw_|ya29\.|"
     r"akia|asia|eyj"
@@ -178,13 +366,46 @@ _REDACT_TAIL_MARKER_RE = re.compile(
 #: Characters no credential-value class admits (whitespace, comma, semicolon):
 #: a run that crosses one cannot be a value continuing past the cut.
 _REDACT_RUN_BREAK_RE = re.compile(r"[\s,;]")
+#: A quoted credential value (F-HP-4b) that is NOT closed on its own line.
+#: Such a value may continue on later lines in the body -- the whole-body
+#: redaction can match a multi-line quoted value -- so the prefix cannot be
+#: trusted and the bounded redactor falls back to the whole body.
+_REDACT_QUOTED_KEYWORDS = (
+    r"(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"token|client[_-]?secret|secret|password)"
+)
+_REDACT_UNCLOSED_QUOTED_RE = re.compile(
+    r"(?i)" + _REDACT_QUOTED_KEYWORDS + r"[\"']?\s*[:=]\s*"
+    r"(?:(?:bearer|basic)\s+)?"
+    r"(?:\"(?!(?:\\.|[^\"\\\n])*\")|'(?!(?:\\.|[^'\\\n])*'))"
+)
+
+
+def _sub_reaching_end(
+    pattern: re.Pattern[str],
+    replacement: str | Callable[[re.Match[str]], str],
+    text: str,
+) -> tuple[str, bool]:
+    """Substitute once and report whether any match ran to the end of ``text``."""
+    reached = False
+    end = len(text)
+
+    def replay(match: re.Match[str]) -> str:
+        nonlocal reached
+        if match.end() == end:
+            reached = True
+        if isinstance(replacement, str):
+            return match.expand(replacement)
+        return replacement(match)
+
+    return pattern.sub(replay, text), reached
 
 
 def redact_sensitive_error_text_bounded(text: str, limit: int) -> str:
     """Redact *text* so its first *limit* redacted characters are exact.
 
-    ``redact_sensitive_error_text`` costs seven regex passes over the whole
-    input, and the upstream-try record keeps only the first ``limit``
+    ``redact_sensitive_error_text`` costs a pass per shape pattern over the
+    whole input, and the upstream-try record keeps only the first ``limit``
     characters of the result. A multi-megabyte error body (a gateway echoing
     the request, a proxy error page) therefore spent seconds of the event
     loop redacting text the caller truncated away (measured at 8.86.2: 1.95 s
@@ -200,11 +421,16 @@ def redact_sensitive_error_text_bounded(text: str, limit: int) -> str:
       (both the value classes and the trailing lookaheads change verdict at
       end-of-string), so any pass whose match reaches the prefix's end
       disqualifies it;
-    * a marker (a credential keyword or token prefix) inside the tail window
-      may start such a match before the cut;
+    * a marker (a credential keyword, token prefix or URL ``://``) inside the
+      tail window may start such a match before the cut;
     * a trailing run longer than ``_REDACT_MAX_TRAILING_RUN_CHARS`` with no
       whitespace/comma/semicolon in it means the value at the cut is longer
-      than any keyword-led construct, so its match may also be under way.
+      than any keyword-led construct, so its match may also be under way;
+    * a quoted credential value that is not closed on its own line may go on
+      to a closing quote later in the body (F-HP-4b), so a prefix holding one
+      disqualifies itself;
+    * a caller cap that reaches into the tail window (or a registered value
+      that could straddle the cut at that cap) redacts the whole body.
 
     When none of those holds, every match inside the prefix is identical in
     the whole body, any match that starts after the cut alters only output at
@@ -212,6 +438,10 @@ def redact_sensitive_error_text_bounded(text: str, limit: int) -> str:
     -- so the caller's cap keeps exactly the characters this returned.
     """
     if limit <= 0 or len(text) <= _REDACT_PREFIX_SCAN_CHARS:
+        return redact_sensitive_error_text(text)
+    if limit > _REDACT_PREFIX_SCAN_CHARS - _REDACT_PREFIX_TAIL_CHARS:
+        # The caller's cap reaches into the boundary-inspection window itself;
+        # redact the whole body so a construct near the cut is never misjudged.
         return redact_sensitive_error_text(text)
     if (
         _EPHEMERAL_SENSITIVE_VALUES.get()
@@ -229,12 +459,17 @@ def redact_sensitive_error_text_bounded(text: str, limit: int) -> str:
         last_break_end = match.end()
     if len(tail) - last_break_end > _REDACT_MAX_TRAILING_RUN_CHARS:
         return redact_sensitive_error_text(text)
+    if ('"' in prefix or "'" in prefix) and _REDACT_UNCLOSED_QUOTED_RE.search(
+        prefix
+    ) is not None:
+        return redact_sensitive_error_text(text)
     sanitized = prefix
-    for pattern, replacement in _SECRET_TEXT_REPLACEMENTS:
-        reaches_end = any(
-            match.end() == len(sanitized) for match in pattern.finditer(sanitized)
-        )
-        sanitized = pattern.sub(replacement, sanitized)
+    for (pattern, replacement), prefilter in zip(
+        _SECRET_TEXT_REPLACEMENTS, _PASS_PREFILTERS, strict=True
+    ):
+        if prefilter is not None and not prefilter(sanitized):
+            continue
+        sanitized, reaches_end = _sub_reaching_end(pattern, replacement, sanitized)
         if reaches_end:
             return redact_sensitive_error_text(text)
     if len(sanitized) <= limit:
@@ -289,7 +524,15 @@ def extract_upstream_error_detail(exc: Exception) -> UpstreamErrorDetail:
 
     body_text = _normalize_body_text(raw_body)
     if body_text is not None:
-        body_text = redact_sensitive_error_text(body_text)
+        # F-HP-4a: the display cap keeps the first 16,384 bytes. The bounded
+        # redactor proves the first ERROR_DETAIL_DISPLAY_CAP_BYTES characters
+        # of its answer equal the whole-body redaction's (each character is at
+        # least one UTF-8 byte, so those characters cover the byte cap), and
+        # falls back to the whole body when the cut could land inside a
+        # credential.
+        body_text = redact_sensitive_error_text_bounded(
+            body_text, ERROR_DETAIL_DISPLAY_CAP_BYTES
+        )
         body_text, capped = _cap_text_bytes(body_text)
         body_truncated = body_truncated or capped
 

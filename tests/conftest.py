@@ -99,6 +99,18 @@ def _reset_affinity_policy_cache():
 
 
 @pytest.fixture(autouse=True)
+def _reset_request_affinity_policy_state():
+    """R7b: the per-task preflight/scope affinity slots must not outlive a test."""
+    from my_claude_code.providers.openai_chat.cache_affinity import (
+        reset_request_affinity_policy_state,
+    )
+
+    reset_request_affinity_policy_state()
+    yield
+    reset_request_affinity_policy_state()
+
+
+@pytest.fixture(autouse=True)
 def _reset_google_thought_signatures():
     """8.19.0: the Google signature cache is process-wide, on purpose.
 
