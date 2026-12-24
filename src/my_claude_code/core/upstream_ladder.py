@@ -61,7 +61,7 @@ from my_claude_code.core.diagnostics import (
     redact_sensitive_error_text_bounded,
 )
 from my_claude_code.core.proxy_attribution import current_proxy
-from my_claude_code.core.wire_capture import redact_wire_value
+from my_claude_code.core.wire_capture import redact_json_text_bounded
 
 # Per-try bound on the stored upstream body. Small on purpose: a ladder is
 # bounded evidence, not a log, and 60 tries at this cap is 48 KB against the
@@ -508,7 +508,11 @@ def redact_try_body(body: Any, limit: int) -> tuple[str | None, bool]:
 
     Two passes, the project's existing ones: a parsed body goes through the
     wire scrubber (key-name pass plus value-shape pass), a bare string through
-    the value-shape scrubber alone. No new redaction code lives here.
+    the value-shape scrubber alone. No new redaction code lives here. Since
+    F-HP-4a the JSON-shaped branches serialize and redact bounded to the
+    caller's ``limit`` (``wire_capture.redact_json_text_bounded``): the bytes
+    are the whole-body redaction's first ``limit`` characters exactly, but
+    nothing past the cap is redacted or dumped.
     """
     if body is None:
         return None, False
@@ -521,9 +525,9 @@ def redact_try_body(body: Any, limit: int) -> tuple[str | None, bool]:
         except ValueError:
             cleaned = redact_sensitive_error_text_bounded(text, limit)
         else:
-            cleaned = json.dumps(redact_wire_value(parsed), default=str)
+            cleaned = redact_json_text_bounded(parsed, limit=limit)
     elif isinstance(body, Mapping | list | tuple):
-        cleaned = json.dumps(redact_wire_value(body), default=str)
+        cleaned = redact_json_text_bounded(body, limit=limit)
     else:
         cleaned = redact_sensitive_error_text_bounded(str(body), limit)
     if limit > 0 and len(cleaned) > limit:

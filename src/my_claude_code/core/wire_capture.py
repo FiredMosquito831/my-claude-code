@@ -44,9 +44,13 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from json.encoder import encode_basestring_ascii
 from typing import Any
 
-from my_claude_code.core.diagnostics import redact_sensitive_error_text
+from my_claude_code.core.diagnostics import (
+    redact_sensitive_error_text,
+    redact_sensitive_error_text_bounded,
+)
 from my_claude_code.core.reasoning import ReasoningAdaptation, ReasoningAdaptationKind
 
 # Default bound on the stored JSON per attempt. It bounds the *message and
@@ -285,6 +289,200 @@ def redact_wire_value(value: Any, *, known_ids: frozenset[str] = frozenset()) ->
     if isinstance(value, list | tuple):
         return [redact_wire_value(item, known_ids=known_ids) for item in value]
     return value
+
+
+class _WholeBodyRedaction(Exception):
+    """Internal: a bounded JSON walk met input it cannot reproduce exactly."""
+
+
+def _redacted_json_string(
+    text: str, *, needed: int, known_ids: frozenset[str]
+) -> tuple[str, bool]:
+    """Return a prefix of ``redact_string_value(text)`` and whether it is whole.
+
+    Exact classification (configured credential, high-entropy whole value) and
+    the value-shape redaction all run exactly as :func:`redact_string_value`
+    does, but for a string longer than ``needed`` characters only the bounded
+    prefix redactor runs, which proves its first ``needed`` redacted characters
+    equal the whole-body answer (F-HP-4a).
+    """
+    if _is_configured_credential(text):
+        return REDACTED, True
+    if text not in known_ids and _is_high_entropy_secret(text):
+        return REDACTED, True
+    bounded = redact_sensitive_error_text_bounded(text, needed)
+    if len(bounded) > needed:
+        return bounded[:needed], False
+    return bounded, True
+
+
+class _BoundedJsonWriter:
+    """Stream ``json.dumps(redact_wire_value(value), default=str)`` up to a cap.
+
+    Collects at most ``limit + 1`` characters: when the full serialization
+    fits in ``limit`` characters it is the complete, exact output; otherwise
+    the collected string is longer than ``limit`` and its first ``limit``
+    characters are the full output's first ``limit`` (the caller adds its own
+    truncation marker). Redaction is applied as each node is reached, never to
+    text the cap discards, and nothing past the cap is serialized or redacted.
+    """
+
+    def __init__(self, *, limit: int, known_ids: frozenset[str]) -> None:
+        self._cap = limit + 1
+        self._known_ids = known_ids
+        self._parts: list[str] = []
+        self._written = 0
+        self.overflow = False
+        self._active: set[int] = set()
+
+    def text(self) -> str:
+        return "".join(self._parts)
+
+    def write(self, chunk: str) -> None:
+        if self.overflow or not chunk:
+            return
+        remaining = self._cap - self._written
+        if len(chunk) > remaining:
+            self._parts.append(chunk[:remaining])
+            self._written = self._cap
+            self.overflow = True
+            return
+        self._parts.append(chunk)
+        self._written += len(chunk)
+        if self._written >= self._cap:
+            self.overflow = True
+
+    def _enter(self, value: object) -> None:
+        ident = id(value)
+        if ident in self._active:
+            # A cycle made ``redact_wire_value`` raise RecursionError; hand the
+            # whole value to it so the old behaviour is kept exactly.
+            raise _WholeBodyRedaction
+        self._active.add(ident)
+
+    def _leave(self, value: object) -> None:
+        self._active.discard(id(value))
+
+    def value(self, value: Any) -> None:
+        if self.overflow:
+            return
+        if isinstance(value, Mapping):
+            self._mapping(value)
+        elif isinstance(value, str):
+            self._string(value, redact=True)
+        elif isinstance(value, list | tuple):
+            self._array(value)
+        elif value is None:
+            self.write("null")
+        elif value is True:
+            self.write("true")
+        elif value is False:
+            self.write("false")
+        elif isinstance(value, int | float):
+            self.write(json.dumps(value))
+        else:
+            # ``json.dumps(..., default=str)``: the text is a JSON string and
+            # was never run through redaction in the reference either.
+            self._string(str(value), redact=False)
+
+    def _string(self, text: str, *, redact: bool) -> None:
+        self.write('"')
+        if self.overflow:
+            return
+        remaining = self._cap - self._written
+        if redact:
+            piece, complete = _redacted_json_string(
+                text, needed=remaining, known_ids=self._known_ids
+            )
+        elif len(text) > remaining:
+            piece, complete = text[:remaining], False
+        else:
+            piece, complete = text, True
+        # ``encode_basestring_ascii`` returns a quoted JSON string; the
+        # opening quote is already written and the closing quote is written
+        # below only when the whole string fit.
+        self.write(encode_basestring_ascii(piece)[1:-1])
+        if self.overflow or not complete:
+            return
+        self.write('"')
+
+    def _mapping(self, value: Mapping[Any, Any]) -> None:
+        self._enter(value)
+        try:
+            # ``redact_wire_value`` keys every output entry with ``str(key)``;
+            # only a mapping that already keys by strings is reproduced exactly
+            # without building the whole redacted dict first.
+            for raw_key in value:
+                if not isinstance(raw_key, str):
+                    raise _WholeBodyRedaction
+            self.write("{")
+            first = True
+            for key, item in value.items():
+                if self.overflow:
+                    return
+                if not first:
+                    self.write(", ")
+                first = False
+                if self.overflow:
+                    return
+                self.write(encode_basestring_ascii(key))
+                if self.overflow:
+                    return
+                self.write(": ")
+                if self.overflow:
+                    return
+                if _is_secret_key(key):
+                    self.write(encode_basestring_ascii(REDACTED))
+                else:
+                    self.value(item)
+            if not self.overflow:
+                self.write("}")
+        finally:
+            self._leave(value)
+
+    def _array(self, value: list[Any] | tuple[Any, ...]) -> None:
+        self._enter(value)
+        try:
+            self.write("[")
+            first = True
+            for item in value:
+                if self.overflow:
+                    return
+                if not first:
+                    self.write(", ")
+                first = False
+                if self.overflow:
+                    return
+                self.value(item)
+            if not self.overflow:
+                self.write("]")
+        finally:
+            self._leave(value)
+
+
+def redact_json_text_bounded(
+    value: Any,
+    *,
+    limit: int,
+    known_ids: frozenset[str] = frozenset(),
+) -> str:
+    """Redact and serialize a JSON-shaped value, bounded to ``limit`` characters.
+
+    Byte-for-byte the output of ``json.dumps(redact_wire_value(value), default=str)``
+    up to ``limit`` characters: the full serialization when it fits, otherwise
+    a string longer than ``limit`` whose first ``limit`` characters equal the
+    full output's. ``limit <= 0`` means no truncation and returns the full
+    serialization (F-HP-4a; previously a 1 MB upstream error body cost
+    383-480 ms on the event loop to produce its first 800 characters).
+    """
+    if limit <= 0:
+        return json.dumps(redact_wire_value(value, known_ids=known_ids), default=str)
+    writer = _BoundedJsonWriter(limit=limit, known_ids=known_ids)
+    try:
+        writer.value(value)
+    except _WholeBodyRedaction:
+        return json.dumps(redact_wire_value(value, known_ids=known_ids), default=str)
+    return writer.text()
 
 
 def _text_shape(text: str) -> dict[str, Any]:

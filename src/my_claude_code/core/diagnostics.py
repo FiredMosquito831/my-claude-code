@@ -289,7 +289,15 @@ def extract_upstream_error_detail(exc: Exception) -> UpstreamErrorDetail:
 
     body_text = _normalize_body_text(raw_body)
     if body_text is not None:
-        body_text = redact_sensitive_error_text(body_text)
+        # F-HP-4a: the display cap keeps the first 16,384 bytes. The bounded
+        # redactor proves the first ERROR_DETAIL_DISPLAY_CAP_BYTES characters
+        # of its answer equal the whole-body redaction's (each character is at
+        # least one UTF-8 byte, so those characters cover the byte cap), and
+        # falls back to the whole body when the cut could land inside a
+        # credential.
+        body_text = redact_sensitive_error_text_bounded(
+            body_text, ERROR_DETAIL_DISPLAY_CAP_BYTES
+        )
         body_text, capped = _cap_text_bytes(body_text)
         body_truncated = body_truncated or capped
 
