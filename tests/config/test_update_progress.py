@@ -12,6 +12,7 @@ through the shell's emergency reinstall.
 import json
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -67,6 +68,88 @@ def test_the_last_parseable_line_wins(stage_dir) -> None:
     record = read_update_progress()
     assert record is not None
     assert record["stage"] == "installing"
+
+
+# -- F-SH-1e: the reader is bounded to the last 64 KiB of the receipt ------
+
+
+def _large_receipt(stage_dir, *, tail_bytes: int = 8) -> None:
+    """A valid append-only receipt larger than the read window."""
+
+    padding = "x" * (update_progress._PROGRESS_TAIL_BYTES + 4096)
+    lines = [
+        '{"stage": "episode", "message": "An update started."}',
+        f'{{"stage": "installing", "pad": "{padding}"}}',
+    ]
+    lines.extend(
+        f'{{"stage": "installing", "message": "Installing build {index}."}}'
+        for index in range(tail_bytes)
+    )
+    lines.append('{"stage": "done", "message": "The newest record."}')
+    path = stage_dir / UPDATE_PROGRESS_FILENAME
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert path.stat().st_size > update_progress._PROGRESS_TAIL_BYTES
+
+
+def test_a_large_receipt_is_read_from_its_tail_not_the_whole_file(
+    stage_dir, monkeypatch
+) -> None:
+    _large_receipt(stage_dir)
+
+    monkeypatch.setattr(Path, "read_text", _refuse_whole_read)
+    record = read_update_progress()
+    assert record is not None
+    assert record["stage"] == "done"
+    assert record["message"] == "The newest record."
+
+
+def _refuse_whole_read(self: Path, *_args: object, **_kwargs: object) -> str:
+    raise AssertionError(f"read_update_progress read the whole receipt: {self}")
+
+
+def test_a_large_receipt_whose_first_window_line_is_partial_is_still_read(
+    stage_dir, monkeypatch
+) -> None:
+    # The padding line straddles the start of the window: the read begins in
+    # the middle of its JSON. Dropping that one partial line leaves the newest
+    # record, exactly as the whole-file read would have answered.
+    _large_receipt(stage_dir, tail_bytes=1)
+
+    monkeypatch.setattr(Path, "read_text", _refuse_whole_read)
+    record = read_update_progress()
+    assert record is not None
+    assert record["stage"] == "done"
+
+
+def test_a_large_receipt_with_no_record_in_the_window_keeps_the_old_answer(
+    stage_dir,
+) -> None:
+    """The fallback preserves the result for a torn or newline-less tail.
+
+    A valid receipt never looks like this; a file whose last window holds no
+    complete record answers exactly as the whole-file reader always did.
+    """
+
+    padding = "y" * (update_progress._PROGRESS_TAIL_BYTES + 1024)
+    path = stage_dir / UPDATE_PROGRESS_FILENAME
+    path.write_text(
+        '{"stage": "installing", "message": "Before the long line."}\n'
+        f'{{"stage": "installing", "torn": "{padding}',
+        encoding="utf-8",
+    )
+    assert path.stat().st_size > update_progress._PROGRESS_TAIL_BYTES
+    record = read_update_progress()
+    assert record is not None
+    assert record["message"] == "Before the long line."
+
+
+def test_a_small_receipt_still_reads_as_before(stage_dir) -> None:
+    _write(
+        stage_dir,
+        '{"stage": "installing", "message": "Installing."}',
+        '{"stage": "done", "message": "Done."}',
+    )
+    assert read_update_progress() == {"stage": "done", "message": "Done."}
 
 
 def test_a_live_helper_is_an_update_in_flight(stage_dir, monkeypatch) -> None:

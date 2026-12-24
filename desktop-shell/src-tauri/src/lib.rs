@@ -1096,6 +1096,58 @@ fn ensure_activation_watcher(app: &AppHandle, status: &Status) {
 
 // -- the lifecycle loop -----------------------------------------------------
 
+/// What a status worker answered. The same cases the blocking
+/// `process::print_status_within` match had, kept apart from `Lifecycle` so
+/// the classification is a pure function a test can feed every variant.
+#[derive(Debug, Clone)]
+enum RestatusReply {
+    /// The document parsed. Boxed because a parsed `Status` is several times
+    /// larger than every other variant.
+    Parsed(Box<Status>),
+    /// It ran and printed something `parse_status` refused.
+    Unparseable(String),
+    NotInstalled,
+    Broken {
+        detail: String,
+    },
+    Failed {
+        code: Option<i32>,
+        stderr: String,
+    },
+    Unrunnable(String),
+}
+
+/// Map one status run's result into the reply the tick thread applies.
+fn classify_status_run(result: Result<String, process::StatusRunError>) -> RestatusReply {
+    match result {
+        Ok(raw) => match status::parse_status(&raw) {
+            Ok(status) => RestatusReply::Parsed(Box::new(status)),
+            Err(error) => RestatusReply::Unparseable(error.to_string()),
+        },
+        Err(process::StatusRunError::NotInstalled) => RestatusReply::NotInstalled,
+        Err(process::StatusRunError::Broken { detail }) => RestatusReply::Broken { detail },
+        Err(process::StatusRunError::Failed { code, stderr }) => {
+            RestatusReply::Failed { code, stderr }
+        }
+        Err(process::StatusRunError::Unrunnable(detail)) => RestatusReply::Unrunnable(detail),
+    }
+}
+
+/// The worker's whole body: run `mcc-desktop --print-status` bounded by the
+/// status wall and classify what came back.
+fn run_status_read(wall: Duration) -> RestatusReply {
+    classify_status_run(process::print_status_within(wall))
+}
+
+/// A status read in flight on its own thread (F-SH-1c).
+struct PendingRestatus {
+    rx: mpsc::Receiver<RestatusReply>,
+    /// The observation half of the Effect::Restatus arm's recheck rule.
+    recheck_candidate: bool,
+    /// The first read of the launch, before any status document existed.
+    bootstrap: bool,
+}
+
 /// Everything the loop remembers between ticks.
 ///
 /// Deliberately small, and deliberately *not* the state machine: the machine
@@ -1175,6 +1227,11 @@ struct Lifecycle {
     last_probe: Instant,
     last_spawn: Option<Instant>,
     last_restatus: Option<Instant>,
+    /// The status read in flight on its own thread, if one is. F-SH-1c:
+    /// `mcc-desktop --print-status` (up to its status wall) used to run inside
+    /// the tick and block every paint; its reply is picked up on a later tick
+    /// and applied there, in the same order the blocking call applied it.
+    restatus: Option<PendingRestatus>,
     /// Whether this launch has already raised the window for a server that
     /// came back (decision Q3: once, then never again).
     raised: bool,
@@ -1220,6 +1277,7 @@ impl Lifecycle {
             last_probe: Instant::now() - Duration::from_secs(3600),
             last_spawn: None,
             last_restatus: None,
+            restatus: None,
             raised: false,
             started: Instant::now(),
         }
@@ -1241,7 +1299,6 @@ impl Lifecycle {
     /// start rate changes: `start_backoff_seconds` governs that, and it is ten
     /// seconds whatever this returns.
     fn tick(&self) -> Duration {
-        let facts = self.facts();
         let starting = matches!(
             self.state,
             controller::State::Starting { .. }
@@ -1257,7 +1314,23 @@ impl Lifecycle {
                 });
             return Duration::from_secs_f64(interval.max(controller::PAINT_TICK_SECONDS));
         }
-        Duration::from_secs_f64(facts.tick_seconds.max(1.0))
+        Duration::from_secs_f64(self.tick_seconds().max(1.0))
+    }
+
+    /// The probe cadence the status document asks for, with the compiled-in
+    /// default when it carries none (F-SH-1d).
+    ///
+    /// One derivation shared by `tick()`, `listener_fresh()` and `facts()`:
+    /// `tick()` runs on every one-second paint tick, and it used to rebuild a
+    /// whole `Facts` snapshot -- cloning its strings and its timeout vector --
+    /// just to read this one number, as did `listener_fresh()` for every
+    /// observation.
+    fn tick_seconds(&self) -> f64 {
+        self.status
+            .as_ref()
+            .and_then(|status| status.tick_seconds)
+            .filter(|value| *value > 0.0)
+            .unwrap_or(controller::DEFAULT_TICK_SECONDS)
     }
 
     /// One health probe's timeout, from the document (C9) or this build's
@@ -1338,7 +1411,7 @@ impl Lifecycle {
         if self.last_answer.is_some_and(|answered| answered >= read) {
             return false;
         }
-        read.elapsed().as_secs_f64() <= 2.0 * self.facts().tick_seconds.max(1.0)
+        read.elapsed().as_secs_f64() <= 2.0 * self.tick_seconds().max(1.0)
     }
 
     /// How long a rescue may run before this window stops waiting on it: the
@@ -1368,26 +1441,34 @@ impl Lifecycle {
     /// Fold a finished rescue in, if one finished. Returns whether it did,
     /// which makes the next tick fresh: the spawn after a rescue belongs to a
     /// fresh tick, and nobody should wait ten seconds for it.
-    fn poll_rescue(&mut self, log: &Path) -> bool {
-        let Some(receiver) = self.rescue_rx.as_ref() else {
-            return false;
+    ///
+    /// `log_path` is a function, not a value, so the shell log path is built
+    /// only when a rescue actually reported (F-SH-1d). The loop used to build
+    /// it on every one-second paint tick for `poll_rescue` to throw away when
+    /// no rescue was running -- the usual state of the window.
+    fn poll_rescue(&mut self, log_path: fn(&Lifecycle) -> PathBuf) -> bool {
+        let outcome = {
+            let Some(receiver) = self.rescue_rx.as_ref() else {
+                return false;
+            };
+            match receiver.try_recv() {
+                Ok(outcome) => outcome,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => controller::RescueOutcome {
+                    result: controller::RescueResult::Failed,
+                    reason: controller::DeadReason::ProcessGone,
+                    known_pid: None,
+                    child_pid: None,
+                    servers: Vec::new(),
+                    left_alone: Vec::new(),
+                    detail: "the rescue thread ended without a report".to_owned(),
+                    stop_wait_seconds: 0.0,
+                },
+            }
         };
-        let outcome = match receiver.try_recv() {
-            Ok(outcome) => outcome,
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => controller::RescueOutcome {
-                result: controller::RescueResult::Failed,
-                reason: controller::DeadReason::ProcessGone,
-                known_pid: None,
-                child_pid: None,
-                servers: Vec::new(),
-                left_alone: Vec::new(),
-                detail: "the rescue thread ended without a report".to_owned(),
-                stop_wait_seconds: 0.0,
-            },
-        };
+        let log = log_path(self);
         process::append_line(
-            log,
+            &log,
             &stamped(&format!(
                 "-- rescue finished: {:?} ({}); servers {:?}; left alone {:?}{} --",
                 outcome.result,
@@ -1432,10 +1513,7 @@ impl Lifecycle {
                 .unwrap_or_default(),
             port: status.port,
             server_mode: status.server_mode.clone(),
-            tick_seconds: status
-                .tick_seconds
-                .filter(|value| *value > 0.0)
-                .unwrap_or(controller::DEFAULT_TICK_SECONDS),
+            tick_seconds: self.tick_seconds(),
             start_backoff_seconds: status
                 .start_backoff_seconds
                 .filter(|value| *value > 0.0)
@@ -1603,7 +1681,22 @@ impl Lifecycle {
             .map(|status| status.config_dir.clone())
             .or_else(last_config_dir);
         if let Some(directory) = directory {
-            self.helper = helper_state(&directory);
+            // F-SH-1a: one read of the receipt feeds both facts the tick
+            // needs. It used to be read two or three times per fresh tick --
+            // once for liveness, again for the stage and age, and again for
+            // the narration -- and the shell only ever meant "what does
+            // progress.json say now".
+            let snapshot = update_progress::ReceiptSnapshot::read(&directory);
+            let helper = helper_from_reading(snapshot.helper(&directory));
+            // F-SH-1b: the installer transcript's last lines are only ever
+            // shown on the `Updating` page, and the controller only paints
+            // that page while a helper is running or within
+            // HELPER_SETTLE_SECONDS of its terminal record
+            // (`controller::helper_may_be_replacing`). On every other tick --
+            // the ordinary attached tick, and any tick with only an old
+            // `done` record -- the tail used to be read and dropped.
+            let with_tail = controller::helper_may_be_replacing(&helper);
+            self.helper = helper;
             // And everything the update is saying about itself, on the same
             // tick and from the same file. 6.71.0: the window shows the stage
             // timeline and the installer's own last lines rather than one
@@ -1611,7 +1704,7 @@ impl Lifecycle {
             // progress document -- rather than through `--print-status`, which
             // is the command that cannot answer during the very minutes this
             // exists to narrate (spec F9, decision Q7).
-            self.update = update_narration(&directory);
+            self.update = update_narration_of(snapshot.narration(with_tail));
         }
     }
 
@@ -1624,49 +1717,130 @@ impl Lifecycle {
         }
     }
 
-    /// Read the status document and everything derived from it.
+    /// Start a status read on its own thread (F-SH-1c).
     ///
-    /// Never on the tick path: it runs only when [`controller::step`] asks for
-    /// it, which it does on the first tick and on a tick where the server is
-    /// not answering. That is BUG-4's fix -- the old ladder paid for this
-    /// process on every decision it made.
-    fn restatus(&mut self, app: &AppHandle, window: &WebviewWindow) {
+    /// `mcc-desktop --print-status` runs on the first tick and on every fresh
+    /// tick while the server is not healthy; it may take up to the status wall
+    /// (15 s by default) and it used to run synchronously inside the tick, so
+    /// every page and probe waited on the subprocess. The worker now runs the
+    /// command and classifies its result; the tick thread starts it and, on a
+    /// later tick, applies the reply with [`Self::apply_restatus`] -- the same
+    /// updates, in the same state fields, as the blocking call made.
+    ///
+    /// `bootstrap` marks the read the loop makes before any status document
+    /// has been seen (the page stays on Checking until it answers, exactly as
+    /// it did while that first read blocked). `recheck_candidate` is the
+    /// `observation.health == Absent && !observation.listener_fresh` half of
+    /// the Effect::Restatus arm's recheck rule; the other half is checked when
+    /// the reply is applied.
+    fn begin_restatus(&mut self, bootstrap: bool, recheck_candidate: bool) {
+        self.begin_restatus_with(bootstrap, recheck_candidate, run_status_read);
+    }
+
+    /// The same, with the worker's body supplied so a test can prove the tick
+    /// thread starts the read and returns instead of waiting for it.
+    fn begin_restatus_with<F>(&mut self, bootstrap: bool, recheck_candidate: bool, run: F)
+    where
+        F: FnOnce(Duration) -> RestatusReply + Send + 'static,
+    {
+        if self.restatus.is_some() {
+            return;
+        }
+        // Stamped when the read is asked for, as it was when the call ran
+        // inline: `since_restatus` keeps meaning "time since the read began".
         self.last_restatus = Some(Instant::now());
         let wall = self.status_wall();
-        match process::print_status_within(wall) {
-            Ok(raw) => match status::parse_status(&raw) {
-                Ok(status) => {
-                    INSTALLS_RUN.store(0, Ordering::SeqCst);
-                    self.broken_detail = None;
-                    remember_config_dir(&status.config_dir);
-                    ensure_tray(app, &status);
-                    ensure_activation_watcher(app, &status);
-                    apply_status(window, &status);
-                    self.remember_holder(holder_from(&status));
-                    // Fact L, stamped with when it was read: only a fresh
-                    // "nothing listens" may ever lead to a rescue.
-                    self.listener = listener_from(&status);
-                    self.listener_at = Some(Instant::now());
-                    self.status_pid = status_server_pid(&status);
-                    if self.child.is_some()
-                        && matches!(self.listener, controller::Listener::Held { .. })
-                    {
-                        // Safeguard d, conservatively: the port held at any
-                        // moment while our child ran means it is never "a
-                        // server that never opened its port".
-                        self.child_ever_bound = true;
-                    }
-                    self.helper = helper_state(&status.config_dir);
-                    self.status = Some(status);
-                    self.status_health = controller::StatusHealth::Ok;
-                }
-                Err(error) => {
-                    self.status_health = controller::StatusHealth::Unreadable {
-                        detail: error.to_string(),
-                    };
-                }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(run(wall));
+        });
+        self.restatus = Some(PendingRestatus {
+            rx: receiver,
+            recheck_candidate,
+            bootstrap,
+        });
+    }
+
+    /// Whether a status read is still on its worker.
+    fn restatus_in_flight(&self) -> bool {
+        self.restatus.is_some()
+    }
+
+    /// Whether the read in flight is the first one, before any status has
+    /// been seen.
+    fn restatus_is_bootstrap(&self) -> bool {
+        self.restatus
+            .as_ref()
+            .is_some_and(|pending| pending.bootstrap)
+    }
+
+    /// Take a completed reply, if one has arrived. Never waits.
+    fn poll_restatus(&mut self) -> Option<(RestatusReply, PendingRestatus)> {
+        let reply = match self.restatus.as_ref()?.rx.try_recv() {
+            Ok(reply) => reply,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            // A worker that died without a reply is reported like a status
+            // run that failed for an unknown reason: an error page that keeps
+            // asking again, never a silent stall.
+            Err(mpsc::TryRecvError::Disconnected) => RestatusReply::Failed {
+                code: None,
+                stderr: "the status worker ended without a reply".to_owned(),
             },
-            Err(process::StatusRunError::NotInstalled) => {
+        };
+        let pending = self.restatus.take()?;
+        Some((reply, pending))
+    }
+
+    /// Apply a reply on the tick thread: the window and tray work first, then
+    /// the data updates. Both happen on the tick thread because `ensure_tray`
+    /// and `apply_status` touch the window/tray.
+    fn apply_restatus(
+        &mut self,
+        app: &AppHandle,
+        window: &WebviewWindow,
+        pending: PendingRestatus,
+        reply: RestatusReply,
+    ) {
+        if let RestatusReply::Parsed(status) = &reply {
+            ensure_tray(app, status);
+            ensure_activation_watcher(app, status);
+            apply_status(window, status);
+        }
+        self.apply_restatus_data(pending, reply);
+    }
+
+    /// The part of [`Self::apply_restatus`] that updates the `Lifecycle` (and
+    /// the remembered config dir). Identical per reply to the old blocking
+    /// `restatus`'s match arms; split out so tests can hold every arm to its
+    /// exact old outcome without an `AppHandle`.
+    fn apply_restatus_data(&mut self, pending: PendingRestatus, reply: RestatusReply) {
+        match reply {
+            RestatusReply::Parsed(status) => {
+                INSTALLS_RUN.store(0, Ordering::SeqCst);
+                self.broken_detail = None;
+                remember_config_dir(&status.config_dir);
+                self.remember_holder(holder_from(&status));
+                // Fact L, stamped with when it was read: only a fresh
+                // "nothing listens" may ever lead to a rescue.
+                self.listener = listener_from(&status);
+                self.listener_at = Some(Instant::now());
+                self.status_pid = status_server_pid(&status);
+                if self.child.is_some()
+                    && matches!(self.listener, controller::Listener::Held { .. })
+                {
+                    // Safeguard d, conservatively: the port held at any
+                    // moment while our child ran means it is never "a
+                    // server that never opened its port".
+                    self.child_ever_bound = true;
+                }
+                self.helper = helper_state(&status.config_dir);
+                self.status = Some(*status);
+                self.status_health = controller::StatusHealth::Ok;
+            }
+            RestatusReply::Unparseable(detail) => {
+                self.status_health = controller::StatusHealth::Unreadable { detail };
+            }
+            RestatusReply::NotInstalled => {
                 self.status_health = controller::StatusHealth::NotInstalled;
                 // The one thing still readable when `mcc-desktop` is not: the
                 // helper's own progress file, under the directory the last
@@ -1676,7 +1850,7 @@ impl Lifecycle {
                 self.helper =
                     last_config_dir().map_or(controller::Helper::None, |dir| helper_state(&dir));
             }
-            Err(process::StatusRunError::Broken { detail }) => {
+            RestatusReply::Broken { detail } => {
                 // D6-Q9: the file is there and it will not run. To a user that
                 // machine is "not installed", the remedy is the installer, and
                 // parking on an error page for ever -- which is what 6.63.0 did,
@@ -1686,18 +1860,26 @@ impl Lifecycle {
                 self.helper =
                     last_config_dir().map_or(controller::Helper::None, |dir| helper_state(&dir));
             }
-            Err(process::StatusRunError::Failed { code, stderr }) => {
+            RestatusReply::Failed { code, stderr } => {
                 let code =
                     code.map_or_else(|| "an unknown status".to_owned(), |value| value.to_string());
                 self.status_health = controller::StatusHealth::Unreadable {
                     detail: format!("mcc-desktop --print-status exited with {code}. {stderr}"),
                 };
             }
-            Err(process::StatusRunError::Unrunnable(detail)) => {
+            RestatusReply::Unrunnable(detail) => {
                 self.status_health = controller::StatusHealth::Unreadable {
                     detail: format!("mcc-desktop could not be run: {detail}"),
                 };
             }
+        }
+        // A tick that found the port possibly free on an OS answer older than
+        // the last reply decides again at once, on the answer just read.
+        if pending.recheck_candidate
+            && self.status_health == controller::StatusHealth::Ok
+            && matches!(self.listener, controller::Listener::Free)
+        {
+            self.recheck_now = true;
         }
     }
 
@@ -1887,8 +2069,7 @@ fn status_server_pid(status: &Status) -> Option<i64> {
 /// Mirrored into the controller's own plain types rather than handed over as
 /// the reader module's, for the same reason `ChildExit` is: `controller::step`
 /// is a pure function of plain data.
-fn update_narration(config_dir: &str) -> controller::UpdateNarration {
-    let narration: update_progress::Narration = update_progress::narration(config_dir);
+fn update_narration_of(narration: update_progress::Narration) -> controller::UpdateNarration {
     controller::UpdateNarration {
         stages: narration
             .stages
@@ -1907,21 +2088,32 @@ fn update_narration(config_dir: &str) -> controller::UpdateNarration {
     }
 }
 
-fn helper_state(config_dir: &str) -> controller::Helper {
-    if let Some(helper) = update_progress::active_helper(config_dir) {
-        return controller::Helper::Alive {
-            stage: Some(helper.describe()),
-        };
-    }
-    match update_progress::read_stage_with_age(config_dir) {
-        Some((stage, seconds_ago)) if update_progress::stage_is_terminal(&stage) => {
+/// The controller's helper fact from update_progress's reading of the receipt.
+fn helper_from_reading(reading: update_progress::HelperReading) -> controller::Helper {
+    match reading {
+        update_progress::HelperReading::None => controller::Helper::None,
+        update_progress::HelperReading::Alive { stage } => {
+            controller::Helper::Alive { stage: Some(stage) }
+        }
+        update_progress::HelperReading::Finished { stage, seconds_ago } => {
             controller::Helper::Finished {
-                stage: Some(stage.describe()),
+                stage: Some(stage),
                 seconds_ago,
             }
         }
-        _ => controller::Helper::None,
     }
+}
+
+/// The helper fact from one read of the receipt (F-SH-1d).
+///
+/// This used to ask `active_helper` and then `read_stage_with_age`: two opens
+/// of the same file whenever no helper was alive, which is the ordinary state
+/// of every `--print-status` reply that ends NotInstalled or Broken and of
+/// most status replies. One snapshot read yields the same `HelperReading` the
+/// fresh tick uses, mirrored by [`helper_from_reading`].
+fn helper_state(config_dir: &str) -> controller::Helper {
+    let snapshot = update_progress::ReceiptSnapshot::read(config_dir);
+    helper_from_reading(snapshot.helper(config_dir))
 }
 
 /// Apply one step's effects. At most one of them acts; the rest paint.
@@ -2083,18 +2275,14 @@ fn apply(
                 }
             }
             Effect::Restatus => {
-                life.restatus(app, window);
-                // A tick that found the port possibly free on an OS answer
-                // older than the last reply decides again at once, on the
-                // answer just read -- so "process gone" is acted on within a
-                // second or two, as it was before 7.71.0, and not a tick later.
-                if observation.health == controller::Health::Absent
-                    && !observation.listener_fresh
-                    && life.status_health == controller::StatusHealth::Ok
-                    && matches!(life.listener, controller::Listener::Free)
-                {
-                    life.recheck_now = true;
-                }
+                // F-SH-1c: start the subprocess on a worker; the tick thread
+                // does not wait for it. The recheck rule's observation half is
+                // carried with the request and its result half is checked when
+                // the reply is applied (apply_restatus_data).
+                life.begin_restatus(
+                    false,
+                    observation.health == controller::Health::Absent && !observation.listener_fresh,
+                );
             }
             Effect::Install => {
                 let attempt = INSTALLS_RUN.load(Ordering::SeqCst).saturating_add(1);
@@ -2153,6 +2341,37 @@ fn tray_line(state: &controller::State) -> &'static str {
 /// second to be believable, and the server must be probed exactly as often as
 /// decision Q4 says (ten seconds) and no oftener. `fresh` says which kind of
 /// tick this is, and only a fresh tick may spawn.
+/// Record one change of lifecycle state in the shell's transcript, with the
+/// facts the decision was made on.
+fn note_transition(
+    life: &Lifecycle,
+    next: &controller::State,
+    observation: &controller::Observation,
+) {
+    if next.name() == life.state.name() {
+        return;
+    }
+    // The reasoning behind every transition survives the transition: one line
+    // per change of state, with the facts it was made on.
+    process::append_line(
+        &shell_log_path_now(life),
+        &stamped(&format!(
+            "-- state {} -> {} (health={:?} connected={} listener={:?} fresh={} \
+             known pid={:?} alive={:?} child={:?} bound={}) --",
+            life.state.name(),
+            next.name(),
+            observation.health,
+            observation.probe_connected,
+            observation.listener,
+            observation.listener_fresh,
+            observation.known_pid,
+            observation.known_alive,
+            observation.child_pid,
+            observation.child_ever_bound,
+        )),
+    );
+}
+
 fn run_controller(app: &AppHandle, window: &WebviewWindow) {
     let mut life = Lifecycle::new();
     let paint = Duration::from_secs_f64(controller::PAINT_TICK_SECONDS);
@@ -2162,6 +2381,40 @@ fn run_controller(app: &AppHandle, window: &WebviewWindow) {
     loop {
         if QUITTING.load(Ordering::SeqCst) || app.get_webview_window(MAIN_WINDOW).is_none() {
             return;
+        }
+        // F-SH-1c: pick up a status read's reply, if its worker finished. The
+        // reply is applied on the tick thread here; `applied` stops the
+        // bootstrap gate below asking for the same first read a second time in
+        // the same iteration.
+        let applied = if let Some((reply, pending)) = life.poll_restatus() {
+            life.apply_restatus(app, window, pending, reply);
+            true
+        } else {
+            false
+        };
+        if life.restatus_in_flight() {
+            if life.restatus_is_bootstrap() {
+                // The first read has not answered yet: nothing -- not even the
+                // health URL -- is known, so this is still the Checking page
+                // the loop opened on, exactly as it was while that read blocked.
+                std::thread::sleep(paint);
+                continue;
+            }
+            // A paint-only tick while a status read is on its worker. No
+            // probe, no fresh-tick decision, and Retry/Take-port stay queued
+            // for the tick after the reply. Only `fresh == false` steps run,
+            // which by the controller's own contract paint and never act.
+            let observation = life.observe(false, window);
+            let now = life.started.elapsed().as_secs_f64();
+            let (next, effects) = controller::step(&life.state, &observation, now);
+            note_transition(&life, &next, &observation);
+            life.state = next;
+            if !matches!(life.state, controller::State::Rescuing { .. }) {
+                life.rescue_done = None;
+            }
+            apply(app, window, &mut life, effects, &observation);
+            std::thread::sleep(paint);
+            continue;
         }
         // Retry is an accelerator, never a way out: it brings the next probe
         // forward and changes nothing else. The same is true of "Take port",
@@ -2175,7 +2428,7 @@ fn run_controller(app: &AppHandle, window: &WebviewWindow) {
         // A rescue that just reported, or a status just read that turned an
         // old "nothing listens" into a fresh one, decides on the next second
         // rather than the next ten.
-        let rescued = life.poll_rescue(&shell_log_path_now(&life));
+        let rescued = life.poll_rescue(shell_log_path_now);
         let recheck = std::mem::take(&mut life.recheck_now);
         let fresh = asked || rescued || recheck || life.last_probe.elapsed() >= life.tick();
         // The bootstrap read: nothing -- not even the health URL -- is known
@@ -2191,11 +2444,16 @@ fn run_controller(app: &AppHandle, window: &WebviewWindow) {
         // `mcc-desktop --print-status` again. The controller now asks on every
         // fresh tick (see `keep_asking`), and this gate no longer looks at the
         // health of the thing it is trying to repair.
-        if life.status.is_none()
+        if !applied
+            && life.status.is_none()
             && (life.last_restatus.is_none() || fresh)
             && !matches!(life.helper, controller::Helper::Alive { .. })
         {
-            life.restatus(app, window);
+            life.begin_restatus(true, false);
+            // Its reply is applied on a later tick, before the probe and the
+            // step this tick would have taken after it.
+            std::thread::sleep(paint);
+            continue;
         }
         // D6-Q2: after an install, ask again. This gate used to require
         // `status_health == Ok`, which is precisely the state an install is
@@ -2214,27 +2472,7 @@ fn run_controller(app: &AppHandle, window: &WebviewWindow) {
         let observation = life.observe(fresh, window);
         let now = life.started.elapsed().as_secs_f64();
         let (next, effects) = controller::step(&life.state, &observation, now);
-        if next.name() != life.state.name() {
-            // The reasoning behind every transition survives the transition:
-            // one line per change of state, with the facts it was made on.
-            process::append_line(
-                &shell_log_path_now(&life),
-                &stamped(&format!(
-                    "-- state {} -> {} (health={:?} connected={} listener={:?} fresh={} \
-                     known pid={:?} alive={:?} child={:?} bound={}) --",
-                    life.state.name(),
-                    next.name(),
-                    observation.health,
-                    observation.probe_connected,
-                    observation.listener,
-                    observation.listener_fresh,
-                    observation.known_pid,
-                    observation.known_alive,
-                    observation.child_pid,
-                    observation.child_ever_bound,
-                )),
-            );
-        }
+        note_transition(&life, &next, &observation);
         life.state = next;
         if !matches!(life.state, controller::State::Rescuing { .. }) {
             // A report is read once, by the tick that leaves `Rescuing`.
@@ -2491,6 +2729,10 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    /// Serialises the tests that read or write the process-wide remembered
+    /// configuration directory (`LAST_CONFIG_DIR`).
+    static LAST_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_window_asks_to_be_replaced_only_when_it_knows_it_is_the_wrong_one() {
         // BUG-0: the wheel pinned v6.58.3 and the machine ran v6.43.0 for
@@ -2593,6 +2835,9 @@ mod tests {
         // which is exactly when an update helper may be rewriting the shims.
         // Nothing is resolved here (C1) -- this is the last answer Python
         // gave, kept so the receipt can be read without asking again.
+        let _lock = LAST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if let Ok(mut guard) = LAST_CONFIG_DIR.lock() {
             *guard = None;
         }
@@ -2619,6 +2864,9 @@ mod tests {
         // remembered configuration directory, so there is no receipt to read,
         // and the window must be free to install. A gate that blocked here
         // would be a shell that can never install anything.
+        let _lock = LAST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if let Ok(mut guard) = LAST_CONFIG_DIR.lock() {
             *guard = None;
         }
@@ -2768,5 +3016,684 @@ mod tests {
             )),
             Some(4242)
         );
+    }
+
+    // -- F-SH-1a / F-SH-1b: the fresh tick's receipt and transcript reads ---
+
+    /// A Lifecycle attached to a scratch configuration directory holding
+    /// `receipt` and an installer transcript the receipt names.
+    fn lifecycle_with_receipt(
+        name: &str,
+        receipt: impl FnOnce(&str) -> String,
+        transcript: &str,
+    ) -> (std::path::PathBuf, String, Lifecycle) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after 1970")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("mcc-shell-lib-{name}-{stamp}"));
+        let updates = directory.join("updates");
+        std::fs::create_dir_all(&updates).expect("scratch updates directory");
+        let log = updates.join("install-test.log");
+        std::fs::write(&log, transcript).expect("scratch transcript");
+        let log_path = log.to_string_lossy().replace('\\', "/");
+        let config_dir = directory.to_string_lossy().into_owned();
+        std::fs::write(updates.join("progress.json"), receipt(&log_path)).expect("scratch receipt");
+        let mut document = status::sample_json();
+        document["config_dir"] = serde_json::json!(config_dir);
+        document["server_log"] = serde_json::json!(log_path);
+        let status = status::parse_status(&document.to_string()).expect("sample parses");
+        let mut life = Lifecycle::new();
+        life.status = Some(status);
+        (directory, log_path, life)
+    }
+
+    #[test]
+    fn a_fresh_tick_with_a_live_helper_reads_the_receipt_once_and_still_tails_the_log() {
+        let (directory, _log_path, mut life) = lifecycle_with_receipt(
+            "alive",
+            |log| {
+                format!(
+                    "{{\"stage\":\"installing\",\"message\":\"Installing the new version.\",\
+                     \"helper_pid\":{},\"helper_done\":false,\"version\":\"8.96.13\",\
+                     \"log\":\"{log}\"}}\n",
+                    std::process::id()
+                )
+            },
+            "Resolved 101 packages\nInstalling\n",
+        );
+        update_progress::test_probe::reset();
+        life.refresh_helper();
+        assert_eq!(
+            update_progress::test_probe::receipt_reads(),
+            1,
+            "the fresh tick opens progress.json once, not once per reader"
+        );
+        assert_eq!(update_progress::test_probe::log_tail_reads(), 1);
+        assert!(
+            matches!(life.helper, controller::Helper::Alive { .. }),
+            "{:?}",
+            life.helper
+        );
+        assert_eq!(
+            life.update.log_tail,
+            vec!["Resolved 101 packages".to_owned(), "Installing".to_owned()]
+        );
+        assert_eq!(life.update.stages.len(), 1);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_fresh_tick_with_a_finished_helper_reads_the_receipt_once() {
+        let (directory, _log_path, mut life) = lifecycle_with_receipt(
+            "finished",
+            |log| {
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"8.96.13 is installed.\",\
+                     \"helper_pid\":{},\"helper_done\":true,\
+                     \"at\":\"2020-01-01T00:00:00Z\",\"log\":\"{log}\"}}\n",
+                    std::process::id()
+                )
+            },
+            "Resolved 101 packages\n",
+        );
+        update_progress::test_probe::reset();
+        life.refresh_helper();
+        assert_eq!(
+            update_progress::test_probe::receipt_reads(),
+            1,
+            "three separate readers became one snapshot read"
+        );
+        assert!(
+            matches!(
+                life.helper,
+                controller::Helper::Finished {
+                    seconds_ago: Some(_),
+                    ..
+                }
+            ),
+            "{:?}",
+            life.helper
+        );
+        assert_eq!(life.update.stages.len(), 1);
+        assert!(
+            life.update.log_path.as_deref().is_some(),
+            "the narration still names the transcript"
+        );
+        assert_eq!(
+            update_progress::test_probe::log_tail_reads(),
+            0,
+            "an old terminal record cannot show the transcript, so it is not read"
+        );
+        assert!(life.update.log_tail.is_empty());
+        assert!(!controller::helper_may_be_replacing(&life.helper));
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_helper_inside_the_settle_window_still_gets_its_transcript_tail() {
+        // The environment-replaced page shown while a just-finished helper
+        // settles carries the installer's last lines; that tick must still
+        // read them.
+        let (directory, _log_path, mut life) = lifecycle_with_receipt(
+            "settling",
+            |log| {
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"8.96.13 is installed.\",\
+                     \"helper_pid\":{},\"helper_done\":true,\"log\":\"{log}\"}}\n",
+                    std::process::id()
+                )
+            },
+            "Resolved 101 packages\nInstalling\n",
+        );
+        update_progress::test_probe::reset();
+        life.refresh_helper();
+        assert_eq!(update_progress::test_probe::receipt_reads(), 1);
+        assert_eq!(update_progress::test_probe::log_tail_reads(), 1);
+        assert!(
+            matches!(
+                life.helper,
+                controller::Helper::Finished {
+                    seconds_ago: Some(age),
+                    ..
+                } if age < controller::HELPER_SETTLE_SECONDS
+            ),
+            "{:?}",
+            life.helper
+        );
+        assert!(controller::helper_may_be_replacing(&life.helper));
+        assert_eq!(
+            life.update.log_tail,
+            vec!["Resolved 101 packages".to_owned(), "Installing".to_owned()]
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    // -- F-SH-1c: the status read runs on a worker and is applied on a tick --
+
+    fn pending_request(recheck_candidate: bool) -> PendingRestatus {
+        let (_sender, receiver) = mpsc::channel();
+        PendingRestatus {
+            rx: receiver,
+            recheck_candidate,
+            bootstrap: false,
+        }
+    }
+
+    fn parsed_status(holder: serde_json::Value, config_dir: &str) -> Status {
+        let mut document = status::sample_json();
+        document["holder"] = holder;
+        document["config_dir"] = serde_json::json!(config_dir);
+        status::parse_status(&document.to_string()).expect("parses")
+    }
+
+    #[test]
+    fn starting_a_status_read_returns_at_once_and_its_reply_is_taken_later() {
+        let mut life = Lifecycle::new();
+        let started = Instant::now();
+        life.begin_restatus_with(false, false, |_wall| {
+            std::thread::sleep(Duration::from_millis(600));
+            RestatusReply::Parsed(Box::new(
+                status::parse_status(&status::sample_json().to_string()).expect("sample parses"),
+            ))
+        });
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(300),
+            "the tick thread waited {waited:?} on the status worker"
+        );
+        assert!(life.restatus_in_flight());
+        assert!(
+            life.poll_restatus().is_none(),
+            "a reply must not be applied before the worker answered"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = None;
+        while Instant::now() < deadline {
+            if let Some(pair) = life.poll_restatus() {
+                arrived = Some(pair);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (reply, pending) = arrived.expect("the worker answered inside 5 s");
+        assert!(started.elapsed() >= Duration::from_millis(550));
+        assert!(!life.restatus_in_flight());
+        assert!(!pending.bootstrap);
+        assert!(!pending.recheck_candidate);
+        match reply {
+            RestatusReply::Parsed(status) => assert_eq!(status.schema, 1),
+            other => panic!("expected the parsed sample, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_status_read_already_in_flight_is_not_started_twice() {
+        let mut life = Lifecycle::new();
+        let (release, held) = mpsc::channel::<()>();
+        life.begin_restatus_with(false, false, move |_wall| {
+            let _ = held.recv_timeout(Duration::from_secs(5));
+            RestatusReply::NotInstalled
+        });
+        let second_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&second_ran);
+        life.begin_restatus_with(false, false, move |_wall| {
+            flag.store(true, Ordering::SeqCst);
+            RestatusReply::NotInstalled
+        });
+        release.send(()).expect("release the first worker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = None;
+        while Instant::now() < deadline {
+            if let Some(pair) = life.poll_restatus() {
+                arrived = Some(pair);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(arrived.is_some(), "the first worker answered");
+        assert!(
+            !second_ran.load(Ordering::SeqCst),
+            "a read already in flight must not be replaced by a second one"
+        );
+    }
+
+    #[test]
+    fn the_bootstrap_flag_rides_with_the_pending_read() {
+        let mut life = Lifecycle::new();
+        life.begin_restatus_with(true, true, |_wall| RestatusReply::NotInstalled);
+        assert!(life.restatus_is_bootstrap());
+        assert!(life.restatus_in_flight());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = None;
+        while Instant::now() < deadline {
+            if let Some(pair) = life.poll_restatus() {
+                arrived = Some(pair);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (reply, pending) = arrived.expect("the worker answered inside 5 s");
+        assert!(matches!(reply, RestatusReply::NotInstalled), "{reply:?}");
+        assert!(pending.bootstrap);
+        assert!(pending.recheck_candidate);
+        assert!(!life.restatus_in_flight());
+    }
+
+    #[test]
+    fn every_status_run_outcome_maps_to_the_reply_the_old_match_arms_took() {
+        let raw = status::sample_json().to_string();
+        match classify_status_run(Ok(raw)) {
+            RestatusReply::Parsed(status) => assert_eq!(status.schema, 1),
+            other => panic!("parsed sample became {other:?}"),
+        }
+        let expected_error = match status::parse_status("not json") {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("not json must not parse"),
+        };
+        match classify_status_run(Ok("not json".to_owned())) {
+            RestatusReply::Unparseable(detail) => assert_eq!(detail, expected_error),
+            other => panic!("bad json became {other:?}"),
+        }
+        assert!(matches!(
+            classify_status_run(Err(process::StatusRunError::NotInstalled)),
+            RestatusReply::NotInstalled
+        ));
+        match classify_status_run(Err(process::StatusRunError::Broken {
+            detail: "will not run".to_owned(),
+        })) {
+            RestatusReply::Broken { detail } => assert_eq!(detail, "will not run"),
+            other => panic!("broken became {other:?}"),
+        }
+        match classify_status_run(Err(process::StatusRunError::Failed {
+            code: Some(7),
+            stderr: "boom".to_owned(),
+        })) {
+            RestatusReply::Failed { code, stderr } => {
+                assert_eq!(code, Some(7));
+                assert_eq!(stderr, "boom");
+            }
+            other => panic!("failed became {other:?}"),
+        }
+        match classify_status_run(Err(process::StatusRunError::Failed {
+            code: None,
+            stderr: String::new(),
+        })) {
+            RestatusReply::Failed { code, stderr } => {
+                assert_eq!(code, None);
+                assert!(stderr.is_empty());
+            }
+            other => panic!("failed without a code became {other:?}"),
+        }
+        match classify_status_run(Err(process::StatusRunError::Unrunnable(
+            "no spawn".to_owned(),
+        ))) {
+            RestatusReply::Unrunnable(detail) => assert_eq!(detail, "no spawn"),
+            other => panic!("unrunnable became {other:?}"),
+        }
+    }
+
+    #[test]
+    fn applying_a_parsed_status_is_the_old_success_arm() {
+        let _lock = LAST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut life = Lifecycle::new();
+        life.status_health = controller::StatusHealth::Unreadable {
+            detail: "stale".to_owned(),
+        };
+        INSTALLS_RUN.store(7, Ordering::SeqCst);
+        let config_dir = std::env::temp_dir()
+            .join("mcc-shell-restatus-none")
+            .to_string_lossy()
+            .into_owned();
+        let status = parsed_status(
+            serde_json::json!({"kind": "ours_healthy", "pid": 4242, "image": "python.exe"}),
+            &config_dir,
+        );
+        life.apply_restatus_data(
+            pending_request(false),
+            RestatusReply::Parsed(Box::new(status)),
+        );
+        assert_eq!(INSTALLS_RUN.load(Ordering::SeqCst), 0);
+        assert_eq!(life.status_health, controller::StatusHealth::Ok);
+        assert!(life.broken_detail.is_none());
+        assert_eq!(
+            life.listener,
+            controller::Listener::Held {
+                pid: Some(4242),
+                mcc: Some(true)
+            }
+        );
+        assert!(life.listener_at.is_some());
+        assert_eq!(life.status_pid, Some(4242));
+        assert_eq!(life.holder, controller::Holder::OursHealthy);
+        assert_eq!(
+            life.status
+                .as_ref()
+                .map(|status| status.config_dir.as_str()),
+            Some(config_dir.as_str())
+        );
+        assert_eq!(life.helper, controller::Helper::None);
+        assert!(!life.recheck_now);
+        assert_eq!(last_config_dir().as_deref(), Some(config_dir.as_str()));
+        if let Ok(mut guard) = LAST_CONFIG_DIR.lock() {
+            *guard = None;
+        }
+        INSTALLS_RUN.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_recheck_rule_is_the_observation_half_and_the_result_half() {
+        let _lock = LAST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let config_dir = std::env::temp_dir()
+            .join("mcc-shell-restatus-none")
+            .to_string_lossy()
+            .into_owned();
+        for (candidate, holder, want) in [
+            (true, serde_json::json!({"kind": "absent"}), true),
+            (false, serde_json::json!({"kind": "absent"}), false),
+            (
+                true,
+                serde_json::json!({"kind": "ours_healthy", "pid": 4242}),
+                false,
+            ),
+        ] {
+            let mut life = Lifecycle::new();
+            let status = parsed_status(holder, &config_dir);
+            life.apply_restatus_data(
+                pending_request(candidate),
+                RestatusReply::Parsed(Box::new(status)),
+            );
+            assert_eq!(life.recheck_now, want, "candidate={candidate}");
+        }
+        if let Ok(mut guard) = LAST_CONFIG_DIR.lock() {
+            *guard = None;
+        }
+    }
+
+    #[test]
+    fn every_restatus_failure_arm_sets_the_same_health_and_helper_as_before() {
+        let _lock = LAST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut life = Lifecycle::new();
+        life.apply_restatus_data(
+            pending_request(false),
+            RestatusReply::Unparseable("bad document".to_owned()),
+        );
+        assert_eq!(
+            life.status_health,
+            controller::StatusHealth::Unreadable {
+                detail: "bad document".to_owned()
+            }
+        );
+
+        // NotInstalled and Broken both look up the remembered configuration
+        // directory for a receipt to narrate from.
+        let (directory, _log, with_receipt) = lifecycle_with_receipt(
+            "restatus-failure",
+            |log| {
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"done.\",\"helper_pid\":{},\
+                     \"helper_done\":true,\"at\":\"2020-01-01T00:00:00Z\",\"log\":\"{log}\"}}\n",
+                    std::process::id()
+                )
+            },
+            "transcript\n",
+        );
+        let config_dir = with_receipt
+            .status
+            .as_ref()
+            .expect("a status")
+            .config_dir
+            .clone();
+        remember_config_dir(&config_dir);
+
+        let mut not_installed = Lifecycle::new();
+        not_installed.apply_restatus_data(pending_request(false), RestatusReply::NotInstalled);
+        assert_eq!(
+            not_installed.status_health,
+            controller::StatusHealth::NotInstalled
+        );
+        assert!(matches!(
+            not_installed.helper,
+            controller::Helper::Finished { .. }
+        ));
+
+        let mut broken = Lifecycle::new();
+        broken.apply_restatus_data(
+            pending_request(false),
+            RestatusReply::Broken {
+                detail: "the shim is broken".to_owned(),
+            },
+        );
+        assert_eq!(broken.status_health, controller::StatusHealth::NotInstalled);
+        assert_eq!(broken.broken_detail.as_deref(), Some("the shim is broken"));
+        assert!(matches!(broken.helper, controller::Helper::Finished { .. }));
+
+        let mut failed = Lifecycle::new();
+        failed.apply_restatus_data(
+            pending_request(false),
+            RestatusReply::Failed {
+                code: Some(7),
+                stderr: "boom".to_owned(),
+            },
+        );
+        assert_eq!(
+            failed.status_health,
+            controller::StatusHealth::Unreadable {
+                detail: "mcc-desktop --print-status exited with 7. boom".to_owned()
+            }
+        );
+
+        let mut failed_unknown = Lifecycle::new();
+        failed_unknown.apply_restatus_data(
+            pending_request(false),
+            RestatusReply::Failed {
+                code: None,
+                stderr: String::new(),
+            },
+        );
+        assert_eq!(
+            failed_unknown.status_health,
+            controller::StatusHealth::Unreadable {
+                detail: "mcc-desktop --print-status exited with an unknown status. ".to_owned()
+            }
+        );
+
+        let mut unrunnable = Lifecycle::new();
+        unrunnable.apply_restatus_data(
+            pending_request(false),
+            RestatusReply::Unrunnable("could not spawn".to_owned()),
+        );
+        assert_eq!(
+            unrunnable.status_health,
+            controller::StatusHealth::Unreadable {
+                detail: "mcc-desktop could not be run: could not spawn".to_owned()
+            }
+        );
+
+        if let Ok(mut guard) = LAST_CONFIG_DIR.lock() {
+            *guard = None;
+        }
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_worker_that_died_without_answering_is_a_failed_status_run() {
+        let mut life = Lifecycle::new();
+        let (sender, receiver) = mpsc::channel::<RestatusReply>();
+        life.restatus = Some(PendingRestatus {
+            rx: receiver,
+            recheck_candidate: false,
+            bootstrap: false,
+        });
+        drop(sender);
+        let (reply, _pending) = life
+            .poll_restatus()
+            .expect("a disconnected worker is a reply");
+        match reply {
+            RestatusReply::Failed { code, stderr } => {
+                assert_eq!(code, None);
+                assert!(stderr.contains("ended without a reply"), "{stderr}");
+            }
+            other => panic!("expected a failed run, got {other:?}"),
+        }
+        assert!(!life.restatus_in_flight());
+    }
+
+    // -- F-SH-1d: redundant lifecycle work removed --------------------------
+
+    #[test]
+    fn helper_state_reads_the_receipt_once() {
+        // `helper_state` used to call `active_helper` and then
+        // `read_stage_with_age`: two opens of the same file whenever no helper
+        // was alive. One snapshot read gives the same helper.
+        let now_pid = std::process::id();
+        let (directory, _log, life) = lifecycle_with_receipt(
+            "helper-state-finished",
+            |log| {
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"8.96.13 is installed.\",\
+                     \"helper_pid\":{now_pid},\"helper_done\":true,\
+                     \"at\":\"2020-01-01T00:00:00Z\",\"log\":\"{log}\"}}\n"
+                )
+            },
+            "transcript\n",
+        );
+        let config_dir = life.status.as_ref().expect("status").config_dir.clone();
+        update_progress::test_probe::reset();
+        let helper = helper_state(&config_dir);
+        assert_eq!(update_progress::test_probe::receipt_reads(), 1);
+        assert!(
+            matches!(
+                helper,
+                controller::Helper::Finished {
+                    seconds_ago: Some(_),
+                    ..
+                }
+            ),
+            "{helper:?}"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+
+        let (directory, _log, life) = lifecycle_with_receipt(
+            "helper-state-alive",
+            |log| {
+                format!(
+                    "{{\"stage\":\"installing\",\"message\":\"Installing the new version.\",\
+                     \"helper_pid\":{now_pid},\"helper_done\":false,\"version\":\"8.96.13\",\
+                     \"log\":\"{log}\"}}\n"
+                )
+            },
+            "transcript\n",
+        );
+        let config_dir = life.status.as_ref().expect("status").config_dir.clone();
+        update_progress::test_probe::reset();
+        let helper = helper_state(&config_dir);
+        assert_eq!(update_progress::test_probe::receipt_reads(), 1);
+        assert!(
+            matches!(helper, controller::Helper::Alive { .. }),
+            "{helper:?}"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    static RESCUE_LOG_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_log_path(_life: &Lifecycle) -> PathBuf {
+        RESCUE_LOG_CALLS.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!("mcc-shell-rescue-log-{}.log", std::process::id()))
+    }
+
+    #[test]
+    fn the_rescue_log_path_is_built_only_when_a_rescue_finished() {
+        RESCUE_LOG_CALLS.store(0, Ordering::SeqCst);
+        let mut life = Lifecycle::new();
+        assert!(!life.poll_rescue(counting_log_path));
+        assert_eq!(
+            RESCUE_LOG_CALLS.load(Ordering::SeqCst),
+            0,
+            "a tick with no rescue does not build the log path"
+        );
+
+        let (sender, receiver) = mpsc::channel();
+        life.rescue_rx = Some(receiver);
+        assert!(!life.poll_rescue(counting_log_path));
+        assert_eq!(
+            RESCUE_LOG_CALLS.load(Ordering::SeqCst),
+            0,
+            "a rescue still running builds nothing"
+        );
+
+        sender
+            .send(controller::RescueOutcome {
+                result: controller::RescueResult::PortFree,
+                reason: controller::DeadReason::ProcessGone,
+                known_pid: None,
+                child_pid: None,
+                servers: Vec::new(),
+                left_alone: Vec::new(),
+                detail: String::new(),
+                stop_wait_seconds: 0.0,
+            })
+            .expect("send the outcome");
+        assert!(life.poll_rescue(counting_log_path));
+        assert_eq!(RESCUE_LOG_CALLS.load(Ordering::SeqCst), 1);
+        assert!(life.rescue_done.is_some());
+        assert!(life.rescue_rx.is_none());
+        std::fs::remove_file(counting_log_path(&life)).ok();
+    }
+
+    #[test]
+    fn the_tick_cadence_is_one_derivation_shared_with_facts() {
+        let mut life = Lifecycle::new();
+        assert_eq!(life.tick_seconds(), controller::DEFAULT_TICK_SECONDS);
+        assert_eq!(
+            life.tick(),
+            Duration::from_secs_f64(controller::DEFAULT_TICK_SECONDS)
+        );
+        for (raw, want) in [
+            (serde_json::Value::Null, controller::DEFAULT_TICK_SECONDS),
+            (serde_json::json!(4.0), 4.0),
+            (serde_json::json!(0.0), controller::DEFAULT_TICK_SECONDS),
+            (serde_json::json!(-3.0), controller::DEFAULT_TICK_SECONDS),
+        ] {
+            let mut document = status::sample_json();
+            document["tick_seconds"] = raw;
+            life.status = Some(status::parse_status(&document.to_string()).expect("parses"));
+            life.state = controller::State::Attached;
+            assert_eq!(life.tick_seconds(), want);
+            assert_eq!(
+                life.facts().tick_seconds,
+                want,
+                "facts and tick share one derivation"
+            );
+            assert_eq!(life.tick(), Duration::from_secs_f64(want.max(1.0)));
+            // listener_fresh's window is two of the same ticks, floored at 1.
+            life.last_answer = None;
+            life.listener_at = Some(Instant::now() - Duration::from_millis(100));
+            assert!(life.listener_fresh());
+            life.listener_at =
+                Some(Instant::now() - Duration::from_secs_f64(2.0 * want.max(1.0) + 1.0));
+            assert!(!life.listener_fresh());
+        }
+
+        // While a start is in flight the document's health interval applies,
+        // floored at the paint tick.
+        for (interval, want) in [(0.5, controller::PAINT_TICK_SECONDS), (2.5, 2.5)] {
+            let mut document = status::sample_json();
+            document["health_check_interval_seconds"] = serde_json::json!(interval);
+            life.status = Some(status::parse_status(&document.to_string()).expect("parses"));
+            life.state = controller::State::Starting {
+                since: 0.0,
+                attempts: 1,
+            };
+            assert_eq!(life.tick(), Duration::from_secs_f64(want));
+        }
     }
 }
