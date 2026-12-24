@@ -363,6 +363,7 @@ async def _capture(
     custom_mode: str = "off",
     early_retry_attempts: int = 1,
     holdback_seconds: float = 0.0,
+    preflight: bool = False,
 ) -> list[dict[str, Any]]:
     """Drive one provider through one door against a recording mock transport."""
     captured: list[dict[str, Any]] = []
@@ -389,12 +390,18 @@ async def _capture(
             owner._anthropic._client = mock_http
             if door == "chat":
                 _snapshot(provider_id, CHAT_MODEL, ("/chat/completions",))
-                await _drain(owner.stream_response(_request(CHAT_MODEL)))
+                request = _request(CHAT_MODEL)
+                if preflight:
+                    owner.preflight_stream(request)
+                await _drain(owner.stream_response(request))
             elif door == "responses":
                 _snapshot(provider_id, CHAT_MODEL, ("/responses",))
                 owner._openai._responses._client = mock_http
+                request = _request(CHAT_MODEL)
+                if preflight:
+                    owner.preflight_stream(request)
                 with client_family_scope("messages"):
-                    await _drain(owner.stream_response(_request(CHAT_MODEL)))
+                    await _drain(owner.stream_response(request))
             elif door == "messages-transport":
                 _snapshot(
                     provider_id,
@@ -402,10 +409,16 @@ async def _capture(
                     ("/chat/completions", "/messages", "/responses"),
                 )
                 owner._openai._messages._provider._client = mock_http
+                request = _request(CHAT_MODEL)
+                if preflight:
+                    owner.preflight_stream(request)
                 with client_family_scope("messages"):
-                    await _drain(owner.stream_response(_request(CHAT_MODEL)))
+                    await _drain(owner.stream_response(request))
             else:
-                await _drain(owner.stream_response(_request(NATIVE_MESSAGES_MODEL)))
+                request = _request(NATIVE_MESSAGES_MODEL)
+                if preflight:
+                    owner.preflight_stream(request)
+                await _drain(owner.stream_response(request))
         else:
             owner = _instantiate(
                 provider_id,
@@ -421,15 +434,21 @@ async def _capture(
                 if provider_id.startswith("custom_"):
                     _snapshot(provider_id, model, ("/chat/completions",))
                 owner._client._client = mock_http
+                if preflight:
+                    owner.preflight_stream(request)
                 await _drain(owner.stream_response(request))
             elif door == "responses":
                 _snapshot(provider_id, model, ("/responses",))
                 owner._responses._client = mock_http
+                if preflight:
+                    owner.preflight_stream(request)
                 with client_family_scope("messages"):
                     await _drain(owner.stream_response(request))
             else:
                 _snapshot(provider_id, model, ("/messages",))
                 owner._messages._provider._client = mock_http
+                if preflight:
+                    owner.preflight_stream(request)
                 with client_family_scope("messages"):
                     await _drain(owner.stream_response(request))
     finally:
