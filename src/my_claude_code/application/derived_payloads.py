@@ -142,8 +142,8 @@ def _start_refresh(
     compute: Callable[[], dict[str, Any]],
     cache: DerivedCache,
     compact: bool,
-) -> bool:
-    """Recompute ``name`` on its one worker thread; ``True`` when it is refreshing.
+) -> None:
+    """Recompute ``name`` on its one worker thread (its answer is refreshing).
 
     One worker per name, because the page polls: without it three refreshes of
     a twelve-second payload would be in flight at once after a single reload,
@@ -154,13 +154,16 @@ def _start_refresh(
     older answer is discarded unwritten, and the newer question is answered
     without waiting for a later call (F-DB-6b). A failed refresh leaves the
     stored answer alone and clears the job, so the next call asks again.
+    Returns ``None`` as it always has; the caller's answer says
+    ``refreshing: True`` whenever it got here (the ask is either the job being
+    computed or the one that replaces it).
     """
 
     job = _RefreshJob(key, compute, compact)
     with _refresh_lock:
         current = _refreshing.get(name)
         if current is not None and current.key == key:
-            return True
+            return
         _refreshing[name] = job
         if _refresh_workers.get(name) is None:
             worker = threading.Thread(
@@ -171,7 +174,6 @@ def _start_refresh(
             )
             _refresh_workers[name] = worker
             worker.start()
-    return True
 
 
 def _refresh_worker(name: str, cache: DerivedCache) -> None:
@@ -278,7 +280,8 @@ def cached_payload(
             if time.time() - entry.computed_at < min_age_seconds:
                 payload["refreshing"] = False
                 return payload
-            payload["refreshing"] = _start_refresh(name, key, compute, store, compact)
+            _start_refresh(name, key, compute, store, compact)
+            payload["refreshing"] = True
             return payload
         flight_key = (name, key)
         with _refresh_lock:
