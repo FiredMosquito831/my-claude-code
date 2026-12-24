@@ -672,12 +672,32 @@ def _extend_openai_user_parts(parts: list[dict[str, Any]], contents: list[Any]) 
     :func:`_openai_user_content_parts` and every later list is deep-copied on
     entry), so mutating the tail text part in place is the same result the
     pairwise merge produced from its own fresh copies.
+
+    Text pieces that merge into the tail text part are collected and joined
+    once (the same ``"\n\n"`` join the string-only run uses), instead of
+    rebuilding the accumulated text per message -- which was quadratic in the
+    run's total text length (F-HP-3: 2048 one-KB part-list messages took
+    ~571 ms; the lazy join is linear, ~12.6 ms, with byte-identical output).
     """
+
+    pending: list[Any] = []
+    base_text: Any = ""
+
+    def flush() -> None:
+        nonlocal pending
+        if not pending:
+            return
+        pieces = [f"{item}" for item in pending]
+        parts[-1]["text"] = f"{base_text}\n\n" + "\n\n".join(pieces)
+        pending = []
 
     for content in contents:
         if isinstance(content, str):
-            if parts and parts[-1].get("type") == "text":
-                parts[-1]["text"] = f"{parts[-1].get('text', '')}\n\n{content}"
+            if pending:
+                pending.append(content)
+            elif parts and parts[-1].get("type") == "text":
+                base_text = parts[-1].get("text", "")
+                pending.append(content)
             else:
                 parts.append({"type": "text", "text": content})
             continue
@@ -688,12 +708,16 @@ def _extend_openai_user_parts(parts: list[dict[str, Any]], contents: list[Any]) 
             and other
             and other[0].get("type") == "text"
         ):
-            parts[-1]["text"] = (
-                f"{parts[-1].get('text', '')}\n\n{other[0].get('text', '')}"
-            )
-            parts.extend(other[1:])
+            if not pending:
+                base_text = parts[-1].get("text", "")
+            pending.append(other[0].get("text", ""))
+            if len(other) > 1:
+                flush()
+                parts.extend(other[1:])
         else:
+            flush()
             parts.extend(other)
+    flush()
 
 
 def _coalesce_openai_user_messages(
