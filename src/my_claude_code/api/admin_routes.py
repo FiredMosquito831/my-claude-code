@@ -992,6 +992,23 @@ def _chatgpt_oauth_websearch_summary(
 
 
 def _config_response() -> dict[str, Any]:
+    """The config payload with the basic endpoint readouts attached.
+
+    What a caller with no live services gets -- the test fixtures, the
+    contract tests and cold tooling that ask for the payload on its own: the
+    same payload ``/admin/api/config`` serves, with each provider's
+    ``endpoint_summary`` and ``cache_affinity_policy`` attached from the
+    defaults (no cached models, no observed surfaces). The route itself calls
+    :func:`_config_response_unattached` and attaches once, with the live
+    context, on a worker thread (:func:`_attach_admin_provider_status`).
+    """
+
+    payload = _config_response_unattached()
+    _attach_provider_status_endpoints(payload)
+    return payload
+
+
+def _config_response_unattached() -> dict[str, Any]:
     """The admin config payload, plus the tier alias each route answers to.
 
     ``config`` is a leaf package -- it imports nothing else in this tree
@@ -1000,6 +1017,10 @@ def _config_response() -> dict[str, Any]:
     ``load_config_response``. It is joined on here instead, in the layer that
     is allowed to see both, rather than mirrored into ``config`` where the two
     copies would be free to drift.
+
+    Runs on a worker thread. The per-provider endpoint readouts are NOT
+    attached here: the route attaches them once, on a worker, through
+    :func:`_attach_admin_provider_status`.
     """
 
     payload = load_config_response()
@@ -1040,7 +1061,6 @@ def _config_response() -> dict[str, Any]:
             "key_health": oauth_summary["key_health"],
         }
     }
-    _attach_provider_status_endpoints(payload)
     # The refusal rules the dashboard's own cache-affinity validation mirrors
     # (8.89.0): sent once per payload rather than per provider card.
     affinity_validation = affinity_validation_payload()
@@ -1051,6 +1071,30 @@ def _config_response() -> dict[str, Any]:
     affinity_validation["preset_support_labels"] = affinity_preset_support_labels()
     payload["cache_affinity_validation"] = affinity_validation
     return payload
+
+
+def _attach_admin_provider_status(
+    payload: dict[str, Any],
+    services: ApiServices,
+    recent_surfaces: Mapping[str, Any],
+) -> None:
+    """Attach every provider's endpoint readouts with the live context.
+
+    Runs on a worker thread: ``_attach_provider_status_endpoints`` costs ~10-60
+    ms warm over the configured providers (endpoint summaries 6.3-45 ms, the
+    cache-affinity policy ~4.5 ms), and its inputs -- the cached model ids and
+    the learned facts -- are read from the runtime here too, never on the
+    event loop. Attached exactly once per request, overwriting nothing: the
+    route's payload came from :func:`_config_response_unattached`.
+    """
+
+    _attach_provider_status_endpoints(
+        payload,
+        cached_models=services.admin.cached_model_ids(),
+        observed_by_provider=recent_surfaces.get("by_provider"),
+        learned=services.admin.learned_facts_by_model(),
+        unlabeled_by_provider=recent_surfaces.get("unlabeled_by_provider"),
+    )
 
 
 def _attach_provider_status_endpoints(
@@ -1174,16 +1218,14 @@ async def get_admin_config(
 ):
     require_loopback_admin(request)
     payload, recent_surfaces, values = await asyncio.gather(
-        asyncio.to_thread(_config_response),
+        asyncio.to_thread(_config_response_unattached),
         asyncio.to_thread(services.admin.recent_wire_surfaces),
         asyncio.to_thread(load_value_state),
     )
-    _attach_provider_status_endpoints(
-        payload,
-        cached_models=services.admin.cached_model_ids(),
-        observed_by_provider=recent_surfaces.get("by_provider"),
-        learned=services.admin.learned_facts_by_model(),
-        unlabeled_by_provider=recent_surfaces.get("unlabeled_by_provider"),
+    # Attached once, on a worker: the payload builder never attaches for this
+    # route, and neither the readouts nor their inputs run on the event loop.
+    await asyncio.to_thread(
+        _attach_admin_provider_status, payload, services, recent_surfaces
     )
     payload["route_status"] = await _route_status(payload, services, values=values)
     return payload
