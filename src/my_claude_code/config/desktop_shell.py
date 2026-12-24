@@ -63,7 +63,7 @@ from pathlib import Path, PurePosixPath
 #: ``test_desktop_shell_pin.py`` can compare the two offline. A pin that drifts
 #: from the published sums file is the one failure this table cannot survive,
 #: and it is not something a reviewer can see by eye.
-DESKTOP_SHELL_RELEASE_TAG = "v8.87.1"
+DESKTOP_SHELL_RELEASE_TAG = "v8.96.13"
 
 #: The repository the shell is released from. The same one
 #: ``application/release_updates.py`` polls for the wheel -- one release stream
@@ -137,19 +137,19 @@ DESKTOP_SHELL_DOWNLOAD_TIMEOUT_SECONDS = 60.0
 _RELEASES: dict[tuple[str, str], tuple[str, str]] = {
     ("linux", "x86_64"): (
         "MyClaudeCode-linux-x86_64.tar.gz",
-        "b343fd97efc7d63698f22571dec322a5d7e22d5b72fe53d980b477ae5f6d922b",
+        "ba47ae59b064d71f48b5a92eed52cac9bd5a0001eee4de25c8bc6ea417355da0",
     ),
     ("darwin", "x86_64"): (
         "MyClaudeCode-macos-x86_64.tar.gz",
-        "433d9c7b2289ad9e828e888ab17e11a4f8fc001b88632393b5d137c07137b8e2",
+        "9865a8d37fb0118c9e907181510017c6b08d0d615bb6d84e28c5384508d82953",
     ),
     ("darwin", "aarch64"): (
         "MyClaudeCode-macos-aarch64.tar.gz",
-        "206c43a29621e4277e159b478cb6f190d6ffdc981b726d6494e67ba39336a975",
+        "cb79baa2c5d9c6048cdcb0bbd1cc9e7d91106e316eaf0b2b888c8cb7e5d51375",
     ),
     ("win32", "x86_64"): (
         "MyClaudeCode-windows-x86_64.zip",
-        "c1cf708d92635171fb915e1a0bb202e2ccb65d2371b8faa1cf5e721dd723b347",
+        "5ef7a5959b5217c379abae9722b3c501a97c33a246f26049c7e95cb876c08b37",
     ),
 }
 
