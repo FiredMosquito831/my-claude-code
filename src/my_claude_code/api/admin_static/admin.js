@@ -52549,12 +52549,49 @@ function modelsAllFilteredRefs() {
   return refs;
 }
 
-function modelsProviderOf(modelRef) {
+/* F-FE-2d: ref -> provider and provider_id -> provider, built once per
+   payload. `modelsProviderOf` used to scan every provider's model list for
+   every selected ref, so a bulk-bar summary over N selected refs cost O(N^2)
+   and the summary runs on every selection change (a click, each row a drag
+   crosses, a keyboard step). The index is rebuilt only when
+   `modelsState.data` is replaced -- never per lookup -- and gives the same
+   answers: a ref's provider is the one whose model list holds it, and a
+   provider id is the first provider object with that id. */
+let modelsIndexSource = null;
+let modelsIndexByRef = new Map();
+let modelsIndexByProviderId = new Map();
+let modelsIndexByModelRef = new Map();
+
+function modelsIndex() {
   const data = modelsState.data;
-  const found = (((data && data.providers) || [])).find((provider) =>
-    (provider.models || []).some((model) => model.model_ref === modelRef),
-  );
-  return found ? found.provider_id : null;
+  if (data !== modelsIndexSource) {
+    modelsIndexSource = data;
+    modelsIndexByRef = new Map();
+    modelsIndexByProviderId = new Map();
+    modelsIndexByModelRef = new Map();
+    (((data && data.providers) || [])).forEach((provider) => {
+      if (!provider) return;
+      if (provider.provider_id && !modelsIndexByProviderId.has(provider.provider_id)) {
+        modelsIndexByProviderId.set(provider.provider_id, provider);
+      }
+      (provider.models || []).forEach((model) => {
+        if (!model) return;
+        modelsIndexByRef.set(model.model_ref, provider.provider_id);
+        modelsIndexByModelRef.set(model.model_ref, model);
+      });
+    });
+  }
+  return modelsIndexByRef;
+}
+
+function modelsProviderOf(modelRef) {
+  return modelsIndex().get(modelRef) ?? null;
+}
+
+function modelsProviderEntry(providerId) {
+  modelsIndex();
+  if (!modelsState.data || !providerId) return null;
+  return modelsIndexByProviderId.get(providerId) || null;
 }
 
 function modelsSelectionSummary() {
@@ -52601,13 +52638,6 @@ function syncModelsSelectionUi() {
     box.indeterminate = picked > 0 && picked < refs.length;
   });
   renderModelsBulkBar();
-}
-
-function modelsProviderEntry(providerId) {
-  const data = modelsState.data;
-  return (((data && data.providers) || [])).find(
-    (provider) => provider.provider_id === providerId,
-  );
 }
 
 /* The contiguous rendered rows between two refs of the same provider. Rows
@@ -54417,14 +54447,6 @@ function modelProviderId(model) {
   const ref = String((model && model.model_ref) || "");
   const slash = ref.indexOf("/");
   return slash > 0 ? ref.slice(0, slash) : "";
-}
-
-function modelsProviderEntry(providerId) {
-  const data = modelsState.data;
-  if (!data || !providerId) return null;
-  return (
-    (data.providers || []).find((entry) => entry.provider_id === providerId) || null
-  );
 }
 
 /* One key's override as it reaches this model: the model's own row wins,
@@ -56753,14 +56775,11 @@ function refreshModelRows(modelRefs) {
    than searched per ref: the payload holds 1,120 models on a real install and
    a selection can hold every one of them. */
 function modelsSelectionVisibility() {
-  const index = new Map();
-  ((modelsState.data && modelsState.data.providers) || []).forEach((provider) => {
-    (provider.models || []).forEach((model) => index.set(model.model_ref, model));
-  });
+  modelsIndex();
   let hidden = 0;
   let shown = 0;
   modelsState.selected.forEach((ref) => {
-    const model = index.get(ref);
+    const model = modelsIndexByModelRef.get(ref);
     if (!model) return;
     if (model.visible) shown += 1;
     else hidden += 1;

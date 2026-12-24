@@ -93,6 +93,7 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
     fails: new Map(),
     busy: false,
     inflightRows: 0,
+    modelsAlt: false,
     backfill: {
       enabled: true,
       running: true,
@@ -209,6 +210,23 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
     if (path === "/admin/api/requests/search-index/pause") {
       SERVER.searchIndex.state = "paused";
       return respond(200, clone(SERVER.searchIndex), false);
+    }
+    if (path === "/admin/api/model-admin") {
+      const response = await original(url, options);
+      const data = await response.json();
+      if (SERVER.modelsAlt && Array.isArray(data.providers)) {
+        // F-FE-2d: a second payload with different provider ids and refs, so
+        // the lookup index is proven to rebuild when modelsState.data changes.
+        data.providers = data.providers.map((provider) => ({
+          ...provider,
+          provider_id: `alt-${provider.provider_id}`,
+          models: (provider.models || []).map((model) => ({
+            ...model,
+            model_ref: `alt-${model.model_ref}`,
+          })),
+        }));
+      }
+      return respond(200, data, false);
     }
     if (path === "/admin/api/agent-installs") {
       return respond(
@@ -767,6 +785,57 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
       gaps: badgeIdle.slice(1).map((entry, index) => entry.t - badgeIdle[index].t),
       urls: [...new Set(badgeIdle.map((entry) => entry.url))],
     };
+
+    /* ------------------------- F-FE-2d: Models ref/provider lookup index */
+    nav("models");
+    await clock.advance(400);
+    const measureModels = () =>
+      window.eval(`(() => {
+        const ids = Array.from(document.querySelectorAll(".models-provider")).map(
+          (node) => node.dataset.provider,
+        );
+        const pairs = [];
+        ids.forEach((id) => {
+          modelsRefsFor(modelsProviderEntry(id)).forEach((ref) => pairs.push([ref, id]));
+        });
+        const badOf = pairs.filter(([ref, id]) => modelsProviderOf(ref) !== id).length;
+        const badEntry = ids.filter((id) => {
+          const entry = modelsProviderEntry(id);
+          return !entry || entry.provider_id !== id;
+        }).length;
+        const hiddenBrute = pairs.filter(([ref, id]) => {
+          const entry = modelsProviderEntry(id);
+          const model = (entry.models || []).find((m) => m.model_ref === ref);
+          return Boolean(model && !model.visible);
+        }).length;
+        clearModelsSelection();
+        setModelsSelection(pairs.map(([ref]) => ref), true);
+        const summary = modelsSelectionSummary();
+        const visibility = modelsSelectionVisibility();
+        const bar = (document.getElementById("modelsBulkBar").textContent || "")
+          .replace(/\\s+/g, " ")
+          .trim();
+        clearModelsSelection();
+        return {
+          ids,
+          refs: pairs.length,
+          badOf,
+          badEntry,
+          missingProvider: modelsProviderEntry("no-such-provider") === null,
+          missingRef: modelsProviderOf("no-such-ref") === null,
+          summary,
+          visibility,
+          hiddenBrute,
+          shownBrute: pairs.length - hiddenBrute,
+          bar,
+          barAfterClear: document.getElementById("modelsBulkBar").hidden,
+        };
+      })()`);
+    out.models = measureModels();
+    SERVER.modelsAlt = true;
+    window.eval("loadModelsView(true)");
+    await clock.advance(400);
+    out.modelsAfterReload = measureModels();
 
     out.scriptErrors = [...scriptErrors];
     out.consoleErrors = [...consoleErrors];

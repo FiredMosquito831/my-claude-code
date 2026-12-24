@@ -18321,3 +18321,53 @@ def test_the_inflight_badge_off_the_requests_view_keeps_its_ten_seconds(
     assert len(badge["requests"]) == 3
     assert badge["gaps"] == [10000, 10000]
     assert badge["urls"] == ["/admin/api/requests/in-flight?limit=1"]
+
+
+# ------------------------------------------ F-FE-2d Models lookup index
+
+
+def test_the_models_lookup_index_answers_every_ref_and_provider_like_a_scan(
+    adaptive_polls,
+) -> None:
+    """F-FE-2d: provider-of-ref, provider-by-id, the selection summary and
+    the hidden/shown counts all agree with a brute-force walk of the payload
+    the page really loaded (three providers, 135 refs in the harness)."""
+
+    for key in ("models", "modelsAfterReload"):
+        models = adaptive_polls[key]
+        assert models["ids"], f"{key}: no providers rendered -- vacuous"
+        assert models["refs"] > 0, key
+        assert models["badOf"] == 0, key
+        assert models["badEntry"] == 0, key
+        assert models["missingProvider"] is True, key
+        assert models["missingRef"] is True, key
+        assert models["summary"] == {
+            "count": models["refs"],
+            "providers": len(models["ids"]),
+        }, key
+        assert models["visibility"] == {
+            "hidden": models["hiddenBrute"],
+            "shown": models["shownBrute"],
+        }, key
+        assert models["hiddenBrute"] + models["shownBrute"] == models["refs"], key
+        assert models["visibility"]["hidden"] > 0, (
+            f"{key}: no hidden model in the fixture -- the count guard is vacuous"
+        )
+        assert models["bar"].startswith(
+            f"{models['refs']} selected across {len(models['ids'])} provider(s)"
+        ), key
+        assert models["barAfterClear"] is True, key
+
+
+def test_the_models_lookup_index_rebuilds_when_the_payload_is_replaced(
+    adaptive_polls,
+) -> None:
+    before = adaptive_polls["models"]
+    after = adaptive_polls["modelsAfterReload"]
+    assert after["ids"] == [f"alt-{pid}" for pid in before["ids"]]
+    assert after["badOf"] == 0
+    assert after["badEntry"] == 0
+    assert after["refs"] == before["refs"]
+    assert after["summary"] == before["summary"]
+    assert after["visibility"] == before["visibility"]
+    assert after["bar"] == before["bar"]
