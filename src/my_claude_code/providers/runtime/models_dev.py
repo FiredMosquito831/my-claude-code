@@ -17,9 +17,10 @@ import asyncio
 import contextlib
 import json
 import os
+import sys
 import threading
 import uuid
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -193,10 +194,24 @@ class ModelsDevCache:
 #: 4.9 MB dictionary for each of them.
 _PAYLOAD_CACHE_MAX_PATHS = 4
 
+#: F-MEM-4: a byte budget across the parsed payloads kept alive, beside the
+#: path count. One operator catalogue measured 28.06 MB parsed (tracemalloc)
+#: from the 7.92 MB cache file -- 3.54x the source bytes -- so four paths held
+#: up to ~112 MB. 64 MiB holds the live catalogue plus one alternate and
+#: bounds the rest; evicting a path drops every index derived from it (they
+#: share its strings and metadata by reference), and the next reader of that
+#: path re-parses the same file to the same answers.
+_PAYLOAD_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_PAYLOAD_ESTIMATE_PER_SOURCE_BYTE = 3.6
+
 _payload_lock = threading.Lock()
 #: path -> ((mtime_ns, size), parsed payload). Insertion-ordered, so the
 #: oldest entry is the one evicted.
 _payload_cache: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+#: path -> estimated parsed bytes of its cached payload (guarded by
+#: _payload_lock). Kept beside the cache so the cached tuple's shape (read by
+#: tests and the generation check) does not change.
+_payload_sizes: dict[Path, int] = {}
 
 
 def _cache_generation(cache_path: Path) -> tuple[int, int] | None:
@@ -249,7 +264,8 @@ def _read_models_dev_payload(cache_path: Path) -> dict[str, Any] | None:
     # either way.
     generation_before = _cache_generation(cache_path)
     try:
-        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        text = cache_path.read_text(encoding="utf-8")
+        payload = json.loads(text)
     except OSError, ValueError:
         return None
     if not isinstance(payload, dict):
@@ -267,21 +283,152 @@ def _read_models_dev_payload(cache_path: Path) -> dict[str, Any] | None:
     # next read re-parses under the new generation.
     if _cache_generation(cache_path) != generation_before:
         return payload
+    estimate = max(1, int(len(text) * _PAYLOAD_ESTIMATE_PER_SOURCE_BYTE))
+    evicted: list[tuple[Path, object]] = []
     with _payload_lock:
+        previous = _payload_cache.pop(cache_path, None)
         _payload_cache[cache_path] = (generation_after, payload)
+        _payload_sizes[cache_path] = estimate
+        if previous is not None and previous[0] != generation_after:
+            # The path's own payload moved to a new generation: the indexes
+            # derived from the older parse are forgotten with it.
+            evicted.append((cache_path, previous[1].get("index")))
         while len(_payload_cache) > _PAYLOAD_CACHE_MAX_PATHS:
-            _payload_cache.pop(next(iter(_payload_cache)))
+            old_path = next(iter(_payload_cache))
+            _generation, old_payload = _payload_cache.pop(old_path)
+            _payload_sizes.pop(old_path, None)
+            evicted.append((old_path, old_payload.get("index")))
+        total = sum(_payload_sizes.values())
+        while total > _PAYLOAD_CACHE_MAX_BYTES and len(_payload_cache) > 1:
+            old_path = next(iter(_payload_cache))
+            if old_path == cache_path:
+                break
+            _generation, old_payload = _payload_cache.pop(old_path)
+            total -= _payload_sizes.pop(old_path, 0)
+            evicted.append((old_path, old_payload.get("index")))
+    for old_path, old_index in evicted:
+        _forget_derived_caches(old_path, old_index)
     return payload
 
 
-def reset_models_dev_payload_cache() -> None:
-    """Forget every parsed payload. Tests only."""
+def _forget_derived_caches(cache_path: Path, index: object) -> None:
+    """F-MEM-4: drop every index (and answer) derived from one parsed payload.
 
-    global _FLATTENED_CACHE
+    Called when a payload leaves _payload_cache (path cap or byte budget) or a
+    path's generation is replaced: the derived indexes share the payload's
+    strings and metadata dicts by reference, so dropping the payload alone
+    would keep most of it alive through them. Every one of these is a pure
+    cache rebuilt from the payload; the next question answers identically.
+    """
+
+    global _FLATTENED_CACHE, _field_answer_bytes, _display_fact_bytes
+    if _FLATTENED_CACHE is not None and _FLATTENED_CACHE[0] is index:
+        _FLATTENED_CACHE = None
+    with _reasoning_index_lock:
+        _reasoning_index_cache.pop(cache_path, None)
+    with _cross_provider_index_lock:
+        _cross_provider_index_cache.pop(cache_path, None)
+    with _cross_provider_match_lock:
+        _cross_provider_match_cache.pop(cache_path, None)
+    with _raw_index_ids_lock:
+        _raw_index_ids_cache.pop(cache_path, None)
+    with _api_hosts_lock:
+        _api_hosts_cache.pop(cache_path, None)
+    with _output_limit_index_lock:
+        _output_limit_index_cache.pop(cache_path, None)
+    with _rows_index_lock:
+        _rows_index_cache.pop(cache_path, None)
+    with _field_index_lock:
+        for key in [k for k in _field_index_cache if k[0] == cache_path]:
+            del _field_index_cache[key]
+        for key in [k for k in _field_cross_index_cache if k[0] == cache_path]:
+            del _field_cross_index_cache[key]
+    with _FIELD_ANSWER_LOCK:
+        for key in [k for k in _field_answer_cache if k[0] == cache_path]:
+            _field_answer_bytes -= _answer_bytes(_field_answer_cache.pop(key))
+    with _DISPLAY_FACT_LOCK:
+        for key in [k for k in _display_fact_cache if k[0] == cache_path]:
+            _display_fact_bytes -= _answer_bytes(_display_fact_cache.pop(key))
+
+
+def _trim_path_cache_locked(cache: dict[Path, Any]) -> None:
+    """F-MEM-4: keep at most _PAYLOAD_CACHE_MAX_PATHS distinct payload paths."""
+
+    while len(cache) > _PAYLOAD_CACHE_MAX_PATHS:
+        cache.pop(next(iter(cache)))
+
+
+def _trim_field_cache_locked(cache: dict[tuple[Path, str], Any]) -> None:
+    """F-MEM-4: the per-(path, field) indexes keep as many paths as payloads."""
+
+    paths: list[Path] = []
+    for path, _field_name in cache:
+        if path not in paths:
+            paths.append(path)
+    while len(paths) > _PAYLOAD_CACHE_MAX_PATHS:
+        old_path = paths.pop(0)
+        for key in [k for k in cache if k[0] == old_path]:
+            del cache[key]
+
+
+_ANSWER_BYTES_WALK_MAX = 256
+
+
+def _answer_bytes(value: object, depth: int = 0, seen: set[int] | None = None) -> int:
+    """F-MEM-4: approximate retained bytes of one memoised answer."""
+
+    if value is None or isinstance(value, bool | int | float):
+        return 0
+    if isinstance(value, str | bytes | bytearray):
+        return sys.getsizeof(value)
+    if depth >= 6:
+        return 0
+    visited = seen if seen is not None else set()
+    ident = id(value)
+    if ident in visited or len(visited) >= _ANSWER_BYTES_WALK_MAX:
+        return 0
+    visited.add(ident)
+    total = sys.getsizeof(value)
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            total += _answer_bytes(key, depth + 1, visited)
+            total += _answer_bytes(item, depth + 1, visited)
+    elif isinstance(value, list | tuple | set | frozenset):
+        for item in value:
+            total += _answer_bytes(item, depth + 1, visited)
+    return total
+
+
+def reset_models_dev_payload_cache() -> None:
+    """Forget every parsed payload and every index derived from one. Tests only."""
+
+    global _FLATTENED_CACHE, _field_answer_bytes, _display_fact_bytes
     with _payload_lock:
         _payload_cache.clear()
+        _payload_sizes.clear()
     with _api_hosts_lock:
         _api_hosts_cache.clear()
+    with _reasoning_index_lock:
+        _reasoning_index_cache.clear()
+    with _cross_provider_index_lock:
+        _cross_provider_index_cache.clear()
+    with _cross_provider_match_lock:
+        _cross_provider_match_cache.clear()
+    with _raw_index_ids_lock:
+        _raw_index_ids_cache.clear()
+    with _output_limit_index_lock:
+        _output_limit_index_cache.clear()
+    with _rows_index_lock:
+        _rows_index_cache.clear()
+    with _field_index_lock:
+        _field_index_cache.clear()
+        _field_cross_index_cache.clear()
+    with _FIELD_ANSWER_LOCK:
+        _field_answer_cache.clear()
+        _field_answer_bytes = 0
+    with _DISPLAY_FACT_LOCK:
+        _display_fact_cache.clear()
+        _display_fact_bytes = 0
     # The flattened index is derived from a payload; dropping the payloads
     # without dropping it would leave a derivative of a forgotten parse alive.
     _FLATTENED_CACHE = None
@@ -1326,7 +1473,9 @@ def _cached_reasoning_index(
     cache = read_models_dev_cache(cache_path)
     built = _build_reasoning_index(cache.index) if cache is not None else {}
     with _reasoning_index_lock:
+        _reasoning_index_cache.pop(cache_path, None)
         _reasoning_index_cache[cache_path] = (mtime, built)
+        _trim_path_cache_locked(_reasoning_index_cache)
     return built
 
 
@@ -1788,7 +1937,9 @@ def _cached_cross_provider_index(
     cache = read_models_dev_cache(cache_path)
     built = _build_cross_provider_index(cache.index) if cache is not None else {}
     with _cross_provider_index_lock:
+        _cross_provider_index_cache.pop(cache_path, None)
         _cross_provider_index_cache[cache_path] = (mtime, built)
+        _trim_path_cache_locked(_cross_provider_index_cache)
     return built
 
 
@@ -1984,7 +2135,9 @@ def _cached_raw_index(path: Path | None) -> frozenset[str]:
     cache = read_models_dev_cache(cache_path)
     built = frozenset(cache.index) if cache is not None else frozenset()
     with _raw_index_ids_lock:
+        _raw_index_ids_cache.pop(cache_path, None)
         _raw_index_ids_cache[cache_path] = (mtime, built)
+        _trim_path_cache_locked(_raw_index_ids_cache)
     return built
 
 
@@ -2103,7 +2256,9 @@ def models_dev_api_hosts(path: Path | None = None) -> Mapping[str, frozenset[str
     cache = read_models_dev_cache(cache_path)
     built = _build_api_host_index(cache.index) if cache is not None else {}
     with _api_hosts_lock:
+        _api_hosts_cache.pop(cache_path, None)
         _api_hosts_cache[cache_path] = (mtime, built)
+        _trim_path_cache_locked(_api_hosts_cache)
     return built
 
 
@@ -2184,7 +2339,9 @@ def _cached_output_limit_index(path: Path | None) -> dict[str, dict[str, int]]:
     cache = read_models_dev_cache(cache_path)
     built = _build_output_limit_index(cache.index) if cache is not None else {}
     with _output_limit_index_lock:
+        _output_limit_index_cache.pop(cache_path, None)
         _output_limit_index_cache[cache_path] = (mtime, built)
+        _trim_path_cache_locked(_output_limit_index_cache)
     return built
 
 
@@ -2642,6 +2799,7 @@ def _cached_field_index[T](
     built = _build_field_index(cache.index, field.reader) if cache is not None else {}
     with _field_index_lock:
         _field_index_cache[key] = (mtime, built)
+        _trim_field_cache_locked(_field_index_cache)
     return built
 
 
@@ -2663,6 +2821,7 @@ def _cached_field_cross_index[T](
     )
     with _field_index_lock:
         _field_cross_index_cache[key] = (mtime, built)
+        _trim_field_cache_locked(_field_cross_index_cache)
     return built
 
 
@@ -2700,15 +2859,34 @@ def _field_cross_vote[T: Hashable](
 #: log storm around it. Nothing about it was new -- it has cost that since long
 #: before 6.41.2.
 _FIELD_ANSWER_LOCK = threading.Lock()
-_field_answer_cache: dict[
+_field_answer_cache: OrderedDict[
     tuple[Path, float, str, str, str], tuple[Any, ResolutionTier | None]
-] = {}
+] = OrderedDict()
 
 #: A bound, so a proxy asked about tens of thousands of model ids over a long
-#: run cannot grow this without limit. Cleared wholesale rather than evicted
-#: one by one: the entries are cheap to recompute and the catalogue revision
-#: rolls the whole cache anyway.
+#: run cannot grow this without limit. F-MEM-4: a byte bound beside the entry
+#: count too (an answer for the description field holds the model's whole
+#: description text): 8 MiB holds thousands of answers and the oldest entries
+#: are evicted first (LRU on a hit) instead of clearing the whole memo.
 _FIELD_ANSWER_CACHE_MAX = 20000
+_FIELD_ANSWER_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_field_answer_bytes = 0
+
+
+def _field_answer_put_locked(
+    key: tuple[Path, float, str, str, str], answer: tuple[Any, ResolutionTier | None]
+) -> None:
+    global _field_answer_bytes
+    if key in _field_answer_cache:
+        _field_answer_bytes -= _answer_bytes(_field_answer_cache.pop(key))
+    _field_answer_cache[key] = answer
+    _field_answer_bytes += _answer_bytes(answer)
+    while len(_field_answer_cache) > _FIELD_ANSWER_CACHE_MAX or (
+        _field_answer_bytes > _FIELD_ANSWER_CACHE_MAX_BYTES
+        and len(_field_answer_cache) > 1
+    ):
+        _dropped_key, dropped = _field_answer_cache.popitem(last=False)
+        _field_answer_bytes -= _answer_bytes(dropped)
 
 
 def _model_field_tiered[T: Hashable](
@@ -2770,14 +2948,13 @@ def _model_field_tiered_at[T: Hashable](
     if key is not None:
         with _FIELD_ANSWER_LOCK:
             memo = _field_answer_cache.get(key)
-        if memo is not None:
-            return memo
+            if memo is not None:
+                _field_answer_cache.move_to_end(key)
+                return memo
     answer = _resolve_model_field_tiered(field, provider_id, model_id, path)
     if key is not None:
         with _FIELD_ANSWER_LOCK:
-            if len(_field_answer_cache) >= _FIELD_ANSWER_CACHE_MAX:
-                _field_answer_cache.clear()
-            _field_answer_cache[key] = answer
+            _field_answer_put_locked(key, answer)
     return answer
 
 
@@ -3001,18 +3178,39 @@ type ModelDisplayFactsLookup = Callable[[str, str], ModelDisplayFacts]
 #: a large catalogue clear it on every page build -- evicting the answers the
 #: request path reads -- for facts nothing but that page shows.
 _DISPLAY_FACT_LOCK = threading.Lock()
-_display_fact_cache: dict[
+_display_fact_cache: OrderedDict[
     tuple[Path, float, str, str, str], tuple[Any, ResolutionTier | None]
-] = {}
-#: Four facts for up to 12,500 models; cleared wholesale, like the field memo.
+] = OrderedDict()
+#: Four facts for up to 12,500 models. F-MEM-4: also byte-bounded (8 MiB),
+#: oldest evicted first, like :data:`_field_answer_cache`.
 _DISPLAY_FACT_CACHE_MAX = 50000
+_DISPLAY_FACT_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_display_fact_bytes = 0
+
+
+def _display_fact_put_locked(
+    key: tuple[Path, float, str, str, str], answer: tuple[Any, ResolutionTier | None]
+) -> None:
+    global _display_fact_bytes
+    if key in _display_fact_cache:
+        _display_fact_bytes -= _answer_bytes(_display_fact_cache.pop(key))
+    _display_fact_cache[key] = answer
+    _display_fact_bytes += _answer_bytes(answer)
+    while len(_display_fact_cache) > _DISPLAY_FACT_CACHE_MAX or (
+        _display_fact_bytes > _DISPLAY_FACT_CACHE_MAX_BYTES
+        and len(_display_fact_cache) > 1
+    ):
+        _dropped_key, dropped = _display_fact_cache.popitem(last=False)
+        _display_fact_bytes -= _answer_bytes(dropped)
 
 
 def reset_display_fact_cache() -> None:
     """Forget every memoized display fact. Tests only."""
 
+    global _display_fact_bytes
     with _DISPLAY_FACT_LOCK:
         _display_fact_cache.clear()
+        _display_fact_bytes = 0
 
 
 def _display_fact_at[T: Hashable](
@@ -3032,16 +3230,15 @@ def _display_fact_at[T: Hashable](
     if key is not None:
         with _DISPLAY_FACT_LOCK:
             memo = _display_fact_cache.get(key)
-        if memo is not None:
-            return memo
+            if memo is not None:
+                _display_fact_cache.move_to_end(key)
+                return memo
     # The resolved path, never ``None``: the same index caches and the same
     # ladder, without locating the file again on every question.
     answer = _resolve_model_field_tiered(field, provider_id, model_id, cache_path)
     if key is not None:
         with _DISPLAY_FACT_LOCK:
-            if len(_display_fact_cache) >= _DISPLAY_FACT_CACHE_MAX:
-                _display_fact_cache.clear()
-            _display_fact_cache[key] = answer
+            _display_fact_put_locked(key, answer)
     return answer
 
 
@@ -3444,9 +3641,9 @@ def _cached_rows_index(
             by_bucket[bucket_id] = table
     built = (by_bucket, {key: tuple(rows) for key, rows in across.items()})
     with _rows_index_lock:
+        _rows_index_cache.pop(cache_path, None)
         _rows_index_cache[cache_path] = (generation, *built)
-        while len(_rows_index_cache) > _PAYLOAD_CACHE_MAX_PATHS:
-            _rows_index_cache.pop(next(iter(_rows_index_cache)))
+        _trim_path_cache_locked(_rows_index_cache)
     return built
 
 
