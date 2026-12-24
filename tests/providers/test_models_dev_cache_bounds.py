@@ -13,6 +13,7 @@ a miss recomputes the same answer from the same payload.
 """
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -195,3 +196,70 @@ def test_answer_memos_evict_oldest_past_the_byte_budget(
     models_dev.reset_display_fact_cache()
     empty_memo = model_display_facts_lookup(path)
     assert queried_second == empty_memo("acme", "acme-2")
+
+
+def test_cross_provider_match_cache_is_bounded_per_generation_with_same_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "models-dev.json"
+    payload: dict[str, Any] = {"fetched_at": "2026-01-01T00:00:00+00:00", "index": {}}
+    for bucket in ("alpha", "beta"):
+        payload["index"][bucket] = {
+            "id": bucket,
+            "models": {
+                f"shared-model-{index}": {
+                    "id": f"shared-model-{index}",
+                    "limit": {"context": 100000, "output": 1000 + index},
+                    "reasoning": True,
+                    "tool_call": True,
+                }
+                for index in range(1, 4)
+            },
+        }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    models_dev.reset_models_dev_payload_cache()
+    monkeypatch.setattr(models_dev, "_CROSS_PROVIDER_MATCH_CACHE_MAX", 2)
+    matches = {
+        name: models_dev.cross_provider_match("custom_x", name, path)
+        for name in ("shared-model-1", "shared-model-2", "shared-model-3")
+    }
+    assert all(match is not None for match in matches.values())
+    cached = models_dev._cross_provider_match_cache[path]
+    entries = cached[1]
+    # Oldest evicted: only the two newest remain under the entry cap.
+    assert list(entries) == [
+        ("custom_x", "shared-model-2"),
+        ("custom_x", "shared-model-3"),
+    ]
+    # A miss recomputes the identical answer.
+    models_dev._cross_provider_match_cache.clear()
+    again = models_dev.cross_provider_match("custom_x", "shared-model-1", path)
+    assert again == matches["shared-model-1"]
+    assert list(models_dev._cross_provider_match_cache[path][1]) == [
+        ("custom_x", "shared-model-1")
+    ]
+    # A new generation of the same path starts a fresh bounded map.
+    time.sleep(0.02)
+    payload["index"]["alpha"]["models"]["shared-model-1"]["limit"]["output"] = 5000
+    path.write_text(json.dumps(payload) + " ", encoding="utf-8")
+    refreshed = models_dev.cross_provider_match("custom_x", "shared-model-1", path)
+    assert refreshed is not None
+    fresh_cached = models_dev._cross_provider_match_cache[path]
+    assert fresh_cached[0] == models_dev._cache_mtime(path)
+    assert fresh_cached[0] != cached[0]
+    assert list(fresh_cached[1]) == [("custom_x", "shared-model-1")]
+    # Byte cap beside the entry cap: a tiny budget keeps only the newest entry.
+    models_dev._cross_provider_match_cache.clear()
+    monkeypatch.setattr(models_dev, "_CROSS_PROVIDER_MATCH_CACHE_MAX", 4096)
+    monkeypatch.setattr(models_dev, "_CROSS_PROVIDER_MATCH_CACHE_MAX_BYTES", 10)
+    first_match = models_dev.cross_provider_match("custom_x", "shared-model-1", path)
+    second_match = models_dev.cross_provider_match("custom_x", "shared-model-2", path)
+    assert first_match is not None
+    assert second_match is not None
+    tiny = models_dev._cross_provider_match_cache[path][1]
+    assert list(tiny) == [("custom_x", "shared-model-2")]
+    models_dev._cross_provider_match_cache.clear()
+    assert (
+        models_dev.cross_provider_match("custom_x", "shared-model-1", path)
+        == first_match
+    )

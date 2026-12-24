@@ -396,6 +396,24 @@ def _answer_bytes(value: object, depth: int = 0, seen: set[int] | None = None) -
     elif isinstance(value, list | tuple | set | frozenset):
         for item in value:
             total += _answer_bytes(item, depth + 1, visited)
+    elif not callable(value) and not isinstance(value, type):
+        attrs: dict[str, object] = {}
+        raw = getattr(value, "__dict__", None)
+        if isinstance(raw, dict):
+            attrs.update(raw)
+        for klass in type(value).__mro__:
+            slots = getattr(klass, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for name in slots:
+                if name in ("__dict__", "__weakref__") or name in attrs:
+                    continue
+                try:
+                    attrs[name] = getattr(value, name)
+                except AttributeError:
+                    continue
+        for item in attrs.values():
+            total += _answer_bytes(item, depth + 1, visited)
     return total
 
 
@@ -1944,9 +1962,18 @@ def _cached_cross_provider_index(
 
 
 _cross_provider_match_lock = threading.Lock()
-_cross_provider_match_cache: dict[
-    Path, tuple[float, dict[tuple[str, str], CrossProviderMatch | None]]
-] = {}
+#: F-MEM-4: path -> [mtime, OrderedDict[(provider, model), match|None], bytes].
+#: Each generation was previously uncapped: every distinct model asked about
+#: (each log line once per model per refresh) stayed for the whole generation.
+#: Now the newest entries are kept under an entry cap and a byte cap (a match
+#: measured ~1,096 bytes; 4,096 of them ~4.5 MB, the byte cap 4 MiB binds first),
+#: evicting the oldest first. Answers never depend on the memo: a miss walks
+#: the same ladder to the same answer (the one-per-model log line can repeat
+#: for a key that was evicted).
+_CROSS_PROVIDER_MATCH_CACHE_MAX = 4096
+_CROSS_PROVIDER_MATCH_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_cross_provider_match_cache: dict[Path, list[Any]] = {}
+_CROSS_PROVIDER_MATCH_MISSING = object()
 
 
 def _walk_cross_provider_ladder(
@@ -2102,19 +2129,37 @@ def cross_provider_match(
     key = (provider_id, model_id)
     with _cross_provider_match_lock:
         cached = _cross_provider_match_cache.get(cache_path)
-        if cached is not None and cached[0] == mtime and key in cached[1]:
-            return cached[1][key]
+        if cached is not None and cached[0] == mtime:
+            known = cached[1].get(key, _CROSS_PROVIDER_MATCH_MISSING)
+            if known is not _CROSS_PROVIDER_MATCH_MISSING:
+                cached[1].move_to_end(key)
+                return known
 
     match = _walk_cross_provider_ladder(
         _cached_cross_provider_index(cache_path), provider_id, model_id
     )
-
+    size = _answer_bytes(match)
     with _cross_provider_match_lock:
         cached = _cross_provider_match_cache.get(cache_path)
         if cached is None or cached[0] != mtime:
-            cached = (mtime, {})
+            cached = [mtime, OrderedDict(), 0]
             _cross_provider_match_cache[cache_path] = cached
-        cached[1][key] = match
+        entries = cached[1]
+        held = cached[2]
+        if key in entries:
+            entries.move_to_end(key)
+        else:
+            entries[key] = match
+            held += size
+        while len(entries) > _CROSS_PROVIDER_MATCH_CACHE_MAX or (
+            held > _CROSS_PROVIDER_MATCH_CACHE_MAX_BYTES and len(entries) > 1
+        ):
+            _old_key, old_match = entries.popitem(last=False)
+            held -= _answer_bytes(old_match)
+        cached[2] = held
+        _cross_provider_match_cache.pop(cache_path, None)
+        _cross_provider_match_cache[cache_path] = cached
+        _trim_path_cache_locked(_cross_provider_match_cache)
     return match
 
 
