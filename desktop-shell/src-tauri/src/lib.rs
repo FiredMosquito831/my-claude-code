@@ -1299,7 +1299,6 @@ impl Lifecycle {
     /// start rate changes: `start_backoff_seconds` governs that, and it is ten
     /// seconds whatever this returns.
     fn tick(&self) -> Duration {
-        let facts = self.facts();
         let starting = matches!(
             self.state,
             controller::State::Starting { .. }
@@ -1315,7 +1314,23 @@ impl Lifecycle {
                 });
             return Duration::from_secs_f64(interval.max(controller::PAINT_TICK_SECONDS));
         }
-        Duration::from_secs_f64(facts.tick_seconds.max(1.0))
+        Duration::from_secs_f64(self.tick_seconds().max(1.0))
+    }
+
+    /// The probe cadence the status document asks for, with the compiled-in
+    /// default when it carries none (F-SH-1d).
+    ///
+    /// One derivation shared by `tick()`, `listener_fresh()` and `facts()`:
+    /// `tick()` runs on every one-second paint tick, and it used to rebuild a
+    /// whole `Facts` snapshot -- cloning its strings and its timeout vector --
+    /// just to read this one number, as did `listener_fresh()` for every
+    /// observation.
+    fn tick_seconds(&self) -> f64 {
+        self.status
+            .as_ref()
+            .and_then(|status| status.tick_seconds)
+            .filter(|value| *value > 0.0)
+            .unwrap_or(controller::DEFAULT_TICK_SECONDS)
     }
 
     /// One health probe's timeout, from the document (C9) or this build's
@@ -1396,7 +1411,7 @@ impl Lifecycle {
         if self.last_answer.is_some_and(|answered| answered >= read) {
             return false;
         }
-        read.elapsed().as_secs_f64() <= 2.0 * self.facts().tick_seconds.max(1.0)
+        read.elapsed().as_secs_f64() <= 2.0 * self.tick_seconds().max(1.0)
     }
 
     /// How long a rescue may run before this window stops waiting on it: the
@@ -1426,26 +1441,34 @@ impl Lifecycle {
     /// Fold a finished rescue in, if one finished. Returns whether it did,
     /// which makes the next tick fresh: the spawn after a rescue belongs to a
     /// fresh tick, and nobody should wait ten seconds for it.
-    fn poll_rescue(&mut self, log: &Path) -> bool {
-        let Some(receiver) = self.rescue_rx.as_ref() else {
-            return false;
+    ///
+    /// `log_path` is a function, not a value, so the shell log path is built
+    /// only when a rescue actually reported (F-SH-1d). The loop used to build
+    /// it on every one-second paint tick for `poll_rescue` to throw away when
+    /// no rescue was running -- the usual state of the window.
+    fn poll_rescue(&mut self, log_path: fn(&Lifecycle) -> PathBuf) -> bool {
+        let outcome = {
+            let Some(receiver) = self.rescue_rx.as_ref() else {
+                return false;
+            };
+            match receiver.try_recv() {
+                Ok(outcome) => outcome,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => controller::RescueOutcome {
+                    result: controller::RescueResult::Failed,
+                    reason: controller::DeadReason::ProcessGone,
+                    known_pid: None,
+                    child_pid: None,
+                    servers: Vec::new(),
+                    left_alone: Vec::new(),
+                    detail: "the rescue thread ended without a report".to_owned(),
+                    stop_wait_seconds: 0.0,
+                },
+            }
         };
-        let outcome = match receiver.try_recv() {
-            Ok(outcome) => outcome,
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => controller::RescueOutcome {
-                result: controller::RescueResult::Failed,
-                reason: controller::DeadReason::ProcessGone,
-                known_pid: None,
-                child_pid: None,
-                servers: Vec::new(),
-                left_alone: Vec::new(),
-                detail: "the rescue thread ended without a report".to_owned(),
-                stop_wait_seconds: 0.0,
-            },
-        };
+        let log = log_path(self);
         process::append_line(
-            log,
+            &log,
             &stamped(&format!(
                 "-- rescue finished: {:?} ({}); servers {:?}; left alone {:?}{} --",
                 outcome.result,
@@ -1490,10 +1513,7 @@ impl Lifecycle {
                 .unwrap_or_default(),
             port: status.port,
             server_mode: status.server_mode.clone(),
-            tick_seconds: status
-                .tick_seconds
-                .filter(|value| *value > 0.0)
-                .unwrap_or(controller::DEFAULT_TICK_SECONDS),
+            tick_seconds: self.tick_seconds(),
             start_backoff_seconds: status
                 .start_backoff_seconds
                 .filter(|value| *value > 0.0)
@@ -2084,21 +2104,16 @@ fn helper_from_reading(reading: update_progress::HelperReading) -> controller::H
     }
 }
 
+/// The helper fact from one read of the receipt (F-SH-1d).
+///
+/// This used to ask `active_helper` and then `read_stage_with_age`: two opens
+/// of the same file whenever no helper was alive, which is the ordinary state
+/// of every `--print-status` reply that ends NotInstalled or Broken and of
+/// most status replies. One snapshot read yields the same `HelperReading` the
+/// fresh tick uses, mirrored by [`helper_from_reading`].
 fn helper_state(config_dir: &str) -> controller::Helper {
-    if let Some(helper) = update_progress::active_helper(config_dir) {
-        return controller::Helper::Alive {
-            stage: Some(helper.describe()),
-        };
-    }
-    match update_progress::read_stage_with_age(config_dir) {
-        Some((stage, seconds_ago)) if update_progress::stage_is_terminal(&stage) => {
-            controller::Helper::Finished {
-                stage: Some(stage.describe()),
-                seconds_ago,
-            }
-        }
-        _ => controller::Helper::None,
-    }
+    let snapshot = update_progress::ReceiptSnapshot::read(config_dir);
+    helper_from_reading(snapshot.helper(config_dir))
 }
 
 /// Apply one step's effects. At most one of them acts; the rest paint.
@@ -2413,7 +2428,7 @@ fn run_controller(app: &AppHandle, window: &WebviewWindow) {
         // A rescue that just reported, or a status just read that turned an
         // old "nothing listens" into a fresh one, decides on the next second
         // rather than the next ten.
-        let rescued = life.poll_rescue(&shell_log_path_now(&life));
+        let rescued = life.poll_rescue(shell_log_path_now);
         let recheck = std::mem::take(&mut life.recheck_now);
         let fresh = asked || rescued || recheck || life.last_probe.elapsed() >= life.tick();
         // The bootstrap read: nothing -- not even the health URL -- is known
@@ -3528,5 +3543,157 @@ mod tests {
             other => panic!("expected a failed run, got {other:?}"),
         }
         assert!(!life.restatus_in_flight());
+    }
+
+    // -- F-SH-1d: redundant lifecycle work removed --------------------------
+
+    #[test]
+    fn helper_state_reads_the_receipt_once() {
+        // `helper_state` used to call `active_helper` and then
+        // `read_stage_with_age`: two opens of the same file whenever no helper
+        // was alive. One snapshot read gives the same helper.
+        let now_pid = std::process::id();
+        let (directory, _log, life) = lifecycle_with_receipt(
+            "helper-state-finished",
+            |log| {
+                format!(
+                    "{{\"stage\":\"done\",\"message\":\"8.96.13 is installed.\",\
+                     \"helper_pid\":{now_pid},\"helper_done\":true,\
+                     \"at\":\"2020-01-01T00:00:00Z\",\"log\":\"{log}\"}}\n"
+                )
+            },
+            "transcript\n",
+        );
+        let config_dir = life.status.as_ref().expect("status").config_dir.clone();
+        update_progress::test_probe::reset();
+        let helper = helper_state(&config_dir);
+        assert_eq!(update_progress::test_probe::receipt_reads(), 1);
+        assert!(
+            matches!(
+                helper,
+                controller::Helper::Finished {
+                    seconds_ago: Some(_),
+                    ..
+                }
+            ),
+            "{helper:?}"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+
+        let (directory, _log, life) = lifecycle_with_receipt(
+            "helper-state-alive",
+            |log| {
+                format!(
+                    "{{\"stage\":\"installing\",\"message\":\"Installing the new version.\",\
+                     \"helper_pid\":{now_pid},\"helper_done\":false,\"version\":\"8.96.13\",\
+                     \"log\":\"{log}\"}}\n"
+                )
+            },
+            "transcript\n",
+        );
+        let config_dir = life.status.as_ref().expect("status").config_dir.clone();
+        update_progress::test_probe::reset();
+        let helper = helper_state(&config_dir);
+        assert_eq!(update_progress::test_probe::receipt_reads(), 1);
+        assert!(
+            matches!(helper, controller::Helper::Alive { .. }),
+            "{helper:?}"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    static RESCUE_LOG_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_log_path(_life: &Lifecycle) -> PathBuf {
+        RESCUE_LOG_CALLS.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!("mcc-shell-rescue-log-{}.log", std::process::id()))
+    }
+
+    #[test]
+    fn the_rescue_log_path_is_built_only_when_a_rescue_finished() {
+        RESCUE_LOG_CALLS.store(0, Ordering::SeqCst);
+        let mut life = Lifecycle::new();
+        assert!(!life.poll_rescue(counting_log_path));
+        assert_eq!(
+            RESCUE_LOG_CALLS.load(Ordering::SeqCst),
+            0,
+            "a tick with no rescue does not build the log path"
+        );
+
+        let (sender, receiver) = mpsc::channel();
+        life.rescue_rx = Some(receiver);
+        assert!(!life.poll_rescue(counting_log_path));
+        assert_eq!(
+            RESCUE_LOG_CALLS.load(Ordering::SeqCst),
+            0,
+            "a rescue still running builds nothing"
+        );
+
+        sender
+            .send(controller::RescueOutcome {
+                result: controller::RescueResult::PortFree,
+                reason: controller::DeadReason::ProcessGone,
+                known_pid: None,
+                child_pid: None,
+                servers: Vec::new(),
+                left_alone: Vec::new(),
+                detail: String::new(),
+                stop_wait_seconds: 0.0,
+            })
+            .expect("send the outcome");
+        assert!(life.poll_rescue(counting_log_path));
+        assert_eq!(RESCUE_LOG_CALLS.load(Ordering::SeqCst), 1);
+        assert!(life.rescue_done.is_some());
+        assert!(life.rescue_rx.is_none());
+        std::fs::remove_file(counting_log_path(&life)).ok();
+    }
+
+    #[test]
+    fn the_tick_cadence_is_one_derivation_shared_with_facts() {
+        let mut life = Lifecycle::new();
+        assert_eq!(life.tick_seconds(), controller::DEFAULT_TICK_SECONDS);
+        assert_eq!(
+            life.tick(),
+            Duration::from_secs_f64(controller::DEFAULT_TICK_SECONDS)
+        );
+        for (raw, want) in [
+            (serde_json::Value::Null, controller::DEFAULT_TICK_SECONDS),
+            (serde_json::json!(4.0), 4.0),
+            (serde_json::json!(0.0), controller::DEFAULT_TICK_SECONDS),
+            (serde_json::json!(-3.0), controller::DEFAULT_TICK_SECONDS),
+        ] {
+            let mut document = status::sample_json();
+            document["tick_seconds"] = raw;
+            life.status = Some(status::parse_status(&document.to_string()).expect("parses"));
+            life.state = controller::State::Attached;
+            assert_eq!(life.tick_seconds(), want);
+            assert_eq!(
+                life.facts().tick_seconds,
+                want,
+                "facts and tick share one derivation"
+            );
+            assert_eq!(life.tick(), Duration::from_secs_f64(want.max(1.0)));
+            // listener_fresh's window is two of the same ticks, floored at 1.
+            life.last_answer = None;
+            life.listener_at = Some(Instant::now() - Duration::from_millis(100));
+            assert!(life.listener_fresh());
+            life.listener_at =
+                Some(Instant::now() - Duration::from_secs_f64(2.0 * want.max(1.0) + 1.0));
+            assert!(!life.listener_fresh());
+        }
+
+        // While a start is in flight the document's health interval applies,
+        // floored at the paint tick.
+        for (interval, want) in [(0.5, controller::PAINT_TICK_SECONDS), (2.5, 2.5)] {
+            let mut document = status::sample_json();
+            document["health_check_interval_seconds"] = serde_json::json!(interval);
+            life.status = Some(status::parse_status(&document.to_string()).expect("parses"));
+            life.state = controller::State::Starting {
+                since: 0.0,
+                attempts: 1,
+            };
+            assert_eq!(life.tick(), Duration::from_secs_f64(want));
+        }
     }
 }
