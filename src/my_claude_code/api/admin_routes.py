@@ -6563,7 +6563,16 @@ async def request_log_latency(
     the measurement, so the two windows the dashboard opens with are kept on
     disk the way the cost breakdown is: answered instantly from the stored
     document, marked ``stale`` while a fresh one is computed off the request
-    path.
+    path. The all-time document (F-DB-6a) starts a recomputation at most once a
+    minute: its key is the log's data mark, which moves on every insert, and a
+    changed key younger than ``ANALYTICS_MAX_AGE_SECONDS`` is served as it
+    stands with ``stale: true`` and ``refreshing: false`` -- ``computed_at``
+    says when it was computed, so the answer's freshness is visible and never
+    more than a minute behind a recomputation. A derived document is computed
+    with ``fresh=True``, past the store's five-second cache: its key carries
+    the data mark, so rows from an older mark must never be filed under a newer
+    key. A window a reader picked by hand is answered live and keeps the
+    five-second cache.
     """
 
     require_loopback_admin(request)
@@ -6577,8 +6586,8 @@ async def request_log_latency(
             **_latency_totals([]),
         }
 
-    def compute() -> dict[str, Any]:
-        rows = store.latency_by_model(since=window)
+    def compute(*, fresh: bool = False) -> dict[str, Any]:
+        rows = store.latency_by_model(since=window, fresh=fresh)
         return {"rows": rows, **_latency_totals(rows)}
 
     if entry is None:
@@ -6586,8 +6595,25 @@ async def request_log_latency(
         result["stale"] = False
     else:
         key = await asyncio.to_thread(latency_by_model_cache_key, store, since=window)
+        # F-DB-6a: the all-time answer's key carries the log's data mark, which
+        # moves on every insert. Without a minimum age a busy log kept one
+        # worker recomputing these seconds of scans back to back (the cost
+        # breakdown got the same bound in 7.69.4). At most once a minute; an
+        # answer younger than that is served as it stands with ``stale: true``
+        # and ``refreshing: false``, and ``computed_at`` says how old it is.
+        # The default (7-day) document keeps the recompute-on-change rule.
+        # Both derived documents compute with ``fresh=True``: their key carries
+        # the data mark, so a refresh must not be answered from the store's
+        # five-second cache (rows computed under an older mark would be filed
+        # under the new key and shown as fresh).
         result = await asyncio.to_thread(
-            cached_payload, entry, key=key, compute=compute
+            cached_payload,
+            entry,
+            key=key,
+            compute=lambda: compute(fresh=True),
+            min_age_seconds=(
+                ANALYTICS_MAX_AGE_SECONDS if entry == LATENCY_ALL_TIME_ENTRY else 0.0
+            ),
         )
     result["enabled"] = True
     result["window_since"] = window

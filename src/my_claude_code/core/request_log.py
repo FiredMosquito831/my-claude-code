@@ -13092,7 +13092,11 @@ class RequestLogStore:
         return dict(payload)
 
     def latency_by_model(
-        self, *, since: float | None = None, limit: int = _BREAKDOWN_LIMIT
+        self,
+        *,
+        since: float | None = None,
+        limit: int = _BREAKDOWN_LIMIT,
+        fresh: bool = False,
     ) -> list[dict[str, Any]]:
         """Per model and outcome: how long it took to say anything, and to finish.
 
@@ -13139,17 +13143,25 @@ class RequestLogStore:
         rows and the payload says which it did in ``p50_source``: ``exact``
         when every measured attempt in the window was read, ``sampled`` when
         the cap truncated it.
+
+        ``fresh=True`` skips the five-second in-memory cache in front of the
+        query (the answer is still stored in it). The route that keeps this
+        answer in its own derived document passes it: that document's key
+        carries the log's data mark, and a refresh that read the five-second
+        cache could store rows computed under an older mark under the new key,
+        presenting them as fresh. F-DB-6a.
         """
 
         cache_key = ("latency_by_model", since, limit)
         now = time.monotonic()
-        with self._stats_lock:
-            cached = self._stats_cache.get(cache_key)
-            if cached is not None:
-                if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
-                    self._stats_cache.move_to_end(cache_key)
-                    return [dict(row) for row in cached[1]["rows"]]
-                del self._stats_cache[cache_key]
+        if not fresh:
+            with self._stats_lock:
+                cached = self._stats_cache.get(cache_key)
+                if cached is not None:
+                    if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
+                        self._stats_cache.move_to_end(cache_key)
+                        return [dict(row) for row in cached[1]["rows"]]
+                    del self._stats_cache[cache_key]
         try:
             with self._connection() as conn:
                 # The same dual shape ``reasoning_by_model`` uses, and for the
