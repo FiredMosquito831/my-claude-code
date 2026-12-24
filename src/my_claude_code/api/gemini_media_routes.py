@@ -263,20 +263,24 @@ async def _image_parts(
     parts: list[dict[str, Any]] = []
     fetched: list[GeneratedMedia] = []
     client: tuple[MediaJobClient, str] | None = None
-    for item in items:
-        if not isinstance(item, str):
-            parts.append(item)
-            continue
-        if client is None:
-            client = answer_client(media, settings, capture)
-        data, content_type = await fetch_answer_file(
-            client[0], item, model=client[1], request_id=capture.request_id
-        )
-        part, generated = await asyncio.to_thread(
-            fetched_image_part, data, content_type
-        )
-        parts.append(part)
-        fetched.append(generated)
+    try:
+        for item in items:
+            if not isinstance(item, str):
+                parts.append(item)
+                continue
+            if client is None:
+                client = answer_client(media, settings, capture)
+            data, content_type = await fetch_answer_file(
+                client[0], item, model=client[1], request_id=capture.request_id
+            )
+            part, generated = await asyncio.to_thread(
+                fetched_image_part, data, content_type
+            )
+            parts.append(part)
+            fetched.append(generated)
+    finally:
+        if client is not None:
+            await client[0].release()
     return parts, tuple(fetched)
 
 
@@ -514,6 +518,8 @@ async def get_operation(
             )
         except Exception as exc:
             return _gemini_failure(exc)
+        finally:
+            await client.release()
         return JSONResponse(
             gemini_operation(updated, download_uri=_download_uri(request, operation_id))
         )

@@ -11,6 +11,7 @@ import os
 import queue
 import sqlite3
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -545,6 +546,11 @@ _JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 # this, every distinct filter tuple a user tries leaks an entry holding a full
 # stats payload for the lifetime of the process.
 _STATS_CACHE_MAX_ENTRIES = 64
+#: F-MEM-4: a byte budget beside the entry cap -- 64 stats payloads are
+#: row lists that can hold many rows each (the all-time breakdowns). 8 MiB
+#: holds thousands of rows and the least recently used payloads are evicted
+#: first; the newest is always kept. A miss recomputes the same answer.
+_STATS_CACHE_MAX_BYTES = 8 * 1024 * 1024
 # Caps each breakdown (by provider/model/key) so a gateway with hundreds of
 # distinct models does not return hundreds of rows on every poll.
 _BREAKDOWN_LIMIT = 50
@@ -1894,6 +1900,11 @@ _VALUE_DIGEST_BYTES = 8
 # written and its id is never reused (AUTOINCREMENT), so a cached entry cannot
 # go stale; the bound only stops a log of unusual values from growing it.
 _VALUE_CACHE_MAX = 4_096
+#: F-MEM-4: a byte budget for the stored-once texts (a tool definition
+#: can be large): over either bound the cache clears wholesale, as the
+#: count cap always did, and a load over the whole budget is returned but
+#: not cached.
+_VALUE_CACHE_MAX_BYTES = 8 * 1024 * 1024
 
 # Columns a content search covers on rows still stored inline. Reasoning and
 # tool calls are more than half of what a real log contains -- 55% of requests
@@ -2878,6 +2889,8 @@ _SKIP_TEXT_FIELDS = (
 # A set of one request's skipped attempts is a few hundred bytes; a reading
 # process keeps the sets it has read, by id (never reused: AUTOINCREMENT).
 _SKIP_SET_CACHE_MAX = 8_192
+#: F-MEM-4: a byte budget beside the set count for large parsed skip sets.
+_SKIP_SET_CACHE_MAX_BYTES = 8 * 1024 * 1024
 # The history conversion's read of one request's attempts: per column its
 # storage class and its stored bytes, plus whether every column a compact
 # attempt leaves empty is NULL.
@@ -3933,6 +3946,85 @@ def _note_dropped_row(error: BaseException | str) -> None:
         _writer_last_drop_at = time.time()
 
 
+#: F-MEM-4: how far the queue's byte accounting walks one record's object
+#: graph. A record's heavy fields are text, tool calls, and the tools tuple
+#: the client sent; the walk stops past this many objects (or levels) so a
+#: pathological structure cannot turn the request path's accounting into a
+#: full traversal -- what it saw so far is what it reports.
+_RETAINED_BYTES_WALK_MAX_OBJECTS = 20_000
+_RETAINED_BYTES_WALK_MAX_DEPTH = 12
+
+
+def _retained_bytes(
+    root: object,
+    *,
+    max_objects: int = _RETAINED_BYTES_WALK_MAX_OBJECTS,
+    max_depth: int = _RETAINED_BYTES_WALK_MAX_DEPTH,
+) -> int:
+    """Approximately the Python bytes one object graph keeps alive.
+
+    Counts ``sys.getsizeof`` over containers, strings and dataclass-like
+    objects (__dict__ and slots), skipping scalars and callables, bounded by
+    the object/depth limits so a pathological structure cannot turn an
+    accounting check into a full traversal. It is an accounting figure for the
+    writer-health surface and the in-memory caches' byte bounds, not a
+    measurement of allocator overhead.
+    """
+
+    seen: set[int] = set()
+    budget = [max(0, int(max_objects))]
+
+    def walk(value: object, depth: int) -> int:
+        if value is None or isinstance(value, bool | int | float):
+            return 0
+        if isinstance(value, str | bytes | bytearray):
+            return sys.getsizeof(value)
+        if depth >= max_depth or budget[0] <= 0:
+            return 0
+        identifier = id(value)
+        if identifier in seen:
+            return 0
+        seen.add(identifier)
+        budget[0] -= 1
+        total = sys.getsizeof(value)
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                total += walk(key, depth + 1) + walk(item, depth + 1)
+            return total
+        if isinstance(value, list | tuple | set | frozenset):
+            for item in value:
+                total += walk(item, depth + 1)
+            return total
+        if callable(value) or isinstance(value, type):
+            return total
+        attrs: dict[str, object] = {}
+        raw = getattr(value, "__dict__", None)
+        if isinstance(raw, dict):
+            attrs.update(raw)
+        for klass in type(value).__mro__:
+            slots = getattr(klass, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for name in slots:
+                if name in ("__dict__", "__weakref__") or name in attrs:
+                    continue
+                try:
+                    attrs[name] = getattr(value, name)
+                except AttributeError:
+                    continue
+        for item in attrs.values():
+            total += walk(item, depth + 1)
+        return total
+
+    return walk(root, 0)
+
+
+def record_retained_bytes(record: RequestRecord) -> int:
+    """Approximately the Python bytes one queued record keeps alive."""
+
+    return _retained_bytes(record)
+
+
 def _is_transient_lock_error(error: BaseException) -> bool:
     """True for SQLite saying "another connection holds the write lock now".
 
@@ -4104,6 +4196,17 @@ class RequestLogStore:
         self._chunk_marker: threading.Thread | None = None
         self._chunk_mark_lock = threading.Lock()
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._queue_max_size)
+        # F-MEM-4: what the queue holds right now (bytes and records), the peak
+        # it has reached and the largest single record seen -- reported by
+        # writer_health. The sizes ride in a side map keyed by id(record)
+        # (a slotted RequestRecord stays unmodified and, being alive in the
+        # queue, its id cannot be reused while listed).
+        self._queue_ledger_lock = threading.Lock()
+        self._queued_sizes: dict[int, int] = {}
+        self._queued_records = 0
+        self._queued_bytes = 0
+        self._peak_queued_bytes = 0
+        self._largest_record_bytes = 0
         self._inserts_since_prune = 0
         # Session-level "stop asking": set when the historical cost backfill
         # finishes, when its marker is already there, or when it gave up. The
@@ -4128,11 +4231,15 @@ class RequestLogStore:
         # Monotonic time of the last tool-catalogue sweep; see ``prune``.
         self._last_tool_sweep: float | None = None
         # ``request_values`` texts by id, for readers on any thread; see
-        # ``_VALUE_CACHE_MAX``.
+        # ``_VALUE_CACHE_MAX`` and ``_VALUE_CACHE_MAX_BYTES`` (F-MEM-4).
         self._value_cache: dict[int, str] = {}
+        self._value_cache_bytes = 0
+        self._value_cache_lock = threading.Lock()
         # Parsed ``attempt_skip_sets`` by id, for readers on any thread; see
-        # ``_SKIP_SET_CACHE_MAX``.
+        # ``_SKIP_SET_CACHE_MAX`` and ``_SKIP_SET_CACHE_MAX_BYTES`` (F-MEM-4).
         self._skip_set_cache: dict[int, tuple[tuple[Any, ...], ...]] = {}
+        self._skip_set_cache_bytes = 0
+        self._skip_set_cache_lock = threading.Lock()
         # The whole-table orphan sweeps owed. ``_startup_sweeps_owed`` is the
         # obligation every process inherits; a clean-shutdown marker consumed at
         # start clears it, because then nothing can have become orphaned since
@@ -4199,6 +4306,8 @@ class RequestLogStore:
         # can never equal a tuple, so those cannot collide with any filter
         # combination the statistics methods can name.
         self._stats_cache: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        # F-MEM-4: bytes of payloads currently held in _stats_cache.
+        self._stats_cache_bytes = 0
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
         self._writer = threading.Thread(
@@ -4223,9 +4332,19 @@ class RequestLogStore:
         process-global, so a reopened store still reports them.
         """
 
+        with self._queue_ledger_lock:
+            queue = {
+                "records": self._queued_records,
+                "bytes": self._queued_bytes,
+                "peak_bytes": self._peak_queued_bytes,
+                "largest_record_bytes": self._largest_record_bytes,
+            }
         return {
             "writer_alive": bool(self._writer.is_alive()),
             **request_log_writer_health(),
+            # F-MEM-4: what is queued now and what the worst record held --
+            # additive, beside every pre-existing key.
+            "queue": queue,
         }
 
     def retune(
@@ -8160,7 +8279,16 @@ class RequestLogStore:
         # the persisted per-row limit.
         record.input_text = cap_text(record.input_text, self._text_max_chars)
         record.output_text = cap_text(record.output_text, self._text_max_chars)
+        # F-MEM-4: thinking_text follows the same documented text cap as the
+        # two above. The flush already capped it identically (_pack_record and
+        # _record_to_row both call cap_text with this same limit), so the
+        # persisted row is byte-for-byte what it was; only the queue copy is
+        # bounded. tool_calls has no persisted cap, so none is added here: it
+        # is accounted in bytes instead (see record_retained_bytes and
+        # writer_health's queue block) rather than silently truncated.
+        record.thinking_text = cap_text(record.thinking_text, self._text_max_chars)
         record.error_message = cap_text(record.error_message, MAX_ERROR_CHARS)
+        size = record_retained_bytes(record)
         try:
             self._queue.put_nowait(record)
         except queue.Full:
@@ -8168,6 +8296,25 @@ class RequestLogStore:
             # until 8.86.1 it moved no number anywhere (R6(c)).
             _note_dropped_row("the request-log queue was full")
             logger.warning("Request log queue full; dropping record {}", record.id)
+            return
+        with self._queue_ledger_lock:
+            self._queued_sizes[id(record)] = size
+            self._queued_records += 1
+            self._queued_bytes += size
+            if self._queued_bytes > self._peak_queued_bytes:
+                self._peak_queued_bytes = self._queued_bytes
+            if size > self._largest_record_bytes:
+                self._largest_record_bytes = size
+
+    def _note_dequeued(self, item: Any) -> None:
+        """F-MEM-4: one record the writer took out of the queue."""
+
+        with self._queue_ledger_lock:
+            size = self._queued_sizes.pop(id(item), None)
+            if size is None:
+                return
+            self._queued_records = max(0, self._queued_records - 1)
+            self._queued_bytes = max(0, self._queued_bytes - size)
 
     def touch_session_soon(self) -> None:
         """Ask the writer to rewrite this session's row now, not at the next beat.
@@ -8318,6 +8465,10 @@ class RequestLogStore:
                     item = self._queue.get(timeout=_WRITER_POLL_SECONDS)
                 except queue.Empty:
                     item = None
+                if item is not None:
+                    # F-MEM-4: the record is the writer's now; the queue's own
+                    # bytes drop so writer_health reports what is waiting.
+                    self._note_dequeued(item)
                 if item is None:
                     if pending:
                         self._flush(pending, conn)
@@ -8375,6 +8526,7 @@ class RequestLogStore:
                     item = self._queue.get_nowait()
                 except queue.Empty:
                     break
+                self._note_dequeued(item)
                 if item is not None and item is not _STOP and item is not _TOUCH:
                     pending.append(item)
             if pending:
@@ -9038,14 +9190,18 @@ class RequestLogStore:
         held = self._skip_set_cache
         found: dict[int, tuple[tuple[Any, ...], ...]] = {}
         missing: set[int] = set()
-        for set_id in set_ids:
+        if cache:
             # One ``get``, never ``in`` then ``[]``: another reader may clear
             # the cache between the two.
-            cached = held.get(set_id) if cache else None
-            if cached is None:
-                missing.add(set_id)
-            else:
-                found[set_id] = cached
+            with self._skip_set_cache_lock:
+                for set_id in set_ids:
+                    cached = held.get(set_id)
+                    if cached is None:
+                        missing.add(set_id)
+                    else:
+                        found[set_id] = cached
+        else:
+            missing = set(set_ids)
         if missing:
             for set_id, text in _load_skip_sets(conn, missing).items():
                 members = _parse_skip_set(text)
@@ -9053,9 +9209,22 @@ class RequestLogStore:
                     continue
                 found[set_id] = members
                 if cache:
-                    if len(held) >= _SKIP_SET_CACHE_MAX:
-                        held.clear()
-                    held[set_id] = members
+                    # F-MEM-4: the count bound now has a byte budget beside it
+                    # (parsed sets can be large); clearing wholesale keeps the
+                    # existing miss semantics, and a set bigger than the whole
+                    # budget is answered from the read but not cached.
+                    size = _retained_bytes(members)
+                    with self._skip_set_cache_lock:
+                        if (
+                            len(held) >= _SKIP_SET_CACHE_MAX
+                            or self._skip_set_cache_bytes + size
+                            > _SKIP_SET_CACHE_MAX_BYTES
+                        ):
+                            held.clear()
+                            self._skip_set_cache_bytes = 0
+                        if size <= _SKIP_SET_CACHE_MAX_BYTES:
+                            held[set_id] = members
+                            self._skip_set_cache_bytes += size
         return found
 
     def _skip_rows(
@@ -9941,18 +10110,32 @@ class RequestLogStore:
             return {}
         cache = self._value_cache
         found: dict[int, str] = {}
-        for value_id in wanted:
-            # One ``get``, never ``in`` then ``[]``: another reader may clear
-            # the cache between the two.
-            cached = cache.get(value_id)
-            if cached is not None:
-                found[value_id] = cached
-        missing = wanted - found.keys()
+        with self._value_cache_lock:
+            for value_id in wanted:
+                # One ``get``, never ``in`` then ``[]``: another reader may
+                # clear the cache between the two.
+                cached = cache.get(value_id)
+                if cached is not None:
+                    found[value_id] = cached
+            missing = wanted - found.keys()
         if missing:
             loaded = _load_request_values(conn, missing)
-            if len(cache) + len(loaded) > _VALUE_CACHE_MAX:
-                cache.clear()
-            cache.update(loaded)
+            if loaded:
+                added = sum(_retained_bytes(value) for value in loaded.values())
+                with self._value_cache_lock:
+                    # F-MEM-4: beside the entry cap, a byte budget for the
+                    # stored-once texts (a tool definition can be large): over
+                    # either bound the cache is cleared as before, and a load
+                    # bigger than the whole budget is returned but not cached.
+                    if (
+                        len(cache) + len(loaded) > _VALUE_CACHE_MAX
+                        or self._value_cache_bytes + added > _VALUE_CACHE_MAX_BYTES
+                    ):
+                        cache.clear()
+                        self._value_cache_bytes = 0
+                    if added <= _VALUE_CACHE_MAX_BYTES:
+                        cache.update(loaded)
+                        self._value_cache_bytes += added
             found.update(loaded)
         return found
 
@@ -10379,6 +10562,35 @@ class RequestLogStore:
         """
         return f"{kind}\x00{where}\x00{json.dumps(args, default=str)}"
 
+    def _drop_stats_locked(self, cache_key: Any) -> None:
+        """F-MEM-4: forget one cached stats payload, keeping the byte count exact."""
+
+        dropped = self._stats_cache.pop(cache_key, None)
+        if dropped is not None:
+            self._stats_cache_bytes -= _retained_bytes(dropped[1])
+
+    def _remember_stats(self, cache_key: Any, entry: tuple[float, Any]) -> None:
+        """F-MEM-4: keep one stats payload under the entry and byte bounds.
+
+        Called with ``_stats_lock`` held. Evicts the least recently used
+        payloads until both bounds hold (the newest is always kept). Every
+        payload is the exact answer the statement produced; eviction only
+        costs a recompute of the same answer.
+        """
+
+        size = _retained_bytes(entry[1])
+        previous = self._stats_cache.pop(cache_key, None)
+        if previous is not None:
+            self._stats_cache_bytes -= _retained_bytes(previous[1])
+        self._stats_cache[cache_key] = entry
+        self._stats_cache_bytes += size
+        while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES or (
+            self._stats_cache_bytes > _STATS_CACHE_MAX_BYTES
+            and len(self._stats_cache) > 1
+        ):
+            _old_key, old_entry = self._stats_cache.popitem(last=False)
+            self._stats_cache_bytes -= _retained_bytes(old_entry[1])
+
     def _cached_all_time_answer(self, cache_key: str) -> Any:
         """The cached answer, or ``_CACHE_MISS`` when nothing live is held.
 
@@ -10397,19 +10609,19 @@ class RequestLogStore:
                 self._stats_cache.move_to_end(cache_key)
                 value = cached[1]
                 return dict(value) if isinstance(value, dict) else value
-            del self._stats_cache[cache_key]
+            self._drop_stats_locked(cache_key)
         return _CACHE_MISS
 
     def _remember_all_time_answer(self, cache_key: str, value: Any) -> None:
         """Store the count/pulse payload, stamped when the answer finished."""
         with self._stats_lock:
-            self._stats_cache[cache_key] = (
-                time.monotonic(),
-                dict(value) if isinstance(value, dict) else value,
+            self._remember_stats(
+                cache_key,
+                (
+                    time.monotonic(),
+                    dict(value) if isinstance(value, dict) else value,
+                ),
             )
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
 
     def list_requests(
         self,
@@ -10746,7 +10958,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return _copy_cost_payload(cached[1])
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         where, args = self._where(
             provider=provider,
             model=model,
@@ -10828,13 +11040,13 @@ class RequestLogStore:
             # expired the moment it was written, and the cache never once hit.
             # Measured: two consecutive calls 12.0 s and 12.2 s before this
             # line, 13.4 s and 0.004 s after it.
-            self._stats_cache[cache_key] = (
-                time.monotonic(),
-                _copy_cost_payload(result),
+            self._remember_stats(
+                cache_key,
+                (
+                    time.monotonic(),
+                    _copy_cost_payload(result),
+                ),
             )
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
         return result
 
     def get_request(self, request_id: str) -> dict[str, Any] | None:
@@ -11618,7 +11830,7 @@ class RequestLogStore:
                     return dict(cached[1])
                 # Expired: drop it now rather than waiting for LRU eviction to
                 # get around to it.
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         payload: dict[str, Any] | None = None
         # A cancelled sub-label is not a rollup dimension and deliberately never
         # will be: the rollup tables are incremental counters keyed on
@@ -11672,10 +11884,7 @@ class RequestLogStore:
                 matched=matched,
             )
         with self._stats_lock:
-            self._stats_cache[cache_key] = (now, payload)
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, payload))
         return dict(payload)
 
     def _stats_from_rows(
@@ -12453,7 +12662,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return [dict(row) for row in cached[1]["rows"]]
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         since_clause = "" if since is None else " AND ts_epoch >= ?"
         args: list[Any] = [] if since is None else [since]
         args.append(limit)
@@ -12473,10 +12682,7 @@ class RequestLogStore:
             logger.warning("Image estimate breakdown unavailable: {}", exc)
             return []
         with self._stats_lock:
-            self._stats_cache[cache_key] = (now, {"rows": [dict(r) for r in rows]})
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, {"rows": [dict(r) for r in rows]}))
         return rows
 
     def reasoning_by_model(
@@ -12529,7 +12735,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return [dict(row) for row in cached[1]["rows"]]
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         args: list[Any] = [] if since is None else [since]
         with self._connection() as conn:
             # The time filter moves onto the attempt only once every attempt
@@ -12615,10 +12821,7 @@ class RequestLogStore:
             # Shares ``stats()``'s cache and its 5 s TTL. The key starts with a
             # string, so it can never collide with the 8-tuple ``stats`` uses,
             # and the value is wrapped in a dict because the cache stores one.
-            self._stats_cache[cache_key] = (now, {"rows": payload})
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, {"rows": payload}))
         return [dict(row) for row in payload]
 
     def recent_wire_surfaces(self, *, max_rows: int = 2000) -> dict[str, Any]:
@@ -12813,7 +13016,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return [dict(row) for row in cached[1]["rows"]]
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         args: list[Any] = [] if since is None else [since]
         args.append(limit)
         since_clause = "" if since is None else " AND ts_epoch >= ?"
@@ -12861,10 +13064,7 @@ class RequestLogStore:
             for row in rows
         ]
         with self._stats_lock:
-            self._stats_cache[cache_key] = (now, {"rows": payload})
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, {"rows": payload}))
         return [dict(row) for row in payload]
 
     def ttft_percentiles(
@@ -12940,7 +13140,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return dict(cached[1])
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
 
         where, args = self._where(
             provider=provider,
@@ -12987,10 +13187,7 @@ class RequestLogStore:
             # still re-ran it. The TTL now runs from the moment the answer
             # exists, which is what "cached for five seconds" has to mean.
             # Only the freshness changes; the payload is untouched.
-            self._stats_cache[cache_key] = (time.monotonic(), payload)
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (time.monotonic(), payload))
         return dict(payload)
 
     def restart_boundaries(self) -> tuple[float, ...]:
@@ -13015,7 +13212,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return tuple(cached[1]["boundaries"])
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         try:
             with self._connection() as conn:
                 sessions = [
@@ -13030,10 +13227,7 @@ class RequestLogStore:
             return ()
         boundaries = restart_boundaries(sessions)
         with self._stats_lock:
-            self._stats_cache[cache_key] = (now, {"boundaries": boundaries})
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, {"boundaries": boundaries}))
         return boundaries
 
     def cancelled_breakdown(
@@ -13093,7 +13287,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return dict(cached[1])
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         counts = dict.fromkeys(CANCELLED_SUB_LABELS, 0)
         asked_status, asked_sub_label = split_status_filter(status)
         if asked_status is not None and asked_status != CANCELLED_STATUS:
@@ -13147,10 +13341,7 @@ class RequestLogStore:
                 "selected": asked_sub_label,
             }
         with self._stats_lock:
-            self._stats_cache[cache_key] = (now, payload)
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, payload))
         return dict(payload)
 
     def no_answer_breakdown(
@@ -13221,7 +13412,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return dict(cached[1])
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         counts = dict.fromkeys(SUCCESS_SUB_LABELS, 0)
         asked_status, asked_sub_label = split_success_status_filter(status)
         if asked_status is not None and asked_status != SUCCESS_STATUS:
@@ -13278,10 +13469,7 @@ class RequestLogStore:
                 "selected": asked_sub_label,
             }
         with self._stats_lock:
-            self._stats_cache[cache_key] = (now, payload)
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, payload))
         return dict(payload)
 
     def latency_by_model(
@@ -13354,7 +13542,7 @@ class RequestLogStore:
                     if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                         self._stats_cache.move_to_end(cache_key)
                         return [dict(row) for row in cached[1]["rows"]]
-                    del self._stats_cache[cache_key]
+                    self._drop_stats_locked(cache_key)
         try:
             with self._connection() as conn:
                 # The same dual shape ``reasoning_by_model`` uses, and for the
@@ -13549,10 +13737,7 @@ class RequestLogStore:
             # Shares ``stats()``'s cache and its 5 s TTL, exactly as
             # ``reasoning_by_model`` does; the string-led key cannot collide
             # with the positional tuple ``stats`` uses.
-            self._stats_cache[cache_key] = (now, {"rows": payload})
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, {"rows": payload}))
         return [dict(row) for row in payload]
 
     def optimization_stats(
@@ -15136,7 +15321,7 @@ class RequestLogStore:
                 if now - cached[0] < _STATS_CACHE_TTL_SECONDS:
                     self._stats_cache.move_to_end(cache_key)
                     return copy.deepcopy(cached[1])
-                del self._stats_cache[cache_key]
+                self._drop_stats_locked(cache_key)
         where, args = self._where(
             provider=provider,
             model=model,
@@ -15221,10 +15406,7 @@ class RequestLogStore:
             "by_session_truncated": by_session_truncated,
         }
         with self._stats_lock:
-            self._stats_cache[cache_key] = (now, copy.deepcopy(payload))
-            self._stats_cache.move_to_end(cache_key)
-            while len(self._stats_cache) > _STATS_CACHE_MAX_ENTRIES:
-                self._stats_cache.popitem(last=False)
+            self._remember_stats(cache_key, (now, copy.deepcopy(payload)))
         return payload
 
     def harness_usage(self, *, since: float) -> dict[str, int]:
@@ -16669,6 +16851,7 @@ class RequestLogStore:
         """
         with self._stats_lock:
             self._stats_cache.clear()
+            self._stats_cache_bytes = 0
         # The search index holds the requests' text, so it goes too (7.92.0):
         # before the log's erase, so a search never treats a body as indexed
         # once the log has none, and after it, for anything the writer indexed

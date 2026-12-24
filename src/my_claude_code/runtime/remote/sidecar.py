@@ -16,13 +16,25 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
+
 from my_claude_code.cli.process_registry import kill_pid_tree_best_effort
 from my_claude_code.config.paths import CONFIG_DIR_ENV, rc_runtime_path
-from my_claude_code.runtime.remote.pty_bridge import PtySession
+from my_claude_code.runtime.remote.pty_bridge import (
+    PtySession,
+    PtySubscriberOverflow,
+    PtySubscribers,
+)
 from my_claude_code.runtime.remote.store import _atomic_write_text
 
 _SCROLLBACK_MAX_BYTES = 256 * 1024
@@ -31,6 +43,27 @@ _AUTH_TIMEOUT_SECONDS = 5.0
 _READY_TIMEOUT_SECONDS = 10.0
 _LOCK_TIMEOUT_SECONDS = 3.0
 _LOCK_STALE_SECONDS = 15.0
+#: F-MEM-4: the sidecar's per-TCP-client frame queue stays bounded at 4,096
+#: frames, but a full queue is no longer a silent drop: the output pump awaits
+#: room for at most this long (backpressure to the PTY reader), then marks the
+#: client overflowed so its drain loop sends one explicit {"type":"overflow"}
+#: frame (carrying the undelivered bytes) and closes the connection.
+_CLIENT_OUT_QUEUE_MAX = 4096
+_CLIENT_OUT_WAIT_SECONDS = 30.0
+
+
+class _ClientOut:
+    """One connected TCP client's bounded frame queue and overflow state."""
+
+    __slots__ = ("dropped_bytes", "overflowed", "queue")
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(
+            maxsize=_CLIENT_OUT_QUEUE_MAX
+        )
+        self.overflowed = False
+        self.dropped_bytes = 0
+
 
 _RUNTIME_LOCK = threading.RLock()
 
@@ -277,7 +310,12 @@ class SidecarServer:
         self._returncode: int | None = None
         self._scrollback_buf: deque[bytes] = deque()
         self._scrollback_size = 0
-        self._clients: set[asyncio.Queue[dict[str, Any] | None]] = set()
+        self._clients: set[_ClientOut] = set()
+        #: F-MEM-4: explicit overflow counters (never silent drops).
+        self._client_overflows = 0
+        self._client_overflow_bytes = 0
+        self._pump_overflows = 0
+        self._pump_overflow_bytes = 0
         self._server: asyncio.Server | None = None
         self._pump_task: asyncio.Task[None] | None = None
         self._stop_task: asyncio.Task[None] | None = None
@@ -300,15 +338,67 @@ class SidecarServer:
             dropped = self._scrollback_buf.popleft()
             self._scrollback_size -= len(dropped)
 
+    def _note_client_overflow(self, client: _ClientOut, size: int) -> None:
+        if not client.overflowed:
+            client.overflowed = True
+            self._client_overflows += 1
+            self._client_overflow_bytes += client.dropped_bytes
+            logger.warning(
+                "sidecar client fell behind its {}-frame queue; its stream ends "
+                "with an explicit overflow after {} undelivered bytes",
+                _CLIENT_OUT_QUEUE_MAX,
+                client.dropped_bytes + size,
+            )
+        client.dropped_bytes += size
+        self._client_overflow_bytes += size
+
     def _broadcast_frame(self, frame: dict[str, Any]) -> None:
-        for queue in list(self._clients):
-            with contextlib.suppress(asyncio.QueueFull):
-                queue.put_nowait(frame)
+        """Control frames (exited, ...): never block, never drop silently."""
+
+        size = len(json.dumps(frame))
+        for client in list(self._clients):
+            if client.overflowed:
+                self._note_client_overflow(client, size)
+                continue
+            try:
+                client.queue.put_nowait(frame)
+            except asyncio.QueueFull:
+                self._note_client_overflow(client, size)
+
+    async def _broadcast_output(self, frame: dict[str, Any]) -> None:
+        """One PTY output frame to every client: wait for room, else mark overflow.
+
+        F-MEM-4: the pump slows down for a client that is merely behind (its
+        queue drains as its TCP writer catches up) instead of dropping frames;
+        only a client that cannot take one frame within
+        ``_CLIENT_OUT_WAIT_SECONDS`` is marked overflowed, and its drain loop
+        then sends an explicit overflow notice and closes.
+        """
+
+        size = len(str(frame.get("data_b64") or ""))
+        stalled: list[_ClientOut] = []
+        for client in list(self._clients):
+            if client.overflowed:
+                self._note_client_overflow(client, size)
+                continue
+            try:
+                client.queue.put_nowait(frame)
+            except asyncio.QueueFull:
+                stalled.append(client)
+        for client in stalled:
+            try:
+                await asyncio.wait_for(
+                    client.queue.put(frame), timeout=_CLIENT_OUT_WAIT_SECONDS
+                )
+            except TimeoutError:
+                self._note_client_overflow(client, size)
 
     def _finish_all_clients(self) -> None:
-        for queue in list(self._clients):
+        for client in list(self._clients):
+            if client.overflowed:
+                continue
             with contextlib.suppress(asyncio.QueueFull):
-                queue.put_nowait(None)
+                client.queue.put_nowait(None)
 
     def _on_pty_exit(self, rc: int) -> None:
         self._running = False
@@ -321,16 +411,27 @@ class SidecarServer:
         loop.call_later(0.35, self._stop_event.set)
 
     async def _pump_pty(self) -> None:
-        async for chunk in self._pty.subscribe():
-            if not chunk:
+        while self._running:
+            try:
+                async for chunk in self._pty.subscribe():
+                    if not chunk:
+                        continue
+                    self._append_scrollback(chunk)
+                    await self._broadcast_output(
+                        {
+                            "type": "output",
+                            "data_b64": base64.b64encode(chunk).decode("ascii"),
+                        }
+                    )
+            except PtySubscriberOverflow as exc:
+                # The pump's own bounded subscription lost the tail; counted and
+                # logged, then re-subscribed (the new subscription replays the
+                # scrollback, closing the gap with what the PTY still holds).
+                self._pump_overflows += 1
+                self._pump_overflow_bytes += exc.dropped_bytes
+                logger.warning("sidecar PTY pump lost output: {}", exc)
                 continue
-            self._append_scrollback(chunk)
-            self._broadcast_frame(
-                {
-                    "type": "output",
-                    "data_b64": base64.b64encode(chunk).decode("ascii"),
-                }
-            )
+            return
 
     async def start(self) -> int:
         self._running = True
@@ -387,7 +488,7 @@ class SidecarServer:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        out_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=4096)
+        out = _ClientOut()
         writer_task: asyncio.Task[None] | None = None
         try:
             try:
@@ -410,7 +511,7 @@ class SidecarServer:
                 return
 
             initial_bytes = b"".join(self._scrollback_buf)
-            self._clients.add(out_queue)
+            self._clients.add(out)
             hello = {
                 "type": "hello",
                 "session_id": self._session_id,
@@ -425,7 +526,21 @@ class SidecarServer:
 
             async def _drain_out() -> None:
                 while True:
-                    frame = await out_queue.get()
+                    frame = await out.queue.get()
+                    if out.overflowed:
+                        # F-MEM-4: the queue overflowed while this client was
+                        # not reading. Say so explicitly, with how much output
+                        # never reached it, then close the connection -- the
+                        # subscriber reconnects and replays the scrollback.
+                        notice = {
+                            "type": "overflow",
+                            "dropped_bytes": out.dropped_bytes,
+                        }
+                        with contextlib.suppress(OSError, ConnectionError):
+                            writer.write((json.dumps(notice) + "\n").encode("utf-8"))
+                            await writer.drain()
+                        writer.close()
+                        break
                     if frame is None:
                         break
                     writer.write((json.dumps(frame) + "\n").encode("utf-8"))
@@ -459,7 +574,7 @@ class SidecarServer:
                     await self._pty.send_signal(sig_name)
                 elif ctype == "ping":
                     with contextlib.suppress(asyncio.QueueFull):
-                        out_queue.put_nowait({"type": "pong"})
+                        out.queue.put_nowait({"type": "pong"})
                 elif ctype == "detach":
                     writer.write(b'{"type":"detached"}\n')
                     with contextlib.suppress(OSError):
@@ -472,9 +587,9 @@ class SidecarServer:
         except ConnectionError, OSError, asyncio.CancelledError:
             pass
         finally:
-            self._clients.discard(out_queue)
+            self._clients.discard(out)
             with contextlib.suppress(asyncio.QueueFull):
-                out_queue.put_nowait(None)
+                out.queue.put_nowait(None)
             if writer_task is not None:
                 writer_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -550,7 +665,10 @@ class SidecarPtyClient:
         self._detached_by_us = False
         self._scrollback: deque[bytes] = deque()
         self._scrollback_bytes = 0
-        self._subscribers: set[asyncio.Queue[bytes | None]] = set()
+        #: F-MEM-4: bounded per-viewer queues; see PtySubscribers. Every byte
+        #: an explicit sidecar ``overflow`` frame reported as undelivered.
+        self._subscribers = PtySubscribers()
+        self._overflowed_bytes = 0
         self._lock = threading.Lock()
         self._write_lock = asyncio.Lock()
 
@@ -591,38 +709,24 @@ class SidecarPtyClient:
             while self._scrollback_bytes > _SCROLLBACK_MAX_BYTES and self._scrollback:
                 dropped = self._scrollback.popleft()
                 self._scrollback_bytes -= len(dropped)
-            subs = list(self._subscribers)
-        for queue in subs:
-            with contextlib.suppress(asyncio.QueueFull):
-                queue.put_nowait(chunk)
+        self._subscribers.offer(chunk)
 
     def _finish_subscribers(self) -> None:
-        with self._lock:
-            subs = list(self._subscribers)
-        for queue in subs:
-            with contextlib.suppress(asyncio.QueueFull):
-                queue.put_nowait(None)
+        self._subscribers.finish()
 
-    async def subscribe(self) -> AsyncIterator[bytes]:
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+    async def subscribe(self) -> AsyncGenerator[bytes]:
         with self._lock:
             initial = b"".join(self._scrollback)
             already_closed = self._closed
-            if not already_closed:
-                self._subscribers.add(queue)
+            sub = None if already_closed else self._subscribers.register()
         if initial:
             yield initial
-        if already_closed:
+        if self._overflowed_bytes:
+            raise PtySubscriberOverflow(self._overflowed_bytes)
+        if already_closed or sub is None:
             return
-        try:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield item
-        finally:
-            with self._lock:
-                self._subscribers.discard(queue)
+        async for item in self._subscribers.stream(sub):
+            yield item
 
     @classmethod
     async def connect(
@@ -812,6 +916,14 @@ class SidecarPtyClient:
                     if isinstance(raw_b64, str) and raw_b64:
                         with contextlib.suppress(ValueError):
                             self._append_scrollback(base64.b64decode(raw_b64))
+                elif ftype == "overflow":
+                    # F-MEM-4: the sidecar's per-client queue overflowed while
+                    # this client was not reading; the gap is explicit, never
+                    # a silent end. Every live viewer's stream ends with
+                    # PtySubscriberOverflow (the sidecar closes after this frame).
+                    dropped = max(0, int(frame.get("dropped_bytes") or 0))
+                    self._overflowed_bytes += dropped
+                    self._subscribers.mark_overflowed(dropped)
                 elif ftype == "exited":
                     saw_exit = True
                     rc = int(frame.get("returncode") or 0)

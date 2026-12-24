@@ -21,7 +21,8 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from compression import zstd
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -46,6 +47,13 @@ _DEFAULT_MAX_ROWS = 50000
 _QUEUE_CAP = 2048
 _BATCH_SIZE = 64
 _POLL_SECONDS = 0.2
+#: F-MEM-4: the writer thread used to exit on its first generic exception --
+#: `_writer_main` caught only to log, then the daemon thread ended and every
+#: later record queued into nobody. Same bounded restart policy as the
+#: request-log writer (8.86.1): this many restarts inside the window, then the
+#: writer parks and says so in `writer_health`.
+_WRITER_MAX_RESTARTS = 5
+_WRITER_RESTART_WINDOW_SECONDS = 60.0
 _PRUNE_EVERY_INSERTS = 100
 _MAX_LIMIT = 500
 _TOP_ERRORS_LIMIT = 10
@@ -56,6 +64,78 @@ _BUSY_TIMEOUT_MS = 5000
 _DEFAULT_MAX_CONTENT_CHARS = 2_000_000
 _CONFIG_JSON_MAX_CHARS = 20000
 _REDACTED = "[REDACTED]"
+
+# -- F-MEM-4: the writer's own health, process-global like the request-log ---
+# writer's counters (8.86.1). Kept here rather than on the store so a store
+# reopened in the same process still reports what the earlier one did.
+_websearch_writer_health_lock = threading.Lock()
+_websearch_writer_restarts = 0
+_websearch_writer_parked = False
+_websearch_writer_last_error: str | None = None
+_websearch_writer_dropped_batches = 0
+_websearch_writer_dropped_rows = 0
+
+
+def _describe_websearch_error(error: BaseException | str) -> str:
+    if isinstance(error, str):
+        return error
+    text = str(error).strip()
+    name = type(error).__name__
+    return f"{name}: {text}" if text else name
+
+
+def websearch_writer_health() -> dict[str, object]:
+    """Restarts, lost batches/rows and the last error of the analytics writer."""
+
+    with _websearch_writer_health_lock:
+        return {
+            "restarts": _websearch_writer_restarts,
+            "parked": _websearch_writer_parked,
+            "dropped_batches": _websearch_writer_dropped_batches,
+            "dropped_rows": _websearch_writer_dropped_rows,
+            "last_error": _websearch_writer_last_error,
+        }
+
+
+def reset_websearch_writer_health() -> None:
+    """Forget the writer's counters. Tests, and a second start in one process."""
+
+    global _websearch_writer_restarts, _websearch_writer_parked
+    global _websearch_writer_last_error
+    global _websearch_writer_dropped_batches, _websearch_writer_dropped_rows
+    with _websearch_writer_health_lock:
+        _websearch_writer_restarts = 0
+        _websearch_writer_parked = False
+        _websearch_writer_last_error = None
+        _websearch_writer_dropped_batches = 0
+        _websearch_writer_dropped_rows = 0
+
+
+def _note_websearch_writer_error(
+    error: BaseException, *, rows: int = 0, batch: bool = False
+) -> str:
+    global _websearch_writer_last_error
+    global _websearch_writer_dropped_batches, _websearch_writer_dropped_rows
+    text = _describe_websearch_error(error)
+    with _websearch_writer_health_lock:
+        _websearch_writer_last_error = text
+        if batch:
+            _websearch_writer_dropped_batches += 1
+        _websearch_writer_dropped_rows += max(0, int(rows))
+    return text
+
+
+def _note_websearch_writer_restart() -> None:
+    global _websearch_writer_restarts
+    with _websearch_writer_health_lock:
+        _websearch_writer_restarts += 1
+
+
+def _note_websearch_writer_parked() -> None:
+    global _websearch_writer_parked
+    with _websearch_writer_health_lock:
+        _websearch_writer_parked = True
+
 
 # Decoded export column name -> actual DB column holding the JSON. The export
 # registry projects "input"/"output"/"provider_config" as the row keys; the
@@ -395,12 +475,29 @@ class WebSearchLogStore:
         self._history_logged_at = 0.0
         self._history_space_mode: int | None = None
         self._space_step_pages = _SPACE_STEP_PAGES_START
+        #: F-MEM-4: records a writer session had dequeued and not yet committed;
+        #: read by the supervisor to count a crashed batch before restarting.
+        self._in_flight_records = 0
         self._writer = threading.Thread(
-            target=self._writer_main,
+            target=self._writer_supervisor,
             name="websearch-log-writer",
             daemon=True,
         )
         self._writer.start()
+
+    def writer_health(self) -> dict[str, Any]:
+        """Whether the writer is alive, what it has dropped, and its restarts.
+
+        F-MEM-4: additive read beside the request-log writer's health. The
+        counters are process-global, like the request-log writer's, so a store
+        reopened in the same process still reports them.
+        """
+
+        return {
+            "writer_alive": bool(self._writer.is_alive()),
+            "dropped": self._dropped,
+            **websearch_writer_health(),
+        }
 
     def retune(
         self, *, max_rows: int, capture_content: bool, max_content_chars: int
@@ -890,7 +987,85 @@ class WebSearchLogStore:
         if not control.done.wait(timeout):
             raise TimeoutError("websearch log writer did not acknowledge in time")
 
+    def _writer_supervisor(self) -> None:
+        """Keep one writer session running for the life of the store (F-MEM-4).
+
+        Before this `_writer_main` was the thread's whole body: an exception it
+        did not expect ended the daemon thread after one log line, and every
+        later record was accepted into a queue nobody drained -- the same
+        silent, permanent loss the request-log writer's supervisor (8.86.1)
+        removed. Each crash is counted (with the batch it lost) and the session
+        restarts under the same bounded-restart window; exhausted or during
+        shutdown, the writer parks and `writer_health` reports it.
+        """
+
+        restarts: list[float] = []
+        while True:
+            try:
+                self._writer_main()
+                return
+            except BaseException as exc:
+                # Deliberately BaseException: a daemon thread that dies on
+                # anything it did not expect is the defect this method exists
+                # to remove.
+                now = time.monotonic()
+                restarts = [
+                    moment
+                    for moment in restarts
+                    if now - moment <= _WRITER_RESTART_WINDOW_SECONDS
+                ]
+                rows = self._in_flight_records
+                self._in_flight_records = 0
+                text = _note_websearch_writer_error(exc, rows=rows, batch=rows > 0)
+                if self._stopping.is_set() or self._closed:
+                    logger.debug(
+                        "websearch analytics writer stopped during shutdown: {}",
+                        text,
+                    )
+                    return
+                if len(restarts) >= _WRITER_MAX_RESTARTS:
+                    _note_websearch_writer_parked()
+                    logger.error(
+                        "websearch analytics writer stopped after {} restarts in "
+                        "{:.0f} s: searches are no longer being logged (last "
+                        "error: {}).",
+                        _WRITER_MAX_RESTARTS,
+                        _WRITER_RESTART_WINDOW_SECONDS,
+                        text,
+                    )
+                    return
+                restarts.append(now)
+                _note_websearch_writer_restart()
+                logger.warning(
+                    "websearch analytics writer crashed and will restart "
+                    "({} of {} restarts in {:.0f} s): {}",
+                    len(restarts),
+                    _WRITER_MAX_RESTARTS,
+                    _WRITER_RESTART_WINDOW_SECONDS,
+                    text,
+                )
+
     def _writer_main(self) -> None:
+        connection = self._connect_writer()
+        try:
+            while True:
+                batch = self._collect_batch()
+                if batch:
+                    self._in_flight_records = sum(
+                        1 for item in batch if not isinstance(item, _Control)
+                    )
+                    self._write_batch(connection, batch)
+                    self._in_flight_records = 0
+                elif self._stopping.is_set():
+                    return
+                else:
+                    # Nothing to write: one bounded step at a time, back to
+                    # the queue the moment a record or a close arrives.
+                    self._run_history_conversion(connection)
+        finally:
+            connection.close()
+
+    def _connect_writer(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._db_path)
         try:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -898,20 +1073,10 @@ class WebSearchLogStore:
             connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
             _ensure_auto_vacuum(connection)
             _initialize_schema(connection)
-            while True:
-                batch = self._collect_batch()
-                if batch:
-                    self._write_batch(connection, batch)
-                elif self._stopping.is_set():
-                    return
-                else:
-                    # Nothing to write: one bounded step at a time, back to
-                    # the queue the moment a record or a close arrives.
-                    self._run_history_conversion(connection)
-        except Exception:
-            logger.exception("websearch analytics writer crashed")
-        finally:
+        except BaseException:
             connection.close()
+            raise
+        return connection
 
     def _collect_batch(
         self,
@@ -1321,7 +1486,7 @@ class WebSearchLogStore:
 
     def _connect_reader(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._db_path)
-        decoded_cache: dict[object, bytes | None] = {}
+        decoded_cache = _DecodedPayloadCache()
         _CONNECTION_PAYLOAD_CACHE[id(connection)] = decoded_cache
         try:
             connection.row_factory = sqlite3.Row
@@ -1745,7 +1910,79 @@ def _payload_text(stored: object) -> str | None:
         return None
 
 
-_CONNECTION_PAYLOAD_CACHE: dict[int, dict[object, bytes | None]] = {}
+#: F-MEM-4: the q= filter's decoded-payload cache is bounded by decoded bytes.
+#: One row's decoded payload can be up to ~2 MB (the default content cap), so
+#: the old unbounded dict per reader connection could hold every matched row
+#: decoded. 32 MiB keeps ~16 worst-case rows or thousands of ordinary ones;
+#: the least recently used rows are evicted past it and a single row larger
+#: than the whole budget is used for the current question but not kept. A miss
+#: re-decodes the row to the identical bytes, so every answer is unchanged.
+_DECODED_PAYLOAD_CACHE_MAX_BYTES = 32 * 1024 * 1024
+#: F-MEM-4: the per-connection (row, needle) -> bool memo beside it is capped
+#: the same way (small entries; 65,536 of them is a dozen needles over a few
+#: thousand rows).
+_MATCH_SEEN_MAX_ENTRIES = 65_536
+
+
+class _DecodedPayloadCache(MutableMapping[object, bytes | None]):
+    """Byte-bounded LRU of decoded search payloads for one reader connection.
+
+    Values are the decoded payload bytes (or ``None`` for a row that does not
+    decode), keyed by row id. A row's payload never changes once written and
+    ids are never reused, so a hit can never be stale; eviction only costs a
+    re-decode of the same bytes.
+    """
+
+    def __init__(self, max_bytes: int | None = None) -> None:
+        limit = _DECODED_PAYLOAD_CACHE_MAX_BYTES if max_bytes is None else max_bytes
+        self._max_bytes = max(1, int(limit))
+        self._entries: OrderedDict[object, bytes | None] = OrderedDict()
+        self._bytes = 0
+
+    @property
+    def held_bytes(self) -> int:
+        return self._bytes
+
+    @staticmethod
+    def _size(value: bytes | None) -> int:
+        return 0 if value is None else len(value)
+
+    def __getitem__(self, key: object) -> bytes | None:
+        value = self._entries[key]
+        self._entries.move_to_end(key)
+        return value
+
+    def __setitem__(self, key: object, value: bytes | None) -> None:
+        if key in self._entries:
+            self._bytes -= self._size(self._entries.pop(key))
+        size = self._size(value)
+        if size > self._max_bytes:
+            # Bigger than the whole budget: decoded for this question only,
+            # never kept (storing it would evict everything else and still
+            # exceed the budget).
+            return
+        self._entries[key] = value
+        self._bytes += size
+        while self._bytes > self._max_bytes and len(self._entries) > 1:
+            _old_key, old_value = self._entries.popitem(last=False)
+            self._bytes -= self._size(old_value)
+
+    def __delitem__(self, key: object) -> None:
+        self._bytes -= self._size(self._entries.pop(key))
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._entries
+
+
+#: One decoded-payload cache per open reader connection (removed by
+#: ``_close_reader``), so what it remembers lives as long as one call.
+_CONNECTION_PAYLOAD_CACHE: dict[int, _DecodedPayloadCache] = {}
 
 
 def _close_reader(connection: sqlite3.Connection) -> None:
@@ -1755,7 +1992,7 @@ def _close_reader(connection: sqlite3.Connection) -> None:
 
 
 def _payload_matcher(
-    decoded_cache: dict[object, bytes | None] | None = None,
+    decoded_cache: _DecodedPayloadCache | None = None,
 ) -> Callable[[object, object, object], int]:
     """A fresh SQL ``mcc_websearch_match(id, output_json, needle)`` for one reader.
 
@@ -1773,7 +2010,7 @@ def _payload_matcher(
     Total, because an exception in a SQL function fails the whole query:
     anything undecodable holds nothing, as the detail shows no payload.
     """
-    seen: dict[tuple[object, str], int] = {}
+    seen: OrderedDict[tuple[object, str], int] = OrderedDict()
 
     def match(row_id: object, value: object, needle: object) -> int:
         if not isinstance(value, bytes) or not isinstance(needle, str):
@@ -1800,6 +2037,10 @@ def _payload_matcher(
                         decoded_cache[row_id] = data
                     found = int(needle.encode("utf-8").lower() in data.lower())
             seen[key] = found
+            if len(seen) > _MATCH_SEEN_MAX_ENTRIES:
+                seen.popitem(last=False)
+        else:
+            seen.move_to_end(key)
         return found
 
     return match

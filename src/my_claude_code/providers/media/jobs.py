@@ -18,7 +18,8 @@ media route-health books; a success clears them. What differs, by design:
 """
 
 import contextlib
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from urllib.parse import urlsplit
 
 import httpx
@@ -64,11 +65,28 @@ class PinnedMediaClient:
         key_index: int,
         state: CredentialRotationState | None,
         health: RouteHealthRegistry,
+        release: Callable[[], None] | None = None,
     ) -> None:
         self._leaf = leaf
         self._key_index = key_index
         self._state = state
         self._health = health
+        #: F-MEM-3: the registry's lease on the node this leaf lives in. Held
+        #: until ``release()``, so a rebuild never closes the stack under a job.
+        self._release_lease = release
+        self._release_lock = threading.Lock()
+        self._released = False
+
+    async def release(self) -> None:
+        """Give the stack's lease back; safe to call more than once."""
+
+        with self._release_lock:
+            if self._released:
+                return
+            self._released = True
+        callback = self._release_lease
+        if callback is not None:
+            callback()
 
     @property
     def key_index(self) -> int:

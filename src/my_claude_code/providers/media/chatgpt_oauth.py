@@ -100,6 +100,7 @@ from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .adapters import build_wire_body
 from .leaf import MediaLeaf, surfaces_serve
+from .leases import MediaLeases, leased_stream
 from .recovery import apply_media_preflight
 
 _KEPT_HEADERS = ("content-type", "x-request-id", "request-id")
@@ -172,6 +173,8 @@ class ChatGPTOAuthMediaNode:
                     **leg_pool_kwargs(config.http_keepalive_expiry),
                 )
             )
+        # F-MEM-3: retired by the registry; closed once no stream holds a lease.
+        self._leases = MediaLeases(self.cleanup, name=f"media:{provider_id}")
 
     @property
     def credential_label(self) -> str | None:
@@ -218,7 +221,9 @@ class ChatGPTOAuthMediaNode:
     ) -> AsyncIterator[MediaChunk]:
         if self._proxy_label:
             record_proxy(self._dial_label())
-        return self._execute(attempt, request_id=request_id)
+        return leased_stream(
+            self._leases, self._execute(attempt, request_id=request_id)
+        )
 
     def _dial_label(self) -> str:
         if self._proxy_label != DIRECT_PROXY_LABEL:

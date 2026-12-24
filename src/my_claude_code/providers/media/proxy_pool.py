@@ -94,6 +94,7 @@ from my_claude_code.providers.runtime.exit_rotation import (
 from my_claude_code.providers.runtime.proxy_rotating import proxy_reachability_failure
 
 from .leaf import MediaLeaf, MediaNode
+from .leases import MediaLeases, leased_stream
 
 #: Media's own reachability bench. Same ladder as chat's, separate records.
 MEDIA_PROXY_REACHABILITY = ReachabilityLedger()
@@ -544,6 +545,10 @@ class MediaProxyPool:
         self._direct_index = len(self._labels)
         #: "Keep trying exits until one answers" (7.81.0), as chat's pool.
         self._until_served = bool(getattr(plan, "until_served", False))
+        # F-MEM-3: retired by the registry; closed once no stream holds a lease.
+        self._leases = MediaLeases(
+            self.cleanup, name=f"media-proxy-pool:{provider_id or self._name}"
+        )
 
     @property
     def state(self) -> MediaProxyRotationState:
@@ -634,7 +639,9 @@ class MediaProxyPool:
     def execute(
         self, attempt: MediaAttempt, *, request_id: str | None = None
     ) -> AsyncIterator[MediaChunk]:
-        return self._execute_with_rotation(attempt, request_id=request_id)
+        return leased_stream(
+            self._leases, self._execute_with_rotation(attempt, request_id=request_id)
+        )
 
     def _scope_credential(self) -> str | None:
         if self._plan.scope != "credential":

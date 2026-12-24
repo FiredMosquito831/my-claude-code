@@ -95,6 +95,10 @@ class MediaJobClient(Protocol):
         """Open the finished file: the declared ``operation``'s path, else ``url``."""
         ...
 
+    async def release(self) -> None:
+        """Give back the lease on the stack this job is pinned to; idempotent."""
+        ...
+
 
 class MediaRuntimePort(Protocol):
     """The process-wide owner of every provider's media stack."""

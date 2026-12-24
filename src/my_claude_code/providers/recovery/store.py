@@ -84,6 +84,15 @@ _ANTHROPIC_THINKING_FIELD = "thinking"
 #: within the same second.
 FLUSH_DEBOUNCE_SECONDS = 5.0
 
+#: F-MEM-4: the longest a synchronous ``flush()`` -- called on the event loop
+#: by the admin probes -- waits for a debounced write already in flight before
+#: giving up *this* attempt. A local atomic write is a few milliseconds; 2 s is
+#: generous for a slow disk under load and short enough that a stalled write
+#: cannot hold the loop for its whole duration. Giving up never drops the
+#: facts: they stay in memory marked dirty and the debounce task (or the next
+#: flush / ``close``) writes the same document.
+FLUSH_WRITE_WAIT_SECONDS = 2.0
+
 
 class LearnedFactStore:
     """Every learned fact this process holds, and how they reach the disk."""
@@ -93,9 +102,11 @@ class LearnedFactStore:
         *,
         path: Path | None = None,
         flush_debounce_seconds: float = FLUSH_DEBOUNCE_SECONDS,
+        flush_wait_seconds: float = FLUSH_WRITE_WAIT_SECONDS,
     ) -> None:
         self._path = path
         self._debounce = max(0.0, flush_debounce_seconds)
+        self._flush_wait = max(0.0, flush_wait_seconds)
         # Owned by the event loop: every write below runs on it, and a worker
         # thread is only ever handed an immutable snapshot of it.
         self._facts: dict[tuple[str, str, str, str], LearnedFact] = {}
@@ -505,7 +516,7 @@ class LearnedFactStore:
         if write.result() is None:
             self._dirty = True
 
-    def _wait_for_the_write_in_flight(self) -> None:
+    def _wait_for_the_write_in_flight(self) -> bool:
         """Let a debounced write finish before this flush writes its own.
 
         The worker holds an OLDER snapshot of the same document. Without this
@@ -517,13 +528,31 @@ class LearnedFactStore:
         the worker's thread just before the asyncio future can complete. That
         wait is bounded by one local file write, which is what the flush's own
         write costs.
+
+        F-MEM-4: the wait is now bounded by :data:`FLUSH_WRITE_WAIT_SECONDS`
+        (``flush_wait_seconds``) instead of waiting forever on the event loop.
+        Returns True when no write is in flight (or it finished in time) and
+        the caller may write; on timeout it returns False after marking the
+        store dirty and arranging another flush, so the facts are never
+        dropped -- only this synchronous write waits for a later one.
         """
 
         if self._write_in_flight is None:
-            return
+            return True
         finished = self._write_finished_event
-        if finished is not None:
-            finished.wait()
+        if finished is None:
+            return True
+        if finished.wait(self._flush_wait):
+            return True
+        self._dirty = True
+        logger.warning(
+            "LEARNED FACTS: the write in flight to {} did not finish within "
+            "{:.1f} s; the change stays pending for the next flush",
+            self._path,
+            self._flush_wait,
+        )
+        self.schedule_flush()
+        return False
 
     def flush(self) -> bool:
         """Write the document now, if anything changed. Never raises.
@@ -533,7 +562,8 @@ class LearnedFactStore:
         rather than the fact being dropped until something else is learned.
         """
 
-        self._wait_for_the_write_in_flight()
+        if not self._wait_for_the_write_in_flight():
+            return False
         snapshot = self._take_snapshot()
         if snapshot is None:
             return False
@@ -556,6 +586,13 @@ class LearnedFactStore:
         )
         for key, _fact in ordered[:surplus]:
             del self._facts[key]
+        # F-MEM-4: an evicted row must stop being applied too. Before this the
+        # handed-out RecoveryMemory kept the evicted fact (a cap, a refused
+        # field, a set membership) until a forget or a restart, while the store
+        # no longer held the row it came from. Rebuild the memories from what
+        # remains -- the same resync forget already runs, so every non-evicted
+        # fact answers exactly as a freshly populated memory does.
+        self._resync_memories()
         logger.warning(
             "LEARNED FACTS: at the {}-row ceiling; evicted {} least recently "
             "confirmed row(s)",
