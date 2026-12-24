@@ -16,7 +16,13 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from pathlib import Path
 from typing import Any
 
@@ -708,7 +714,7 @@ class SidecarPtyClient:
     def _finish_subscribers(self) -> None:
         self._subscribers.finish()
 
-    async def subscribe(self) -> AsyncIterator[bytes]:
+    async def subscribe(self) -> AsyncGenerator[bytes]:
         with self._lock:
             initial = b"".join(self._scrollback)
             already_closed = self._closed

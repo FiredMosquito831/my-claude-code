@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
 from loguru import logger
@@ -119,7 +119,7 @@ class PtySubscribers:
             with contextlib.suppress(asyncio.QueueFull):
                 sub.queue.put_nowait(None)
 
-    async def stream(self, sub: _Subscriber) -> AsyncIterator[bytes]:
+    async def stream(self, sub: _Subscriber) -> AsyncGenerator[bytes]:
         """Yield a subscriber's queued chunks, then raise on any gap.
 
         Every chunk that did make it into the bounded queue is still delivered;
@@ -374,7 +374,7 @@ class PtySession:
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._subscribers.finish)
 
-    async def subscribe(self) -> AsyncIterator[bytes]:
+    async def subscribe(self) -> AsyncGenerator[bytes]:
         with self._lock:
             initial = b"".join(self._scrollback)
             already_closed = self._closed

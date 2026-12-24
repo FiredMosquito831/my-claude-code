@@ -127,7 +127,9 @@ def test_skip_set_cache_clears_past_the_byte_budget_and_still_answers(
         connection.commit()
         first = store._skip_sets(connection, {1})
         assert len(first[1]) == 1
-        assert set(first[1][0]) == set(_parse_skip_set(set_text(1))[0])
+        expected = _parse_skip_set(set_text(1))
+        assert expected is not None
+        assert set(first[1][0]) == set(expected[0])
         assert 1 in store._skip_set_cache
         cached_size = _retained_bytes(store._skip_set_cache[1])
         assert store._skip_set_cache_bytes == cached_size

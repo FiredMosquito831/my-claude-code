@@ -71,7 +71,11 @@ def test_a_pty_session_subscriber_queue_is_bounded_and_overflow_is_explicit() ->
         session = PtySession()
         session._loop = asyncio.get_running_loop()
         iterator = session.subscribe()
-        pending = asyncio.create_task(anext(iterator))
+
+        async def _next() -> bytes:
+            return await anext(iterator)
+
+        pending = asyncio.create_task(_next())
         await asyncio.sleep(0)  # the subscription is registered and waiting
         chunks = [f"line-{index:04d}\n".encode() for index in range(1100)]
         for chunk in chunks:

@@ -16,6 +16,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 
@@ -28,7 +29,7 @@ from my_claude_code.core.request_log import (
 )
 
 
-def _record(record_id: str, **fields: object) -> RequestRecord:
+def _record(record_id: str, **fields: Any) -> RequestRecord:
     return RequestRecord(
         id=record_id, endpoint="/v1/messages", protocol="anthropic", **fields
     )

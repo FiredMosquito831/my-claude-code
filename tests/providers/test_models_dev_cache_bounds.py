@@ -225,7 +225,7 @@ def test_cross_provider_match_cache_is_bounded_per_generation_with_same_answers(
     }
     assert all(match is not None for match in matches.values())
     cached = models_dev._cross_provider_match_cache[path]
-    entries = cached[1]
+    entries = cached.entries
     # Oldest evicted: only the two newest remain under the entry cap.
     assert list(entries) == [
         ("custom_x", "shared-model-2"),
@@ -235,7 +235,7 @@ def test_cross_provider_match_cache_is_bounded_per_generation_with_same_answers(
     models_dev._cross_provider_match_cache.clear()
     again = models_dev.cross_provider_match("custom_x", "shared-model-1", path)
     assert again == matches["shared-model-1"]
-    assert list(models_dev._cross_provider_match_cache[path][1]) == [
+    assert list(models_dev._cross_provider_match_cache[path].entries) == [
         ("custom_x", "shared-model-1")
     ]
     # A new generation of the same path starts a fresh bounded map.
@@ -245,9 +245,9 @@ def test_cross_provider_match_cache_is_bounded_per_generation_with_same_answers(
     refreshed = models_dev.cross_provider_match("custom_x", "shared-model-1", path)
     assert refreshed is not None
     fresh_cached = models_dev._cross_provider_match_cache[path]
-    assert fresh_cached[0] == models_dev._cache_mtime(path)
-    assert fresh_cached[0] != cached[0]
-    assert list(fresh_cached[1]) == [("custom_x", "shared-model-1")]
+    assert fresh_cached.mtime == models_dev._cache_mtime(path)
+    assert fresh_cached.mtime != cached.mtime
+    assert list(fresh_cached.entries) == [("custom_x", "shared-model-1")]
     # Byte cap beside the entry cap: a tiny budget keeps only the newest entry.
     models_dev._cross_provider_match_cache.clear()
     monkeypatch.setattr(models_dev, "_CROSS_PROVIDER_MATCH_CACHE_MAX", 4096)
@@ -256,7 +256,7 @@ def test_cross_provider_match_cache_is_bounded_per_generation_with_same_answers(
     second_match = models_dev.cross_provider_match("custom_x", "shared-model-2", path)
     assert first_match is not None
     assert second_match is not None
-    tiny = models_dev._cross_provider_match_cache[path][1]
+    tiny = models_dev._cross_provider_match_cache[path].entries
     assert list(tiny) == [("custom_x", "shared-model-2")]
     models_dev._cross_provider_match_cache.clear()
     assert (

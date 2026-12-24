@@ -15,6 +15,8 @@ import weakref
 from typing import Any
 
 import httpx
+import pytest
+from fastapi.responses import JSONResponse
 
 from my_claude_code.api.media_video_routes import _client_for
 from my_claude_code.application.media.executor import MediaExecutor
@@ -47,7 +49,8 @@ def _ok(request: httpx.Request) -> httpx.Response:
 
 
 def _leases(node: object) -> Any:
-    return getattr(node, "_leases")
+    typed: Any = node
+    return typed._leases
 
 
 async def _wait_closed(leases: Any, timeout: float = 5.0) -> None:
@@ -131,10 +134,14 @@ def test_an_in_flight_stream_keeps_its_stack_open_across_a_rebuild() -> None:
         ref = weakref.ref(node)
         del node
 
-        stream = MediaExecutor(registry.resolver(settings)).execute(
+        stream: Any = MediaExecutor(registry.resolver(settings)).execute(
             plan, request_id="req-in-flight"
         )
-        pending = asyncio.create_task(anext(stream))
+
+        async def _first_chunk() -> object:
+            return await anext(stream)
+
+        pending = asyncio.create_task(_first_chunk())
         await asyncio.wait_for(started.wait(), 5.0)
         # The request is on the wire through the old stack: a rebuild retires
         # it, and it must NOT be closed while the stream is still using it.
@@ -159,7 +166,8 @@ def test_an_in_flight_stream_keeps_its_stack_open_across_a_rebuild() -> None:
         await registry.drain_retired()
         assert leases.closed is True
         assert registry._retired == []
-        del rebuilt, leases, stream, pending, plan, request
+        stream = None
+        del rebuilt, leases, pending, plan, request
         gc.collect()
         await asyncio.sleep(0)
         gc.collect()
@@ -235,7 +243,8 @@ def test_client_for_hands_out_a_leased_job_client() -> None:
             "proxy_label": None,
         }
         client = _client_for(settings, registry, job)
-        assert not isinstance(client, httpx.Response)
+        if isinstance(client, JSONResponse):
+            pytest.fail(f"a job client was expected, got {client.status_code}")
         assert leases.active == 1
         await client.release()
         assert leases.active == 0
