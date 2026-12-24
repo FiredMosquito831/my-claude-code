@@ -17,6 +17,7 @@ arbitrary path, because an admin API that writes JSON anywhere on the box is a
 different and much larger thing than a settings editor.
 """
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -152,6 +153,12 @@ async def get_claude_config_document(
     target = _resolve_target(path)
     document = load_document(target)
     values = read_values(document) if document.parsed else {}
+    # Discovery is the slow half and must not run on the event loop: on Windows
+    # it can shell out to `wsl.exe --list --quiet` (bounded at 5 s, 30 s TTL)
+    # under a lock and then probe UNC paths per WSL distribution, and on a
+    # native Linux/macOS host it walks the home directories. Same function,
+    # same complete result, on a worker thread.
+    candidates = await asyncio.to_thread(_discovered_settings_paths)
 
     return {
         "path": document.path,
@@ -160,10 +167,16 @@ async def get_claude_config_document(
         "error": document.error,
         "is_default": target == claude_settings_path(),
         "default_path": str(claude_settings_path()),
-        "candidates": [entry.path for entry in discover_settings_files()],
+        "candidates": candidates,
         "values": values,
         "managed_overrides": managed_overrides(sorted(values)),
     }
+
+
+def _discovered_settings_paths() -> list[str]:
+    """Every discovered settings file path, in discovery order."""
+
+    return [entry.path for entry in discover_settings_files()]
 
 
 @router.post("/admin/api/claude-config/plan")

@@ -2633,7 +2633,7 @@ async def test_onboarding_state_gathers_subchecks_concurrently(
 
 
 def test_admin_config_gathers_subcalls_and_reuses_values(monkeypatch, tmp_path) -> None:
-    """get_admin_config runs _config_response, recent_wire_surfaces, and load_value_state concurrently and reuses values."""
+    """get_admin_config runs the config payload builder, recent_wire_surfaces, and load_value_state concurrently and reuses values."""
 
     import threading
 
@@ -2642,7 +2642,7 @@ def test_admin_config_gathers_subcalls_and_reuses_values(monkeypatch, tmp_path) 
     _set_home(monkeypatch, tmp_path)
     app = create_test_app()
     services = app.state.services
-    real_config_response = admin_routes._config_response
+    real_config_response = admin_routes._config_response_unattached
     real_load_value_state = admin_routes.load_value_state
     real_recent_surfaces = services.admin.recent_wire_surfaces
     real_route_status = admin_routes._route_status
@@ -2689,7 +2689,9 @@ def test_admin_config_gathers_subcalls_and_reuses_values(monkeypatch, tmp_path) 
         finally:
             in_route_status = False
 
-    monkeypatch.setattr(admin_routes, "_config_response", slow_config_response)
+    monkeypatch.setattr(
+        admin_routes, "_config_response_unattached", slow_config_response
+    )
     monkeypatch.setattr(services.admin, "recent_wire_surfaces", slow_recent_surfaces)
     monkeypatch.setattr(admin_routes, "load_value_state", slow_load_value_state)
     monkeypatch.setattr(admin_routes, "_route_status", tracked_route_status)

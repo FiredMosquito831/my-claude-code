@@ -42,16 +42,37 @@ from my_claude_code.application.proxy_check import (
 )
 from my_claude_code.application.proxy_health_store import (
     flush_health,
+    health_flush_pending,
     take_early_confirms,
 )
-from my_claude_code.application.proxy_speed_store import flush_speed
+from my_claude_code.application.proxy_speed_store import (
+    flush_speed,
+    speed_flush_pending,
+)
 from my_claude_code.config.constants import (
     PROXY_CHECK_CONFIRM_ATTEMPTS_DEFAULT,
     PROXY_CHECK_CONFIRM_SPACING_SECONDS_DEFAULT,
 )
-from my_claude_code.config.proxy_chains import load_proxy_chains
+from my_claude_code.config.proxy_chains import ProxyChains, current_proxy_chains
 from my_claude_code.core.proxy_rotation import PROXY_REACHABILITY
 from my_claude_code.runtime.timer_rearm import RearmableTimer
+
+
+def _timer_chain_store() -> ProxyChains | None:
+    """The chain table for a timer read, or ``None`` when the store is unreadable.
+
+    Reads through :func:`current_proxy_chains`, the mtime-keyed cache the event
+    loop's provider building already uses, so a tick with no store change does
+    not re-read and re-parse the file from disk. An unreadable store -- one that
+    cannot be read or parsed -- answers ``None`` here, the same empty answer
+    ``load_proxy_chains`` gave these timers (``ProxyChains(unreadable=...)`` with
+    no chains or proxies): the cached stand-in carries the table read before it,
+    which a timer must not probe against when the file now says something else.
+    """
+
+    store = current_proxy_chains()
+    return None if store.unreadable else store
+
 
 #: Floor under the configured interval. One sweep is one HEAD request per
 #: address to a provider's own host; a mistyped ``1`` against a twelve-entry
@@ -326,21 +347,30 @@ class ProxyHealthTimer:
         a caller that wants the answer, like a test, awaits it here.
         """
 
-        await asyncio.to_thread(flush_health)
+        # Both flushes are dispatched only when there is something to write:
+        # an empty flush wrote nothing before either, it just paid a worker
+        # round trip twice every tick.
+        if health_flush_pending():
+            await asyncio.to_thread(flush_health)
         # The speed ledger rides the same beat (7.54.0): written only when a
         # sample arrived since the last tick, never from the request path.
-        await asyncio.to_thread(flush_speed)
+        if speed_flush_pending():
+            await asyncio.to_thread(flush_speed)
         early_labels = take_early_confirms()
         if not self._enabled():
             return 0
         settings = self._settings()
         try:
-            store = await asyncio.to_thread(load_proxy_chains)
+            store = await asyncio.to_thread(_timer_chain_store)
         except Exception as exc:  # pragma: no cover - a read failure is logged
             logger.debug(
                 "Proxy health re-probe could not read the store: exc_type={}",
                 type(exc).__name__,
             )
+            return 0
+        if store is None:
+            # An unreadable store has no chains to re-probe, exactly like the
+            # empty table ``load_proxy_chains`` returned for it.
             return 0
         targets = check_targets(settings, store, enabled_only=True)
         providers = check_target_providers(settings, store, enabled_only=True)
@@ -419,12 +449,16 @@ class ProxyHealthTimer:
     ) -> int:
         """One round for every due address. Returns how many were checked."""
 
-        store = await asyncio.to_thread(load_proxy_chains)
-        self._in_round = {
-            store.ledger_label(proxy_id)
-            for proxy_id in due
-            if store.proxies.get(proxy_id) is not None
-        }
+        store = await asyncio.to_thread(_timer_chain_store)
+        self._in_round = (
+            set()
+            if store is None
+            else {
+                store.ledger_label(proxy_id)
+                for proxy_id in due
+                if store.proxies.get(proxy_id) is not None
+            }
+        )
         # Both of the operator's check settings reach the re-probe (7.52.2).
         # Before, the timeout was the module constant -- ten seconds whatever
         # ``PROXY_CHECK_TIMEOUT_SECONDS`` said -- and the concurrency was

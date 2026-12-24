@@ -98,6 +98,18 @@ def _take_dirty() -> set[str]:
     return taken
 
 
+def health_flush_pending() -> bool:
+    """Whether a bench change is waiting for the next ``flush_health``.
+
+    Cheap and side-effect-free, so the health re-prober's 30 s tick can skip
+    dispatching an empty flush to a worker thread (the flush itself already
+    returns 0 at once when there is nothing to write).
+    """
+
+    with _DIRTY_LOCK:
+        return bool(_DIRTY)
+
+
 def _label_for(store: ProxyChains, proxy_id: str) -> str:
     # The store's ledger label (7.89.0): what the running legs are keyed on,
     # including the credential digest that tells colliding addresses apart.
@@ -211,6 +223,7 @@ def _iso(wall: float) -> str:
 __all__ = [
     "arm_health_from_store",
     "flush_health",
+    "health_flush_pending",
     "install_listener",
     "note_changed",
     "remove_listener",

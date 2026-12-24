@@ -3,6 +3,7 @@
 import asyncio
 import dataclasses
 import ipaddress
+import json
 import os
 import sys
 import threading
@@ -25,6 +26,7 @@ from fastapi import (
     Request,
     Response,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -103,6 +105,7 @@ from my_claude_code.application.model_metadata import (
 )
 from my_claude_code.application.release_updates import (
     get_release_status,
+    get_release_status_cached,
     perform_upgrade,
 )
 from my_claude_code.application.search_jobs import (
@@ -990,6 +993,23 @@ def _chatgpt_oauth_websearch_summary(
 
 
 def _config_response() -> dict[str, Any]:
+    """The config payload with the basic endpoint readouts attached.
+
+    What a caller with no live services gets -- the test fixtures, the
+    contract tests and cold tooling that ask for the payload on its own: the
+    same payload ``/admin/api/config`` serves, with each provider's
+    ``endpoint_summary`` and ``cache_affinity_policy`` attached from the
+    defaults (no cached models, no observed surfaces). The route itself calls
+    :func:`_config_response_unattached` and attaches once, with the live
+    context, on a worker thread (:func:`_attach_admin_provider_status`).
+    """
+
+    payload = _config_response_unattached()
+    _attach_provider_status_endpoints(payload)
+    return payload
+
+
+def _config_response_unattached() -> dict[str, Any]:
     """The admin config payload, plus the tier alias each route answers to.
 
     ``config`` is a leaf package -- it imports nothing else in this tree
@@ -998,6 +1018,10 @@ def _config_response() -> dict[str, Any]:
     ``load_config_response``. It is joined on here instead, in the layer that
     is allowed to see both, rather than mirrored into ``config`` where the two
     copies would be free to drift.
+
+    Runs on a worker thread. The per-provider endpoint readouts are NOT
+    attached here: the route attaches them once, on a worker, through
+    :func:`_attach_admin_provider_status`.
     """
 
     payload = load_config_response()
@@ -1038,7 +1062,6 @@ def _config_response() -> dict[str, Any]:
             "key_health": oauth_summary["key_health"],
         }
     }
-    _attach_provider_status_endpoints(payload)
     # The refusal rules the dashboard's own cache-affinity validation mirrors
     # (8.89.0): sent once per payload rather than per provider card.
     affinity_validation = affinity_validation_payload()
@@ -1049,6 +1072,30 @@ def _config_response() -> dict[str, Any]:
     affinity_validation["preset_support_labels"] = affinity_preset_support_labels()
     payload["cache_affinity_validation"] = affinity_validation
     return payload
+
+
+def _attach_admin_provider_status(
+    payload: dict[str, Any],
+    services: ApiServices,
+    recent_surfaces: Mapping[str, Any],
+) -> None:
+    """Attach every provider's endpoint readouts with the live context.
+
+    Runs on a worker thread: ``_attach_provider_status_endpoints`` costs ~10-60
+    ms warm over the configured providers (endpoint summaries 6.3-45 ms, the
+    cache-affinity policy ~4.5 ms), and its inputs -- the cached model ids and
+    the learned facts -- are read from the runtime here too, never on the
+    event loop. Attached exactly once per request, overwriting nothing: the
+    route's payload came from :func:`_config_response_unattached`.
+    """
+
+    _attach_provider_status_endpoints(
+        payload,
+        cached_models=services.admin.cached_model_ids(),
+        observed_by_provider=recent_surfaces.get("by_provider"),
+        learned=services.admin.learned_facts_by_model(),
+        unlabeled_by_provider=recent_surfaces.get("unlabeled_by_provider"),
+    )
 
 
 def _attach_provider_status_endpoints(
@@ -1172,16 +1219,14 @@ async def get_admin_config(
 ):
     require_loopback_admin(request)
     payload, recent_surfaces, values = await asyncio.gather(
-        asyncio.to_thread(_config_response),
+        asyncio.to_thread(_config_response_unattached),
         asyncio.to_thread(services.admin.recent_wire_surfaces),
         asyncio.to_thread(load_value_state),
     )
-    _attach_provider_status_endpoints(
-        payload,
-        cached_models=services.admin.cached_model_ids(),
-        observed_by_provider=recent_surfaces.get("by_provider"),
-        learned=services.admin.learned_facts_by_model(),
-        unlabeled_by_provider=recent_surfaces.get("unlabeled_by_provider"),
+    # Attached once, on a worker: the payload builder never attaches for this
+    # route, and neither the readouts nor their inputs run on the event loop.
+    await asyncio.to_thread(
+        _attach_admin_provider_status, payload, services, recent_surfaces
     )
     payload["route_status"] = await _route_status(payload, services, values=values)
     return payload
@@ -1305,13 +1350,35 @@ def _bounded_query(
 
 @router.get("/admin/api/providers/local-status")
 async def local_provider_status(request: Request):
+    """Probe every local provider at once, on one reused client.
+
+    Three probes that used to run one after another, each with a client of its
+    own -- on Windows a refused connection on a closed loopback port takes
+    ~1.2 s, so three of them made this route ~3.9 s and the page waited for it.
+    The config read (sync, ~7-107 ms) ran on the event loop too. Now the config
+    is read on a worker, one ``httpx.AsyncClient`` per request -- the same
+    ``timeout=1.5`` it always had, no cut -- is entered once and shared by the
+    three probes running concurrently; they answer in the order they always
+    did, with the same shapes.
+    """
+
     require_loopback_admin(request)
-    config = load_config_response()
+    config = await asyncio.to_thread(load_config_response)
     values = {field["key"]: field["value"] for field in config["fields"]}
-    checks = []
-    for provider_id, path in LOCAL_PROVIDER_PATHS.items():
-        base_url = _local_provider_url(provider_id, values)
-        checks.append(await _check_local_provider(provider_id, base_url, path))
+    async with httpx.AsyncClient(timeout=1.5) as client:
+        checks = list(
+            await asyncio.gather(
+                *(
+                    _check_local_provider(
+                        client,
+                        provider_id,
+                        _local_provider_url(provider_id, values),
+                        path,
+                    )
+                    for provider_id, path in LOCAL_PROVIDER_PATHS.items()
+                )
+            )
+        )
     return {"providers": checks}
 
 
@@ -2287,6 +2354,116 @@ def _models_page_payload(services: ApiServices) -> dict[str, Any]:
     )
 
 
+def _render_json_response_body(payload: Any) -> bytes:
+    """The exact body ``JSONResponse.render`` builds for a payload dict."""
+
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=None,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+#: A list or tuple with more entries than this, or holding any container, is
+#: serialised item by item in ``_encode_native_json``; a shorter flat one is
+#: one ``json.dumps`` call. Small enough that no single C call holds the GIL
+#: for more than a few milliseconds on a multi-megabyte page.
+_JSON_CHUNK_SPLIT_AT = 16
+
+
+def _json_piece(value: Any) -> bytes:
+    """One ``json.dumps`` call in the shape ``JSONResponse.render`` uses."""
+
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=None,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _encode_native_json(payload: Any) -> bytes:
+    """Serialise a JSON-native payload in a few ``json.dumps`` pieces.
+
+    Byte-identical to one ``json.dumps(payload, ensure_ascii=False,
+    allow_nan=False, separators=(",", ":"))``, because every piece uses that
+    same encoder and the separators are joined the way the encoder joins them:
+    a top-level dict's entries are split, and a top-level list -- the Models
+    page's ``providers`` -- has each of its entries serialised on its own, so
+    a C call that holds the GIL covers one provider rather than the whole
+    multi-megabyte page. A dict key is quoted the way the encoder quotes it
+    (strings as strings; int, float, bool and None keys as their quoted JSON
+    spelling, which is what ``json.dumps`` does to non-string keys); anything
+    the direct encoder cannot spell (a set, a path, an enum, a dataclass, an
+    unsupported key type) raises ``TypeError`` so the caller falls back to the
+    ``jsonable_encoder`` pass FastAPI runs.
+    """
+
+    if not isinstance(payload, dict) or not payload:
+        return _json_piece(payload)
+    pieces: list[bytes] = []
+    for key, value in payload.items():
+        if type(key) is str:
+            key_json = _json_piece(key)
+        elif key is None or type(key) in (int, bool, float):
+            key_json = b'"' + _json_piece(key) + b'"'
+        else:
+            raise TypeError("keys must be str, int, float, bool or None")
+        if isinstance(value, list | tuple) and (
+            len(value) > _JSON_CHUNK_SPLIT_AT
+            or any(isinstance(item, dict | list | tuple) for item in value)
+        ):
+            value_json = b"[" + b",".join(_json_piece(item) for item in value) + b"]"
+        else:
+            value_json = _json_piece(value)
+        pieces.append(key_json + b":" + value_json)
+    return b"{" + b",".join(pieces) + b"}"
+
+
+def _models_page_json_body(payload: Any) -> bytes:
+    """Encode the Models page payload exactly as FastAPI's default path would.
+
+    FastAPI runs ``jsonable_encoder`` over a handler's returned dict and then
+    ``JSONResponse.render``. For a payload that is already JSON-native that
+    first pass is a no-op except for tuples (which ``json.dumps`` spells the
+    same) and ``_sa``-prefixed keys (which it drops) -- so the direct encoder
+    is byte-identical whenever it succeeds and no ``_sa`` key is present in
+    the text (a plain byte search). Anything else -- a set, path, enum,
+    dataclass, model or bytes value that raises ``TypeError``, or an ``_sa``
+    marker -- takes the same encoder pass FastAPI would run. A NaN or
+    infinity still raises ``ValueError`` from the encoder as the render pass
+    always did.
+    """
+
+    try:
+        body = _encode_native_json(payload)
+    except TypeError:
+        body = None
+    if body is None or b'"_sa' in body:
+        body = _render_json_response_body(jsonable_encoder(payload))
+    return body
+
+
+def _models_page_response(services: ApiServices) -> Response:
+    """The Models page payload as the finished response, built on the worker.
+
+    Runs on a worker thread (see the ``to_thread`` call sites), like the payload
+    itself. Returning the payload dict would leave FastAPI to apply
+    ``jsonable_encoder`` and ``JSONResponse.render`` to it on the event loop --
+    measured at ~442 ms on a 2.78 MB synthetic payload (and ~0.85-0.9 s at the
+    real 5.5 MB), holding the loop for that long. Both passes run here instead,
+    on the exact dict just built (one snapshot), and the loop only awaits the
+    finished ``Response``. The body bytes and the ``application/json`` content
+    type are the ones FastAPI would have sent for the returned dict.
+    """
+
+    body = _models_page_json_body(_models_page_payload(services))
+    return Response(content=body, media_type="application/json")
+
+
 @router.get("/admin/api/model-admin")
 async def model_admin_page(
     request: Request,
@@ -2300,7 +2477,7 @@ async def model_admin_page(
     """
 
     require_loopback_admin(request)
-    return await asyncio.to_thread(_models_page_payload, services)
+    return await asyncio.to_thread(_models_page_response, services)
 
 
 #: The longest model reference the knowledge route reads (7.86.0). Longer than
@@ -2950,7 +3127,7 @@ async def save_model_override_row(
         updates=payload.updates,
     )
     await asyncio.to_thread(save_model_overrides, updated)
-    return await asyncio.to_thread(_models_page_payload, services)
+    return await asyncio.to_thread(_models_page_response, services)
 
 
 @router.post("/admin/api/model-admin/surface")
@@ -2991,7 +3168,7 @@ async def save_model_surface_override(
         current_model_overrides(), key=key, surface=surface
     )
     await asyncio.to_thread(save_model_overrides, updated)
-    return await asyncio.to_thread(_models_page_payload, services)
+    return await asyncio.to_thread(_models_page_response, services)
 
 
 def commit_preferred_surface(
@@ -3054,7 +3231,7 @@ async def save_preferred_surface_override(
         key=payload.key,
         surface=payload.surface,
     )
-    return await asyncio.to_thread(_models_page_payload, services)
+    return await asyncio.to_thread(_models_page_response, services)
 
 
 _HARNESS_SURFACE_WRITE_LOCK = threading.Lock()
@@ -3094,8 +3271,17 @@ async def models(
     request: Request,
     services: ApiServices = Depends(get_services),
 ):
+    """The pickers' model list, built on a worker (F-SW-7).
+
+    ``_model_options`` resolves the kind ladder for every configured,
+    discovered and media-rail ref -- pure Python over the catalogue, the kind
+    lookups and the live catalogues -- and used to run inline on the event
+    loop. Same output, same dict, on the worker that builds every other admin
+    payload.
+    """
+
     require_loopback_admin(request)
-    return _model_options(services)
+    return await asyncio.to_thread(_model_options, services)
 
 
 @router.get("/admin/api/models/status")
@@ -3703,7 +3889,7 @@ async def refresh_models(
 ):
     require_loopback_admin(request)
     result = await services.admin.refresh_models()
-    return _model_options(services, refresh_result=result)
+    return await asyncio.to_thread(_model_options, services, refresh_result=result)
 
 
 def _model_options(
@@ -3787,7 +3973,7 @@ def _local_provider_url(provider_id: str, values: dict[str, str]) -> str:
 
 
 async def _check_local_provider(
-    provider_id: str, base_url: str, path: str
+    client: httpx.AsyncClient, provider_id: str, base_url: str, path: str
 ) -> dict[str, Any]:
     clean_url = base_url.strip().rstrip("/")
     if not clean_url:
@@ -3800,8 +3986,7 @@ async def _check_local_provider(
 
     url = f"{clean_url}{path}"
     try:
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            response = await client.get(url)
+        response = await client.get(url)
         ok = 200 <= response.status_code < 300
         return {
             "provider_id": provider_id,
@@ -6686,9 +6871,20 @@ async def clear_image_descriptions(
 
 @router.get("/admin/api/version")
 async def read_version(request: Request):
-    """Running version plus the latest published release, if reachable."""
+    """Running version now, plus the latest published release when it is known.
+
+    Answers from the release cache without waiting on the network (F-SW-5).
+    The first call of a process, or one after the cache's 6-hour TTL, used to
+    await a GitHub fetch -- 2.37 s in the dead-proxy probe -- while also doing
+    the running-version metadata lookup, the desktop-app receipt read and the
+    settings read on the event loop. Those reads now run on a worker, the
+    answer is built from the cache as it stands, and a stale cache starts one
+    background refresh. ``latest`` is null until a release has actually been
+    fetched; the running version is never reported as the latest.
+    """
+
     require_loopback_admin(request)
-    status = await get_release_status()
+    status = await get_release_status_cached()
     return status.as_dict()
 
 

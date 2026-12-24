@@ -32,13 +32,21 @@ from my_claude_code.application.proxy_order import (
     ORDERABLE_POLICIES,
     PROXY_ORDER_TICK_SECONDS,
 )
-from my_claude_code.config.proxy_chains import load_proxy_chains
+from my_claude_code.config.proxy_chains import current_proxy_chains
 
 
 def orderable_chains() -> tuple[str, ...]:
-    """The provider ids whose chain the loop may sort, in store order."""
+    """The provider ids whose chain the loop may sort, in store order.
 
-    store = load_proxy_chains()
+    Reads through :func:`current_proxy_chains`, the mtime-keyed cache, so the
+    60 s tick does not re-read and re-parse an unchanged store. An unreadable
+    store answers none, the same as the empty table ``load_proxy_chains`` gave
+    it (the cached stand-in's previous table must not be sorted against here).
+    """
+
+    store = current_proxy_chains()
+    if store.unreadable:
+        return ()
     return tuple(
         provider_id
         for provider_id, chain in store.chains.items()
