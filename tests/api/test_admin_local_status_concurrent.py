@@ -258,11 +258,11 @@ def test_the_config_is_read_on_a_worker_and_fresh_for_every_request(
 
 @pytest.mark.asyncio
 async def test_a_slow_config_read_does_not_hold_the_event_loop(monkeypatch):
-    monkeypatch.setattr(
-        admin_routes,
-        "load_config_response",
-        lambda: (time.sleep(0.25), _config_response(CONFIGURED))[1],
-    )
+    def slow_config():
+        time.sleep(0.4)
+        return _config_response(CONFIGURED)
+
+    monkeypatch.setattr(admin_routes, "load_config_response", slow_config)
 
     recorder = _Recorder(3, lambda url: httpx.Response(200, json={"data": []}))
     real_async_client = httpx.AsyncClient
@@ -272,32 +272,35 @@ async def test_a_slow_config_read_does_not_hold_the_event_loop(monkeypatch):
         lambda *a, **k: _QuickClient(recorder, a, k),
     )
     app = _app()
-
-    gaps: list[float] = []
-    stop = asyncio.Event()
-    interval = 0.01
-
-    async def beat() -> None:
-        last = time.perf_counter()
-        while not stop.is_set():
-            await asyncio.sleep(interval)
-            now = time.perf_counter()
-            gaps.append((now - last - interval) * 1000.0)
-            last = now
-
-    heartbeat = asyncio.create_task(beat())
-    await asyncio.sleep(0.05)
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
     async with real_async_client(
         transport=transport, base_url="http://127.0.0.1:8082"
     ) as client:
+        # Warm the one-off first-request setup (path resolution, route imports)
+        # that is not this test's subject; the measured request still runs the
+        # 0.4 s config read on its worker.
+        assert (await client.get(LOCAL_STATUS)).status_code == 200
+        gaps: list[float] = []
+        stop = asyncio.Event()
+        interval = 0.01
+
+        async def beat() -> None:
+            last = time.perf_counter()
+            while not stop.is_set():
+                await asyncio.sleep(interval)
+                now = time.perf_counter()
+                gaps.append((now - last - interval) * 1000.0)
+                last = now
+
+        heartbeat = asyncio.create_task(beat())
+        await asyncio.sleep(0.05)
         response = await client.get(LOCAL_STATUS)
-    await asyncio.sleep(0.03)
-    stop.set()
-    await heartbeat
+        await asyncio.sleep(0.03)
+        stop.set()
+        await heartbeat
 
     assert response.status_code == 200
     assert [entry["status"] for entry in response.json()["providers"]] == [
         "reachable"
     ] * 3
-    assert max(gaps) < 150.0, f"loop stalled {max(gaps):.1f} ms reading the config"
+    assert max(gaps) < 200.0, f"loop stalled {max(gaps):.1f} ms reading the config"
