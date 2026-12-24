@@ -2305,3 +2305,68 @@ def test_a_pass_too_large_to_name_its_rows_still_owes_the_sweep(
     _full_sweep(store)
     assert _orphans(path) == (0, 0, 0)
     assert store.search_index_status()["sweep"]["passes"] == passes + 1
+
+
+# ------------------------------------- F-DB-7: the orphan count only when owed
+
+
+def test_no_orphan_query_runs_when_every_stored_link_is_covered(
+    tmp_path: Path,
+) -> None:
+    """With no uncovered link the orphan subtraction is zero and is not asked.
+
+    F-DB-7: the orphan ``LEFT JOIN`` (0.048 s at 100k, 0.951 s at 700k rows)
+    counts how many of the *uncovered* links belong to requests that are gone
+    -- a subset of the uncovered links. When there are none it can subtract
+    nothing, so the query is skipped and the answer is the old join's.
+    """
+
+    store, _times = build_search_log(
+        tmp_path / "covered" / "requests.db", rows=60, seed=5
+    )
+    settle_search_index(store)
+    expected = old_search_index_coverage(store)
+    conn = _attach(store)
+    statements: list[str] = []
+    conn.set_trace_callback(lambda sql: statements.append(" ".join(sql.split())))
+    try:
+        rows, covered = RequestLogStore._count_search_coverage(conn)
+    finally:
+        conn.close()
+    assert {"rows": rows, "covered": covered} == expected
+    assert not any("LEFT JOIN requests" in sql for sql in statements), statements
+    store.close()
+
+
+def test_the_orphan_query_runs_and_is_still_exact_when_links_are_uncovered(
+    tmp_path: Path,
+) -> None:
+    store, _times = build_search_log(
+        tmp_path / "uncovered" / "requests.db", rows=40, seed=9
+    )
+    settle_search_index(store)
+    assert store._search is not None
+    conn = _attach(store)
+    with conn:
+        address = conn.execute("SELECT sha FROM body_blobs LIMIT 1").fetchone()[0]
+        conn.execute(
+            "INSERT OR REPLACE INTO request_bodies (request_id, sha, input_sha)"
+            " VALUES ('gone-request', ?, NULL)",
+            (str(address),),
+        )
+    conn.close()
+    index = sqlite3.connect(store._search.path)
+    with index:
+        index.execute("DELETE FROM blobs WHERE sha = unhex(?)", (str(address),))
+    index.close()
+    expected = old_search_index_coverage(store)
+    conn = _attach(store)
+    statements: list[str] = []
+    conn.set_trace_callback(lambda sql: statements.append(" ".join(sql.split())))
+    try:
+        rows, covered = RequestLogStore._count_search_coverage(conn)
+    finally:
+        conn.close()
+    assert {"rows": rows, "covered": covered} == expected
+    assert any("LEFT JOIN requests" in sql for sql in statements), statements
+    store.close()

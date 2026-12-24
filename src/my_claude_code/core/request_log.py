@@ -14510,24 +14510,30 @@ class RequestLogStore:
         )
         # A stored body whose request is gone is not one of the requests
         # counted above -- the old join never reached it either, because it
-        # drove from ``requests``. Only such a log pays the second read.
-        orphans = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM request_bodies r"
-                " LEFT JOIN requests q ON q.id = r.request_id"
-                " WHERE q.id IS NULL"
-            ).fetchone()[0]
-        )
-        if orphans:
-            uncovered -= int(
+        # drove from ``requests``. Only such a log pays the second read, and
+        # only a log that has uncovered links at all can have orphans among
+        # them: the subtraction below counts a subset of those links, so when
+        # ``uncovered`` is 0 it is 0 for every orphan count and the orphan
+        # LEFT JOIN (0.048 s at 100k, 0.951 s at 700k rows) is not run
+        # (F-DB-7).
+        if uncovered:
+            orphans = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM request_bodies r"
                     " LEFT JOIN requests q ON q.id = r.request_id"
-                    " WHERE q.id IS NULL AND (r.sha IN"
-                    " (SELECT sha FROM uncovered_body) OR r.input_sha IN"
-                    " (SELECT sha FROM uncovered_body))"
+                    " WHERE q.id IS NULL"
                 ).fetchone()[0]
             )
+            if orphans:
+                uncovered -= int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM request_bodies r"
+                        " LEFT JOIN requests q ON q.id = r.request_id"
+                        " WHERE q.id IS NULL AND (r.sha IN"
+                        " (SELECT sha FROM uncovered_body) OR r.input_sha IN"
+                        " (SELECT sha FROM uncovered_body))"
+                    ).fetchone()[0]
+                )
         return rows, rows - uncovered
 
     def match_rows(
