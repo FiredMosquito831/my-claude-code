@@ -8177,7 +8177,13 @@ def test_search_index_buttons_post_to_their_routes(rendered) -> None:
     assert index["afterBuild"]["pause"] is True
     assert index["pausePosts"] == ["POST /admin/api/requests/search-index/pause"]
     assert index["afterPause"]["buildText"] == "Continue"
-    # The page follows a running build until it ends.
+    # F-FE-2b: the 2 s follow-up runs only while Analytics is the active view,
+    # and this block is on another view -- so while the build finishes the
+    # paused chain asks nothing and the line stays as paused. The page's own
+    # read when Analytics is entered (what a reader returning to the view
+    # runs) finds it finished.
+    assert index["offViewReadsWhileWaiting"] == 0
+    assert index["offViewTextWhileWaiting"] == index["afterPause"]["text"]
     assert index["afterPoll"]["text"] == "Search index covers 598,683 of 598,683 rows."
 
 
@@ -18038,3 +18044,384 @@ def test_jsdom_sidebar_nav_paints_synchronously_and_boots_parallel(
     assert "/admin/api/onboarding" in boot["firstFetchesBeforeResolve"]
     assert "/admin/api/config-dir" in boot["firstFetchesBeforeResolve"]
     assert "/admin/api/config" in boot["firstFetchesBeforeResolve"]
+
+
+# ------------------------------------ F-FE-2 adaptive polling (WP6)
+#
+# One run of admin_jsdom_adaptive_polls.mjs (MCC_JSDOM_SCENARIO=adaptive_polls):
+# the real admin.js on a manual clock, one tab, a manual visibility state and
+# a one-member BroadcastChannel stand-in, against the same payload. The
+# scenario drives the timers WP6 changed and records every request with its
+# clock time, concurrency and outcome.
+
+PROXY_STATUS_PATH = "/admin/api/proxy-chains/ingest/status"
+
+
+@pytest.fixture(scope="module")
+def adaptive_polls() -> dict:
+    return _run(MCC_JSDOM_SCENARIO="adaptive_polls")
+
+
+def test_the_adaptive_poll_scenario_runs_clean(adaptive_polls) -> None:
+    assert adaptive_polls["fatal"] is None
+    assert adaptive_polls["scriptErrors"] == []
+    assert adaptive_polls["consoleErrors"] == []
+    assert adaptive_polls["clockErrors"] == []
+
+
+def test_the_proxy_fetch_watcher_polls_on_its_cadence_while_running(
+    adaptive_polls,
+) -> None:
+    """F-FE-2a: the sweep status is read as the same GET on the 1.5 s cadence,
+    one at a time, through createPoller (no overlap), and an unchanged
+    payload does not rebuild the page."""
+
+    attach = adaptive_polls["proxyAttach"]
+    assert attach["statusRequests"] == [PROXY_STATUS_PATH]
+    assert attach["renderedOnce"] == 1
+
+    steady = adaptive_polls["proxySteady"]
+    assert len(steady["requests"]) == 4
+    assert steady["gaps"] == [1500, 1500, 1500]
+    for request in steady["requests"]:
+        assert request["method"] == "GET"
+        assert request["url"] == PROXY_STATUS_PATH
+        assert request["concurrent"] == 1
+        assert request["outcome"] == "ok"
+    # Same payload every poll: four polls, zero renderProxying rebuilds.
+    assert steady["renders"] == 0
+
+
+def test_a_moved_proxy_counter_rebuilds_once_and_the_end_stops_the_watcher(
+    adaptive_polls,
+) -> None:
+    changed = adaptive_polls["proxyChanged"]
+    assert changed["requests"] == 1
+    assert changed["renders"] == 1
+    assert "Tested 40 of 100" in changed["line"]
+
+    ended = adaptive_polls["proxyEnded"]
+    assert ended["endPolls"] == 1
+    assert ended["renders"] == 1
+    assert "Tested 100 of 100" in ended["line"]
+    # The sweep is done: the watcher stops asking (zero over the next 6 s).
+    assert ended["quietAfterEnd"] == 0
+
+
+def test_the_proxy_watcher_reattaches_pauses_when_hidden_and_reads_at_once_when_shown(
+    adaptive_polls,
+) -> None:
+    # Leaving and re-entering the view while the server still says running
+    # re-arms the same poller (the reload path).
+    assert adaptive_polls["proxyReattach"]["statusRequests"] == 1
+    hidden = adaptive_polls["proxyHidden"]
+    assert hidden["hiddenPolls"] == 0
+    assert hidden["firstAfterShow"] is not None
+    assert hidden["firstAfterShow"] <= 50
+
+
+def test_a_held_proxy_poll_is_never_overlapped(adaptive_polls) -> None:
+    held = adaptive_polls["proxyHeld"]
+    # One request out for 4 s of held answer, nothing beside it, then the
+    # next tick after the answer (1.5 s) is the only other request.
+    assert len(held["requests"]) == 1
+    assert held["pendingWhileHeld"] == 1
+    assert held["maxConcurrent"] == 1
+    assert held["totalRequests"] == 2
+    assert all(request["concurrent"] == 1 for request in held["requests"])
+
+
+def test_a_failed_proxy_status_doubles_the_wait_and_a_clean_one_resets_it(
+    adaptive_polls,
+) -> None:
+    errors = adaptive_polls["proxyErrors"]
+    starts = errors["starts"]
+    assert len(starts) == 4
+    assert _gaps(starts) == [3000, 6000, 12000]
+    assert set(errors["outcomes"]) == {"http 500"}
+
+    recovery = errors["recovery"]
+    assert recovery["outcomes"][0] == "ok"
+    assert set(recovery["outcomes"]) == {"ok"}
+    assert recovery["starts"] and set(_gaps(recovery["starts"])) == {1500}
+
+
+def test_a_busy_proxy_answer_backs_off_like_an_error(adaptive_polls) -> None:
+    busy = adaptive_polls["proxyErrors"]["busy"]
+    assert busy["busy"][:4] == [True, True, True, True]
+    assert _gaps(busy["starts"][:4]) == [3000, 6000, 12000]
+    assert busy["calmStarts"]
+    assert set(busy["calmBusy"]) == {False}
+    assert set(_gaps(busy["calmStarts"])) == {1500}
+
+
+# ------------------------------------------------- F-FE-2b background job polls
+
+BACKFILL_PATH = "/admin/api/requests/origin-backfill"
+SEARCH_INDEX_PATH = "/admin/api/requests/search-index"
+AGENT_JOB_PATH = "/admin/api/agent-installs/jobs/job-1"
+
+
+def test_backfill_and_search_index_follow_their_running_jobs_every_two_seconds(
+    adaptive_polls,
+) -> None:
+    """F-FE-2b: the operator-facing 2 s cadence is unchanged, one read at a
+    time, and the initial read happens once when Analytics opens."""
+
+    attach = adaptive_polls["jobsAttach"]
+    assert attach["initialBackfill"] == 1
+    assert attach["initialSearch"] == 1
+
+    cadence = adaptive_polls["jobsCadence"]
+    for key, path in (("backfill", BACKFILL_PATH), ("search", SEARCH_INDEX_PATH)):
+        requests = cadence[key]
+        assert len(requests) == 4, key
+        assert cadence[f"{key}Gaps"] == [2000, 2000, 2000], key
+        for request in requests:
+            assert request["method"] == "GET", key
+            assert request["url"] == path, key
+            assert request["concurrent"] == 1, key
+            assert request["outcome"] == "ok", key
+
+
+def test_backfill_and_search_index_pause_when_hidden_or_off_view(
+    adaptive_polls,
+) -> None:
+    hidden = adaptive_polls["jobsHidden"]
+    assert hidden["hidden"] == {"backfill": 0, "search": 0}
+    assert hidden["backfillShownMs"] is not None
+    assert hidden["backfillShownMs"] <= 50
+    assert hidden["searchShownMs"] is not None
+    assert hidden["searchShownMs"] <= 50
+
+    off = adaptive_polls["jobsOffView"]
+    # 8 s on another view: neither chain asked anything.
+    assert off["paused"] == {"backfill": 0, "search": 0}
+    # Back on Analytics: one read each (the view's own reload), then the 2 s
+    # chain continues (proven by the cadence test above and the held test).
+    assert off["onReturn"] == {"backfill": 1, "search": 1}
+
+
+def test_a_held_backfill_or_search_index_read_is_never_overlapped(
+    adaptive_polls,
+) -> None:
+    for key in ("jobsBackfillHeld", "jobsSearchHeld"):
+        held = adaptive_polls[key]
+        assert len(held["whileHeld"]) == 1, key
+        assert held["whileHeld"][0]["outcome"] == "pending", key
+        assert held["whileHeld"][0]["concurrent"] == 1, key
+        assert held["pendingWhileHeld"] == 1, key
+        assert held["maxConcurrent"] == 1, key
+        # The held read, and the two polls after it (the second at the normal
+        # 2 s cadence once the answer lands).
+        assert held["total"] == 3, key
+
+
+def test_a_finished_backfill_or_search_index_job_stops_its_chain(
+    adaptive_polls,
+) -> None:
+    done = adaptive_polls["jobsDone"]
+    assert (
+        done["backfillLine"] == "Done: 1,700 older rows read, 1,600 folders filled in."
+    )
+    assert "Search index covers 60 of 480 rows" in done["searchLine"]
+    assert done["quietAfter"] == {"backfill": 0, "search": 0}
+
+
+def test_the_agent_install_job_follows_at_one_second_and_never_overlaps(
+    adaptive_polls,
+) -> None:
+    assert adaptive_polls["agentAttach"]["jobReads"] == 1
+    cadence = adaptive_polls["agentCadence"]
+    assert len(cadence["reads"]) == 5
+    assert cadence["gaps"] == [1000, 1000, 1000, 1000]
+    assert [
+        request["url"].rsplit("cursor=", 1)[-1] for request in cadence["reads"]
+    ] == [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+    ]
+    assert all(request["concurrent"] == 1 for request in cadence["reads"])
+
+    held = adaptive_polls["agentHeld"]
+    assert len(held["whileHeld"]) == 1
+    assert held["whileHeld"][0]["outcome"] == "pending"
+    assert held["pendingWhileHeld"] == 1
+    assert held["maxConcurrent"] == 1
+    assert held["total"] == 3
+    # The next read is 1 s after the held one was answered, not before.
+    assert held["gapAfterResolve"] == 1000
+
+
+def test_the_agent_install_job_pauses_when_hidden_or_off_view(
+    adaptive_polls,
+) -> None:
+    hidden = adaptive_polls["agentHidden"]
+    assert hidden["hidden"] == 0
+    assert hidden["shownMs"] is not None
+    assert hidden["shownMs"] <= 50
+
+    off = adaptive_polls["agentOffView"]
+    assert off["paused"] == 0
+    # Coming back to Coding agents reads the job at once, one at a time.
+    assert off["onReturn"] == 1
+    assert off["returnConcurrent"] == 1
+
+
+def test_a_failed_agent_job_read_keeps_its_three_second_retry_and_the_end_is_quiet(
+    adaptive_polls,
+) -> None:
+    error = adaptive_polls["agentError"]
+    assert error["outcomes"]
+    assert set(error["outcomes"]) == {"http 500"}
+    # The existing retry: 3 s after each failed read.
+    assert error["starts"][1] - error["starts"][0] == 3000
+    assert _gaps(error["starts"]) == [3000] * (len(error["starts"]) - 1)
+    assert adaptive_polls["agentDone"]["quietAfter"] == 0
+
+
+# ------------------------------------- F-FE-2c idle-aware in-flight poll
+
+
+def test_the_inflight_poll_stretches_while_idle_and_returns_to_three_seconds_when_active(
+    adaptive_polls,
+) -> None:
+    """F-FE-2c: the chosen 3 s interval is NOT replaced by a blanket slower
+    one. With nothing in flight the panel's poll doubles from 3 s to 6 s and
+    then 10 s; the moment a row is in flight it is back on 3 s."""
+
+    idle = adaptive_polls["inflightIdle"]
+    assert len(idle["requests"]) == 4
+    assert idle["gaps"] == [6000, 10000, 10000]
+    assert idle["urls"] == ["/admin/api/requests/in-flight?limit=50"]
+    assert all(request["concurrent"] == 1 for request in idle["requests"])
+
+    active = adaptive_polls["inflightActive"]
+    assert len(active["requests"]) == 4
+    assert active["gaps"] == [3000, 3000, 3000]
+    assert all(request["outcome"] == "ok" for request in active["requests"])
+
+    again = adaptive_polls["inflightIdleAgain"]
+    assert len(again["requests"]) == 3
+    assert again["gaps"] == [6000, 10000]
+
+
+def test_the_inflight_poll_is_zero_when_hidden_and_back_at_once_when_shown(
+    adaptive_polls,
+) -> None:
+    hidden = adaptive_polls["inflightHidden"]
+    assert hidden["hidden"] == 0
+    assert hidden["shownMs"] is not None
+    assert hidden["shownMs"] <= 50
+
+
+def test_the_inflight_badge_off_the_requests_view_keeps_its_ten_seconds(
+    adaptive_polls,
+) -> None:
+    badge = adaptive_polls["inflightBadgeIdle"]
+    assert len(badge["requests"]) == 3
+    assert badge["gaps"] == [10000, 10000]
+    assert badge["urls"] == ["/admin/api/requests/in-flight?limit=1"]
+
+
+# ------------------------------------------ F-FE-2d Models lookup index
+
+
+def test_the_models_lookup_index_answers_every_ref_and_provider_like_a_scan(
+    adaptive_polls,
+) -> None:
+    """F-FE-2d: provider-of-ref, provider-by-id, the selection summary and
+    the hidden/shown counts all agree with a brute-force walk of the payload
+    the page really loaded (three providers, 135 refs in the harness)."""
+
+    for key in ("models", "modelsAfterReload"):
+        models = adaptive_polls[key]
+        assert models["ids"], f"{key}: no providers rendered -- vacuous"
+        assert models["refs"] > 0, key
+        assert models["badOf"] == 0, key
+        assert models["badEntry"] == 0, key
+        assert models["missingProvider"] is True, key
+        assert models["missingRef"] is True, key
+        assert models["summary"] == {
+            "count": models["refs"],
+            "providers": len(models["ids"]),
+        }, key
+        assert models["visibility"] == {
+            "hidden": models["hiddenBrute"],
+            "shown": models["shownBrute"],
+        }, key
+        assert models["hiddenBrute"] + models["shownBrute"] == models["refs"], key
+        assert models["visibility"]["hidden"] > 0, (
+            f"{key}: no hidden model in the fixture -- the count guard is vacuous"
+        )
+        assert models["bar"].startswith(
+            f"{models['refs']} selected across {len(models['ids'])} provider(s)"
+        ), key
+        assert models["barAfterClear"] is True, key
+
+
+def test_the_models_lookup_index_rebuilds_when_the_payload_is_replaced(
+    adaptive_polls,
+) -> None:
+    before = adaptive_polls["models"]
+    after = adaptive_polls["modelsAfterReload"]
+    assert after["ids"] == [f"alt-{pid}" for pid in before["ids"]]
+    assert after["badOf"] == 0
+    assert after["badEntry"] == 0
+    assert after["refs"] == before["refs"]
+    assert after["summary"] == before["summary"]
+    assert after["visibility"] == before["visibility"]
+    assert after["bar"] == before["bar"]
+
+
+# ------------------------------------------ F-FE-2e batched stat fitting
+
+
+def test_the_batched_stat_fit_reaches_the_single_element_sizes(adaptive_polls) -> None:
+    """F-FE-2e: the batched pass clears stale inline sizes first, reads each
+    figure's base size once, measures every figure before writing anything,
+    and shrinks only what really overflows -- reaching exactly the sizes the
+    single-element loop reaches, floor and note included."""
+
+    fit = adaptive_polls["fitStat"]
+    specs = 6  # 5 figures + 1 sentence note
+    assert len(fit["batched"]) == specs
+    assert fit["batched"] == fit["secondPass"], "a second pass must change nothing"
+    # The single-element path is the old loop, figure by figure.
+    assert fit["singles"] == fit["expected"]
+    assert fit["singles"] == ["", "15px", "11px", "11px", "11px", ""]
+    # The batched pass skips the sentence note and matches every figure.
+    assert fit["batched"][4] == "", "the sentence note is not a figure"
+    for index in (0, 1, 2, 3, 5):
+        assert fit["batched"][index] == fit["expected"][index], index
+    # One computed-style read per figure for the whole band (the stale inline
+    # size is cleared before its base size is read: it fits at 18 px -> "").
+    assert fit["callsForBatch"] == fit["figures"] == 5
+    assert fit["batched"][5] == ""
+
+
+# ------------------------------------------ F-FE-2 (1 Hz) in-flight ticker
+
+
+def test_the_inflight_one_hertz_ticker_does_no_dom_work_when_nothing_is_listed(
+    adaptive_polls,
+) -> None:
+    """With no row listed, no finishing row, no collapsed 'oldest' and no open
+    detail, the 1 Hz ticker returns before touching the DOM; while rows are
+    listed it keeps ticking every second."""
+
+    idle = adaptive_polls["inflightIdle"]
+    assert len(idle["requests"]) == 4
+    # 36 s with the panel saying "nothing in flight": the only calls are the
+    # four poll-driven renders (one tickInflightTimers each); the ticker adds
+    # none. Before the guard this was 4 + 36.
+    assert idle["tickCalls"] == len(idle["requests"])
+
+    active = adaptive_polls["inflightActive"]
+    assert active["tickCalls"] >= 13, "the ticker is off while rows are listed"
+
+    again = adaptive_polls["inflightIdleAgain"]
+    assert again["tickCallsInQuietSecond"] == 0

@@ -530,7 +530,10 @@ async function apiWithTimeout(path, timeoutMs, options = {}) {
    - one tab per browser polls, and the others paint what it shares;
    - a poll never overlaps itself, gives up after twice its interval, and
      waits twice as long (capped) after a busy answer, an error or no answer,
-     until a clean answer puts it back on its interval. */
+     until a clean answer puts it back on its interval;
+   - the in-flight poll stays on the chosen interval while the server reports
+     rows in flight, and doubles it up to 10 s while it reports none (F-FE-2c);
+     the off-view badge keeps its 10 s. */
 const POLL_BUSY_HEADER = "x-mcc-busy";
 // Doubling stops here, unless the chosen interval is already longer.
 const POLL_BACKOFF_CAP_MS = 60000;
@@ -594,15 +597,33 @@ function pollBackoffDelay(base, failures) {
   return Math.min(Math.max(POLL_BACKOFF_CAP_MS, base), base * 2 ** Math.min(failures, 16));
 }
 
+// F-FE-2c: an idle-aware poll (the in-flight panel while nothing is in
+// flight) doubles its wait from the chosen interval up to this cap -- 10 s for
+// the 3 s default, never slower than a chosen longer interval. It only
+// applies to a clean answer that says `idle`; an active answer, an error, a
+// busy answer or a restart puts it back on the chosen interval.
+const POLL_IDLE_BACKOFF_MS = 10000;
+
+function pollIdleDelay(base, idleCount) {
+  if (idleCount <= 0) return base;
+  return Math.min(
+    Math.max(POLL_IDLE_BACKOFF_MS, base),
+    base * 2 ** Math.min(idleCount, 16),
+  );
+}
+
 /** A poll that schedules its next tick only after its answer.
  *
  * `intervalMs()` is read on every tick (0 means off); `run(timeoutMs)` makes
- * one poll and resolves `{ clean }`. Scheduling from the answer rather than on
- * a fixed clock is what makes overlap impossible: a server that holds a request
- * for twenty seconds used to collect six more from each tab, all answered in
- * the same second. A busy answer, an error or a timeout doubles the wait. */
+ * one poll and resolves `{ clean }`, plus `{ idle: true }` when a clean answer
+ * says there is nothing to follow right now. Scheduling from the answer rather
+ * than on a fixed clock is what makes overlap impossible: a server that holds
+ * a request for twenty seconds used to collect six more from each tab, all
+ * answered in the same second. A busy answer, an error or a timeout doubles
+ * the wait; a clean `idle` answer doubles it from the chosen interval up to
+ * the 10 s cap until something is active again. */
 function createPoller(intervalMs, run, options = {}) {
-  const poller = { timer: null, pending: false, failures: 0, delay: 0 };
+  const poller = { timer: null, pending: false, failures: 0, idle: 0, delay: 0 };
   const isLeader =
     typeof options.isLeader === "function"
       ? options.isLeader
@@ -624,26 +645,34 @@ function createPoller(intervalMs, run, options = {}) {
     }
     poller.pending = true;
     let clean = false;
+    let idle = false;
     try {
       const outcome = await run(Math.max(POLL_TIMEOUT_FLOOR_MS, 2 * base));
       clean = Boolean(outcome && outcome.clean);
+      idle = clean && Boolean(outcome && outcome.idle);
     } catch (_) {
       clean = false;
     } finally {
       poller.pending = false;
     }
     poller.failures = clean ? 0 : poller.failures + 1;
+    poller.idle = idle ? poller.idle + 1 : 0;
     // Re-armed while this one was out (a new interval, a new view): that
     // schedule stands.
     if (poller.timer != null) return;
     const next = intervalMs();
-    if (next > 0) schedule(pollBackoffDelay(next, poller.failures));
+    if (next > 0) {
+      let delay = pollBackoffDelay(next, poller.failures);
+      if (idle) delay = Math.max(delay, pollIdleDelay(next, poller.idle));
+      schedule(delay);
+    }
   }
   /** Back on the interval as it is now: a new setting, view or leader. */
   poller.restart = () => {
     if (poller.timer != null) window.clearTimeout(poller.timer);
     poller.timer = null;
     poller.failures = 0;
+    poller.idle = 0;
     const base = intervalMs();
     if (base > 0) schedule(base);
   };
@@ -653,6 +682,11 @@ function createPoller(intervalMs, run, options = {}) {
     if (poller.timer != null) window.clearTimeout(poller.timer);
     poller.timer = null;
     tick();
+  };
+  /** Stop asking until `restart()` or `now()` arms it again. */
+  poller.stop = () => {
+    if (poller.timer != null) window.clearTimeout(poller.timer);
+    poller.timer = null;
   };
   return poller;
 }
@@ -850,6 +884,9 @@ function kickDashboardPollers() {
   inflightPoller.now();
   requestsPoller.now();
   webSearchPoller.now();
+  // A proxy fetch watcher that has re-attached polls now too; when no fetch
+  // is being watched its interval reads 0 and `now()` is a no-op.
+  proxyFetchPoller.now();
 }
 
 function applySavedDashboardControls(savedState) {
@@ -2799,11 +2836,16 @@ const proxyState = {
      A fetch reads the lists and then TESTS every address they offered, which
      for eight hundred addresses is minutes of work. So the press starts a job
      on the server and this page asks after it: `fetch` is the last status it
-     was handed, `fetchPoll` is the interval asking for the next one.
+     was handed, and `proxyFetchPoller` (below, through `createPoller`) asks
+     for the next one -- hidden tabs and non-leader tabs ask nothing, a poll
+     never overlaps the one still out, and a failed answer doubles the wait.
      Both are rebuilt from the server on load, which is what lets a reload
-     re-attach to a sweep that is still running instead of losing it. */
+     re-attach to a sweep that is still running instead of losing it.
+     `statusDigest` is the JSON of the last status payload this page rendered:
+     a poll whose payload is identical (the counter did not move) skips the
+     full `renderProxying()` rebuild. */
   fetch: null,
-  fetchPoll: 0,
+  statusDigest: "",
   // 7.90.0: which Tor source's form is open -- a source id, "new" for the
   // add form, or "" for none. Never holds a typed control password.
   torEditing: "",
@@ -2828,6 +2870,21 @@ const proxyState = {
   anchor: null,
   arrowRange: [],
 };
+
+/* How often the proxy fetch watcher asks how the sweep is getting on, kept as
+   a `createPoller` interval: 0 when nothing is being watched, the 1.5 s
+   cadence while a fetch runs. It is created here, after `pollLeadership`, so
+   its default leader check is the same one-tab-per-browser rule as the other
+   dashboard polls. */
+function proxyFetchPollMs() {
+  return proxyState.fetch && proxyState.fetch.state === "running"
+    ? PROXY_FETCH_POLL_MS
+    : 0;
+}
+
+const proxyFetchPoller = createPoller(proxyFetchPollMs, (timeoutMs) =>
+  readProxyFetchStatus(timeoutMs),
+);
 
 /* Where the selection and the filters are kept between visits. Best-effort
    throughout: a browser with storage switched off gets the same page without
@@ -2883,6 +2940,7 @@ async function loadProxying() {
     proxyState.fetch = payload.fetch || null;
     proxyState.drafts.clear();
     rememberSavedFeeds();
+    proxyState.statusDigest = JSON.stringify(payload);
   } finally {
     proxyState.loading = false;
   }
@@ -3653,6 +3711,7 @@ async function ingestProxyFeeds(button) {
     proxyState.fetch = proxyState.data.fetch || null;
     proxyState.outcomes = new Map();
     rememberSavedFeeds();
+    proxyState.statusDigest = JSON.stringify(proxyState.data);
     renderProxying();
     announceProxy(proxyFetchSentence());
     watchProxyFetch();
@@ -3666,41 +3725,51 @@ async function ingestProxyFeeds(button) {
 
 /* ------------------------------------------------------------ the fetch job
 
-   One timer, asking the server how the sweep is getting on. It is started by a
-   press and by a page load that finds one already running, and it is stopped
+   One poller, asking the server how the sweep is getting on. It is started by
+   a press and by a page load that finds one already running, and it is stopped
    by the job ending -- never by navigating away from the page, because the job
-   lives on the server and coming back has to find it. */
+   lives on the server and coming back has to find it. It runs through
+   `createPoller`, so a hidden tab and a tab another tab polls for ask nothing,
+   a slow answer is never overlapped, and a failed answer waits twice as long
+   (capped) until a clean one puts it back on the 1.5 s cadence. */
 function watchProxyFetch() {
-  if (proxyState.fetchPoll) return;
-  proxyState.fetchPoll = window.setInterval(readProxyFetchStatus, PROXY_FETCH_POLL_MS);
+  proxyFetchPoller.restart();
 }
 
 function unwatchProxyFetch() {
-  if (!proxyState.fetchPoll) return;
-  window.clearInterval(proxyState.fetchPoll);
-  proxyState.fetchPoll = 0;
+  proxyFetchPoller.stop();
 }
 
-async function readProxyFetchStatus() {
-  let payload;
+/* One status read. Returns what `createPoller` reads: `clean` is false for a
+   timeout, a busy answer or an error (which doubles the next wait).
+   `timeoutMs` is 0 for the direct call, which leaves the request unbounded as
+   every other read on this page is. */
+async function readProxyFetchStatus(timeoutMs = 0) {
+  let answer;
   try {
-    payload = await api("/admin/api/proxy-chains/ingest/status");
+    answer = await pollApi("/admin/api/proxy-chains/ingest/status", timeoutMs);
   } catch (_) {
     // A poll that could not be answered is not a failed fetch. The sweep is on
-    // the server and the next poll will find it; saying so would be inventing
+    // the server and a later poll will find it; saying so would be inventing
     // an outcome the server never reported.
-    return;
+    return { clean: false };
   }
+  const payload = answer.data;
   const previous = proxyState.fetch ? proxyState.fetch.state : "";
   proxyState.data = payload;
   proxyState.fetch = payload.fetch || null;
   rememberSavedFeeds();
-  renderProxying();
+  const digest = JSON.stringify(payload);
+  if (digest !== proxyState.statusDigest) {
+    proxyState.statusDigest = digest;
+    renderProxying();
+  }
   const state = proxyState.fetch ? proxyState.fetch.state : "idle";
-  if (state === "running") return;
+  if (state === "running") return { clean: !answer.busy };
   unwatchProxyFetch();
   // Announce the end once, not on every poll after it.
   if (previous === "running") announceProxy(proxyFetchSentence());
+  return { clean: !answer.busy };
 }
 
 async function stopProxyFetch() {
@@ -3713,6 +3782,7 @@ async function stopProxyFetch() {
     proxyState.data = payload;
     proxyState.fetch = payload.fetch || null;
     rememberSavedFeeds();
+    proxyState.statusDigest = JSON.stringify(payload);
     renderProxying();
   } catch (error) {
     announceProxy(error.message);
@@ -15591,6 +15661,20 @@ function renderRequestLogSection(fields) {
 }
 
 let originBackfillTimer = null;
+let originBackfillFollowing = false;
+let originBackfillPending = false;
+// F-FE-2b: the follow-up to a running backfill is the card's own 2 s cadence
+// (unchanged). While the tab is hidden or the Analytics view is not on screen
+// it asks nothing and stops the chain; showing the tab -- or returning to the
+// view, whose own load reads the status anyway -- refreshes at once and
+// re-arms it while the job is still running. A status read is never
+// overlapped: a second request while one is still out returns null and lets
+// that one paint.
+const ORIGIN_BACKFILL_POLL_MS = 2000;
+
+function originBackfillPollDue() {
+  return document.visibilityState !== "hidden" && state.activeView === "requests";
+}
 
 function paintOriginBackfill(status) {
   const line = byId("originBackfillStatus");
@@ -15625,24 +15709,45 @@ function paintOriginBackfill(status) {
 
 async function loadOriginBackfillStatus() {
   if (!byId("originBackfillStatus")) return null;
-  const status = await api("/admin/api/requests/origin-backfill");
-  paintOriginBackfill(status);
-  if (status && status.running) scheduleOriginBackfillPoll();
-  return status;
+  if (originBackfillPending) return null;
+  originBackfillPending = true;
+  try {
+    const status = await api("/admin/api/requests/origin-backfill");
+    paintOriginBackfill(status);
+    originBackfillFollowing = Boolean(status && status.running);
+    if (originBackfillFollowing) scheduleOriginBackfillPoll();
+    return status;
+  } finally {
+    originBackfillPending = false;
+  }
 }
 
 function scheduleOriginBackfillPoll() {
   if (originBackfillTimer) return;
   originBackfillTimer = setTimeout(() => {
     originBackfillTimer = null;
+    // Hidden, or another view on screen: ask nothing. The visibility handler
+    // below or the view's own load re-arms the chain when it is due again.
+    if (!originBackfillPollDue()) return;
     loadOriginBackfillStatus().catch(() => {});
-  }, 2000);
+  }, ORIGIN_BACKFILL_POLL_MS);
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !originBackfillFollowing) return;
+  if (state.activeView !== "requests") return;
+  if (originBackfillTimer) {
+    window.clearTimeout(originBackfillTimer);
+    originBackfillTimer = null;
+  }
+  loadOriginBackfillStatus().catch(() => {});
+});
 
 async function startOriginBackfill() {
   const status = await api("/admin/api/requests/origin-backfill", { method: "POST", body: "{}" });
   paintOriginBackfill(status);
-  if (status && status.running) scheduleOriginBackfillPoll();
+  originBackfillFollowing = Boolean(status && status.running);
+  if (originBackfillFollowing) scheduleOriginBackfillPoll();
   return status;
 }
 
@@ -34084,6 +34189,37 @@ function renderDesktopApps(errorMessage) {
 const AGENT_INSTALL_POLL_MS = 1000;
 // The progress box keeps the newest lines; the log file keeps them all.
 const AGENT_INSTALL_VISIBLE_LINES = 200;
+// F-FE-2b: the install job's 1 s follow-up pauses (and stops its chain) while
+// the tab is hidden or the Coding agents view is not on screen, and never
+// overlaps a read still out. A failed read keeps its 3 s retry; a return to a
+// visible Coding agents view with a job in flight reads at once.
+let agentInstallPollTimer = null;
+let agentInstallPollPending = false;
+
+function agentInstallPollDue() {
+  return document.visibilityState !== "hidden" && state.activeView === "coding_agents";
+}
+
+function scheduleAgentInstallPoll(delay = AGENT_INSTALL_POLL_MS) {
+  if (agentInstallPollTimer) return;
+  agentInstallPollTimer = window.setTimeout(() => {
+    agentInstallPollTimer = null;
+    // Hidden or off the view: ask nothing; showing the tab or re-entering the
+    // view re-arms the follow-up.
+    if (!agentInstallPollDue()) return;
+    pollAgentInstallJob();
+  }, delay);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !state.agentInstallJob) return;
+  if (state.activeView !== "coding_agents") return;
+  if (agentInstallPollTimer) {
+    window.clearTimeout(agentInstallPollTimer);
+    agentInstallPollTimer = null;
+  }
+  pollAgentInstallJob();
+});
 
 async function loadAgentInstalls() {
   try {
@@ -34105,6 +34241,10 @@ async function loadAgentInstalls() {
     pollAgentInstallJob();
   }
   renderAgentInstallControls();
+  // Entering the Coding agents view with a job already tracked (its poller
+  // was paused off-view or hidden): refresh it now. The pending guard inside
+  // `pollAgentInstallJob` keeps this from overlapping a read still out.
+  if (state.agentInstallJob) pollAgentInstallJob();
 }
 
 function agentInstallHost(targetId) {
@@ -34485,16 +34625,30 @@ async function startAgentInstall(entry, plan, panel, confirm) {
 
 async function pollAgentInstallJob() {
   const job = state.agentInstallJob;
-  if (!job) return;
-  let answer;
+  if (!job || agentInstallPollPending) return;
+  if (!agentInstallPollDue()) {
+    // Hidden, or another view is on screen: the install goes on server-side
+    // and the follow-up asks nothing; showing the tab or re-entering the view
+    // (loadAgentInstalls) reads it again at once.
+    return;
+  }
+  agentInstallPollPending = true;
+  let answer = null;
+  let error = null;
   try {
     answer = await api(
       `/admin/api/agent-installs/jobs/${encodeURIComponent(job.jobId)}?cursor=${job.cursor}`,
     );
-  } catch (error) {
+  } catch (caught) {
+    error = caught;
+  } finally {
+    agentInstallPollPending = false;
+  }
+  if (state.agentInstallJob !== job) return;
+  if (error) {
     job.lines.push(`(could not read the job: ${error.message})`);
-    window.setTimeout(pollAgentInstallJob, AGENT_INSTALL_POLL_MS * 3);
     renderAgentInstallControls();
+    scheduleAgentInstallPoll(AGENT_INSTALL_POLL_MS * 3);
     return;
   }
   job.lines.push(...(answer.lines || []));
@@ -34506,7 +34660,7 @@ async function pollAgentInstallJob() {
   job.logPath = answer.log_path;
   if (answer.running) {
     renderAgentInstallControls();
-    window.setTimeout(pollAgentInstallJob, AGENT_INSTALL_POLL_MS);
+    scheduleAgentInstallPoll();
     return;
   }
   state.agentInstallResults = state.agentInstallResults || {};
@@ -39918,6 +40072,17 @@ function paintSearchCostNotice() {
    search answers from the index, runs the build only when its button is
    pressed, and follows a running build every two seconds. */
 let searchIndexTimer = null;
+let searchIndexFollowing = false;
+let searchIndexPending = false;
+// F-FE-2b: same rules as the backfill card -- the 2 s cadence is unchanged,
+// paused (and stopped) while hidden or off the Analytics view, never
+// overlapping a read still out, refreshed at once when the tab or the view
+// comes back.
+const SEARCH_INDEX_POLL_MS = 2000;
+
+function searchIndexPollDue() {
+  return document.visibilityState !== "hidden" && state.activeView === "requests";
+}
 
 /** "3 min left", "45 s left", "1 h 12 min left"; "" when not known. */
 function searchIndexEtaText(seconds) {
@@ -39997,19 +40162,37 @@ function paintSearchIndex(status) {
 
 async function loadSearchIndexStatus() {
   if (!byId("reqSearchIndex")) return null;
-  const status = await api("/admin/api/requests/search-index");
-  paintSearchIndex(status);
-  if (status && status.state === "running") scheduleSearchIndexPoll();
-  return status;
+  if (searchIndexPending) return null;
+  searchIndexPending = true;
+  try {
+    const status = await api("/admin/api/requests/search-index");
+    paintSearchIndex(status);
+    searchIndexFollowing = Boolean(status && status.state === "running");
+    if (searchIndexFollowing) scheduleSearchIndexPoll();
+    return status;
+  } finally {
+    searchIndexPending = false;
+  }
 }
 
 function scheduleSearchIndexPoll() {
   if (searchIndexTimer) return;
   searchIndexTimer = setTimeout(() => {
     searchIndexTimer = null;
+    if (!searchIndexPollDue()) return;
     loadSearchIndexStatus().catch(() => {});
-  }, 2000);
+  }, SEARCH_INDEX_POLL_MS);
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !searchIndexFollowing) return;
+  if (state.activeView !== "requests") return;
+  if (searchIndexTimer) {
+    window.clearTimeout(searchIndexTimer);
+    searchIndexTimer = null;
+  }
+  loadSearchIndexStatus().catch(() => {});
+});
 
 async function startSearchIndexBuild() {
   const status = await api("/admin/api/requests/search-index/build", {
@@ -40017,7 +40200,8 @@ async function startSearchIndexBuild() {
     body: "{}",
   });
   paintSearchIndex(status);
-  scheduleSearchIndexPoll();
+  searchIndexFollowing = Boolean(status && status.state === "running");
+  if (searchIndexFollowing) scheduleSearchIndexPoll();
   return status;
 }
 
@@ -40027,6 +40211,7 @@ async function pauseSearchIndexBuild() {
     body: "{}",
   });
   paintSearchIndex(status);
+  searchIndexFollowing = Boolean(status && status.state === "running");
   return status;
 }
 
@@ -41594,8 +41779,19 @@ const STAT_VALUE_MIN_PX = 11;
  * the figure really does not fit, so a tile that fits carries no inline style.
  */
 function fitStatValue(el) {
-  el.style.fontSize = "";
-  let size = parseFloat(getComputedStyle(el).fontSize);
+  shrinkStatValue(el, statValueBaseSize(el));
+}
+
+/** The size a figure fits from: its CSS size with any inline override gone.
+ *  The inline size is written back to "" only when there is one to clear --
+ *  a fresh render has none, and setting it anyway would dirty the style. */
+function statValueBaseSize(el) {
+  if (el.style.fontSize) el.style.fontSize = "";
+  return parseFloat(getComputedStyle(el).fontSize);
+}
+
+/** Shrink one figure, one pixel at a time, until it fits (or hits the floor). */
+function shrinkStatValue(el, size) {
   if (!Number.isFinite(size)) return;
   while (el.scrollWidth > el.clientWidth + 1 && size > STAT_VALUE_MIN_PX) {
     size -= 1;
@@ -41603,9 +41799,30 @@ function fitStatValue(el) {
   }
 }
 
-/** Fit every figure in one stats band (ANALYTICS-OVERFLOW). */
+/** Fit every figure in one stats band (ANALYTICS-OVERFLOW).
+ *
+ * F-FE-2e: the same pass, batched. Every inline size is cleared first (one
+ * write phase), then each figure's base size is read (one style pass), then
+ * the figures are measured with no writes in between (one layout) -- only a
+ * figure that really does not fit is then shrunk, one pixel at a time,
+ * exactly as `fitStatValue` did. A band whose figures fit (the common case)
+ * costs one style read and one layout for the whole band instead of a write,
+ * a style recalc and a layout per figure. Each figure's box is the card's own
+ * content width, so figures do not affect one another's fit. */
 function fitStatValues(container) {
-  container.querySelectorAll("strong:not(.stat-value-note)").forEach(fitStatValue);
+  const figures = Array.from(
+    container.querySelectorAll("strong:not(.stat-value-note)"),
+  );
+  figures.forEach((el) => {
+    if (el.style.fontSize) el.style.fontSize = "";
+  });
+  const bases = figures.map((el) => parseFloat(getComputedStyle(el).fontSize));
+  const overflows = figures.map((el, index) =>
+    Number.isFinite(bases[index]) ? el.scrollWidth > el.clientWidth + 1 : false,
+  );
+  figures.forEach((el, index) => {
+    if (overflows[index]) shrinkStatValue(el, bases[index]);
+  });
 }
 
 /** Re-fit a stats band whenever its own box changes size (ANALYTICS-OVERFLOW).
@@ -49631,7 +49848,17 @@ async function pollInflight({ timeoutMs = 0 } = {}) {
   if (loadId !== inflightState.loadId) return { clean: !answer.busy };
   pollLeadership.share("inflight", { report: answer.data, limit });
   adoptInflightReport(answer.data, ownLimit);
-  return { clean: !answer.busy };
+  // F-FE-2c (owner Q10): on the Requests view, a clean reading with nothing
+  // in flight is idle -- the poller halves its pace up to 10 s until a row
+  // appears, and stays on the chosen interval while any row is active (or on
+  // the 10 s off-view badge, which is never idle-stretched).
+  const report = answer.data;
+  const active =
+    Boolean(report && report.enabled === true) &&
+    ((Number(report.total) || 0) > 0 ||
+      (Array.isArray(report.rows) && report.rows.length > 0));
+  const idle = state.activeView === "requests" && !active;
+  return { clean: !answer.busy, idle };
 }
 
 /** Another tab's reading, painted here as if this tab had asked for it. */
@@ -49722,9 +49949,27 @@ function updateInflightTimer() {
   } else if (ms > 0 && inflightState.ticker == null) {
     inflightState.ticker = window.setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      if (state.activeView === "requests") tickInflightTimers();
+      if (state.activeView === "requests" && inflightTimersNeeded()) {
+        tickInflightTimers();
+      }
     }, 1000);
   }
+}
+
+/** Whether the 1 Hz in-flight ticker has anything to move.
+ *
+ * F-FE-2 (1 Hz ticker): with no live row, no finishing row, no collapsed
+ * "oldest" reading and no open detail there is nothing to tick, so the second
+ * returns without touching the DOM at all (the old ticker walked the panel,
+ * the modal and the rows every second and rewrote the oldest label even when
+ * the list said "Nothing in flight"). */
+function inflightTimersNeeded() {
+  return Boolean(
+    inflightState.rows.size ||
+      inflightState.finishing.size ||
+      inflightState.oldestMs != null ||
+      inflightState.detailId,
+  );
 }
 
 function setInflightCollapsed(collapsed) {
@@ -52354,12 +52599,49 @@ function modelsAllFilteredRefs() {
   return refs;
 }
 
-function modelsProviderOf(modelRef) {
+/* F-FE-2d: ref -> provider and provider_id -> provider, built once per
+   payload. `modelsProviderOf` used to scan every provider's model list for
+   every selected ref, so a bulk-bar summary over N selected refs cost O(N^2)
+   and the summary runs on every selection change (a click, each row a drag
+   crosses, a keyboard step). The index is rebuilt only when
+   `modelsState.data` is replaced -- never per lookup -- and gives the same
+   answers: a ref's provider is the one whose model list holds it, and a
+   provider id is the first provider object with that id. */
+let modelsIndexSource = null;
+let modelsIndexByRef = new Map();
+let modelsIndexByProviderId = new Map();
+let modelsIndexByModelRef = new Map();
+
+function modelsIndex() {
   const data = modelsState.data;
-  const found = (((data && data.providers) || [])).find((provider) =>
-    (provider.models || []).some((model) => model.model_ref === modelRef),
-  );
-  return found ? found.provider_id : null;
+  if (data !== modelsIndexSource) {
+    modelsIndexSource = data;
+    modelsIndexByRef = new Map();
+    modelsIndexByProviderId = new Map();
+    modelsIndexByModelRef = new Map();
+    (((data && data.providers) || [])).forEach((provider) => {
+      if (!provider) return;
+      if (provider.provider_id && !modelsIndexByProviderId.has(provider.provider_id)) {
+        modelsIndexByProviderId.set(provider.provider_id, provider);
+      }
+      (provider.models || []).forEach((model) => {
+        if (!model) return;
+        modelsIndexByRef.set(model.model_ref, provider.provider_id);
+        modelsIndexByModelRef.set(model.model_ref, model);
+      });
+    });
+  }
+  return modelsIndexByRef;
+}
+
+function modelsProviderOf(modelRef) {
+  return modelsIndex().get(modelRef) ?? null;
+}
+
+function modelsProviderEntry(providerId) {
+  modelsIndex();
+  if (!modelsState.data || !providerId) return null;
+  return modelsIndexByProviderId.get(providerId) || null;
 }
 
 function modelsSelectionSummary() {
@@ -52406,13 +52688,6 @@ function syncModelsSelectionUi() {
     box.indeterminate = picked > 0 && picked < refs.length;
   });
   renderModelsBulkBar();
-}
-
-function modelsProviderEntry(providerId) {
-  const data = modelsState.data;
-  return (((data && data.providers) || [])).find(
-    (provider) => provider.provider_id === providerId,
-  );
 }
 
 /* The contiguous rendered rows between two refs of the same provider. Rows
@@ -54222,14 +54497,6 @@ function modelProviderId(model) {
   const ref = String((model && model.model_ref) || "");
   const slash = ref.indexOf("/");
   return slash > 0 ? ref.slice(0, slash) : "";
-}
-
-function modelsProviderEntry(providerId) {
-  const data = modelsState.data;
-  if (!data || !providerId) return null;
-  return (
-    (data.providers || []).find((entry) => entry.provider_id === providerId) || null
-  );
 }
 
 /* One key's override as it reaches this model: the model's own row wins,
@@ -56558,14 +56825,11 @@ function refreshModelRows(modelRefs) {
    than searched per ref: the payload holds 1,120 models on a real install and
    a selection can hold every one of them. */
 function modelsSelectionVisibility() {
-  const index = new Map();
-  ((modelsState.data && modelsState.data.providers) || []).forEach((provider) => {
-    (provider.models || []).forEach((model) => index.set(model.model_ref, model));
-  });
+  modelsIndex();
   let hidden = 0;
   let shown = 0;
   modelsState.selected.forEach((ref) => {
-    const model = index.get(ref);
+    const model = modelsIndexByModelRef.get(ref);
     if (!model) return;
     if (model.visible) shown += 1;
     else hidden += 1;

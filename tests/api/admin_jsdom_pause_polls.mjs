@@ -31,7 +31,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 // 2026-10-01 09:00:00 UTC. Fixed, so a clock reading is the same on every run.
 const START = Date.UTC(2026, 9, 1, 9, 0, 0);
 
-class ManualClock {
+export class ManualClock {
   constructor(start) {
     this.start = start;
     this.now = start;
@@ -114,7 +114,7 @@ class ManualClock {
 /** BroadcastChannel for JSDOM windows in one process. Delivery is async (a
  *  microtask), structured-cloned, never to the sender, and never to or from a
  *  tab marked dead. */
-class ChannelBus {
+export class ChannelBus {
   constructor(clock) {
     this.clock = clock;
     this.members = [];
@@ -168,7 +168,7 @@ class ChannelBus {
 }
 
 /** The stubs the main harness puts on its window, for a second window. */
-function prepareTabWindow(win) {
+export function prepareTabWindow(win) {
   class NoopObserver {
     observe() {}
     unobserve() {}
@@ -221,7 +221,7 @@ function prepareTabWindow(win) {
 }
 
 /** `document.visibilityState` under the scenario's control. */
-function installVisibility(win) {
+export function installVisibility(win) {
   const tab = { hidden: false };
   Object.defineProperty(win.document, "visibilityState", {
     configurable: true,
@@ -237,7 +237,7 @@ function installVisibility(win) {
   };
 }
 
-function deferred() {
+export function deferred() {
   let resolve;
   const promise = new Promise((done) => {
     resolve = done;

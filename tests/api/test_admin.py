@@ -177,6 +177,53 @@ def test_admin_responses_are_never_cached(monkeypatch, tmp_path, path):
 
 
 @pytest.mark.parametrize(
+    ("path", "filename"),
+    (
+        ("/admin", "index.html"),
+        ("/admin/assets/admin.css", "admin.css"),
+        ("/admin/assets/admin.js", "admin.js"),
+    ),
+)
+def test_admin_static_gzip_keeps_no_store_and_decodes_to_the_file(
+    monkeypatch, tmp_path, path, filename
+):
+    """F-FE-1a: the compressed representation changes none of the admin cache
+    policy and arrives as exactly the bytes on disk; gzip;q=0 is identity."""
+
+    _set_home(monkeypatch, tmp_path)
+    on_disk = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "my_claude_code"
+        / "api"
+        / "admin_static"
+        / filename
+    ).read_bytes()
+    client = _local_client(create_test_app())
+
+    packed = client.get(path, headers={"Accept-Encoding": "gzip"})
+    assert packed.status_code == 200
+    assert packed.headers["content-encoding"] == "gzip"
+    assert packed.headers["cache-control"] == "no-store"
+    assert packed.headers["vary"] == "Accept-Encoding"
+    assert packed.content == on_disk
+
+    identity = client.get(path, headers={"Accept-Encoding": "identity"})
+    assert identity.status_code == 200
+    assert "content-encoding" not in identity.headers
+    assert identity.headers["cache-control"] == "no-store"
+    assert identity.headers["vary"] == "Accept-Encoding"
+    assert identity.content == on_disk
+    assert identity.headers["etag"] != packed.headers["etag"]
+
+    refused = client.get(path, headers={"Accept-Encoding": "gzip;q=0"})
+    assert refused.status_code == 200
+    assert "content-encoding" not in refused.headers
+    assert refused.headers["cache-control"] == "no-store"
+    assert refused.content == on_disk
+
+
+@pytest.mark.parametrize(
     ("path", "client_host", "expected_status"),
     (
         ("/admin", "203.0.113.10", 403),

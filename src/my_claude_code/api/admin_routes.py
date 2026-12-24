@@ -2,12 +2,16 @@
 
 import asyncio
 import dataclasses
+import hashlib
 import ipaddress
 import json
+import mimetypes
 import os
+import stat
 import sys
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -756,17 +760,162 @@ def _bundled_design_names() -> frozenset[str]:
     )
 
 
-def _asset_response(filename: str) -> FileResponse:
+# F-FE-1a: gzip for the admin static assets, at their own routes only.
+#
+# The dashboard's static text is the bulk of a page load (admin.js alone is
+# 2.3 MB). Every admin response is `Cache-Control: no-store` (the middleware
+# in `admin_cache.py`), so a browser re-fetches each file on every load and
+# cannot keep a decoded copy; sending the compressed representation is the
+# saving. It is deliberately NOT a global compression middleware: that would
+# also wrap the /v1 streaming wire, which is byte-for-byte the providers'
+# payload and not this route's to rewrite.
+#
+# The compressed bytes are computed once per file version -- keyed by the
+# resolved path, the file's mtime_ns and its size -- on a worker thread, and
+# held in memory (about 874 KB for the nine files a cold load asks for). A
+# file replaced or edited gets a new key, is compressed again, and the older
+# entry for that path is dropped. The identity representation stays Starlette's
+# FileResponse, so Range (206), Last-Modified and its own ETag behave exactly
+# as before; it is chosen for any request that must not be rewritten: a Range
+# request, an Accept-Encoding that does not prefer gzip (including gzip;q=0),
+# an image or other already-compressed file, or an empty one.
+#
+# The gzip representation carries its own ETag (distinct from FileResponse's
+# identity ETag, so the two representations can never be confused), Vary:
+# Accept-Encoding on both representations of a compressible file, the
+# compressed Content-Length and no-store. No 304 handling is added here: the
+# server never answered If-None-Match with a 304, and that is a separate
+# owner-held decision.
+_COMPRESSIBLE_ASSET_SUFFIXES = frozenset(
+    {".html", ".css", ".js", ".svg", ".json", ".txt", ".map"}
+)
+_GZIP_LEVEL = 6
+# (resolved path, st_mtime_ns, st_size) -> gzip-framed bytes (wbits 31).
+_gzip_cache: dict[tuple[str, int, int], bytes] = {}
+_gzip_cache_lock = threading.Lock()
+# One build at a time: a burst of first requests for the same file compresses
+# it once and every waiter reuses that result.
+_gzip_build_lock = threading.Lock()
+
+
+def _accepts_gzip(header: str | None) -> bool:
+    """Whether ``header`` (an Accept-Encoding value) prefers gzip to identity.
+
+    RFC 9110 content-coding negotiation, as far as one representation choice
+    needs it: an explicit ``gzip`` weight wins over ``*``; a missing or
+    malformed header means identity; ``gzip;q=0`` refuses gzip; ``*;q=0``
+    accepts nothing and gets the identity fallback; an explicit ``identity``
+    weight only turns gzip down when it is strictly higher.
+    """
+
+    if not header:
+        return False
+    q_gzip: float | None = None
+    q_identity: float | None = None
+    q_any: float | None = None
+    for part in header.split(","):
+        bits = [bit.strip() for bit in part.split(";")]
+        coding = bits[0].lower()
+        if not coding:
+            continue
+        q = 1.0
+        for param in bits[1:]:
+            name, _, value = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    q = float(value.strip())
+                except ValueError:
+                    q = 0.0
+                if q < 0 or q > 1:
+                    q = 0.0
+        if coding == "gzip":
+            q_gzip = q if q_gzip is None else max(q_gzip, q)
+        elif coding == "identity":
+            q_identity = q if q_identity is None else max(q_identity, q)
+        elif coding == "*":
+            q_any = q if q_any is None else max(q_any, q)
+    preferred = q_gzip if q_gzip is not None else q_any
+    if preferred is None or preferred <= 0:
+        return False
+    return not (q_identity is not None and q_identity > preferred)
+
+
+def _gzip_compress(raw: bytes) -> bytes:
+    """One gzip-framed (wbits 31) compression at level 6 -- the prototype's."""
+
+    compressor = zlib.compressobj(_GZIP_LEVEL, zlib.DEFLATED, 31)
+    return compressor.compress(raw) + compressor.flush()
+
+
+def _gzip_asset_bytes(path: Path, st: os.stat_result) -> bytes:
+    """The cached gzip representation of one file version (thread-safe)."""
+
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _gzip_cache_lock:
+        cached = _gzip_cache.get(key)
+    if cached is not None:
+        return cached
+    with _gzip_build_lock:
+        with _gzip_cache_lock:
+            cached = _gzip_cache.get(key)
+        if cached is not None:
+            return cached
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        compressed = _gzip_compress(raw)
+        with _gzip_cache_lock:
+            for old in [k for k in _gzip_cache if k[0] == key[0] and k != key]:
+                del _gzip_cache[old]
+            _gzip_cache[key] = compressed
+        return compressed
+
+
+async def _asset_response(request: Request, filename: str) -> Response:
     path = STATIC_DIR / filename
-    if not path.is_file():
+    try:
+        st = await asyncio.to_thread(path.stat)
+    except OSError:
+        raise HTTPException(status_code=404, detail="Admin asset not found") from None
+    if not stat.S_ISREG(st.st_mode):
         raise HTTPException(status_code=404, detail="Admin asset not found")
-    return FileResponse(path)
+    compressible = (
+        path.suffix.lower() in _COMPRESSIBLE_ASSET_SUFFIXES and st.st_size > 0
+    )
+    # Both representations of a compressible file vary by Accept-Encoding.
+    vary = {"vary": "Accept-Encoding"} if compressible else None
+    accepts_gzip = (
+        compressible
+        and request.headers.get("range") is None
+        and _accepts_gzip(request.headers.get("accept-encoding"))
+    )
+    if accepts_gzip:
+        compressed = await asyncio.to_thread(_gzip_asset_bytes, path, st)
+        # A tiny file can be larger compressed; the identity it already sends
+        # is the honest answer then.
+        if len(compressed) < st.st_size:
+            digest = hashlib.md5(
+                f"{st.st_mtime_ns}-{st.st_size}-{len(compressed)}".encode(),
+                usedforsecurity=False,
+            ).hexdigest()
+            return Response(
+                content=compressed,
+                media_type=mimetypes.guess_type(str(path))[0] or "text/plain",
+                headers={
+                    "content-encoding": "gzip",
+                    "vary": "Accept-Encoding",
+                    "etag": f'"gzip-{digest}"',
+                    "cache-control": "no-store",
+                },
+            )
+    # Identity: Starlette's FileResponse keeps Range/206, Last-Modified and its
+    # own ETag; the stat already taken is passed so it is not taken twice.
+    return FileResponse(path, headers=vary, stat_result=st)
 
 
 @router.get("/admin", include_in_schema=False)
 async def admin_page(request: Request):
     require_loopback_admin(request)
-    return _asset_response("index.html")
+    return await _asset_response(request, "index.html")
 
 
 @router.get("/admin/assets/{filename}", include_in_schema=False)
@@ -789,7 +938,7 @@ async def admin_asset(filename: str, request: Request):
         "usage_layouts.js",
     }:
         raise HTTPException(status_code=404, detail="Admin asset not found")
-    return _asset_response(filename)
+    return await _asset_response(request, filename)
 
 
 @router.get("/admin/designs/{filename}", include_in_schema=False)
@@ -806,7 +955,7 @@ async def admin_design_asset(filename: str, request: Request):
     require_loopback_admin(request)
     if filename not in _bundled_design_names():
         raise HTTPException(status_code=404, detail="Design asset not found")
-    return _asset_response(f"designs/{filename}")
+    return await _asset_response(request, f"designs/{filename}")
 
 
 @router.get("/admin/img/{filename}", include_in_schema=False)
@@ -820,7 +969,7 @@ async def admin_image(filename: str, request: Request):
     require_loopback_admin(request)
     if filename not in _bundled_image_names():
         raise HTTPException(status_code=404, detail="Admin image not found")
-    return _asset_response(f"img/{filename}")
+    return await _asset_response(request, f"img/{filename}")
 
 
 @router.get("/admin/api/docs", include_in_schema=False)
