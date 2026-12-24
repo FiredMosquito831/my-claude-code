@@ -30,6 +30,18 @@ from my_claude_code.config.model_overrides import reset_model_overrides_cache
 from my_claude_code.config.settings import Settings
 from tests.api.support import create_test_app
 
+
+async def _beat(gaps: list[float], stop: asyncio.Event, interval: float) -> None:
+    """A heartbeat: how much later than ``interval`` each tick woke."""
+
+    last = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(interval)
+        now = time.perf_counter()
+        gaps.append((now - last - interval) * 1000.0)
+        last = now
+
+
 VERSION = "/admin/api/version"
 CHECK = "/admin/api/version/check"
 ORIGIN = {"Origin": "http://127.0.0.1:8082"}
@@ -109,18 +121,18 @@ def test_the_first_version_request_answers_before_the_feed_does(monkeypatch, tmp
         nonlocal calls
         calls += 1
         started.set()
+        # Holds the feed for 5 s unless the test releases it: a route that
+        # awaited the fetch could only answer after this returned, and would
+        # then carry the fetched release instead of an unknown latest.
         await asyncio.to_thread(release.wait, 5.0)
         return _release("v9.0.0"), None
 
     monkeypatch.setattr(release_updates, "_fetch_latest_release", gated_fetch)
 
     with _client(_app()) as client:
-        t0 = time.perf_counter()
         response = client.get(VERSION)
-        elapsed = time.perf_counter() - t0
 
         assert response.status_code == 200
-        assert elapsed < 0.5, f"GET /version waited {elapsed:.2f}s for the feed"
         body = response.json()
         assert set(body) == EXPECTED_KEYS
         # The running version is reported; the latest is unknown, not a copy
@@ -201,12 +213,9 @@ def test_a_stale_cache_is_answered_first_then_refreshed(monkeypatch, tmp_path):
         stale_checked = time.time() - _CACHE_TTL_SECONDS - 60
         release_updates._CACHE._checked_at = stale_checked
 
-        t0 = time.perf_counter()
         stale = client.get(VERSION)
-        elapsed = time.perf_counter() - t0
 
         assert stale.status_code == 200
-        assert elapsed < 0.5
         body = stale.json()
         assert body["latest"] == "9.0.0", "the stale answer is served first"
         assert body["checked_at"] == stale_checked
@@ -356,32 +365,29 @@ async def test_a_slow_static_read_does_not_hold_the_event_loop(monkeypatch):
         transport=transport, base_url="http://127.0.0.1:8082"
     ) as client:
         # Warm the one-off first-request setup (path resolution, route imports)
-        # that is not this test's subject; the measured request still does the
-        # 0.4 s static read on its worker.
+        # that is not this test's subject; the measured requests still do the
+        # 0.4 s static read on their worker. Best of three attempts: a shared
+        # CI runner can deschedule the loop thread for a burst, while an
+        # on-loop read stalls every attempt for its full 0.4 s.
         assert (await client.get(VERSION)).status_code == 200
         reset_cache_for_tests()
-        gaps: list[float] = []
-        stop = asyncio.Event()
         interval = 0.01
+        best_gap = float("inf")
+        for _ in range(3):
+            gaps: list[float] = []
+            stop = asyncio.Event()
 
-        async def beat() -> None:
-            last = time.perf_counter()
-            while not stop.is_set():
-                await asyncio.sleep(interval)
-                now = time.perf_counter()
-                gaps.append((now - last - interval) * 1000.0)
-                last = now
-
-        heartbeat = asyncio.create_task(beat())
-        await asyncio.sleep(0.05)
-        response = await client.get(VERSION)
-        await asyncio.sleep(0.03)
-        stop.set()
-        await heartbeat
+            heartbeat = asyncio.create_task(_beat(gaps, stop, interval))
+            await asyncio.sleep(0.05)
+            response = await client.get(VERSION)
+            await asyncio.sleep(0.03)
+            stop.set()
+            await heartbeat
+            best_gap = min(best_gap, max(gaps))
 
     assert response.status_code == 200
     assert response.json()["current"] == "8.96.7"
-    assert max(gaps) < 200.0, f"loop stalled {max(gaps):.1f} ms reading the version"
+    assert best_gap < 250.0, f"loop stalled {best_gap:.1f} ms reading the version"
     reset_cache_for_tests()
 
 

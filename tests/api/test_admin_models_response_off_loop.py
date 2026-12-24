@@ -29,6 +29,18 @@ from my_claude_code.config.model_overrides import reset_model_overrides_cache
 from my_claude_code.config.settings import Settings
 from tests.api.support import create_test_app, provider_manager_for_app
 
+
+async def _beat(gaps: list[float], stop: asyncio.Event, interval: float) -> None:
+    """A heartbeat: how much later than ``interval`` each tick woke."""
+
+    last = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(interval)
+        now = time.perf_counter()
+        gaps.append((now - last - interval) * 1000.0)
+        last = now
+
+
 LOCAL_ORIGIN = "http://127.0.0.1:8082"
 MODELS_ENDPOINT = "/admin/api/model-admin"
 
@@ -294,38 +306,34 @@ async def test_the_answer_is_serialised_off_the_event_loop(monkeypatch, tmp_path
         return original(services)
 
     monkeypatch.setattr(admin_routes, "_models_page_response", tracking)
-
-    gaps: list[float] = []
-    stop = asyncio.Event()
     interval = 0.01
-
-    async def beat() -> None:
-        last = time.perf_counter()
-        while not stop.is_set():
-            await asyncio.sleep(interval)
-            now = time.perf_counter()
-            gaps.append((now - last - interval) * 1000.0)
-            last = now
-
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
     async with httpx.AsyncClient(
         transport=transport, base_url="http://127.0.0.1:8082"
     ) as client:
         # Warm the one-off first-request setup (path resolution, route imports)
-        # that is not this test's subject; the measured request is the same
-        # 2.78 MB answer again.
+        # that is not this test's subject; the measured requests are the same
+        # 2.78 MB answer again. Best of three attempts: a shared CI runner can
+        # deschedule the loop thread for a burst, while on-loop serialisation
+        # stalls every attempt for hundreds of ms.
         assert (await client.get(MODELS_ENDPOINT)).status_code == 200
-        heartbeat = asyncio.create_task(beat())
-        await asyncio.sleep(0.05)
-        response = await client.get(MODELS_ENDPOINT)
-        await asyncio.sleep(0.03)
-        stop.set()
-        await heartbeat
+        best_gap = float("inf")
+        for _ in range(3):
+            gaps: list[float] = []
+            stop = asyncio.Event()
+
+            heartbeat = asyncio.create_task(_beat(gaps, stop, interval))
+            await asyncio.sleep(0.05)
+            response = await client.get(MODELS_ENDPOINT)
+            await asyncio.sleep(0.03)
+            stop.set()
+            await heartbeat
+            best_gap = min(best_gap, max(gaps))
 
     assert response.status_code == 200
     assert len(response.content) > 2_700_000
     assert seen_threads and all(thread != loop_thread for thread in seen_threads)
-    assert max(gaps) < 250.0, f"loop stalled {max(gaps):.1f} ms while answering"
+    assert best_gap < 250.0, f"loop stalled {best_gap:.1f} ms while answering"
 
 
 def test_a_nan_value_still_fails_the_render_pass(monkeypatch, tmp_path):

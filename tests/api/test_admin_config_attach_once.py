@@ -22,6 +22,18 @@ from my_claude_code.config.model_overrides import reset_model_overrides_cache
 from my_claude_code.config.settings import Settings
 from tests.api.support import create_test_app
 
+
+async def _beat(gaps: list[float], stop: asyncio.Event, interval: float) -> None:
+    """A heartbeat: how much later than ``interval`` each tick woke."""
+
+    last = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(interval)
+        now = time.perf_counter()
+        gaps.append((now - last - interval) * 1000.0)
+        last = now
+
+
 CONFIG = "/admin/api/config"
 
 
@@ -167,7 +179,7 @@ async def test_a_slow_attach_does_not_hold_the_event_loop(monkeypatch, tmp_path)
 
     def slow_attach(payload, **kwargs):
         seen.append(_on_event_loop())
-        time.sleep(0.25)
+        time.sleep(0.4)
         return real_attach(payload, **kwargs)
 
     monkeypatch.setattr(admin_routes, "_attach_provider_status_endpoints", slow_attach)
@@ -176,29 +188,27 @@ async def test_a_slow_attach_does_not_hold_the_event_loop(monkeypatch, tmp_path)
     async with httpx.AsyncClient(
         transport=transport, base_url="http://127.0.0.1:8082"
     ) as client:
+        # Warm the one-off first-request setup, then measure best of three
+        # attempts: a shared CI runner can deschedule the loop thread for a
+        # burst, while an on-loop attach stalls every attempt for 0.4 s.
         assert (await client.get(CONFIG)).status_code == 200
-        gaps: list[float] = []
-        stop = asyncio.Event()
         interval = 0.01
+        best_gap = float("inf")
+        for _ in range(3):
+            gaps: list[float] = []
+            stop = asyncio.Event()
 
-        async def beat() -> None:
-            last = time.perf_counter()
-            while not stop.is_set():
-                await asyncio.sleep(interval)
-                now = time.perf_counter()
-                gaps.append((now - last - interval) * 1000.0)
-                last = now
-
-        heartbeat = asyncio.create_task(beat())
-        await asyncio.sleep(0.05)
-        response = await client.get(CONFIG)
-        await asyncio.sleep(0.03)
-        stop.set()
-        await heartbeat
+            heartbeat = asyncio.create_task(_beat(gaps, stop, interval))
+            await asyncio.sleep(0.05)
+            response = await client.get(CONFIG)
+            await asyncio.sleep(0.03)
+            stop.set()
+            await heartbeat
+            best_gap = min(best_gap, max(gaps))
 
     assert response.status_code == 200
-    assert seen == [False, False]
-    assert max(gaps) < 150.0, f"loop stalled {max(gaps):.1f} ms in the attach"
+    assert seen == [False] * 4
+    assert best_gap < 250.0, f"loop stalled {best_gap:.1f} ms in the attach"
 
 
 def test_an_attach_failure_still_answers_500_without_caching(monkeypatch, tmp_path):

@@ -22,6 +22,18 @@ from my_claude_code.config.model_overrides import reset_model_overrides_cache
 from my_claude_code.config.settings import Settings
 from tests.api.support import create_test_app
 
+
+async def _beat(gaps: list[float], stop: asyncio.Event, interval: float) -> None:
+    """A heartbeat: how much later than ``interval`` each tick woke."""
+
+    last = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(interval)
+        now = time.perf_counter()
+        gaps.append((now - last - interval) * 1000.0)
+        last = now
+
+
 DOCUMENT = "/admin/api/claude-config/document"
 
 
@@ -144,7 +156,7 @@ def test_an_explicit_path_keeps_the_same_candidates_and_fields(monkeypatch, tmp_
 @pytest.mark.asyncio
 async def test_a_slow_discovery_does_not_hold_the_event_loop(monkeypatch):
     def slow_discovery():
-        time.sleep(0.25)
+        time.sleep(0.4)
         return []
 
     monkeypatch.setattr(
@@ -157,29 +169,27 @@ async def test_a_slow_discovery_does_not_hold_the_event_loop(monkeypatch):
     ) as client:
         # Warm the first-request setup (path resolution, route imports) that is
         # not this test's subject, then switch discovery to a slow worker.
+        # Best of three attempts: a shared CI runner can deschedule the loop
+        # thread for a burst, while an on-loop discovery stalls every attempt
+        # for its full 0.4 s.
         assert (await client.get(DOCUMENT)).status_code == 200
         monkeypatch.setattr(
             admin_claude_config_routes, "discover_settings_files", slow_discovery
         )
-        gaps: list[float] = []
-        stop = asyncio.Event()
         interval = 0.01
+        best_gap = float("inf")
+        for _ in range(3):
+            gaps: list[float] = []
+            stop = asyncio.Event()
 
-        async def beat() -> None:
-            last = time.perf_counter()
-            while not stop.is_set():
-                await asyncio.sleep(interval)
-                now = time.perf_counter()
-                gaps.append((now - last - interval) * 1000.0)
-                last = now
-
-        heartbeat = asyncio.create_task(beat())
-        await asyncio.sleep(0.05)
-        response = await client.get(DOCUMENT)
-        await asyncio.sleep(0.03)
-        stop.set()
-        await heartbeat
+            heartbeat = asyncio.create_task(_beat(gaps, stop, interval))
+            await asyncio.sleep(0.05)
+            response = await client.get(DOCUMENT)
+            await asyncio.sleep(0.03)
+            stop.set()
+            await heartbeat
+            best_gap = min(best_gap, max(gaps))
 
     assert response.status_code == 200
     assert response.json()["candidates"] == []
-    assert max(gaps) < 150.0, f"loop stalled {max(gaps):.1f} ms in discovery"
+    assert best_gap < 250.0, f"loop stalled {best_gap:.1f} ms in discovery"

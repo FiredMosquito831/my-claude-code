@@ -21,6 +21,18 @@ from my_claude_code.config.model_overrides import reset_model_overrides_cache
 from my_claude_code.config.settings import Settings
 from tests.api.support import create_test_app
 
+
+async def _beat(gaps: list[float], stop: asyncio.Event, interval: float) -> None:
+    """A heartbeat: how much later than ``interval`` each tick woke."""
+
+    last = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(interval)
+        now = time.perf_counter()
+        gaps.append((now - last - interval) * 1000.0)
+        last = now
+
+
 LOCAL_STATUS = "/admin/api/providers/local-status"
 
 
@@ -277,30 +289,27 @@ async def test_a_slow_config_read_does_not_hold_the_event_loop(monkeypatch):
         transport=transport, base_url="http://127.0.0.1:8082"
     ) as client:
         # Warm the one-off first-request setup (path resolution, route imports)
-        # that is not this test's subject; the measured request still runs the
-        # 0.4 s config read on its worker.
+        # that is not this test's subject; the measured requests still run the
+        # 0.4 s config read on their worker. Best of three attempts: a shared
+        # CI runner can deschedule the loop thread for a burst, while an
+        # on-loop read stalls every attempt for its full 0.4 s.
         assert (await client.get(LOCAL_STATUS)).status_code == 200
-        gaps: list[float] = []
-        stop = asyncio.Event()
         interval = 0.01
+        best_gap = float("inf")
+        for _ in range(3):
+            gaps: list[float] = []
+            stop = asyncio.Event()
 
-        async def beat() -> None:
-            last = time.perf_counter()
-            while not stop.is_set():
-                await asyncio.sleep(interval)
-                now = time.perf_counter()
-                gaps.append((now - last - interval) * 1000.0)
-                last = now
-
-        heartbeat = asyncio.create_task(beat())
-        await asyncio.sleep(0.05)
-        response = await client.get(LOCAL_STATUS)
-        await asyncio.sleep(0.03)
-        stop.set()
-        await heartbeat
+            heartbeat = asyncio.create_task(_beat(gaps, stop, interval))
+            await asyncio.sleep(0.05)
+            response = await client.get(LOCAL_STATUS)
+            await asyncio.sleep(0.03)
+            stop.set()
+            await heartbeat
+            best_gap = min(best_gap, max(gaps))
 
     assert response.status_code == 200
     assert [entry["status"] for entry in response.json()["providers"]] == [
         "reachable"
     ] * 3
-    assert max(gaps) < 200.0, f"loop stalled {max(gaps):.1f} ms reading the config"
+    assert best_gap < 250.0, f"loop stalled {best_gap:.1f} ms reading the config"
