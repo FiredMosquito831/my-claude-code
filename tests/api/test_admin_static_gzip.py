@@ -522,7 +522,7 @@ async def test_a_slow_stat_does_not_hold_the_event_loop(monkeypatch, tmp_path) -
 
     _isolated_home(monkeypatch, tmp_path)
 
-    class SlowPath(type(admin_routes.STATIC_DIR)):
+    class SlowPath(Path):
         def stat(self, *, follow_symlinks=True):
             time.sleep(0.4)
             return super().stat(follow_symlinks=follow_symlinks)

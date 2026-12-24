@@ -18221,7 +18221,9 @@ def test_a_finished_backfill_or_search_index_job_stops_its_chain(
     adaptive_polls,
 ) -> None:
     done = adaptive_polls["jobsDone"]
-    assert done["backfillLine"] == "Done: 1,700 older rows read, 1,600 folders filled in."
+    assert (
+        done["backfillLine"] == "Done: 1,700 older rows read, 1,600 folders filled in."
+    )
     assert "Search index covers 60 of 480 rows" in done["searchLine"]
     assert done["quietAfter"] == {"backfill": 0, "search": 0}
 
@@ -18233,7 +18235,9 @@ def test_the_agent_install_job_follows_at_one_second_and_never_overlaps(
     cadence = adaptive_polls["agentCadence"]
     assert len(cadence["reads"]) == 5
     assert cadence["gaps"] == [1000, 1000, 1000, 1000]
-    assert [request["url"].rsplit("cursor=", 1)[-1] for request in cadence["reads"]] == [
+    assert [
+        request["url"].rsplit("cursor=", 1)[-1] for request in cadence["reads"]
+    ] == [
         "1",
         "2",
         "3",
