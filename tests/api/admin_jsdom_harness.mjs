@@ -14963,7 +14963,9 @@ const requestOrigin = {};
   requestOrigin.buttonDisabledWhenOff = card
     ? doc.getElementById("originBackfillButton").disabled
     : null;
-  // Let the page's own poll find the walk finished, so no timer outlives the run.
+  // F-FE-2b: the block is not on the Analytics view, so the card's 2 s
+  // follow-up asks nothing and stops; this makes the route say the walk is
+  // over for whatever reads it next.
   ROUTES["/admin/api/requests/origin-backfill"] = {
     enabled: true, running: false, scanned: 1500, filled: 1421, error: null,
   };
@@ -15068,14 +15070,24 @@ const searchIndex = {};
     .filter((entry) => entry.path.startsWith("/admin/api/requests/search-index"))
     .map((entry) => `${entry.method} ${entry.path}`);
   searchIndex.afterPause = read();
-  // Let the page's own poll find the build finished, so no timer outlives the run.
+  // F-FE-2b: the build's 2 s follow-up runs only while the Analytics view is
+  // the active one. This block never navigated there, so while the build
+  // finishes the paused chain asks nothing at all; the page's read when the
+  // view is entered (`loadRequestsView` -> `loadSearchIndexStatus`, what a
+  // reader returning to Analytics runs) is what finds it finished.
+  const searchIndexReads = () =>
+    fetchUrls.filter((url) => url.startsWith("/admin/api/requests/search-index")).length;
   ROUTES["/admin/api/requests/search-index"] = {
     ...partial,
     state: "done",
     percent: 100,
     coverage: { rows: 598683, covered: 598683 },
   };
+  const readsBeforeWait = searchIndexReads();
   await new Promise((resolve) => setTimeout(resolve, 2300));
+  searchIndex.offViewReadsWhileWaiting = searchIndexReads() - readsBeforeWait;
+  searchIndex.offViewTextWhileWaiting = read().text;
+  await window.eval("loadSearchIndexStatus()");
   searchIndex.afterPoll = read();
 }
 

@@ -32,6 +32,10 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
   const LOG = [];
   const STATUS = "/admin/api/proxy-chains/ingest/status";
   const INFLIGHT = "/admin/api/requests/in-flight";
+  const BACKFILL = "/admin/api/requests/origin-backfill";
+  const SEARCH_INDEX = "/admin/api/requests/search-index";
+  const AGENT_INSTALLS = "/admin/api/agent-installs";
+  const AGENT_JOB = "/admin/api/agent-installs/jobs/job-1";
 
   /* A one-member channel, as a real browser has: the tab leads itself, and
    * hiding it resigns so showing it claims and kicks the pollers at once. */
@@ -85,8 +89,31 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
     },
     statusHold: null,
     statusFail: null,
+    holds: new Map(),
+    fails: new Map(),
     busy: false,
     inflightRows: 0,
+    backfill: {
+      enabled: true,
+      running: true,
+      scanned: 1500,
+      filled: 1421,
+      started_at: 1790000000,
+      finished_at: null,
+      error: null,
+      completed_at: null,
+      through_rowid: 1500,
+      harnesses: ["claude"],
+    },
+    searchIndex: {
+      enabled: true,
+      available: true,
+      state: "running",
+      percent: 12.5,
+      eta_seconds: 600,
+      coverage: { rows: 480, covered: 60 },
+    },
+    agentJob: { running: true, polls: 0 },
   };
 
   const statusPayload = () => {
@@ -159,11 +186,60 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
   async function answer(url, path, method, body, options) {
     const hold = SERVER.statusHold;
     if (hold && path === STATUS) await hold.promise;
+    const pathHold = SERVER.holds.get(path);
+    if (pathHold) await pathHold.promise;
     if (path === STATUS) {
       if (SERVER.statusFail) return respond(500, { detail: SERVER.statusFail }, false);
       return respond(200, statusPayload(), SERVER.busy);
     }
     if (path === INFLIGHT) return respond(200, inflightAnswer(url), SERVER.busy);
+    const pathFail = SERVER.fails.get(path);
+    if (pathFail) return respond(500, { detail: pathFail }, false);
+    if (path === "/admin/api/requests/origin-backfill") {
+      if (method === "POST") SERVER.backfill.running = true;
+      return respond(200, clone(SERVER.backfill), false);
+    }
+    if (path === "/admin/api/requests/search-index") {
+      return respond(200, clone(SERVER.searchIndex), false);
+    }
+    if (path === "/admin/api/requests/search-index/build") {
+      SERVER.searchIndex.state = "running";
+      return respond(200, clone(SERVER.searchIndex), false);
+    }
+    if (path === "/admin/api/requests/search-index/pause") {
+      SERVER.searchIndex.state = "paused";
+      return respond(200, clone(SERVER.searchIndex), false);
+    }
+    if (path === "/admin/api/agent-installs") {
+      return respond(
+        200,
+        {
+          agents: [],
+          job: SERVER.agentJob.running
+            ? { target: "gemini_cli", job_id: "job-1", stage: "running" }
+            : null,
+        },
+        false,
+      );
+    }
+    if (path === "/admin/api/agent-installs/jobs/job-1") {
+      SERVER.agentJob.polls += 1;
+      const running = SERVER.agentJob.running;
+      return respond(
+        200,
+        {
+          job_id: "job-1",
+          target: "gemini_cli",
+          stage: running ? "running" : "done",
+          running,
+          lines: [`poll ${SERVER.agentJob.polls}`],
+          cursor: SERVER.agentJob.polls,
+          result: running ? null : { status: "done", message: "installed" },
+          log_path: "C:/scratch/agent-installs/job-1.log",
+        },
+        false,
+      );
+    }
     const response = await original(url, options);
     const data = await response.json();
     return respond(response.status || 200, data, false);
@@ -398,6 +474,233 @@ export function prepareAdaptivePollScenario({ window, html, script, ROUTES }) {
     SERVER.fetch.tested = SERVER.fetch.total;
     await clock.advance(16000);
     out.proxyFinal = { state: window.eval("proxyFetchSentence()") };
+
+    /* ------------------------- F-FE-2b: backfill / search-index / agent-install */
+    // Analytics view: both status lines arm their 2 s follow-up.
+    nav("requests");
+    await clock.advance(400);
+    out.jobsAttach = {
+      initialBackfill: since(0, BACKFILL).length,
+      initialSearch: since(0, SEARCH_INDEX).length,
+    };
+    mark = LOG.length;
+    await clock.advance(8000);
+    const backfillCadence = since(mark, BACKFILL);
+    const searchCadence = since(mark, SEARCH_INDEX);
+    out.jobsCadence = {
+      backfill: brief(backfillCadence),
+      backfillGaps: backfillCadence
+        .slice(1)
+        .map((entry, index) => entry.t - backfillCadence[index].t),
+      search: brief(searchCadence),
+      searchGaps: searchCadence
+        .slice(1)
+        .map((entry, index) => entry.t - searchCadence[index].t),
+    };
+
+    // Hidden for 7 s: neither status line asks anything. Shown: each comes
+    // back at once (within 50 ms), then the 2 s cadence again.
+    setHidden(true);
+    mark = LOG.length;
+    await clock.advance(7000);
+    const jobsHidden = {
+      backfill: since(mark, BACKFILL).length,
+      search: since(mark, SEARCH_INDEX).length,
+    };
+    const jobsShownAt = clock.elapsed();
+    setHidden(false);
+    await clock.advance(50);
+    const afterShowBackfill = since(mark, BACKFILL).find(
+      (entry) => entry.t >= jobsShownAt,
+    );
+    const afterShowSearch = since(mark, SEARCH_INDEX).find(
+      (entry) => entry.t >= jobsShownAt,
+    );
+    out.jobsHidden = {
+      hidden: jobsHidden,
+      backfillShownMs: afterShowBackfill ? afterShowBackfill.t - jobsShownAt : null,
+      searchShownMs: afterShowSearch ? afterShowSearch.t - jobsShownAt : null,
+    };
+    await clock.advance(4100);
+
+    // Another view on screen: both chains pause (no request, no repaint) and
+    // nothing is lost -- returning to Analytics re-reads them at once.
+    nav("limits");
+    await clock.advance(150);
+    mark = LOG.length;
+    const offViewAt = clock.elapsed();
+    await clock.advance(8000);
+    const offView = {
+      backfill: since(mark, BACKFILL).length,
+      search: since(mark, SEARCH_INDEX).length,
+    };
+    nav("requests");
+    await clock.advance(100);
+    const backBackfill = since(mark, BACKFILL).filter((entry) => entry.t >= offViewAt);
+    const backSearch = since(mark, SEARCH_INDEX).filter((entry) => entry.t >= offViewAt);
+    out.jobsOffView = {
+      paused: offView,
+      // One read each when the view returns, then the 2 s chain again.
+      onReturn: { backfill: backBackfill.length, search: backSearch.length },
+    };
+    await clock.advance(6000);
+
+    // A held backfill answer: never overlapped -- including by the view's own
+    // reload asking for the status while the poll-driven read is still out.
+    const backfillHold = deferred();
+    SERVER.holds.set(BACKFILL, backfillHold);
+    mark = LOG.length;
+    await clock.advance(2000);
+    nav("models");
+    await clock.advance(60);
+    nav("requests");
+    await clock.advance(3940);
+    const heldBackfill = since(mark, BACKFILL);
+    const heldBackfillBrief = brief(heldBackfill);
+    const heldBackfillPending = heldBackfill.filter((entry) => entry.outcome === "pending").length;
+    backfillHold.resolve();
+    SERVER.holds.delete(BACKFILL);
+    await clock.advance(4200);
+    const afterBackfillHold = since(mark, BACKFILL);
+    out.jobsBackfillHeld = {
+      whileHeld: heldBackfillBrief,
+      maxConcurrent: Math.max(0, ...afterBackfillHold.map((entry) => entry.concurrent)),
+      pendingWhileHeld: heldBackfillPending,
+      total: afterBackfillHold.length,
+    };
+
+    // The same for the search-index chain.
+    const searchHold = deferred();
+    SERVER.holds.set(SEARCH_INDEX, searchHold);
+    mark = LOG.length;
+    await clock.advance(6000);
+    const heldSearch = since(mark, SEARCH_INDEX);
+    const heldSearchBrief = brief(heldSearch);
+    const heldSearchPending = heldSearch.filter((entry) => entry.outcome === "pending").length;
+    searchHold.resolve();
+    SERVER.holds.delete(SEARCH_INDEX);
+    await clock.advance(4200);
+    const afterSearchHold = since(mark, SEARCH_INDEX);
+    out.jobsSearchHeld = {
+      whileHeld: heldSearchBrief,
+      maxConcurrent: Math.max(0, ...afterSearchHold.map((entry) => entry.concurrent)),
+      pendingWhileHeld: heldSearchPending,
+      total: afterSearchHold.length,
+    };
+
+    // Both jobs finish: the chains stop, and a hidden or off-view tab was
+    // never asked. (State read off the painted lines.)
+    SERVER.backfill.running = false;
+    SERVER.backfill.finished_at = 1790000099;
+    SERVER.backfill.scanned = 1700;
+    SERVER.backfill.filled = 1600;
+    SERVER.searchIndex.state = "done";
+    SERVER.searchIndex.percent = 100;
+    await clock.advance(8000);
+    const jobsDoneMark = LOG.length;
+    await clock.advance(6000);
+    out.jobsDone = {
+      backfillLine: window.document.getElementById("originBackfillStatus").textContent,
+      searchLine: window.document.getElementById("reqSearchIndexText").textContent,
+      quietAfter: {
+        backfill: since(jobsDoneMark, BACKFILL).length,
+        search: since(jobsDoneMark, SEARCH_INDEX).length,
+      },
+    };
+
+    // Agent install: the Coding agents view finds a running job and follows
+    // it at 1 s.
+    SERVER.agentJob.running = true;
+    SERVER.agentJob.polls = 0;
+    nav("coding_agents");
+    await clock.advance(400);
+    out.agentAttach = {
+      jobReads: since(0, AGENT_JOB).length,
+    };
+    mark = LOG.length;
+    await clock.advance(5000);
+    const agentCadence = since(mark, AGENT_JOB);
+    out.agentCadence = {
+      reads: brief(agentCadence),
+      gaps: agentCadence
+        .slice(1)
+        .map((entry, index) => entry.t - agentCadence[index].t),
+    };
+
+    // Hidden: nothing. Shown: one read at once.
+    setHidden(true);
+    mark = LOG.length;
+    await clock.advance(6000);
+    const agentHidden = since(mark, AGENT_JOB).length;
+    const agentShownAt = clock.elapsed();
+    setHidden(false);
+    await clock.advance(50);
+    const agentAfterShow = since(mark, AGENT_JOB).find((entry) => entry.t >= agentShownAt);
+    out.agentHidden = {
+      hidden: agentHidden,
+      shownMs: agentAfterShow ? agentAfterShow.t - agentShownAt : null,
+    };
+    await clock.advance(2100);
+
+    // Another view: paused, then the return reads it at once.
+    nav("models");
+    await clock.advance(150);
+    mark = LOG.length;
+    const agentOffAt = clock.elapsed();
+    await clock.advance(5000);
+    const agentOff = since(mark, AGENT_JOB).length;
+    nav("coding_agents");
+    await clock.advance(150);
+    const agentBack = since(mark, AGENT_JOB).filter((entry) => entry.t >= agentOffAt);
+    out.agentOffView = {
+      paused: agentOff,
+      onReturn: agentBack.length,
+      returnConcurrent: Math.max(0, ...agentBack.map((entry) => entry.concurrent)),
+    };
+
+    // A held job read: never overlapped; the next one is 1 s after the answer.
+    const agentHold = deferred();
+    SERVER.holds.set(AGENT_JOB, agentHold);
+    mark = LOG.length;
+    await clock.advance(3500);
+    const heldAgent = since(mark, AGENT_JOB);
+    const heldAgentBrief = brief(heldAgent);
+    const heldAgentPending = heldAgent.filter((entry) => entry.outcome === "pending").length;
+    agentHold.resolve();
+    SERVER.holds.delete(AGENT_JOB);
+    await clock.advance(2400);
+    const afterAgentHold = since(mark, AGENT_JOB);
+    out.agentHeld = {
+      whileHeld: heldAgentBrief,
+      maxConcurrent: Math.max(0, ...afterAgentHold.map((entry) => entry.concurrent)),
+      pendingWhileHeld: heldAgentPending,
+      total: afterAgentHold.length,
+      gapAfterResolve: afterAgentHold.length >= 2
+        ? afterAgentHold[1].t - heldAgent[0].end
+        : null,
+    };
+
+    // A failed job read retries after 3 s (the existing retry), and a done
+    // job ends the chain.
+    SERVER.fails.set(AGENT_JOB, "simulated 500");
+    await clock.advance(1200);
+    const agentFailMark = LOG.length;
+    const agentFailStart = clock.elapsed() - 1200;
+    await clock.advance(10000);
+    const agentFailPolls = since(agentFailMark, AGENT_JOB);
+    out.agentError = {
+      starts: agentFailPolls.map((entry) => entry.t - agentFailStart),
+      outcomes: agentFailPolls.map((entry) => entry.outcome),
+    };
+    SERVER.fails.delete(AGENT_JOB);
+    await clock.advance(4000);
+    SERVER.agentJob.running = false;
+    await clock.advance(1600);
+    const agentDoneMark = LOG.length;
+    await clock.advance(4000);
+    out.agentDone = {
+      quietAfter: since(agentDoneMark, AGENT_JOB).length,
+    };
 
     out.scriptErrors = [...scriptErrors];
     out.consoleErrors = [...consoleErrors];

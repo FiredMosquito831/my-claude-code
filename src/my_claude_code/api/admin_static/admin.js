@@ -15632,6 +15632,20 @@ function renderRequestLogSection(fields) {
 }
 
 let originBackfillTimer = null;
+let originBackfillFollowing = false;
+let originBackfillPending = false;
+// F-FE-2b: the follow-up to a running backfill is the card's own 2 s cadence
+// (unchanged). While the tab is hidden or the Analytics view is not on screen
+// it asks nothing and stops the chain; showing the tab -- or returning to the
+// view, whose own load reads the status anyway -- refreshes at once and
+// re-arms it while the job is still running. A status read is never
+// overlapped: a second request while one is still out returns null and lets
+// that one paint.
+const ORIGIN_BACKFILL_POLL_MS = 2000;
+
+function originBackfillPollDue() {
+  return document.visibilityState !== "hidden" && state.activeView === "requests";
+}
 
 function paintOriginBackfill(status) {
   const line = byId("originBackfillStatus");
@@ -15666,24 +15680,45 @@ function paintOriginBackfill(status) {
 
 async function loadOriginBackfillStatus() {
   if (!byId("originBackfillStatus")) return null;
-  const status = await api("/admin/api/requests/origin-backfill");
-  paintOriginBackfill(status);
-  if (status && status.running) scheduleOriginBackfillPoll();
-  return status;
+  if (originBackfillPending) return null;
+  originBackfillPending = true;
+  try {
+    const status = await api("/admin/api/requests/origin-backfill");
+    paintOriginBackfill(status);
+    originBackfillFollowing = Boolean(status && status.running);
+    if (originBackfillFollowing) scheduleOriginBackfillPoll();
+    return status;
+  } finally {
+    originBackfillPending = false;
+  }
 }
 
 function scheduleOriginBackfillPoll() {
   if (originBackfillTimer) return;
   originBackfillTimer = setTimeout(() => {
     originBackfillTimer = null;
+    // Hidden, or another view on screen: ask nothing. The visibility handler
+    // below or the view's own load re-arms the chain when it is due again.
+    if (!originBackfillPollDue()) return;
     loadOriginBackfillStatus().catch(() => {});
-  }, 2000);
+  }, ORIGIN_BACKFILL_POLL_MS);
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !originBackfillFollowing) return;
+  if (state.activeView !== "requests") return;
+  if (originBackfillTimer) {
+    window.clearTimeout(originBackfillTimer);
+    originBackfillTimer = null;
+  }
+  loadOriginBackfillStatus().catch(() => {});
+});
 
 async function startOriginBackfill() {
   const status = await api("/admin/api/requests/origin-backfill", { method: "POST", body: "{}" });
   paintOriginBackfill(status);
-  if (status && status.running) scheduleOriginBackfillPoll();
+  originBackfillFollowing = Boolean(status && status.running);
+  if (originBackfillFollowing) scheduleOriginBackfillPoll();
   return status;
 }
 
@@ -34125,6 +34160,37 @@ function renderDesktopApps(errorMessage) {
 const AGENT_INSTALL_POLL_MS = 1000;
 // The progress box keeps the newest lines; the log file keeps them all.
 const AGENT_INSTALL_VISIBLE_LINES = 200;
+// F-FE-2b: the install job's 1 s follow-up pauses (and stops its chain) while
+// the tab is hidden or the Coding agents view is not on screen, and never
+// overlaps a read still out. A failed read keeps its 3 s retry; a return to a
+// visible Coding agents view with a job in flight reads at once.
+let agentInstallPollTimer = null;
+let agentInstallPollPending = false;
+
+function agentInstallPollDue() {
+  return document.visibilityState !== "hidden" && state.activeView === "coding_agents";
+}
+
+function scheduleAgentInstallPoll(delay = AGENT_INSTALL_POLL_MS) {
+  if (agentInstallPollTimer) return;
+  agentInstallPollTimer = window.setTimeout(() => {
+    agentInstallPollTimer = null;
+    // Hidden or off the view: ask nothing; showing the tab or re-entering the
+    // view re-arms the follow-up.
+    if (!agentInstallPollDue()) return;
+    pollAgentInstallJob();
+  }, delay);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !state.agentInstallJob) return;
+  if (state.activeView !== "coding_agents") return;
+  if (agentInstallPollTimer) {
+    window.clearTimeout(agentInstallPollTimer);
+    agentInstallPollTimer = null;
+  }
+  pollAgentInstallJob();
+});
 
 async function loadAgentInstalls() {
   try {
@@ -34146,6 +34212,10 @@ async function loadAgentInstalls() {
     pollAgentInstallJob();
   }
   renderAgentInstallControls();
+  // Entering the Coding agents view with a job already tracked (its poller
+  // was paused off-view or hidden): refresh it now. The pending guard inside
+  // `pollAgentInstallJob` keeps this from overlapping a read still out.
+  if (state.agentInstallJob) pollAgentInstallJob();
 }
 
 function agentInstallHost(targetId) {
@@ -34526,16 +34596,30 @@ async function startAgentInstall(entry, plan, panel, confirm) {
 
 async function pollAgentInstallJob() {
   const job = state.agentInstallJob;
-  if (!job) return;
-  let answer;
+  if (!job || agentInstallPollPending) return;
+  if (!agentInstallPollDue()) {
+    // Hidden, or another view is on screen: the install goes on server-side
+    // and the follow-up asks nothing; showing the tab or re-entering the view
+    // (loadAgentInstalls) reads it again at once.
+    return;
+  }
+  agentInstallPollPending = true;
+  let answer = null;
+  let error = null;
   try {
     answer = await api(
       `/admin/api/agent-installs/jobs/${encodeURIComponent(job.jobId)}?cursor=${job.cursor}`,
     );
-  } catch (error) {
+  } catch (caught) {
+    error = caught;
+  } finally {
+    agentInstallPollPending = false;
+  }
+  if (state.agentInstallJob !== job) return;
+  if (error) {
     job.lines.push(`(could not read the job: ${error.message})`);
-    window.setTimeout(pollAgentInstallJob, AGENT_INSTALL_POLL_MS * 3);
     renderAgentInstallControls();
+    scheduleAgentInstallPoll(AGENT_INSTALL_POLL_MS * 3);
     return;
   }
   job.lines.push(...(answer.lines || []));
@@ -34547,7 +34631,7 @@ async function pollAgentInstallJob() {
   job.logPath = answer.log_path;
   if (answer.running) {
     renderAgentInstallControls();
-    window.setTimeout(pollAgentInstallJob, AGENT_INSTALL_POLL_MS);
+    scheduleAgentInstallPoll();
     return;
   }
   state.agentInstallResults = state.agentInstallResults || {};
@@ -39959,6 +40043,17 @@ function paintSearchCostNotice() {
    search answers from the index, runs the build only when its button is
    pressed, and follows a running build every two seconds. */
 let searchIndexTimer = null;
+let searchIndexFollowing = false;
+let searchIndexPending = false;
+// F-FE-2b: same rules as the backfill card -- the 2 s cadence is unchanged,
+// paused (and stopped) while hidden or off the Analytics view, never
+// overlapping a read still out, refreshed at once when the tab or the view
+// comes back.
+const SEARCH_INDEX_POLL_MS = 2000;
+
+function searchIndexPollDue() {
+  return document.visibilityState !== "hidden" && state.activeView === "requests";
+}
 
 /** "3 min left", "45 s left", "1 h 12 min left"; "" when not known. */
 function searchIndexEtaText(seconds) {
@@ -40038,19 +40133,37 @@ function paintSearchIndex(status) {
 
 async function loadSearchIndexStatus() {
   if (!byId("reqSearchIndex")) return null;
-  const status = await api("/admin/api/requests/search-index");
-  paintSearchIndex(status);
-  if (status && status.state === "running") scheduleSearchIndexPoll();
-  return status;
+  if (searchIndexPending) return null;
+  searchIndexPending = true;
+  try {
+    const status = await api("/admin/api/requests/search-index");
+    paintSearchIndex(status);
+    searchIndexFollowing = Boolean(status && status.state === "running");
+    if (searchIndexFollowing) scheduleSearchIndexPoll();
+    return status;
+  } finally {
+    searchIndexPending = false;
+  }
 }
 
 function scheduleSearchIndexPoll() {
   if (searchIndexTimer) return;
   searchIndexTimer = setTimeout(() => {
     searchIndexTimer = null;
+    if (!searchIndexPollDue()) return;
     loadSearchIndexStatus().catch(() => {});
-  }, 2000);
+  }, SEARCH_INDEX_POLL_MS);
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !searchIndexFollowing) return;
+  if (state.activeView !== "requests") return;
+  if (searchIndexTimer) {
+    window.clearTimeout(searchIndexTimer);
+    searchIndexTimer = null;
+  }
+  loadSearchIndexStatus().catch(() => {});
+});
 
 async function startSearchIndexBuild() {
   const status = await api("/admin/api/requests/search-index/build", {
@@ -40058,7 +40171,8 @@ async function startSearchIndexBuild() {
     body: "{}",
   });
   paintSearchIndex(status);
-  scheduleSearchIndexPoll();
+  searchIndexFollowing = Boolean(status && status.state === "running");
+  if (searchIndexFollowing) scheduleSearchIndexPoll();
   return status;
 }
 
@@ -40068,6 +40182,7 @@ async function pauseSearchIndexBuild() {
     body: "{}",
   });
   paintSearchIndex(status);
+  searchIndexFollowing = Boolean(status && status.state === "running");
   return status;
 }
 

@@ -8177,7 +8177,13 @@ def test_search_index_buttons_post_to_their_routes(rendered) -> None:
     assert index["afterBuild"]["pause"] is True
     assert index["pausePosts"] == ["POST /admin/api/requests/search-index/pause"]
     assert index["afterPause"]["buildText"] == "Continue"
-    # The page follows a running build until it ends.
+    # F-FE-2b: the 2 s follow-up runs only while Analytics is the active view,
+    # and this block is on another view -- so while the build finishes the
+    # paused chain asks nothing and the line stays as paused. The page's own
+    # read when Analytics is entered (what a reader returning to the view
+    # runs) finds it finished.
+    assert index["offViewReadsWhileWaiting"] == 0
+    assert index["offViewTextWhileWaiting"] == index["afterPause"]["text"]
     assert index["afterPoll"]["text"] == "Search index covers 598,683 of 598,683 rows."
 
 
@@ -18147,3 +18153,127 @@ def test_a_busy_proxy_answer_backs_off_like_an_error(adaptive_polls) -> None:
     assert busy["calmStarts"]
     assert set(busy["calmBusy"]) == {False}
     assert set(_gaps(busy["calmStarts"])) == {1500}
+
+
+# ------------------------------------------------- F-FE-2b background job polls
+
+BACKFILL_PATH = "/admin/api/requests/origin-backfill"
+SEARCH_INDEX_PATH = "/admin/api/requests/search-index"
+AGENT_JOB_PATH = "/admin/api/agent-installs/jobs/job-1"
+
+
+def test_backfill_and_search_index_follow_their_running_jobs_every_two_seconds(
+    adaptive_polls,
+) -> None:
+    """F-FE-2b: the operator-facing 2 s cadence is unchanged, one read at a
+    time, and the initial read happens once when Analytics opens."""
+
+    attach = adaptive_polls["jobsAttach"]
+    assert attach["initialBackfill"] == 1
+    assert attach["initialSearch"] == 1
+
+    cadence = adaptive_polls["jobsCadence"]
+    for key, path in (("backfill", BACKFILL_PATH), ("search", SEARCH_INDEX_PATH)):
+        requests = cadence[key]
+        assert len(requests) == 4, key
+        assert cadence[f"{key}Gaps"] == [2000, 2000, 2000], key
+        for request in requests:
+            assert request["method"] == "GET", key
+            assert request["url"] == path, key
+            assert request["concurrent"] == 1, key
+            assert request["outcome"] == "ok", key
+
+
+def test_backfill_and_search_index_pause_when_hidden_or_off_view(
+    adaptive_polls,
+) -> None:
+    hidden = adaptive_polls["jobsHidden"]
+    assert hidden["hidden"] == {"backfill": 0, "search": 0}
+    assert hidden["backfillShownMs"] is not None
+    assert hidden["backfillShownMs"] <= 50
+    assert hidden["searchShownMs"] is not None
+    assert hidden["searchShownMs"] <= 50
+
+    off = adaptive_polls["jobsOffView"]
+    # 8 s on another view: neither chain asked anything.
+    assert off["paused"] == {"backfill": 0, "search": 0}
+    # Back on Analytics: one read each (the view's own reload), then the 2 s
+    # chain continues (proven by the cadence test above and the held test).
+    assert off["onReturn"] == {"backfill": 1, "search": 1}
+
+
+def test_a_held_backfill_or_search_index_read_is_never_overlapped(
+    adaptive_polls,
+) -> None:
+    for key in ("jobsBackfillHeld", "jobsSearchHeld"):
+        held = adaptive_polls[key]
+        assert len(held["whileHeld"]) == 1, key
+        assert held["whileHeld"][0]["outcome"] == "pending", key
+        assert held["whileHeld"][0]["concurrent"] == 1, key
+        assert held["pendingWhileHeld"] == 1, key
+        assert held["maxConcurrent"] == 1, key
+        # The held read, and the two polls after it (the second at the normal
+        # 2 s cadence once the answer lands).
+        assert held["total"] == 3, key
+
+
+def test_a_finished_backfill_or_search_index_job_stops_its_chain(
+    adaptive_polls,
+) -> None:
+    done = adaptive_polls["jobsDone"]
+    assert done["backfillLine"] == "Done: 1,700 older rows read, 1,600 folders filled in."
+    assert "Search index covers 60 of 480 rows" in done["searchLine"]
+    assert done["quietAfter"] == {"backfill": 0, "search": 0}
+
+
+def test_the_agent_install_job_follows_at_one_second_and_never_overlaps(
+    adaptive_polls,
+) -> None:
+    assert adaptive_polls["agentAttach"]["jobReads"] == 1
+    cadence = adaptive_polls["agentCadence"]
+    assert len(cadence["reads"]) == 5
+    assert cadence["gaps"] == [1000, 1000, 1000, 1000]
+    assert [request["url"].rsplit("cursor=", 1)[-1] for request in cadence["reads"]] == [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+    ]
+    assert all(request["concurrent"] == 1 for request in cadence["reads"])
+
+    held = adaptive_polls["agentHeld"]
+    assert len(held["whileHeld"]) == 1
+    assert held["whileHeld"][0]["outcome"] == "pending"
+    assert held["pendingWhileHeld"] == 1
+    assert held["maxConcurrent"] == 1
+    assert held["total"] == 3
+    # The next read is 1 s after the held one was answered, not before.
+    assert held["gapAfterResolve"] == 1000
+
+
+def test_the_agent_install_job_pauses_when_hidden_or_off_view(
+    adaptive_polls,
+) -> None:
+    hidden = adaptive_polls["agentHidden"]
+    assert hidden["hidden"] == 0
+    assert hidden["shownMs"] is not None
+    assert hidden["shownMs"] <= 50
+
+    off = adaptive_polls["agentOffView"]
+    assert off["paused"] == 0
+    # Coming back to Coding agents reads the job at once, one at a time.
+    assert off["onReturn"] == 1
+    assert off["returnConcurrent"] == 1
+
+
+def test_a_failed_agent_job_read_keeps_its_three_second_retry_and_the_end_is_quiet(
+    adaptive_polls,
+) -> None:
+    error = adaptive_polls["agentError"]
+    assert error["outcomes"]
+    assert set(error["outcomes"]) == {"http 500"}
+    # The existing retry: 3 s after each failed read.
+    assert error["starts"][1] - error["starts"][0] == 3000
+    assert _gaps(error["starts"]) == [3000] * (len(error["starts"]) - 1)
+    assert adaptive_polls["agentDone"]["quietAfter"] == 0
