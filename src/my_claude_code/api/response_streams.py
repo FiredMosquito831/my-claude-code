@@ -3,6 +3,7 @@
 import asyncio
 import json
 import weakref
+from collections import deque
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -829,6 +830,7 @@ class _KeepaliveSource:
     ) -> None:
         loop = asyncio.get_running_loop()
         now = loop.time()
+        self._loop = loop
         self._body = body
         self._policy = policy
         self.frame = frame
@@ -837,8 +839,17 @@ class _KeepaliveSource:
         self._silent_since = now
         self._next_due: float | None = now + policy.idle_seconds
         self._demand = asyncio.Event()
-        self._pending: asyncio.Future[str] | None = None
+        self._pump_busy = False
         self._finished = False
+        # F-ST-1 prototype: one inbox replaces the Event + pending Future +
+        # asyncio.wait per event. The reader awaits a single Future directly;
+        # a loop.call_at timer delivers the keepalive token only while that
+        # Future is still pending, and the pump delivers chunks / end / error
+        # through the same inbox. The pump task, its context object and its
+        # demand-driven backpressure are unchanged.
+        self._items: deque[object] = deque()
+        self._waiter: asyncio.Future[object] | None = None
+        self._timer: asyncio.TimerHandle | None = None
         current = asyncio.current_task()
         self._task: asyncio.Task[None] = asyncio.create_task(
             self._pump(),
@@ -850,45 +861,103 @@ class _KeepaliveSource:
     async def next(self) -> str | None:
         """The body's next frame, or ``None`` when a keepalive is due first."""
 
-        loop = asyncio.get_running_loop()
-        pending = self._pending
-        if pending is None:
-            if self._finished:
-                raise StopAsyncIteration
-            pending = loop.create_future()
-            self._pending = pending
-            self._demand.set()
+        loop = self._loop
         while True:
-            due = self._next_due
-            timeout = None if due is None else max(0.0, due - loop.time())
-            done, _ = await asyncio.wait((pending,), timeout=timeout)
-            if done:
-                self._pending = None
-                chunk = pending.result()
-                if self._blocks is not None:
-                    self._blocks.feed(chunk)
+            token: object | None = self._items.popleft() if self._items else None
+            if token is None:
+                if self._finished:
+                    raise StopAsyncIteration
+                if not self._pump_busy:
+                    self._pump_busy = True
+                    self._demand.set()
+                self._arm_timer(self._next_due)
+                waiter: asyncio.Future[object] = loop.create_future()
+                self._waiter = waiter
+                try:
+                    token = await waiter
+                except asyncio.CancelledError:
+                    if self._waiter is waiter:
+                        self._waiter = None
+                    if waiter.done() and not waiter.cancelled():
+                        delivered = waiter.result()
+                        if delivered is not _KEEPALIVE:
+                            # A real frame/end/error that reached this waiter
+                            # just before the cancellation is kept for the next
+                            # read, as the old pending future kept it.
+                            self._items.appendleft(delivered)
+                    self._disarm_timer()
+                    raise
+                self._disarm_timer()
+            if token is _KEEPALIVE:
                 now = loop.time()
-                self._silent_since = now
-                self._next_due = now + self._policy.idle_seconds
-                return chunk
+                due = self._next_due
+                if due is None or now < due:
+                    continue
+                cap = self._policy.max_seconds
+                if cap > 0 and now - self._silent_since > cap:
+                    # Past the cap nothing more is written for this stretch of
+                    # silence; the client's own idle timer takes over exactly as
+                    # if keepalives were off. A real frame re-arms the clock.
+                    self._next_due = None
+                    trace_event(
+                        stage="egress",
+                        event="my_claude_code.api.response.keepalive_capped",
+                        source="api",
+                        max_seconds=cap,
+                    )
+                    continue
+                self._next_due = now + self._policy.interval_seconds
+                return None
+            if isinstance(token, _StreamEnd):
+                raise StopAsyncIteration
+            if isinstance(token, _StreamFailure):
+                raise token.error
+            chunk = token
+            assert isinstance(chunk, str)
+            if self._blocks is not None:
+                self._blocks.feed(chunk)
             now = loop.time()
-            if due is None or now < due:
-                continue
-            cap = self._policy.max_seconds
-            if cap > 0 and now - self._silent_since > cap:
-                # Past the cap nothing more is written for this stretch of
-                # silence; the client's own idle timer takes over exactly as if
-                # keepalives were off. A real frame re-arms the clock.
-                self._next_due = None
-                trace_event(
-                    stage="egress",
-                    event="my_claude_code.api.response.keepalive_capped",
-                    source="api",
-                    max_seconds=cap,
-                )
-                continue
-            self._next_due = now + self._policy.interval_seconds
-            return None
+            self._silent_since = now
+            self._next_due = now + self._policy.idle_seconds
+            return chunk
+
+    def _arm_timer(self, due: float | None) -> None:
+        self._disarm_timer()
+        if due is not None:
+            self._timer = self._loop.call_at(due, self._on_timer)
+
+    def _disarm_timer(self) -> None:
+        handle = self._timer
+        self._timer = None
+        if handle is not None:
+            handle.cancel()
+
+    def _on_timer(self) -> None:
+        self._timer = None
+        waiter = self._waiter
+        if waiter is None or waiter.done():
+            return
+        self._waiter = None
+        waiter.set_result(_KEEPALIVE)
+
+    def _deliver(self, token: object) -> None:
+        waiter = self._waiter
+        if waiter is None:
+            self._items.append(token)
+            return
+        self._waiter = None
+        if waiter.done():
+            # The reader was cancelled while this read was parked; the result
+            # is kept for its next call, exactly as the old pending future was.
+            self._items.append(token)
+            return
+        self._loop.call_soon(self._resolve_waiter, waiter, token)
+
+    def _resolve_waiter(self, waiter: asyncio.Future[object], token: object) -> None:
+        if not waiter.done():
+            waiter.set_result(token)
+        elif waiter.cancelled():
+            self._items.appendleft(token)
 
     def keepalive_frame(self) -> str:
         """The keepalive to write now that one is due.
@@ -941,51 +1010,68 @@ class _KeepaliveSource:
         while True:
             await self._demand.wait()
             self._demand.clear()
-            pending = self._pending
             try:
                 chunk = await anext(self._body)
             except StopAsyncIteration:
                 self._finished = True
-                _settle(pending, error=StopAsyncIteration())
+                self._pump_busy = False
+                self._deliver(_STREAM_END)
                 return
             except asyncio.CancelledError:
                 raise
             except (Exception, BaseExceptionGroup) as exc:
                 self._finished = True
-                _settle(pending, error=exc)
+                self._pump_busy = False
+                self._deliver(_StreamFailure(exc))
                 return
-            if pending is not None and not pending.done():
-                pending.set_result(chunk)
+            self._pump_busy = False
+            self._deliver(chunk)
 
     def _pump_done(self, task: asyncio.Task[None]) -> None:
         # The safety net: however the pump ended, a reader still waiting on it
         # is released rather than left parked on a future nobody will settle.
         self._finished = True
-        pending = self._pending
-        if pending is None or pending.done():
+        self._pump_busy = False
+        waiter = self._waiter
+        if waiter is None or waiter.done():
             return
+        self._waiter = None
         if task.cancelled():
-            pending.cancel()
+            waiter.cancel()
             return
         error = task.exception()
-        _settle(pending, error=error if error is not None else StopAsyncIteration())
+        waiter.set_exception(error if error is not None else StopAsyncIteration())
 
     def _discard_pending(self) -> None:
-        pending = self._pending
-        self._pending = None
-        if pending is None:
+        self._disarm_timer()
+        self._items.clear()
+        waiter = self._waiter
+        self._waiter = None
+        if waiter is None:
             return
-        if not pending.done():
-            pending.cancel()
-        elif not pending.cancelled():
+        if not waiter.done():
+            waiter.cancel()
+        elif not waiter.cancelled():
             # Retrieved so asyncio does not log it as never retrieved; the
             # request capture has already recorded whatever it was.
-            pending.exception()
+            waiter.exception()
 
 
-def _settle(pending: asyncio.Future[str] | None, *, error: BaseException) -> None:
-    if pending is not None and not pending.done():
-        pending.set_exception(error)
+_KEEPALIVE = object()
+
+
+class _StreamEnd:
+    __slots__ = ()
+
+
+_STREAM_END = _StreamEnd()
+
+
+class _StreamFailure:
+    __slots__ = ("error",)
+
+    def __init__(self, error: Exception | BaseExceptionGroup) -> None:
+        self.error = error
 
 
 async def _await_cancelled_task(task: asyncio.Task[None]) -> bool:
