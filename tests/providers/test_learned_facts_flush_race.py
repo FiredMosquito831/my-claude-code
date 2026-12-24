@@ -354,3 +354,66 @@ async def test_a_flush_after_the_snapshot_but_before_the_worker_writes_wins(
     assert writes == [["m1", "m2"], ["m1", "m2", "m3"]]
     assert _models_on_disk(path) == ["m1", "m2", "m3"]
     assert list(tmp_path.glob("*fcc-tmp*")) == []
+
+
+@pytest.mark.asyncio
+async def test_a_flush_wait_is_bounded_without_losing_the_pending_fact(
+    tmp_path, monkeypatch
+) -> None:
+    """F-MEM-4: flush() on the loop waits for an in-flight write only so long.
+
+    The worker is gated half-way through the first snapshot while a second fact
+    arrives. flush() must return False within its bound instead of blocking the
+    loop; the facts stay pending (dirty), and once the worker is released the
+    debounced task writes the newest document with both facts.
+    """
+
+    path = tmp_path / "learned_facts.json"
+    original_persist = store_module._persist_facts
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_persist(target, facts):
+        entered.set()
+        assert release.wait(10.0), "the test never released the worker"
+        return original_persist(target, facts)
+
+    monkeypatch.setattr(store_module, "_persist_facts", gated_persist)
+    store = LearnedFactStore(
+        path=path, flush_debounce_seconds=0.01, flush_wait_seconds=0.05
+    )
+    store.record("custom_x", "m1", FACT_OUTPUT_CAP, 4096)
+    deadline = time.monotonic() + 15.0
+    while store._write_in_flight is None:
+        assert time.monotonic() < deadline, "the debounced write never started"
+        await asyncio.sleep(0.005)
+    while not entered.is_set():
+        assert time.monotonic() < deadline, "the worker never reached the write"
+        await asyncio.sleep(0.005)
+    store.record("custom_x", "m2", FACT_OUTPUT_CAP, 8192)
+
+    flush_task = asyncio.create_task(asyncio.to_thread(store.flush))
+    started = time.monotonic()
+    try:
+        written = await asyncio.wait_for(asyncio.shield(flush_task), timeout=3.0)
+        timed_out = False
+    except TimeoutError:
+        written = None
+        timed_out = True
+    elapsed = time.monotonic() - started
+    if timed_out:
+        release.set()
+        await flush_task
+        pytest.fail("flush() waited on the in-flight write past its bound")
+    assert written is False
+    assert elapsed < 2.0
+    assert store._dirty is True
+    assert {fact.model_id for fact in store.all_facts()} == {"m1", "m2"}
+
+    release.set()
+    deadline = time.monotonic() + 10.0
+    while not (path.exists() and _models_on_disk(path) == ["m1", "m2"]):
+        assert time.monotonic() < deadline, "the pending fact was never written"
+        await asyncio.sleep(0.02)
+    await store.close()
+    assert _models_on_disk(path) == ["m1", "m2"]
