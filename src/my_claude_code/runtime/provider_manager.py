@@ -5,7 +5,7 @@ import contextlib
 import json
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1548,11 +1548,25 @@ class ProviderRuntimeManager:
         )
         return loaded
 
-    def _store_catalogue(self, computed_at: float) -> None:
-        """Write what the sweep just learned, unless it is already on disk."""
+    def _store_catalogue(
+        self,
+        computed_at: float,
+        catalogues: Mapping[str, tuple[ProviderModelInfo, ...]] | None = None,
+        key: str | None = None,
+    ) -> None:
+        """Write what the sweep just learned, unless it is already on disk.
 
-        catalogues = self._model_cache.cached_model_infos_by_provider()
-        key = catalogue_scope_key(self._model_cache.cached_scope())
+        The worker receives the catalogue and scope-key snapshot taken on the
+        loop before the thread starts (R14): reading the shared cache here ran
+        while the loop could insert into it. Passing them keeps the store
+        answer-identical and removes the concurrent dictionary iteration; the
+        optional arguments keep the direct synchronous callers working.
+        """
+
+        if catalogues is None:
+            catalogues = self._model_cache.cached_model_infos_by_provider()
+        if key is None:
+            key = catalogue_scope_key(self._model_cache.cached_scope())
         try:
             store_catalogue(catalogues, key, computed_at=computed_at)
         except Exception as exc:
@@ -1907,10 +1921,20 @@ class ProviderRuntimeManager:
         await self._publish_model_catalog_async(
             "publishing the model catalogue (a discovery sweep)"
         )
+        # Snapshot on the loop (R14): the worker must not iterate the shared
+        # cache while an insert here can resize it. Both the catalogue and its
+        # scope key come from the same loop-side moment.
+        catalogues = self._model_cache.cached_model_infos_by_provider()
+        scope_key = catalogue_scope_key(self._model_cache.cached_scope())
         # On a worker thread: a 1 MB document written under the event loop
         # is a stall on every configured provider's behalf, and nothing
         # waits for this.
-        await asyncio.to_thread(self._store_catalogue, self._last_refresh_at)
+        await asyncio.to_thread(
+            self._store_catalogue,
+            self._last_refresh_at,
+            catalogues,
+            scope_key,
+        )
         # OpenRouter's live list rides on the sweep's cadence (7.84.0):
         # fetched in the background when due, never awaited here.
         self.schedule_openrouter_live_refresh(generation.settings)
