@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 from my_claude_code.core import request_log as request_log_module
-from my_claude_code.core.request_log import RequestLogStore
+from my_claude_code.core.request_log import MatchedRows, RequestLogStore
 
 BASE = 1_700_000_000.0  # 2023-11-14 22:13:20 UTC
 DAY = 86_400.0
@@ -599,6 +599,93 @@ def _data_mark_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     ],
 )
 def test_each_multi_statement_aggregate_reads_one_snapshot(
+    case: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    case(monkeypatch, tmp_path)
+
+
+# ------------------------ R08 on the free-text-search (matched=) path (PR557-C2)
+
+
+class _DeleteBetweenStatements(_CommitBetweenStatements):
+    """A trace hook that commits one delete as a statement begins."""
+
+    def __init__(self, db_path: Path, trigger: str, request_id: str) -> None:
+        super().__init__(
+            db_path,
+            trigger,
+            "DELETE FROM requests WHERE id = ?",
+            (request_id,),
+        )
+
+
+def _matched_stats_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A search's matched rows: the totals and the breakdowns share one snapshot.
+
+    ``_rows_once`` copies the matched rowids into a temp table as the first
+    statement inside ``_read_snapshot``; its commit used to end that snapshot,
+    so the breakdowns and series read a newer database than the totals (total
+    1 with every breakdown summing to 0). The seam deletes the matched row as
+    the totals statement begins.
+    """
+
+    store = _open_store(tmp_path)
+    try:
+        _seed(
+            store,
+            [_request_row("r1", BASE, duration_ms=10.0, ttft_ms=5.0)],
+        )
+        seam = _DeleteBetweenStatements(
+            store.db_path, "SELECT duration_ms FROM requests", "r1"
+        )
+        _install_seam(monkeypatch, store, seam)
+        answer = store.stats(
+            q="anyword", matched=MatchedRows(q="anyword", rowids="[1]")
+        )
+        assert seam.fired == 1 and seam.errors == []
+        assert seam.statements[0] == "BEGIN"
+        assert answer["served_from"] == "rows"
+        assert answer["total"] == 1
+        _check_stats_coherence(answer)
+    finally:
+        store.close()
+
+
+def _matched_cost_breakdown_case(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A search's matched rows: the cost totals and breakdowns share one snapshot."""
+
+    store = _open_store(tmp_path)
+    try:
+        _seed(
+            store,
+            [_request_row("r1", BASE, cost_usd=1.0, cost_source="provider")],
+        )
+        seam = _DeleteBetweenStatements(
+            store.db_path, "SELECT cost_source AS key", "r1"
+        )
+        _install_seam(monkeypatch, store, seam)
+        answer = store.cost_breakdown(
+            q="anyword", matched=MatchedRows(q="anyword", rowids="[1]")
+        )
+        assert seam.fired == 1 and seam.errors == []
+        assert seam.statements[0] == "BEGIN"
+        totals = answer["totals"]
+        assert totals["requests"] == 1
+        assert sum(row["requests"] for row in answer["by_provider"]) == 1
+        assert sum(row["requests"] for row in answer["by_source"]) == 1
+        assert totals["total_usd"] == 1.0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [_matched_stats_case, _matched_cost_breakdown_case],
+    ids=["matched-stats", "matched-cost-breakdown"],
+)
+def test_a_search_aggregate_reads_one_snapshot_across_its_matched_rows(
     case: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     case(monkeypatch, tmp_path)

@@ -9494,6 +9494,12 @@ class RequestLogStore:
             # Not the clause ``_where`` wrote for this set: leave it as the
             # JSON lookup, which is the same answer, only slower.
             return where, args
+        # Inside an outer read snapshot (``_read_snapshot``) the transaction is
+        # already open and belongs to the caller: the temp-table rows are
+        # visible to this connection all the same, and the caller ends the
+        # transaction. Committing there would end the snapshot and every
+        # statement after this one would take a fresh WAL snapshot (PR557-C2).
+        outer = not conn.in_transaction
         # In memory rather than a temporary file. The pragma has to come before
         # the table, and failing to set it costs only speed.
         with contextlib.suppress(sqlite3.Error):
@@ -9508,9 +9514,11 @@ class RequestLogStore:
             " SELECT value FROM json_each(?)",
             (matched.rowids,),
         )
-        # Only the connection's own temporary table was written; committing
-        # here keeps every read after it in autocommit, as it always was.
-        conn.commit()
+        # Only the connection's own temporary table was written. Outside any
+        # outer transaction, committing here keeps every read after it in
+        # autocommit, as it always was.
+        if outer:
+            conn.commit()
         return (
             where.replace(_MATCHED_ROWS_SQL, _MATCHED_TABLE_SQL, 1),
             [*args[:position], *args[position + 1 :]],
