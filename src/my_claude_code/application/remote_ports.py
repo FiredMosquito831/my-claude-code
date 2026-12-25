@@ -31,18 +31,32 @@ class RemoteConflictError(RemoteControlError):
 class PtySubscriberOverflow(Exception):
     """A terminal stream outran its bounded subscriber queue (F-MEM-4).
 
-    Carries how many bytes never reached the viewer. Raised by the PTY and
-    sidecar subscriber streams instead of ending silently after dropped output;
-    the websocket route closes with code 1013 so the client reconnects and
-    replays the scrollback.
+    Carries how many raw bytes never reached the viewer, and -- when the loss
+    is a range of emitted chunks -- the exact half-open chunk-sequence range
+    ``[from_seq, to_seq)`` that was lost (R19). Raised by the PTY and sidecar
+    subscriber streams instead of ending silently after dropped output; the
+    websocket route closes with code 1013 so the client reconnects and replays
+    the scrollback.
     """
 
-    def __init__(self, dropped_bytes: int) -> None:
+    def __init__(
+        self,
+        dropped_bytes: int,
+        *,
+        from_seq: int | None = None,
+        to_seq: int | None = None,
+    ) -> None:
         self.dropped_bytes = dropped_bytes
-        super().__init__(
-            "terminal output outran its subscriber queue "
-            f"({dropped_bytes} bytes were not delivered)"
-        )
+        self.from_seq = from_seq
+        self.to_seq = to_seq
+        if from_seq is not None and to_seq is not None and to_seq > from_seq:
+            detail = (
+                f"{dropped_bytes} bytes were not delivered; "
+                f"lost chunks [{from_seq}, {to_seq})"
+            )
+        else:
+            detail = f"{dropped_bytes} bytes were not delivered"
+        super().__init__(f"terminal output outran its subscriber queue ({detail})")
 
 
 class RemoteSessionPort(Protocol):

@@ -153,7 +153,13 @@ def test_sidecar_server_pump_does_not_rebroadcast_replayed_chunk() -> None:
                 )
                 self.frames: list[dict[str, Any]] = []
 
-            async def _broadcast_output(self, frame: dict[str, Any]) -> None:
+            async def _broadcast_output(
+                self,
+                frame: dict[str, Any],
+                *,
+                raw_size: int | None = None,
+                seq: int | None = None,
+            ) -> None:
                 self.frames.append(frame)
 
         server = RecordingServer()

@@ -14,6 +14,7 @@ replays the scrollback.
 """
 
 import asyncio
+import base64
 import json
 import os
 
@@ -159,6 +160,17 @@ def test_a_sidecar_overflow_frame_ends_the_viewer_stream_with_an_explicit_error(
 def test_a_sidecar_client_queue_exerts_backpressure_then_overflows_explicitly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Rewritten for R19: the bound is per client, never the shared pump.
+
+    It used to pin the head-of-line wait: the pump blocked until the full
+    queue had room or the 30 s bound passed. Now a full client queue holds the
+    frame in that client's own pending list and flush task; the broadcast
+    returns at once and every healthy client is served in the same loop turn.
+    Only the stalled client is marked overflowed after the bound, its queued
+    frames stay untouched (delivered before its notice), and its lost bytes
+    and chunk range are the exact raw values.
+    """
+
     async def run() -> None:
         server = SidecarServer(
             session_id="rc_q",
@@ -170,35 +182,56 @@ def test_a_sidecar_client_queue_exerts_backpressure_then_overflows_explicitly(
             secret="sidecar-test-secret-0123456789",
             register_runtime=False,
         )
-        client = _ClientOut()
-        server._clients.add(client)
-        # Fill the bounded frame queue: the next frame waits for room
-        # (backpressure) rather than being dropped.
-        filler = {"type": "output", "data_b64": "x" * 8}
-        while client.queue.qsize() < sidecar_module._CLIENT_OUT_QUEUE_MAX:
-            client.queue.put_nowait(filler)
-        frame = {"type": "output", "data_b64": "y" * 16}
-        sending = asyncio.create_task(server._broadcast_output(frame))
-        await asyncio.sleep(0)
-        assert not sending.done()
-        assert client.overflowed is False
-        # The consumer drains one frame; the pump's wait completes without loss.
-        client.queue.get_nowait()
-        await asyncio.wait_for(sending, 5.0)
-        assert client.overflowed is False
-        assert server._client_overflows == 0
-        assert client.queue.qsize() == sidecar_module._CLIENT_OUT_QUEUE_MAX
-        # A client that cannot take a frame within the bound is marked
-        # overflowed and its undelivered bytes are counted, not dropped silently.
         monkeypatch.setattr(sidecar_module, "_CLIENT_OUT_WAIT_SECONDS", 0.02)
-        await asyncio.wait_for(server._broadcast_output(frame), 5.0)
-        assert client.overflowed is True
-        assert client.dropped_bytes == 16
+        stalled = _ClientOut()
+        healthy = _ClientOut()
+        server._clients.add(stalled)
+        server._clients.add(healthy)
+        # Fill the stalled client's bounded frame queue: the next frame waits
+        # only for that client (its own flush task), never in the pump.
+        filler = {"type": "output", "data_b64": "eA=="}
+        while stalled.queue.qsize() < sidecar_module._CLIENT_OUT_QUEUE_MAX:
+            stalled.queue.put_nowait(filler)
+        raw = b"y" * 16
+        frame = {
+            "type": "output",
+            "seq": 1,
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+        }
+        await asyncio.wait_for(
+            server._broadcast_output(frame, raw_size=len(raw), seq=1), 1.0
+        )
+        assert healthy.queue.qsize() == 1
+        assert healthy.queue.get_nowait() == frame
+        assert stalled.overflowed is False
+        assert len(stalled.pending) == 1
+        # A client that cannot take a frame within its bound is marked
+        # overflowed and its undelivered bytes are counted (raw, not base64).
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not stalled.overflowed:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.005)
+        assert stalled.dropped_bytes == 16
+        assert stalled.dropped_from_seq == 1
+        assert stalled.dropped_to_seq == 2
         assert server._client_overflows == 1
         assert server._client_overflow_bytes == 16
-        # Every later output frame for that client is counted, not enqueued.
-        await asyncio.wait_for(server._broadcast_output(frame), 5.0)
-        assert client.dropped_bytes == 32
-        assert client.queue.qsize() == sidecar_module._CLIENT_OUT_QUEUE_MAX
+        assert stalled.queue.qsize() == sidecar_module._CLIENT_OUT_QUEUE_MAX
+        # Every later output frame for that client is counted, not enqueued;
+        # the healthy client still receives it.
+        frame2 = {
+            "type": "output",
+            "seq": 2,
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+        }
+        await asyncio.wait_for(
+            server._broadcast_output(frame2, raw_size=len(raw), seq=2), 1.0
+        )
+        assert stalled.dropped_bytes == 32
+        assert stalled.dropped_to_seq == 3
+        assert server._client_overflow_bytes == 32
+        assert stalled.queue.qsize() == sidecar_module._CLIENT_OUT_QUEUE_MAX
+        assert healthy.queue.qsize() == 1
+        assert healthy.queue.get_nowait() == frame2
 
     asyncio.run(run())
