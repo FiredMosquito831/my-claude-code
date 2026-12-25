@@ -162,6 +162,14 @@ def _prefilter_url(text: str) -> bool:
 
 
 def _prefilter_keyword(text: str) -> bool:
+    # R05: Python's ``re.IGNORECASE`` folds two non-ASCII look-alikes onto
+    # ASCII letters -- U+0130/U+0131 (dotted/dotless I) onto ``i`` and U+017F
+    # (long s) onto ``s`` -- and ``str.lower()`` does not. A ``.lower()``
+    # substring test is therefore a necessary condition only for ASCII text;
+    # anything else falls through to the regex, the only oracle, exactly as
+    # the pattern ran before the prefilter existed.
+    if not text.isascii():
+        return True
     lowered = text.lower()
     return any(
         keyword in lowered
@@ -194,6 +202,12 @@ def _prefilter_bearer(text: str) -> bool:
 
 
 def _prefilter_token_shapes(text: str) -> bool:
+    # R05: same fold gap as ``_prefilter_keyword`` -- ``re.IGNORECASE`` matches
+    # U+0130/U+0131 as ``i`` and U+017F as ``s`` inside the prefixes, and
+    # ``str.lower()`` leaves them alone. ASCII keeps the substring fast path;
+    # non-ASCII falls through to the regex.
+    if not text.isascii():
+        return True
     lowered = text.lower()
     return any(prefix in lowered for prefix in _SHAPE_PREFIXES)
 
