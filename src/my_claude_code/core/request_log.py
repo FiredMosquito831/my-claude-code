@@ -4218,8 +4218,11 @@ class RequestLogStore:
         # it has reached and the largest single record seen -- reported by
         # writer_health. The sizes ride in a side map keyed by id(record)
         # (a slotted RequestRecord stays unmodified and, being alive in the
-        # queue, its id cannot be reused while listed).
-        self._queue_ledger_lock = threading.Lock()
+        # queue, its id cannot be reused while listed). R17: the map entry and
+        # the queue put are committed together under this lock, so a record
+        # the writer took can never leave a phantom entry behind. Reentrant so
+        # the producer (and a synchronous test seam) cannot deadlock on itself.
+        self._queue_ledger_lock = threading.RLock()
         self._queued_sizes: dict[int, int] = {}
         self._queued_records = 0
         self._queued_bytes = 0
@@ -8354,22 +8357,43 @@ class RequestLogStore:
         record.thinking_text = cap_text(record.thinking_text, self._text_max_chars)
         record.error_message = cap_text(record.error_message, MAX_ERROR_CHARS)
         size = record_retained_bytes(record)
-        try:
-            self._queue.put_nowait(record)
-        except queue.Full:
-            # Counted, not just logged: an overflow is a lost request row, and
-            # until 8.86.1 it moved no number anywhere (R6(c)).
-            _note_dropped_row("the request-log queue was full")
-            logger.warning("Request log queue full; dropping record {}", record.id)
-            return
+        # R17: the ledger entry and the queue publication are one step under
+        # ``_queue_ledger_lock``. Before, ``put_nowait`` ran first and the map
+        # entry was added a few bytecodes later: the writer could take the
+        # record and run ``_note_dequeued`` (which found no entry and returned)
+        # before the producer committed, leaving a phantom entry in
+        # ``_queued_sizes`` that inflated the counters and could later be
+        # popped by a different record that reused the id. The lock order is
+        # ledger -> queue: the producer holds the ledger lock and takes the
+        # queue's mutex inside ``put_nowait`` (non-blocking, bounded); the
+        # writer's ``get`` releases the queue mutex before it calls
+        # ``_note_dequeued``, so it never holds the queue mutex while waiting
+        # for the ledger lock. A reentrant lock so the same-thread seam (and a
+        # future synchronous dequeue path) cannot deadlock on itself.
+        dropped = False
         with self._queue_ledger_lock:
             self._queued_sizes[id(record)] = size
             self._queued_records += 1
             self._queued_bytes += size
-            if self._queued_bytes > self._peak_queued_bytes:
-                self._peak_queued_bytes = self._queued_bytes
-            if size > self._largest_record_bytes:
-                self._largest_record_bytes = size
+            try:
+                self._queue.put_nowait(record)
+            except queue.Full:
+                # Roll the ledger entry back -- the record never reached the
+                # queue, so it is not accounted as queued.
+                self._queued_sizes.pop(id(record), None)
+                self._queued_records = max(0, self._queued_records - 1)
+                self._queued_bytes = max(0, self._queued_bytes - size)
+                dropped = True
+            else:
+                if self._queued_bytes > self._peak_queued_bytes:
+                    self._peak_queued_bytes = self._queued_bytes
+                if size > self._largest_record_bytes:
+                    self._largest_record_bytes = size
+        if dropped:
+            # Counted, not just logged: an overflow is a lost request row, and
+            # until 8.86.1 it moved no number anywhere (R6(c)).
+            _note_dropped_row("the request-log queue was full")
+            logger.warning("Request log queue full; dropping record {}", record.id)
 
     def _note_dequeued(self, item: Any) -> None:
         """F-MEM-4: one record the writer took out of the queue."""

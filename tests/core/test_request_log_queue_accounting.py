@@ -145,3 +145,228 @@ def test_queue_accounting_reports_enqueued_bytes_and_drops_on_dequeue(
     finally:
         release.set()
         store.close()
+
+
+# ------------------------------- R17: the ledger entry and the enqueue are one step
+
+
+def _seam_dequeue_inside_put(store: RequestLogStore, *, record_id: str) -> None:
+    """Make the queue's put_nowait account a dequeue before it returns.
+
+    The deterministic scheduler order the race needs: the writer has taken the
+    record and run ``_note_dequeued`` before the producer's next bytecode. The
+    wrapper runs on the producer's own thread, which is why the ledger lock is
+    reentrant (R17).
+    """
+
+    real_put = store._queue.put_nowait
+
+    def put_and_dequeue(item: Any) -> None:
+        real_put(item)
+        if getattr(item, "id", None) == record_id:
+            store._note_dequeued(item)
+
+    store._queue.__dict__["put_nowait"] = put_and_dequeue
+
+
+def _stalled_writer(store: RequestLogStore) -> None:  # pragma: no cover - helper
+    del store
+
+
+def _fresh_record_with_id(wanted: int) -> RequestRecord:
+    """A fresh record whose ``id()`` is ``wanted`` (the released block reused)."""
+
+    for _ in range(50_000):
+        candidate = _record("reused-id")
+        if id(candidate) == wanted:
+            return candidate
+        del candidate
+    raise AssertionError("could not reuse the released record's id")
+
+
+def test_a_writer_that_dequeues_before_the_producer_commits_leaves_no_phantom_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setattr(RequestLogStore, "_writer_loop", lambda self: None)
+    reset_request_log_writer_health()
+    store = RequestLogStore(tmp_path / "requests.db", search_index=False)
+    try:
+        record = _record("raced", output_text="x" * 200)
+        _seam_dequeue_inside_put(store, record_id="raced")
+        store.enqueue(record)
+        queue = store.writer_health()["queue"]
+        assert queue["records"] == 0
+        assert queue["bytes"] == 0
+        assert store._queued_sizes == {}
+        assert store._queued_records == 0
+        assert store._queued_bytes == 0
+        assert request_log_writer_health()["dropped_rows"] == 0
+        # A second accounting note for the same record finds nothing to undo.
+        store._note_dequeued(record)
+        assert store.writer_health()["queue"]["records"] == 0
+    finally:
+        store.close()
+
+
+def test_a_full_queue_still_counts_the_drop_and_leaves_no_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setattr(RequestLogStore, "_writer_loop", lambda self: None)
+    reset_request_log_writer_health()
+    store = RequestLogStore(
+        tmp_path / "requests.db", queue_max_size=1, search_index=False
+    )
+    try:
+        first = _record("first", tool_calls=[{"name": "t", "arguments": "a" * 4000}])
+        store.enqueue(first)
+        before = store.writer_health()["queue"]
+        dropped = _record(
+            "dropped", tool_calls=[{"name": "t", "arguments": "b" * 90000}]
+        )
+        store.enqueue(dropped)
+        after = store.writer_health()["queue"]
+        assert after == before
+        assert id(dropped) not in store._queued_sizes
+        assert len(store._queued_sizes) == 1
+        assert request_log_writer_health()["dropped_rows"] == 1
+    finally:
+        store.close()
+
+
+def test_a_real_producer_and_writer_keep_the_ledger_in_step(tmp_path) -> None:
+    reset_request_log_writer_health()
+    total = 3_000
+    store = RequestLogStore(
+        tmp_path / "requests.db",
+        queue_max_size=10_000,
+        compress_bodies=False,
+        search_index=False,
+    )
+    try:
+        for index in range(total):
+            store.enqueue(_record(f"r{index:05d}", tokens_in=1, tokens_out=1))
+        assert _wait_for(
+            lambda: (
+                store.writer_health()["queue"]["records"] == 0
+                and store._queued_sizes == {}
+            ),
+            timeout=60.0,
+        )
+        queue = store.writer_health()["queue"]
+        assert queue["records"] == 0
+        assert queue["bytes"] == 0
+        assert queue["peak_bytes"] > 0
+        assert len(store._queued_sizes) == 0
+        assert request_log_writer_health()["dropped_rows"] == 0
+    finally:
+        store.close()
+    connection = sqlite3.connect(tmp_path / "requests.db")
+    try:
+        rows = connection.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+    finally:
+        connection.close()
+    assert rows == total
+
+
+def test_an_id_reused_after_a_dequeue_does_not_corrupt_the_counters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setattr(RequestLogStore, "_writer_loop", lambda self: None)
+    reset_request_log_writer_health()
+    store = RequestLogStore(tmp_path / "requests.db", search_index=False)
+    try:
+        first = _record("first-id", output_text="a" * 120)
+        _seam_dequeue_inside_put(store, record_id="first-id")
+        store.enqueue(first)
+        # The seam's queue still holds the object; release it too, then
+        # allocate until the interpreter hands the same id to a new record: a
+        # phantom entry left behind would now sit under a live record's id.
+        wanted = id(first)
+        store._queue.get_nowait()
+        del first
+        candidate = _fresh_record_with_id(wanted)
+        _seam_dequeue_inside_put(store, record_id="reused-id")
+        store.enqueue(candidate)
+        assert store.writer_health()["queue"]["records"] == 0
+        assert store.writer_health()["queue"]["bytes"] == 0
+        assert store._queued_sizes == {}
+        assert store._queued_records == 0
+        assert store._queued_bytes == 0
+    finally:
+        store.close()
+
+
+def test_shutdown_drain_and_stop_sentinel_leave_the_ledger_zero(tmp_path) -> None:
+    reset_request_log_writer_health()
+    total = 40
+    store = RequestLogStore(
+        tmp_path / "requests.db",
+        queue_max_size=1_000,
+        compress_bodies=False,
+        search_index=False,
+    )
+    for index in range(total):
+        store.enqueue(_record(f"drain-{index:02d}"))
+    store.touch_session_soon()
+    store.close(timeout=30.0)
+    queue = store.writer_health()["queue"]
+    assert queue["records"] == 0
+    assert queue["bytes"] == 0
+    assert store._queued_sizes == {}
+    assert store._queued_records == 0
+    assert store._queued_bytes == 0
+    connection = sqlite3.connect(tmp_path / "requests.db")
+    try:
+        rows = connection.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+    finally:
+        connection.close()
+    assert rows == total
+
+
+def test_retune_queue_bound_does_not_break_accounting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setattr(RequestLogStore, "_writer_loop", lambda self: None)
+    reset_request_log_writer_health()
+    store = RequestLogStore(
+        tmp_path / "requests.db", queue_max_size=2, search_index=False
+    )
+    try:
+        first = _record("first", output_text="a" * 100)
+        second = _record("second", output_text="b" * 200)
+        store.enqueue(first)
+        store.enqueue(second)
+        accounted = store.writer_health()["queue"]
+        assert accounted["records"] == 2
+        assert accounted["bytes"] == (
+            record_retained_bytes(first) + record_retained_bytes(second)
+        )
+        # Growing the bound keeps what is already queued accounted.
+        store.retune(
+            max_rows=10_000,
+            text_max_chars=64,
+            compression_level=3,
+            queue_max_size=3,
+            compress_bodies=False,
+        )
+        third = _record("third", output_text="c" * 300)
+        store.enqueue(third)
+        grown = store.writer_health()["queue"]
+        assert grown["records"] == 3
+        assert grown["bytes"] == accounted["bytes"] + record_retained_bytes(third)
+        # Shrinking it below what is queued leaves the queued items accounted
+        # and the next record is a counted drop.
+        store.retune(
+            max_rows=10_000,
+            text_max_chars=64,
+            compression_level=3,
+            queue_max_size=1,
+            compress_bodies=False,
+        )
+        assert store.writer_health()["queue"] == grown
+        store.enqueue(_record("overflow"))
+        assert store.writer_health()["queue"] == grown
+        assert request_log_writer_health()["dropped_rows"] == 1
+        assert len(store._queued_sizes) == 3
+    finally:
+        store.close()
