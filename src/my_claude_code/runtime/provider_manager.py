@@ -2054,8 +2054,6 @@ class ProviderRuntimeManager:
         generation.active_leases -= 1
         if generation.active_leases != 0:
             return
-        if generation.active_leases != 0:
-            return
         if generation.runtime.has_pending_constructions():
             # R04: a worker construction is still in flight. Ownership of the
             # generation stays with it: drained is not set and nothing is

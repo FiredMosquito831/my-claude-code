@@ -352,12 +352,13 @@ _PRUNE_VACUUM_BUDGET_SECONDS = 0.25
 # written while the mark ran; the skip-set mark walks ``request_attempt_skips``
 # by its text key, takes in-process writes from a hook and falls back to the
 # exact whole mark under the write lock when another store may have written.
-# R16 (audit P0): the mark and the catch-up only narrow candidates now. Each
-# delete transaction re-reads the live references from the current database
-# under its own ``BEGIN IMMEDIATE`` lock -- the exact whole-table statement
-# the reference sweep runs -- and deletes only what that set does not name, so
-# a reused rowid, a rewritten row, a Clear log, a history-conversion move or a
-# foreign store's write between the mark and the delete cannot lose metadata a
+# R16 (audit P0): the mark and the catch-up narrow no decision -- their name
+# set (``_retired_named``) has no readers (PR554-C-C0-4). Each delete
+# transaction re-reads the live references from the current database under its
+# own ``BEGIN IMMEDIATE`` lock -- the exact whole-table statement the reference
+# sweep runs -- and deletes only what that set does not name, so a reused
+# rowid, a rewritten row, a Clear log, a history-conversion move or a foreign
+# store's write between the mark and the delete cannot lose metadata a
 # retained request still refers to.
 _RETIRED_SWEEP_KEY = "retired_sweep_v1"
 _RETIRED_SWEEP_TABLES = ("tool_catalogues", "request_values", "attempt_skip_sets")
@@ -16763,8 +16764,9 @@ class RequestLogStore:
     def _retired_mark_step(self, conn: sqlite3.Connection, kind: _RetiredKind) -> bool:
         """One bounded slice of a kind's mark; True when the mark is complete.
 
-        R16: the names collected here are a candidate hint only. The delete
-        transaction decides from the live references it reads itself.
+        R16: the names collected here are recorded in ``_retired_named`` and
+        read by nothing (PR554-C-C0-4). The delete transaction decides from
+        the live references it reads itself.
         """
 
         if kind.kind == "attempt_skip_sets":
@@ -16856,10 +16858,11 @@ class RequestLogStore:
         references read from the current database inside this ``BEGIN
         IMMEDIATE`` transaction -- the same whole-table statement the
         reference sweep (``_sweep_*``) runs -- never by the mark's in-memory
-        set alone. The mark and the catch-up may only narrow candidates: they
-        were collected before this write lock was held, so a reused rowid, a
-        rewritten row, a Clear log, a history-conversion rowid move or another
-        store's write can all have changed what is live since.
+        set. The mark and the catch-up are not consulted: their names were
+        collected before this write lock was held (and nothing reads them,
+        PR554-C-C0-4), so a reused rowid, a rewritten row, a Clear log, a
+        history-conversion rowid move or another store's write can all have
+        changed what is live since.
         """
 
         conn.execute("BEGIN IMMEDIATE")
@@ -16887,8 +16890,9 @@ class RequestLogStore:
         between ``covered`` and now), or None when rows beyond one bounded
         step were written -- the caller then extends the mark instead.
 
-        R16: candidate narrowing only; the delete transaction re-reads every
-        live reference under its own write lock.
+        R16: progress only -- the names it records are read by nothing
+        (PR554-C-C0-4); the delete transaction re-reads every live reference
+        under its own write lock.
         """
 
         top = int(

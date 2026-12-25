@@ -126,9 +126,13 @@ class LearnedFactStore:
         self._write_finished_event: threading.Event | None = None
         #: R02: one serialised writer step at a time across awaits. Both the
         #: debounced task and ``flush_async`` take it around "await the write
-        #: in flight -> snapshot -> write -> await that write", so an older
-        #: snapshot can never be installed after a newer one now that the
-        #: loop-facing path no longer blocks the loop while it waits.
+        #: in flight -> snapshot -> start the write"; it is released as soon as
+        #: the write is started and the returned in-flight future carries the
+        #: wait for that write to finish. Serialising snapshot + start is what
+        #: keeps an older snapshot from being installed after a newer one, now
+        #: that the loop-facing path no longer blocks the loop while it waits.
+        #: (The comment used to say the lock covered "write -> await that
+        #: write"; it does not -- PR556-C-3.)
         self._write_lock = asyncio.Lock()
         self._memories: dict[str, RecoveryMemory] = {}
 
