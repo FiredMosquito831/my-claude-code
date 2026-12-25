@@ -157,3 +157,23 @@ def test_upgrade_reconnect_does_not_false_report_current(version_banner) -> None
     assert "Update available: v9.0.0" in later["banner"]
     assert later["updateDisabled"] is False
     assert "Updated and restarted on v8.0.1" in later["message"]
+
+
+def test_a_stopped_poller_is_not_rearmed_by_an_in_flight_tick(
+    version_banner,
+) -> None:
+    """PR557-C3: Check clicked while a recheck tick is in flight.
+
+    ``stop()`` only cleared the timer; the in-flight tick used to reschedule
+    from ``intervalMs()`` after its answer, so a 2 s timer re-armed during the
+    manual check and a stray GET fired. With the paused flag the tick honours
+    the stop, and the normal restart after the check re-arms the schedule.
+    """
+
+    stopped = version_banner["stopDuringInFlight"]
+    assert stopped["getsInFlight"] == 1
+    assert stopped["checkDone"] is False
+    assert stopped["strayWhileCheckPending"] == 0
+    assert stopped["message"] == "Update available: v9.0.0"
+    assert "Update available: v9.0.0" in stopped["banner"]
+    assert stopped["restartGets"] >= 1

@@ -32915,6 +32915,11 @@ const versionState = {
   rechecks: 0,
   generation: 0,
   ttlTimer: null,
+  // PR557-C3: true from the moment a manual check or an upgrade stops the
+  // poller until trackVersionState re-arms it. versionRecheckIntervalMs reads
+  // 0 while it is set, so a tick already in flight when stop() ran cannot
+  // re-arm a timer behind the manual action.
+  paused: false,
 };
 
 /** Whether nothing conclusive is known about the latest release yet. */
@@ -32926,6 +32931,7 @@ function versionStateUnknown() {
 /** `createPoller` asks this before every schedule: 0 means stop. */
 function versionRecheckIntervalMs() {
   if (!versionState.armed) return 0;
+  if (versionState.paused) return 0;
   if (!versionState.refreshing && !versionStateUnknown()) return 0;
   const delay = VERSION_RECHECK_DELAYS_MS[versionState.rechecks];
   return delay == null ? 0 : delay;
@@ -32985,6 +32991,7 @@ function trackVersionState() {
   versionState.armed = true;
   versionState.refreshing = false;
   versionState.rechecks = 0;
+  versionState.paused = false;
   if (versionStateUnknown()) {
     if (versionState.ttlTimer != null) {
       window.clearTimeout(versionState.ttlTimer);
@@ -33251,6 +33258,7 @@ async function checkForUpdates(button) {
   // re-reads and ignore any answer already in flight (the generation) so one
   // cannot land its older answer over this one.
   versionState.generation += 1;
+  versionState.paused = true;
   versionPoller.stop();
   try {
     state.versionInfo = await api("/admin/api/version/check", {
@@ -33395,6 +33403,7 @@ async function runVersionUpgrade(button) {
       // R11: the reconnect read below is authoritative; stop the automatic
       // re-reads for the hand-over so a stale answer cannot land mid-upgrade.
       versionState.generation += 1;
+      versionState.paused = true;
       versionPoller.stop();
       state.versionInfo = await waitForUpdatedServer(
         result.installed_version,
@@ -33431,6 +33440,12 @@ async function runVersionUpgrade(button) {
     }
   } catch (error) {
     showMessage(`Update failed: ${error.message}`, "error");
+    // PR557-C3: the poller was paused for the hand-over; a failed upgrade
+    // must not leave it stopped for good.
+    if (versionState.paused) {
+      versionState.paused = false;
+      versionPoller.restart();
+    }
   } finally {
     state.versionUpgrading = false;
     if (button) button.textContent = "Update now";
