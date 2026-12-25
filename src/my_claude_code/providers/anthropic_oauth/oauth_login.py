@@ -25,7 +25,14 @@ from typing import Any
 
 import httpx
 
-from my_claude_code.providers.oauth_account_store import ORIGIN_MCC
+from my_claude_code.providers.oauth_account_store import (
+    CREDENTIAL_STORE_BUSY_MESSAGE,
+    ORIGIN_MCC,
+    CredentialStoreBusy,
+    CredentialStoreWriteError,
+    PersistOutcome,
+    PersistStatus,
+)
 
 from .constants import (
     AUTHORIZE_URL,
@@ -246,5 +253,27 @@ async def exchange_code_for_account(
     tokens = _tokens_from_payload(response.json(), source="mcc")
     if tokens is None:
         raise AnthropicOAuthLoginError(200, "response carried no access token")
-    record = add_or_update_account(tokens, origin=ORIGIN_MCC, adopt_origin=True)
-    return record, tokens
+    # R18 (owner Q15): an operator sign-in. The typed outcome says whether the
+    # credential was actually persisted; a busy store is reported as such and
+    # never handed back as a signed-in account.
+    result = add_or_update_account(
+        tokens, origin=ORIGIN_MCC, adopt_origin=True, explicit=True
+    )
+    outcome = result if isinstance(result, PersistOutcome) else None
+    if outcome is None:
+        raise AnthropicOAuthLoginError(
+            500, "the credential store returned an unexpected answer"
+        )
+    if outcome.persisted and outcome.record is not None:
+        return outcome.record, tokens
+    if outcome.busy:
+        raise CredentialStoreBusy(outcome.detail or CREDENTIAL_STORE_BUSY_MESSAGE)
+    if outcome.status is PersistStatus.NO_OP:
+        raise AnthropicOAuthLoginError(
+            500, "the credential store did not keep the signed-in account"
+        )
+    raise CredentialStoreWriteError(
+        outcome.detail
+        or "The credential store could not be written — please try again.",
+        retryable=outcome.status is PersistStatus.RETRYABLE,
+    )

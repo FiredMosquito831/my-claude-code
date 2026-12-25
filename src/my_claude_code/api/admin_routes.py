@@ -411,7 +411,14 @@ from my_claude_code.providers.chatgpt_oauth.oauth_login import (
 from my_claude_code.providers.chatgpt_oauth.response_headers import (
     OBSERVER as CHATGPT_RESPONSE_OBSERVER,
 )
-from my_claude_code.providers.oauth_account_store import ORIGIN_CLAUDE_CODE
+from my_claude_code.providers.oauth_account_store import (
+    CREDENTIAL_STORE_BUSY_MESSAGE,
+    ORIGIN_CLAUDE_CODE,
+    CredentialStoreBusy,
+    CredentialStoreWriteError,
+    PersistOutcome,
+    PersistStatus,
+)
 from my_claude_code.providers.oauth_names import (
     account_name as oauth_account_name,
 )
@@ -4205,6 +4212,58 @@ async def _after_oauth_mutation(
         await sync_fn(provider_id, connected=connected, refresh=refresh_models)
 
 
+def _oauth_store_http_error(
+    exc: CredentialStoreBusy | CredentialStoreWriteError,
+) -> HTTPException:
+    """Map credential-store contention/failure onto the API contract (R18).
+
+    Contention is 409 Conflict (another sign-in or refresh holds the store
+    lock / it was compromised); a retryable write failure is 503 Service
+    Unavailable; a permanent failure keeps the 500 an unexpected write error
+    has always produced. The mutation was NOT persisted, and the message says
+    so -- the caller must never treat any of these as success.
+    """
+
+    if isinstance(exc, CredentialStoreBusy):
+        return HTTPException(
+            status_code=409, detail=str(exc) or CREDENTIAL_STORE_BUSY_MESSAGE
+        )
+    if exc.retryable:
+        return HTTPException(status_code=503, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+def _explicit_outcome(result: Any) -> PersistOutcome[Any]:
+    """The typed outcome an explicit credential-store mutation must return.
+
+    Raises the honest HTTP error for a contention or a write failure and
+    returns the outcome for a persisted mutation or a valid no-op, so the
+    caller can only reach its success path when the store really changed.
+    """
+
+    if not isinstance(result, PersistOutcome):
+        raise HTTPException(
+            status_code=500, detail="Unexpected credential store result."
+        )
+    if result.status is PersistStatus.CONTENTION:
+        raise HTTPException(
+            status_code=409,
+            detail=result.detail or CREDENTIAL_STORE_BUSY_MESSAGE,
+        )
+    if result.status is PersistStatus.RETRYABLE:
+        raise HTTPException(
+            status_code=503,
+            detail=result.detail
+            or "The credential store could not be written — please try again.",
+        )
+    if result.status is PersistStatus.PERMANENT:
+        raise HTTPException(
+            status_code=500,
+            detail=result.detail or "The credential store could not be written.",
+        )
+    return result
+
+
 @router.post("/admin/api/chatgpt-oauth/browser/status")
 async def chatgpt_oauth_browser_status(
     request: Request,
@@ -4269,6 +4328,10 @@ async def chatgpt_oauth_exchange(
         )
     except ChatGPTOAuthLoginFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (CredentialStoreBusy, CredentialStoreWriteError) as exc:
+        # R18: the credential was not persisted; nothing below may report it
+        # as saved and the account caches are not told it is connected.
+        raise _oauth_store_http_error(exc) from exc
 
     if tokens is None:
         return _ChatGPTOAuthExchangeResponse(
@@ -4303,6 +4366,9 @@ async def chatgpt_oauth_import_codex(
         credentials = await asyncio.to_thread(import_codex_cli_tokens)
     except ChatGPTOAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (CredentialStoreBusy, CredentialStoreWriteError) as exc:
+        # R18: the import did not persist; say busy/failed, never "Imported".
+        raise _oauth_store_http_error(exc) from exc
 
     await _after_oauth_mutation(
         services,
@@ -4823,16 +4889,27 @@ async def anthropic_oauth_import_claude_code(
         if uuid or email
         else tokens
     )
-    record = await asyncio.to_thread(
-        lambda: add_anthropic_oauth_account(
-            identified,
-            origin=ORIGIN_CLAUDE_CODE,
-            origin_path=str(claude_credentials_path()),
-            write_back=True,
-            default_email=email,
-            adopt_origin=True,
+    # R18 (owner Q15): an explicit import. A refused store lock is a 409 (or
+    # a write failure a 503/500) and never reaches the success response or
+    # the connected-cache update below.
+    outcome = _explicit_outcome(
+        await asyncio.to_thread(
+            lambda: add_anthropic_oauth_account(
+                identified,
+                origin=ORIGIN_CLAUDE_CODE,
+                origin_path=str(claude_credentials_path()),
+                write_back=True,
+                default_email=email,
+                adopt_origin=True,
+                explicit=True,
+            )
         )
     )
+    record = outcome.record
+    if record is None:
+        raise HTTPException(
+            status_code=500, detail="The credential store returned no record."
+        )
     await _after_oauth_mutation(services, "anthropic_oauth", record.id, connected=True)
     return _AnthropicOAuthImportResponse(
         status="complete",
@@ -4888,6 +4965,10 @@ async def anthropic_oauth_complete(
         tokens = await exchange_anthropic_oauth_code(code, payload.verifier, state)
     except AnthropicOAuthLoginError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (CredentialStoreBusy, CredentialStoreWriteError) as exc:
+        # R18: the sign-in could not be persisted; never "Signed in. Credential
+        # stored" for a credential that is not in the store.
+        raise _oauth_store_http_error(exc) from exc
     await _after_oauth_mutation(
         services,
         "anthropic_oauth",
@@ -5261,8 +5342,14 @@ async def anthropic_oauth_account_disconnect(
     never deleted -- the same promise the whole-store disconnect keeps.
     """
     require_loopback_admin(request)
-    removed = await asyncio.to_thread(remove_anthropic_oauth_account, account_id)
-    if removed is None:
+    # R18 (owner Q15): 409 when the store lock is busy and nothing was removed;
+    # 404 only for "that account is not stored"; 503/500 for a write failure.
+    outcome = _explicit_outcome(
+        await asyncio.to_thread(
+            remove_anthropic_oauth_account, account_id, explicit=True
+        )
+    )
+    if outcome.status is PersistStatus.NO_OP:
         raise HTTPException(
             status_code=404, detail=f"No stored Claude account {account_id}."
         )
@@ -5367,8 +5454,11 @@ async def chatgpt_oauth_account_disconnect(
 ):
     """Disconnect **one** ChatGPT account. The file survives the others."""
     require_loopback_admin(request)
-    removed = await asyncio.to_thread(remove_chatgpt_oauth_account, account_id)
-    if removed is None:
+    # R18 (owner Q15): see the Anthropic twin -- busy is 409, missing is 404.
+    outcome = _explicit_outcome(
+        await asyncio.to_thread(remove_chatgpt_oauth_account, account_id, explicit=True)
+    )
+    if outcome.status is PersistStatus.NO_OP:
         raise HTTPException(
             status_code=404, detail=f"No stored ChatGPT account {account_id}."
         )

@@ -12,6 +12,13 @@ from typing import Any
 import httpx
 
 from my_claude_code.core.version import package_version
+from my_claude_code.providers.oauth_account_store import (
+    CREDENTIAL_STORE_BUSY_MESSAGE,
+    CredentialStoreBusy,
+    CredentialStoreWriteError,
+    PersistOutcome,
+    PersistStatus,
+)
 
 from .credentials import (
     CODEX_OAUTH_CLIENT_ID,
@@ -202,14 +209,30 @@ def _write_managed_auth_file(
     *,
     auth_path: Path | None = None,
 ) -> Path:
-    """Persist a complete renewable bundle to FCC's private credential store."""
+    """Persist a complete renewable bundle to FCC's private credential store.
+
+    R18 (owner Q15): this is an operator action. A store write that could not
+    take the lock raises :class:`CredentialStoreBusy` (a typed write failure
+    raises :class:`CredentialStoreWriteError`) instead of letting the caller
+    print "Tokens saved" for a credential that was never stored.
+    """
 
     try:
-        return store_managed_chatgpt_oauth_tokens(
-            tokens, auth_path=auth_path, adopt_origin=True
+        result = store_managed_chatgpt_oauth_tokens(
+            tokens, auth_path=auth_path, adopt_origin=True, explicit=True
         )
     except ChatGPTOAuthError as exc:
         raise ChatGPTOAuthLoginError(str(exc)) from exc
+    outcome = result if isinstance(result, PersistOutcome) else None
+    if outcome is not None and outcome.persisted and outcome.record is not None:
+        return outcome.record
+    if outcome is not None and outcome.busy:
+        raise CredentialStoreBusy(outcome.detail or CREDENTIAL_STORE_BUSY_MESSAGE)
+    raise CredentialStoreWriteError(
+        (outcome.detail if outcome is not None else "")
+        or "The credential store could not be written — please try again.",
+        retryable=(outcome is not None and outcome.status is PersistStatus.RETRYABLE),
+    )
 
 
 def perform_chatgpt_oauth_login(

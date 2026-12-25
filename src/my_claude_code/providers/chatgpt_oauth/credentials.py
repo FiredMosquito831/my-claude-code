@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 import httpx
 
@@ -25,10 +25,16 @@ from my_claude_code.core.credential_refresh_scope import (
     current_refresh_exit,
 )
 from my_claude_code.providers.oauth_account_store import (
+    CREDENTIAL_STORE_BUSY_MESSAGE,
     ORIGIN_CODEX,
     ORIGIN_MCC,
+    CredentialStoreBusy,
+    CredentialStoreWriteError,
+    PersistOutcome,
+    PersistStatus,
     account_record_fields,
     backup_once,
+    failure_status,
     monotonic_write_allowed,
     normalise_epoch_seconds,
     now_iso,
@@ -734,6 +740,26 @@ def stored_chatgpt_account_email(
     return ""
 
 
+def _busy_persist_outcome(path: Path) -> PersistOutcome[Any]:
+    """The contention outcome of an explicit mutation whose lock was refused.
+
+    ``allowed=False`` comes from two places: the lock was held by another
+    operation or process past the bounded wait, or this thread joined its own
+    hold and that hold was compromised (R3). Either way nothing was written
+    and trying again later is the right advice.
+    """
+
+    held = held_lock(native_refresh_lock_path(path))
+    detail = CREDENTIAL_STORE_BUSY_MESSAGE
+    if held is not None and held.compromised:
+        detail = (
+            "The credential store lock was compromised, so nothing was "
+            "written — please try again."
+        )
+    return PersistOutcome(PersistStatus.CONTENTION, None, detail)
+
+
+@overload
 def add_or_update_chatgpt_account(
     tokens: dict[str, Any],
     *,
@@ -743,7 +769,35 @@ def add_or_update_chatgpt_account(
     auth_path: Path | None = None,
     adopt_origin: bool = False,
     wait: bool = True,
-) -> ChatGPTAccountRecord:
+    explicit: Literal[False] = False,
+) -> ChatGPTAccountRecord: ...
+
+
+@overload
+def add_or_update_chatgpt_account(
+    tokens: dict[str, Any],
+    *,
+    origin: str = ORIGIN_MCC,
+    origin_path: str = "",
+    write_back: bool | None = None,
+    auth_path: Path | None = None,
+    adopt_origin: bool = False,
+    wait: bool = True,
+    explicit: Literal[True],
+) -> PersistOutcome[ChatGPTAccountRecord]: ...
+
+
+def add_or_update_chatgpt_account(
+    tokens: dict[str, Any],
+    *,
+    origin: str = ORIGIN_MCC,
+    origin_path: str = "",
+    write_back: bool | None = None,
+    auth_path: Path | None = None,
+    adopt_origin: bool = False,
+    wait: bool = True,
+    explicit: bool = False,
+) -> ChatGPTAccountRecord | PersistOutcome[ChatGPTAccountRecord]:
     """Add an account, or update in place the one with the same account id.
 
     ``adopt_origin`` is the operator's explicit action (7.69.1, rule 1): a
@@ -754,12 +808,19 @@ def add_or_update_chatgpt_account(
     unlike the Anthropic side there is never any doubt about which record a
     credential belongs to.
 
-    The read-modify-write runs under the store's own refresh lock. When that
-    lock is busy the change is **not** written (the record this call would
-    have stored is still returned): the next refresh or load retries it.
+    The read-modify-write runs under the store's own refresh lock. ``explicit``
+    (R18, owner Q15) marks an operator action from the admin API or the CLI:
+    it returns a typed :class:`PersistOutcome` -- a refused lock is reported as
+    contention, a failed write as retryable/permanent, and a stored record only
+    when the write landed (nothing is seeded for an unpersisted one). Without
+    it the opportunistic paths (shared refresh writes, load-time adoption) keep
+    their historical answer: a skipped write returns the record the call would
+    have stored, and the next refresh or load retries it.
     """
     path = auth_path or chatgpt_oauth_auth_path()
     with _store_write_lock(path, wait=wait) as allowed:
+        if not allowed and explicit:
+            return _busy_persist_outcome(path)
         records = list(load_chatgpt_accounts(auth_path=path))
         account_id = str(tokens.get("account_id") or "")
         index = next(
@@ -798,37 +859,86 @@ def add_or_update_chatgpt_account(
                 record = dataclasses.replace(previous, tokens=dict(tokens))
             records[index] = record
         if allowed:
-            save_chatgpt_accounts(records, auth_path=path)
-        seed_default_name(
-            PROVIDER_ID,
-            record.id,
-            email=stored_chatgpt_account_email(auth_path=path, account_id=record.id),
-            provider_label=PROVIDER_LABEL,
-            ordinal=record.ordinal,
-        )
+            try:
+                save_chatgpt_accounts(records, auth_path=path)
+            except OSError as exc:
+                if not explicit:
+                    raise
+                return PersistOutcome(failure_status(exc), None, str(exc))
+            seed_default_name(
+                PROVIDER_ID,
+                record.id,
+                email=stored_chatgpt_account_email(
+                    auth_path=path, account_id=record.id
+                ),
+                provider_label=PROVIDER_LABEL,
+                ordinal=record.ordinal,
+            )
+            if explicit:
+                return PersistOutcome(PersistStatus.PERSISTED, record)
+        # A skipped write (legacy paths only) does not seed a name for a
+        # record that was never persisted.
         return record
 
 
+@overload
 def remove_chatgpt_account(
-    account_id: str, *, auth_path: Path | None = None, wait: bool = True
-) -> ChatGPTAccountRecord | None:
+    account_id: str,
+    *,
+    auth_path: Path | None = None,
+    wait: bool = True,
+    explicit: Literal[False] = False,
+) -> ChatGPTAccountRecord | None: ...
+
+
+@overload
+def remove_chatgpt_account(
+    account_id: str,
+    *,
+    auth_path: Path | None = None,
+    wait: bool = True,
+    explicit: Literal[True],
+) -> PersistOutcome[ChatGPTAccountRecord]: ...
+
+
+def remove_chatgpt_account(
+    account_id: str,
+    *,
+    auth_path: Path | None = None,
+    wait: bool = True,
+    explicit: bool = False,
+) -> ChatGPTAccountRecord | None | PersistOutcome[ChatGPTAccountRecord]:
     """Disconnect one ChatGPT account. The file survives while any remain.
 
     ``None`` is returned when the account is not stored **or** when another
     MCC process holds the store's write lock: nothing was changed, and the
-    next attempt can try again.
+    next attempt can try again. With ``explicit`` (R18, owner Q15) the two are
+    told apart: ``NO_OP`` when the account is not stored, ``CONTENTION`` (or a
+    failure status) when the write was refused, and ``PERSISTED`` carrying the
+    removed record only when it was actually removed.
     """
     path = auth_path or chatgpt_oauth_auth_path()
     with _store_write_lock(path, wait=wait) as allowed:
         records = list(load_chatgpt_accounts(auth_path=path))
         remaining = [record for record in records if record.id != account_id]
         if len(remaining) == len(records):
+            if explicit:
+                return PersistOutcome(PersistStatus.NO_OP, None)
             return None
         removed = next(record for record in records if record.id == account_id)
         if not allowed:
+            if explicit:
+                return _busy_persist_outcome(path)
             return None
-        save_chatgpt_accounts(remaining, auth_path=path)
+        try:
+            save_chatgpt_accounts(remaining, auth_path=path)
+        except OSError as exc:
+            if not explicit:
+                raise
+            return PersistOutcome(failure_status(exc), None, str(exc))
         forget_account_name(PROVIDER_ID, account_id)
+        if explicit:
+            return PersistOutcome(PersistStatus.PERSISTED, removed)
         return removed
 
 
@@ -936,6 +1046,7 @@ def _expiry_for_guard(tokens: dict[str, Any]) -> int | None:
     return normalise_epoch_seconds(claims.get("exp"))
 
 
+@overload
 def store_managed_chatgpt_oauth_tokens(
     tokens: dict[str, Any],
     *,
@@ -944,12 +1055,42 @@ def store_managed_chatgpt_oauth_tokens(
     origin_path: str = "",
     write_back: bool | None = None,
     adopt_origin: bool = False,
-) -> Path:
+    explicit: Literal[False] = False,
+) -> Path: ...
+
+
+@overload
+def store_managed_chatgpt_oauth_tokens(
+    tokens: dict[str, Any],
+    *,
+    auth_path: Path | None = None,
+    origin: str = ORIGIN_MCC,
+    origin_path: str = "",
+    write_back: bool | None = None,
+    adopt_origin: bool = False,
+    explicit: Literal[True],
+) -> PersistOutcome[Path]: ...
+
+
+def store_managed_chatgpt_oauth_tokens(
+    tokens: dict[str, Any],
+    *,
+    auth_path: Path | None = None,
+    origin: str = ORIGIN_MCC,
+    origin_path: str = "",
+    write_back: bool | None = None,
+    adopt_origin: bool = False,
+    explicit: bool = False,
+) -> Path | PersistOutcome[Path]:
     """Validate and atomically persist FCC-owned renewable OAuth credentials.
 
     A thin wrapper over :func:`add_or_update_chatgpt_account` since 7.30.0, so
     a refresh written through it updates *that account's* record and re-mirrors
     the primary rather than replacing the document and dropping the rest.
+
+    With ``explicit`` (R18, owner Q15) the return is a typed
+    :class:`PersistOutcome` carrying the store path only when the write
+    actually persisted.
     """
 
     access_token = tokens.get("access_token")
@@ -973,7 +1114,7 @@ def store_managed_chatgpt_oauth_tokens(
             "OpenAI OAuth response did not contain a ChatGPT account identifier."
         )
     path = auth_path or chatgpt_oauth_auth_path()
-    add_or_update_chatgpt_account(
+    result = add_or_update_chatgpt_account(
         {
             "access_token": access_token,
             "refresh_token": refresh_token,
@@ -986,7 +1127,15 @@ def store_managed_chatgpt_oauth_tokens(
         write_back=write_back,
         auth_path=path,
         adopt_origin=adopt_origin,
+        explicit=explicit,
     )
+    if explicit:
+        outcome = result if isinstance(result, PersistOutcome) else None
+        if outcome is None:  # pragma: no cover - explicit always returns one
+            return PersistOutcome(PersistStatus.PERMANENT, None)
+        if outcome.persisted:
+            return PersistOutcome(PersistStatus.PERSISTED, path)
+        return PersistOutcome(outcome.status, None, outcome.detail)
     return path
 
 
@@ -1806,7 +1955,7 @@ def import_codex_cli_tokens() -> ChatGPTOAuthCredentials:
             f"No renewable Codex CLI OAuth credentials found at {path}. "
             "Run 'codex login' first or use the ChatGPT OAuth Login button."
         )
-    store_managed_chatgpt_oauth_tokens(
+    persisted = store_managed_chatgpt_oauth_tokens(
         {
             "access_token": source.access_token,
             "refresh_token": source.refresh_token,
@@ -1821,7 +1970,21 @@ def import_codex_cli_tokens() -> ChatGPTOAuthCredentials:
         origin_path=str(source.path),
         write_back=True,
         adopt_origin=True,
+        explicit=True,
     )
+    # R18 (owner Q15): an Import that could not take the store lock must not
+    # come back looking like a stored account.
+    outcome = persisted if isinstance(persisted, PersistOutcome) else None
+    if outcome is None or not outcome.persisted:
+        if outcome is not None and outcome.status is PersistStatus.CONTENTION:
+            raise CredentialStoreBusy(outcome.detail or CREDENTIAL_STORE_BUSY_MESSAGE)
+        raise CredentialStoreWriteError(
+            (outcome.detail if outcome is not None else "")
+            or "The credential store could not be written — please try again.",
+            retryable=(
+                outcome is not None and outcome.status is PersistStatus.RETRYABLE
+            ),
+        )
     # 7.69.1 (F4): an Import never refreshes anything. The imported account is
     # SHARED -- Codex's file stays the truth -- and it is served as found.
     managed = _load_managed_source(account_id=source.account_id)

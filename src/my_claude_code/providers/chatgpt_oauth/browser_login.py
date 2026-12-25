@@ -29,6 +29,13 @@ import httpx
 from my_claude_code.config.constants import (
     CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
 )
+from my_claude_code.providers.oauth_account_store import (
+    CREDENTIAL_STORE_BUSY_MESSAGE,
+    CredentialStoreBusy,
+    CredentialStoreWriteError,
+    PersistOutcome,
+    PersistStatus,
+)
 from my_claude_code.providers.oauth_names import account_name
 
 from .credentials import (
@@ -445,7 +452,11 @@ def browser_login_status(
                 id_token=tokens.get("id_token"),
             )
         tokens["account_id"] = account_id
-        _write_managed_auth_file(tokens, auth_path=auth_path)
+        try:
+            _write_managed_auth_file(tokens, auth_path=auth_path)
+        except (CredentialStoreBusy, CredentialStoreWriteError) as exc:
+            # R18: the store write did not happen; never report it as saved.
+            return {"status": "error", "message": str(exc)}
         return {
             "status": "complete",
             "credential_reference": CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
@@ -573,8 +584,29 @@ def chatgpt_oauth_login_command() -> None:
             print("--remove needs an account id. Try --list.", file=sys.stderr)
             raise SystemExit(2)
         account_id = args[index + 1]
-        if remove_chatgpt_account(account_id) is None:
-            print(f"No stored ChatGPT account {account_id}.", file=sys.stderr)
+        outcome = remove_chatgpt_account(account_id, explicit=True)
+        if not isinstance(outcome, PersistOutcome):
+            print(
+                f"Could not disconnect {account_id} — please try again.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        if outcome.busy:
+            # R18: the store lock was busy; nothing was removed. Never say
+            # "No stored account" for a write that never got to look.
+            print(
+                outcome.detail or CREDENTIAL_STORE_BUSY_MESSAGE,
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        if outcome.status is not PersistStatus.PERSISTED:
+            if outcome.status is PersistStatus.NO_OP:
+                print(f"No stored ChatGPT account {account_id}.", file=sys.stderr)
+            else:
+                print(
+                    outcome.detail or f"Could not disconnect {account_id}.",
+                    file=sys.stderr,
+                )
             raise SystemExit(1)
         print(f"Disconnected {account_id}.", flush=True)
         return
@@ -604,6 +636,11 @@ def chatgpt_oauth_login_command() -> None:
         perform_chatgpt_oauth_login()
     except ChatGPTOAuthLoginTimeoutError as exc:
         print(f"Timeout: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from exc
+    except (CredentialStoreBusy, CredentialStoreWriteError) as exc:
+        # R18: honest feedback for a credential store that would not take the
+        # write -- never "Tokens saved".
+        print(str(exc), file=sys.stderr, flush=True)
         raise SystemExit(1) from exc
     except ChatGPTOAuthLoginError as exc:
         print(f"Login failed: {exc}", file=sys.stderr, flush=True)

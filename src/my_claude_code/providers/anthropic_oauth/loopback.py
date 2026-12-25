@@ -34,6 +34,10 @@ from urllib.parse import parse_qs, urlparse
 
 from loguru import logger
 
+from my_claude_code.providers.oauth_account_store import (
+    CredentialStoreBusy,
+    CredentialStoreWriteError,
+)
 from my_claude_code.providers.oauth_names import account_name
 
 from .constants import (
@@ -285,6 +289,11 @@ async def loopback_login_status() -> dict[str, str]:
             redirect_uri=flow.redirect_uri,
         )
     except AnthropicOAuthLoginError as error:
+        with _LOCK:
+            _shutdown_locked()
+        return {"status": "error", "message": str(error)}
+    except (CredentialStoreBusy, CredentialStoreWriteError) as error:
+        # R18: the credential was not persisted; say so instead of "Signed in".
         with _LOCK:
             _shutdown_locked()
         return {"status": "error", "message": str(error)}

@@ -15,15 +15,21 @@ from my_claude_code.config.credential_names import (
     oauth_pool_id,
     set_name,
 )
+from my_claude_code.providers import oauth_file_lock
+from my_claude_code.providers.anthropic_oauth import cli as anthropic_cli
 from my_claude_code.providers.anthropic_oauth import credentials as creds
 from my_claude_code.providers.anthropic_oauth.cli import (
     anthropic_oauth_login_command,
 )
+from my_claude_code.providers.chatgpt_oauth import browser_login
 from my_claude_code.providers.chatgpt_oauth import credentials as chat
 from my_claude_code.providers.chatgpt_oauth.browser_login import (
     chatgpt_oauth_login_command,
 )
-from my_claude_code.providers.oauth_account_store import ORIGIN_MCC
+from my_claude_code.providers.oauth_account_store import (
+    ORIGIN_MCC,
+    CredentialStoreBusy,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -174,3 +180,158 @@ def test_the_chatgpt_help_works_under_a_non_tty(monkeypatch, capsys) -> None:
     chatgpt_oauth_login_command()
 
     assert "--remove <account id>" in capsys.readouterr().out
+
+
+# ------------------------------------------ R18: the CLI is honest about a busy store
+
+
+_FAST_STORE_LOCKS = oauth_file_lock.LockTiming(
+    stale_seconds=30.0,
+    heartbeat_seconds=0.0,
+    retries=1,
+    retry_min_seconds=0.01,
+    retry_max_seconds=0.01,
+    backoff=True,
+    liveness_seconds=0.0,
+)
+
+
+def test_anthropic_cli_remove_reports_busy_not_no_stored_account(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(creds, "STORE_WRITE_LOCK_TIMING", _FAST_STORE_LOCKS)
+    account_ids = _seed(1)
+    held = oauth_file_lock.try_acquire(
+        creds.native_refresh_lock_path(), _FAST_STORE_LOCKS
+    )
+    assert held is not None
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            anthropic_oauth_login_command(["--remove", account_ids[0]])
+    finally:
+        held.release()
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "Credential store busy — please try again." in captured.err
+    assert "No stored Claude account" not in captured.err
+    assert "Disconnected" not in captured.out
+    # Nothing was removed while the lock was busy.
+    assert [record.id for record in creds.load_accounts()] == account_ids
+
+
+def test_anthropic_cli_remove_of_a_missing_account_still_says_no_stored_account(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr(creds, "STORE_WRITE_LOCK_TIMING", _FAST_STORE_LOCKS)
+    _seed(1)
+    held = oauth_file_lock.try_acquire(
+        creds.native_refresh_lock_path(), _FAST_STORE_LOCKS
+    )
+    assert held is not None
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            anthropic_oauth_login_command(["--remove", "not-a-real-account"])
+    finally:
+        held.release()
+    assert exit_info.value.code == 1
+    assert "No stored Claude account not-a-real-account." in capsys.readouterr().err
+
+
+def test_anthropic_cli_sign_in_reports_busy_instead_of_signed_in(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    async def busy_exchange(code, verifier, state=None):
+        del code, verifier, state
+        raise CredentialStoreBusy("Credential store busy — please try again.")
+
+    monkeypatch.setattr(anthropic_cli, "exchange_code", busy_exchange)
+    answers = iter(["yes", "pasted-code-synthetic"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    with pytest.raises(SystemExit) as exit_info:
+        anthropic_oauth_login_command(["--paste", "--no-browser"])
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "Credential store busy — please try again." in captured.err
+    assert "Signed in." not in captured.out
+    assert "was stored" not in captured.out
+
+
+def test_chatgpt_cli_remove_reports_busy_not_no_stored_account(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    path = tmp_path / "chatgpt-oauth.json"
+    monkeypatch.setattr(chat, "chatgpt_oauth_auth_path", lambda: path)
+    monkeypatch.setattr(chat, "STORE_WRITE_LOCK_TIMING", _FAST_STORE_LOCKS)
+    for account_id in ("acct-1", "acct-2"):
+        chat.add_or_update_chatgpt_account(
+            {
+                "access_token": "a",
+                "refresh_token": "r",
+                "id_token": "i",
+                "account_id": account_id,
+            },
+            auth_path=path,
+        )
+    held = oauth_file_lock.try_acquire(
+        chat.native_refresh_lock_path(path), _FAST_STORE_LOCKS
+    )
+    assert held is not None
+    try:
+        monkeypatch.setattr(
+            "sys.argv", ["mcc-chatgpt-oauth-login", "--remove", "acct-1"]
+        )
+        with pytest.raises(SystemExit) as exit_info:
+            chatgpt_oauth_login_command()
+        captured = capsys.readouterr()
+        assert exit_info.value.code == 1
+        assert "Credential store busy — please try again." in captured.err
+        assert "No stored ChatGPT account" not in captured.err
+        assert "Disconnected" not in captured.out
+        # A genuinely missing account is still the honest "no stored" answer.
+        monkeypatch.setattr(
+            "sys.argv", ["mcc-chatgpt-oauth-login", "--remove", "acct-missing"]
+        )
+        with pytest.raises(SystemExit) as missing_info:
+            chatgpt_oauth_login_command()
+        assert missing_info.value.code == 1
+        assert "No stored ChatGPT account acct-missing." in capsys.readouterr().err
+    finally:
+        held.release()
+    assert [r.id for r in chat.load_chatgpt_accounts(auth_path=path)] == [
+        "acct-1",
+        "acct-2",
+    ]
+
+
+def test_chatgpt_cli_sign_in_reports_busy_instead_of_tokens_saved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    path = tmp_path / "chatgpt-oauth.json"
+    monkeypatch.setattr(chat, "chatgpt_oauth_auth_path", lambda: path)
+    monkeypatch.setattr(chat, "STORE_WRITE_LOCK_TIMING", _FAST_STORE_LOCKS)
+    tokens = {
+        "access_token": "at-synthetic",
+        "refresh_token": "rt-synthetic",
+        "id_token": "id-synthetic",
+        "account_id": "acct-synthetic",
+    }
+
+    def busy_login() -> None:
+        browser_login._write_managed_auth_file(dict(tokens), auth_path=path)
+
+    monkeypatch.setattr(browser_login, "perform_chatgpt_oauth_login", busy_login)
+    held = oauth_file_lock.try_acquire(
+        chat.native_refresh_lock_path(path), _FAST_STORE_LOCKS
+    )
+    assert held is not None
+    try:
+        monkeypatch.setattr("sys.argv", ["mcc-chatgpt-oauth-login", "--device"])
+        with pytest.raises(SystemExit) as exit_info:
+            chatgpt_oauth_login_command()
+    finally:
+        held.release()
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "Credential store busy — please try again." in captured.err
+    assert "Tokens saved" not in captured.out
+    assert not path.exists()

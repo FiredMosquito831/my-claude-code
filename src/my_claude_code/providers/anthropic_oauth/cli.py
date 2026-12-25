@@ -19,6 +19,13 @@ import webbrowser
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
+from my_claude_code.providers.oauth_account_store import (
+    CREDENTIAL_STORE_BUSY_MESSAGE,
+    CredentialStoreBusy,
+    CredentialStoreWriteError,
+    PersistOutcome,
+    PersistStatus,
+)
 from my_claude_code.providers.oauth_names import account_name
 
 from .credentials import (
@@ -166,9 +173,20 @@ def _list_accounts() -> None:
 
 
 def _remove_account(account_id: str) -> None:
-    removed = remove_account(account_id)
-    if removed is None:
-        _report(f"No stored Claude account {account_id}.")
+    outcome = remove_account(account_id, explicit=True)
+    if not isinstance(outcome, PersistOutcome):
+        _report(f"Could not disconnect {account_id} — please try again.")
+        raise SystemExit(1)
+    if outcome.busy:
+        # R18: the store lock was busy; nothing was removed, and this is not
+        # the same answer as "No stored account".
+        _report(outcome.detail or CREDENTIAL_STORE_BUSY_MESSAGE)
+        raise SystemExit(1)
+    if outcome.status is not PersistStatus.PERSISTED:
+        if outcome.status is PersistStatus.NO_OP:
+            _report(f"No stored Claude account {account_id}.")
+        else:
+            _report(outcome.detail or f"Could not disconnect {account_id}.")
         raise SystemExit(1)
     print(
         f"Disconnected {account_id}. Its credential was kept in a "
@@ -293,6 +311,10 @@ def anthropic_oauth_login_command(argv: Sequence[str] | None = None) -> None:
         raise SystemExit(1) from None
     except KeyboardInterrupt:
         _report("\nCancelled. Nothing was changed.")
+        raise SystemExit(1) from None
+    except (CredentialStoreBusy, CredentialStoreWriteError) as error:
+        # R18: never "Signed in" for a credential that was not stored.
+        _report(str(error))
         raise SystemExit(1) from None
     except AnthropicOAuthLoginError as error:
         _report(f"Sign-in failed: {error}")
