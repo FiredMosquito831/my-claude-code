@@ -431,6 +431,9 @@ class ProviderRuntimeManager:
         # never reused while it has an entry.
         self._holders: dict[int, int] = {}
         self._unpublished: set[ProviderRuntime] = set()
+        # R04: background closes scheduled when a construction flight lands on
+        # a retired generation; held so the task is not collected mid-run.
+        self._background_close_tasks: set[asyncio.Task[bool]] = set()
         self._closing = False
         self._closed = False
         self._current = _ProviderGeneration(
@@ -438,6 +441,7 @@ class ProviderRuntimeManager:
             settings=settings,
             runtime=runtime_factory(settings),
         )
+        self._bind_generation_runtime(self._current)
         self._trace_published(self._current, previous=None, reason="startup")
         _install_credential_digests(settings)
 
@@ -1739,6 +1743,7 @@ class ProviderRuntimeManager:
                 settings=settings,
                 runtime=candidate_runtime,
             )
+            self._bind_generation_runtime(candidate)
             # After the commit and before the swap, with no await in between: a
             # carried object never enters a runtime the failure path above
             # would clean up, and nothing can observe a half-carried runtime.
@@ -1832,18 +1837,91 @@ class ProviderRuntimeManager:
             )
         except TimeoutError:
             held = sum(max(0, generation.active_leases) for generation in generations)
+            pending = sum(
+                generation.runtime.pending_construction_count()
+                for generation in generations
+            )
             logger.warning(
                 "Provider drain did not finish within the graceful shutdown "
-                "budget; {} lease(s) still held across {} generation(s).",
+                "budget; {} lease(s) still held and {} provider construction(s) "
+                "still in flight across {} generation(s).",
                 held,
+                pending,
                 len(generations),
             )
+
+    def _bind_generation_runtime(self, generation: _ProviderGeneration) -> None:
+        """Let the runtime report a landed construction flight to this manager (R04)."""
+        generation.runtime.set_construction_settled_listener(
+            lambda: self._construction_settled(generation)
+        )
+        self._record_runtime_loop(generation)
+
+    @staticmethod
+    def _record_runtime_loop(generation: _ProviderGeneration) -> None:
+        """Tell the runtime which loop its landing notification runs on (R04)."""
+        with contextlib.suppress(RuntimeError):
+            generation.runtime.record_event_loop(asyncio.get_running_loop())
+
+    def _construction_settled(self, generation: _ProviderGeneration) -> None:
+        """A worker construction flight of ``generation`` has landed (R04).
+
+        Runs on the event loop from the worker future's done callback. While
+        the flight was pending the generation stayed owned: ``_release`` did
+        not mark it drained and ``_close_generation`` refused to close it.
+        Once its last flight lands and no lease is held it is quiescent: mark
+        it drained, and close it if it was retired -- the provider the worker
+        just published is closed with the rest of its generation, exactly
+        once, and a retried ``close()`` then succeeds.
+        """
+        if generation.runtime.has_pending_constructions():
+            return
+        if generation.active_leases != 0:
+            return
+        generation.drained.set()
+        if generation.retired and not generation.closed:
+            self._schedule_generation_close(generation)
+
+    def _schedule_generation_close(self, generation: _ProviderGeneration) -> None:
+        """Close a retired generation that just became quiescent, in the background."""
+        if generation.closed:
+            return
+        task = generation.cleanup_task
+        if task is not None and not task.done():
+            return
+
+        async def close_once() -> bool:
+            return await self._close_generation(generation, forced=False)
+
+        close_task: asyncio.Task[bool] = asyncio.create_task(
+            close_once(),
+            name=f"provider-generation-close-{generation.generation_id}",
+        )
+        self._background_close_tasks.add(close_task)
+
+        def _closed(done: asyncio.Task[bool]) -> None:
+            self._background_close_tasks.discard(done)
+            if not done.cancelled():
+                # A cleanup that failed has already logged itself; retrieve so
+                # an unexpected failure is not an unretrieved task exception.
+                done.exception()
+
+        close_task.add_done_callback(_closed)
 
     async def _release(self, generation: _ProviderGeneration) -> None:
         if generation.active_leases <= 0:
             return
+        self._record_runtime_loop(generation)
         generation.active_leases -= 1
         if generation.active_leases != 0:
+            return
+        if generation.active_leases != 0:
+            return
+        if generation.runtime.has_pending_constructions():
+            # R04: a worker construction is still in flight. Ownership of the
+            # generation stays with it: drained is not set and nothing is
+            # closed underneath it; the landing flight finishes the release
+            # (see ``_construction_settled``).
             return
         generation.drained.set()
         if generation.retired and not self._closing:
@@ -2066,7 +2144,13 @@ class ProviderRuntimeManager:
     ) -> bool:
         if generation.closed:
             return True
-        if generation.active_leases != 0:
+        self._record_runtime_loop(generation)
+        if (
+            generation.active_leases != 0
+            or generation.runtime.has_pending_constructions()
+        ):
+            # R04: a construction still in flight owns the generation until it
+            # lands; closing now would close underneath a running worker.
             return False
         task = generation.cleanup_task
         if task is None:

@@ -288,10 +288,14 @@ def test_concurrent_resolves_of_one_provider_build_one_client(monkeypatch) -> No
 
 @pytest.mark.asyncio
 async def test_a_cancelled_stop_bounds_the_wait_and_logs(monkeypatch) -> None:
-    """With a stop requested, a worker that never lands is abandoned as logged.
+    """With a stop requested, the wait is bounded and the abandon is logged.
 
-    The generation lease the task holds is what keeps a retired generation out
-    of cleanup in that case; this test pins the bound itself (no hang).
+    R04: this test pins the bound itself (the stop never hangs). The ownership
+    that keeps a retired generation out of cleanup when a worker outlives the
+    deadline is the caller's generation lease plus the runtime's pending-
+    construction flight (``ProviderRuntime.pending_construction_count``),
+    exercised through the real manager in the tests below; calling this helper
+    directly holds no lease.
     """
     monkeypatch.setattr(
         "my_claude_code.providers.runtime.offload.stop_deadline",
@@ -415,3 +419,206 @@ async def test_cached_provider_resolution_never_blocks_during_a_worker_construct
 
     release.set()
     assert await asyncio.wait_for(worker, timeout=5.0) is not None
+
+
+# --------------------------------------------------------------------------
+# R04: the generation lease and cleanup follow an in-flight construction
+# worker; a late landing is closed exactly once and never published
+# --------------------------------------------------------------------------
+
+
+class _SwitchDeadline:
+    """A stop deadline a test requests itself and that reports a fixed bound."""
+
+    def __init__(self, teardown_seconds: float = 0.05) -> None:
+        self.requested = False
+        self.teardown_seconds = teardown_seconds
+        self.teardown_calls = 0
+        self.on_teardown: object = None
+
+    def request(self) -> None:
+        self.requested = True
+
+    def teardown_remaining(self) -> float:
+        self.teardown_calls += 1
+        if callable(self.on_teardown):
+            self.on_teardown(self)
+        return self.teardown_seconds
+
+
+def _install_switch_deadline(
+    monkeypatch: pytest.MonkeyPatch, deadline: _SwitchDeadline
+) -> None:
+    monkeypatch.setattr(
+        "my_claude_code.providers.runtime.offload.stop_deadline", lambda: deadline
+    )
+    monkeypatch.setattr(
+        "my_claude_code.runtime.provider_manager.stop_deadline", lambda: deadline
+    )
+
+
+class _RuntimeRecorder:
+    """The manager's real ``ProviderRuntime`` factory, keeping each instance."""
+
+    def __init__(self) -> None:
+        self.runtimes: list[ProviderRuntime] = []
+
+    def __call__(self, settings: Settings) -> ProviderRuntime:
+        runtime = ProviderRuntime(settings)
+        self.runtimes.append(runtime)
+        return runtime
+
+
+async def _wait_until(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError("the expected condition was not reached in time")
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_deadline_expiry_does_not_close_a_generation_whose_construction_worker_is_still_running(
+    monkeypatch,
+) -> None:
+    import my_claude_code.providers.runtime.runtime as runtime_module
+
+    started = threading.Event()
+    release = threading.Event()
+    built: list[MagicMock] = []
+
+    def gated_create(provider_id: str, _settings: Settings) -> BaseProvider:
+        provider = _fake_provider()
+        if provider_id == "nvidia_nim":
+            built.append(provider)
+            started.set()
+            assert release.wait(timeout=10.0)
+        return cast(BaseProvider, provider)
+
+    monkeypatch.setattr(runtime_module, "create_provider", gated_create)
+    deadline = _SwitchDeadline(0.05)
+    _install_switch_deadline(monkeypatch, deadline)
+    recorder = _RuntimeRecorder()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"), runtime_factory=recorder
+    )
+    runtime = recorder.runtimes[0]
+
+    manager.start_model_list_refresh()
+    assert await asyncio.to_thread(started.wait, 5.0)
+    generation = manager._current
+    assert generation.active_leases == 1
+    assert runtime.cached_providers() == {}
+    assert built and built[0].cleanup.await_count == 0
+
+    deadline.request()
+    # The stop deadline expires while the worker is still inside the
+    # constructor: close() must report the shutdown incomplete, never close
+    # the generation underneath the worker, and never hang.
+    with pytest.raises(RuntimeError, match="failed to close"):
+        await asyncio.wait_for(manager.close(), timeout=5.0)
+    assert not generation.closed
+    assert not runtime._closed
+    assert runtime.cached_providers() == {}
+    assert runtime.pending_construction_count() == 1
+    assert manager._closed is False
+    assert built[0].cleanup.await_count == 0
+
+    # The worker lands late: the provider is published into the still-owned
+    # generation and closed with it, exactly once, even without a retry.
+    release.set()
+    await _wait_until(lambda: built[0].cleanup.await_count == 1 and generation.closed)
+    assert built[0].cleanup.await_count == 1
+    assert runtime.cached_providers() == {}
+    assert runtime.has_pending_constructions() is False
+    # The close was reported incomplete and stayed retryable.
+    assert await asyncio.wait_for(manager.close(), timeout=5.0) is None
+    assert manager._closed is True
+    assert built[0].cleanup.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_construction_that_finishes_during_the_bounded_stop_wait_closes_once_and_completes(
+    monkeypatch,
+) -> None:
+    import my_claude_code.providers.runtime.runtime as runtime_module
+
+    started = threading.Event()
+    release = threading.Event()
+    built: list[MagicMock] = []
+
+    def gated_create(provider_id: str, _settings: Settings) -> BaseProvider:
+        provider = _fake_provider()
+        if provider_id == "nvidia_nim":
+            built.append(provider)
+            started.set()
+            assert release.wait(timeout=10.0)
+        return cast(BaseProvider, provider)
+
+    monkeypatch.setattr(runtime_module, "create_provider", gated_create)
+    deadline = _SwitchDeadline(5.0)
+    _install_switch_deadline(monkeypatch, deadline)
+    recorder = _RuntimeRecorder()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"), runtime_factory=recorder
+    )
+    runtime = recorder.runtimes[0]
+
+    manager.start_model_list_refresh()
+    assert await asyncio.to_thread(started.wait, 5.0)
+    generation = manager._current
+    deadline.request()
+    close_task = asyncio.create_task(manager.close())
+    await _wait_until(lambda: deadline.teardown_calls >= 1)
+    assert not close_task.done()
+    assert built[0].cleanup.await_count == 0
+
+    release.set()
+    assert await asyncio.wait_for(close_task, timeout=5.0) is None
+    assert manager._closed is True
+    assert generation.closed is True
+    assert built[0].cleanup.await_count == 1
+    assert runtime.cached_providers() == {}
+    assert runtime.has_pending_constructions() is False
+
+
+@pytest.mark.asyncio
+async def test_a_worker_that_lands_after_its_generation_closed_is_closed_exactly_once(
+    monkeypatch,
+) -> None:
+    import my_claude_code.providers.runtime.runtime as runtime_module
+
+    settings = _settings("nvidia_nim/one")
+    started = threading.Event()
+    release = threading.Event()
+    built: list[MagicMock] = []
+
+    def gated_create(provider_id: str, _settings: Settings) -> BaseProvider:
+        provider = _fake_provider()
+        built.append(provider)
+        started.set()
+        assert release.wait(timeout=10.0)
+        return cast(BaseProvider, provider)
+
+    monkeypatch.setattr(runtime_module, "create_provider", gated_create)
+    runtime = ProviderRuntime(settings)
+    worker = asyncio.ensure_future(
+        resolve_provider_off_loop(runtime.resolve_provider, "nvidia_nim")
+    )
+    assert await asyncio.to_thread(started.wait, 5.0)
+    # The generation closes while the worker is still constructing.
+    await runtime.cleanup()
+    assert runtime.is_cached("nvidia_nim") is False
+    assert built[0].cleanup.await_count == 0
+
+    release.set()
+    with pytest.raises(RuntimeError, match="closed"):
+        await asyncio.wait_for(worker, timeout=5.0)
+    await _wait_until(lambda: built[0].cleanup.await_count == 1)
+    assert built[0].cleanup.await_count == 1
+    assert runtime.cached_providers() == {}
+    assert runtime.is_cached("nvidia_nim") is False
+    assert runtime.has_pending_constructions() is False
+    # A second cleanup closes nothing a second time.
+    await runtime.cleanup()
+    assert built[0].cleanup.await_count == 1
