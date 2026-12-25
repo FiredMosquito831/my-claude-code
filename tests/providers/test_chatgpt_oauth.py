@@ -1758,6 +1758,7 @@ async def test_closing_stream_response_mid_stream_closes_the_response_before_acl
 ):
     """R06: the inner response closes inside aclose(), before it returns."""
     import asyncio
+    from typing import Any
     from unittest.mock import MagicMock
 
     from my_claude_code.providers.rate_limit import ProviderRateLimiter
@@ -1794,7 +1795,7 @@ async def test_closing_stream_response_mid_stream_closes_the_response_before_acl
     request = MessagesRequest(
         model="gpt-5", messages=[Message(role="user", content="hi")]
     )
-    stream = provider.stream_response(request, request_id="req_early_close")
+    stream: Any = provider.stream_response(request, request_id="req_early_close")
     first = await anext(stream)
     assert first
     assert fake_response.aclose.await_count == 0
@@ -1846,7 +1847,7 @@ async def test_cancelling_stream_response_mid_stream_closes_the_response_and_rep
     request = MessagesRequest(
         model="gpt-5", messages=[Message(role="user", content="hi")]
     )
-    stream = provider.stream_response(request, request_id="req_close_fail")
+    stream: Any = provider.stream_response(request, request_id="req_close_fail")
     first = await anext(stream)
     assert first
 
@@ -1885,7 +1886,7 @@ async def test_cancelling_stream_response_mid_stream_closes_the_response_and_rep
     client2 = provider2._client
     client2.build_request = MagicMock(return_value=MagicMock())
     client2.send = AsyncMock(return_value=fake_response2)
-    stream2 = provider2.stream_response(
+    stream2: Any = provider2.stream_response(
         MessagesRequest(model="gpt-5", messages=[Message(role="user", content="hi")]),
         request_id="req_cancel_mid",
     )

@@ -434,15 +434,12 @@ class _SwitchDeadline:
         self.requested = False
         self.teardown_seconds = teardown_seconds
         self.teardown_calls = 0
-        self.on_teardown: object = None
 
     def request(self) -> None:
         self.requested = True
 
     def teardown_remaining(self) -> float:
         self.teardown_calls += 1
-        if callable(self.on_teardown):
-            self.on_teardown(self)
         return self.teardown_seconds
 
 
