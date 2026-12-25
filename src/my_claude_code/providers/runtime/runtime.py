@@ -20,27 +20,52 @@ class ProviderRuntime:
     ) -> None:
         self.settings = settings
         self._providers = providers if providers is not None else {}
-        # F-START-1b: construction can run in a worker thread (discovery, the
+        # R09: construction can run in a worker thread (discovery, the
         # configured-model validator) while the event loop resolves the same
-        # provider for a request. One owner builds it; everyone else takes the
-        # built object -- never two clients for one id, one of which no
-        # generation holds and cleanup could never close.
+        # or another provider for a request. One construction flight per
+        # provider id: a second caller for the SAME id waits for the one
+        # building it (never two clients for one id, one of which no
+        # generation holds and cleanup could never close), while a different
+        # id takes its own flight and never waits on this one. This lock
+        # guards the flights table only -- it is never held across
+        # create_provider, so an unrelated provider's slow constructor can
+        # neither block the loop nor another provider's construction.
         self._construction_lock = threading.Lock()
+        self._flights: dict[str, threading.Lock] = {}
 
     def is_cached(self, provider_id: str) -> bool:
         """Return whether a provider for this id is already cached."""
         return provider_id in self._providers
 
     def resolve_provider(self, provider_id: str) -> BaseProvider:
-        """Return an existing provider or create it lazily."""
-        if provider_id in self._providers:
-            return self._providers[provider_id]
+        """Return an existing provider or create it lazily (one flight per id)."""
+        provider = self._providers.get(provider_id)
+        if provider is not None:
+            return provider
+        flight = self._construction_flight(provider_id)
+        with flight:
+            # Another caller on the same flight may just have built it.
+            provider = self._providers.get(provider_id)
+            if provider is not None:
+                return provider
+            built = create_provider(provider_id, self.settings)
+            self._providers[provider_id] = built
+            return built
+
+    def _construction_flight(self, provider_id: str) -> threading.Lock:
+        """The one flight lock for this provider id, created under the guard.
+
+        Kept for the runtime's lifetime: a waiter may still hold a reference
+        to a flight's lock, so removing the entry could let a third caller
+        build the same provider twice, one of them orphaned. The table is
+        bounded by the provider ids this generation ever resolves.
+        """
         with self._construction_lock:
-            if provider_id not in self._providers:
-                self._providers[provider_id] = create_provider(
-                    provider_id, self.settings
-                )
-            return self._providers[provider_id]
+            flight = self._flights.get(provider_id)
+            if flight is None:
+                flight = threading.Lock()
+                self._flights[provider_id] = flight
+            return flight
 
     def cached_providers(self) -> dict[str, BaseProvider]:
         """A snapshot of every provider this generation holds right now."""

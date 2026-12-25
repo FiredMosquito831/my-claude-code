@@ -321,3 +321,97 @@ class _ShortDeadline:
 
     def teardown_remaining(self) -> float:
         return 0.2
+
+
+# --------------------------------------------------------------------------
+# R09: per-provider construction flights, never one generation-wide lock
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_resolving_an_unrelated_provider_does_not_wait_on_a_worker_constructor(
+    monkeypatch,
+) -> None:
+    import my_claude_code.providers.runtime.runtime as runtime_module
+
+    settings = _settings("nvidia_nim/one")
+    started = threading.Event()
+    release = threading.Event()
+    built: list[str] = []
+
+    def gated_create(provider_id: str, _settings: Settings) -> BaseProvider:
+        built.append(provider_id)
+        if provider_id == "nvidia_nim":
+            started.set()
+            assert release.wait(timeout=10.0)
+        return cast(BaseProvider, _fake_provider())
+
+    monkeypatch.setattr(runtime_module, "create_provider", gated_create)
+    runtime = ProviderRuntime(settings)
+    worker = asyncio.ensure_future(
+        resolve_provider_off_loop(runtime.resolve_provider, "nvidia_nim")
+    )
+    assert await asyncio.to_thread(started.wait, 5.0)
+    assert built == ["nvidia_nim"]
+
+    # The unrelated provider B is built on its own flight while A's
+    # constructor is still blocked in the worker thread. The probe thread is
+    # bounded: an implementation with one generation-wide lock would leave it
+    # waiting on A's constructor for as long as A is gated (failure), never
+    # hang this test.
+    result: list[BaseProvider] = []
+    probe = threading.Thread(
+        target=lambda: result.append(runtime.resolve_provider("groq")), daemon=True
+    )
+    probe.start()
+    probe.join(timeout=5.0)
+    assert not probe.is_alive(), "unrelated provider B waited on A's construction"
+    assert result and result[0] is not None
+    assert built == ["nvidia_nim", "groq"]
+    assert not release.is_set()
+
+    release.set()
+    assert await asyncio.wait_for(worker, timeout=5.0) is not None
+    assert runtime.is_cached("nvidia_nim")
+    assert runtime.is_cached("groq")
+
+
+@pytest.mark.asyncio
+async def test_cached_provider_resolution_never_blocks_during_a_worker_constructor(
+    monkeypatch,
+) -> None:
+    import my_claude_code.providers.runtime.runtime as runtime_module
+
+    settings = _settings("nvidia_nim/one")
+    started = threading.Event()
+    release = threading.Event()
+
+    def gated_create(provider_id: str, _settings: Settings) -> BaseProvider:
+        if provider_id == "nvidia_nim":
+            started.set()
+            assert release.wait(timeout=10.0)
+        return cast(BaseProvider, _fake_provider())
+
+    monkeypatch.setattr(runtime_module, "create_provider", gated_create)
+    runtime = ProviderRuntime(settings)
+    cached = runtime.resolve_provider("groq")  # warm the cache first
+    worker = asyncio.ensure_future(
+        resolve_provider_off_loop(runtime.resolve_provider, "nvidia_nim")
+    )
+    assert await asyncio.to_thread(started.wait, 5.0)
+
+    hits: list[BaseProvider] = []
+    t0 = time.perf_counter()
+    probe = threading.Thread(
+        target=lambda: hits.append(runtime.resolve_provider("groq")), daemon=True
+    )
+    probe.start()
+    probe.join(timeout=5.0)
+    elapsed = time.perf_counter() - t0
+    assert not probe.is_alive(), "a cached hit waited on a worker's constructor"
+    assert hits == [cached]
+    assert elapsed < 1.0
+    assert not release.is_set()
+
+    release.set()
+    assert await asyncio.wait_for(worker, timeout=5.0) is not None
