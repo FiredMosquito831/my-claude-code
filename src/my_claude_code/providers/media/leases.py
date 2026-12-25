@@ -14,6 +14,13 @@ lease. ``retire()`` marks the stack replaced and closes it at once only when
 its lease count is zero; otherwise the last ``release()`` closes it. The close
 is an ordinary ``cleanup()`` on the event loop (or left for ``drain_retired`` /
 ``close`` when the retire happened without one, as a synchronous caller may).
+
+R15: the lease is acquired when the node's stream is opened (``leased_stream``
+returns an aclose-safe wrapper that acquires eagerly), released on every close
+path even when the inner close is cancelled or raises, and the node is marked
+closed only when ``cleanup()`` actually returns normally -- a failed or
+cancelled cleanup resets the claim so ``drain_retired()`` / ``settle()`` /
+``close()`` retry it.
 """
 
 import asyncio
@@ -23,12 +30,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 
 from loguru import logger
 
+from my_claude_code.application.media.ports import MediaStackClosedError
 from my_claude_code.application.media.request import MediaChunk
 from my_claude_code.providers.http import maybe_await_aclose
 
-
-class MediaStackClosedError(RuntimeError):
-    """A media stack was asked to serve after it had been closed."""
+__all__ = ["MediaLeases", "MediaStackClosedError", "leased_stream"]
 
 
 class MediaLeases:
@@ -45,6 +51,8 @@ class MediaLeases:
         self._closed = False
         self._closing = False
         self._task: asyncio.Task[None] | None = None
+        self._last_error = ""
+        self._underflows = 0
 
     @property
     def active(self) -> int:
@@ -64,6 +72,27 @@ class MediaLeases:
         with self._lock:
             return self._closed
 
+    @property
+    def closing(self) -> bool:
+        """Whether a close is claimed right now (a cleanup task is running)."""
+
+        with self._lock:
+            return self._closing
+
+    @property
+    def last_error(self) -> str:
+        """The failure type of the most recent incomplete cleanup attempt."""
+
+        with self._lock:
+            return self._last_error
+
+    @property
+    def release_underflows(self) -> int:
+        """How many ``release()`` calls arrived with no active lease (logged)."""
+
+        with self._lock:
+            return self._underflows
+
     def acquire(self) -> None:
         """Take one use. Raises when the node is already closed."""
         with self._lock:
@@ -78,6 +107,14 @@ class MediaLeases:
         with self._lock:
             if self._active > 0:
                 self._active -= 1
+            else:
+                self._underflows += 1
+                logger.warning(
+                    "Media stack lease released with no active lease ({}): "
+                    "release underflow #{}",
+                    self._name,
+                    self._underflows,
+                )
             claimed = self._claim_close_locked()
         if claimed:
             self._start_close()
@@ -95,7 +132,8 @@ class MediaLeases:
         """Retire and close now when idle (on the event loop).
 
         Returns whether the node is closed afterwards. A node another caller
-        still uses stays open and closes through that caller's ``release``.
+        still uses stays open and closes through that caller's ``release``; a
+        cleanup that failed or was cancelled leaves the node retryable.
         """
 
         self.retire()
@@ -107,22 +145,27 @@ class MediaLeases:
         return self.closed
 
     async def close(self) -> None:
-        """Close now, whatever is in flight (the registry's shutdown path)."""
+        """Close now, whatever is in flight (the registry's shutdown path).
+
+        The cleanup runs in one tracked task shared by every concurrent
+        caller (exactly once while it is in flight), so two ``close()`` calls
+        never run ``cleanup()`` twice. A cancelled/failed cleanup is not
+        marked closed and stays retryable.
+        """
+
         with self._lock:
             self._retired = True
             if self._closed:
                 return
             task = self._task
-            if task is None:
+            if task is None or task.done():
                 self._closing = True
+                task = asyncio.get_running_loop().create_task(self._run_cleanup())
+                self._task = task
+                task.add_done_callback(self._forget_task)
         if task is not None and not task.done():
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait({task})
-        with self._lock:
-            if self._closed:
-                return
-            self._closing = True
-        await self._run_cleanup()
 
     # -- internals ------------------------------------------------------
 
@@ -153,6 +196,10 @@ class MediaLeases:
         with self._lock:
             if self._task is task:
                 self._task = None
+                if not self._closed:
+                    # Cancelled before/inside cleanup, or an unexpected exit:
+                    # the node was never closed, so it stays retryable.
+                    self._closing = False
 
     async def _finish_close(self) -> None:
         with self._lock:
@@ -166,32 +213,84 @@ class MediaLeases:
     async def _run_cleanup(self) -> None:
         try:
             await self._cleanup()
+        except asyncio.CancelledError:
+            with self._lock:
+                self._closing = False
+                self._last_error = "CancelledError"
+            raise
         except Exception as exc:
+            with self._lock:
+                self._closing = False
+                self._last_error = type(exc).__name__
             logger.debug(
                 "Media stack close failed ({}): {}", self._name, type(exc).__name__
             )
+            return
+        with self._lock:
+            self._closed = True
+            self._closing = False
+            self._last_error = ""
+
+
+class _LeasedStream:
+    """One stream's lease, held from open until closed (R15).
+
+    Acquired synchronously when the provider's ``execute`` returns the stream
+    -- so a rebuild that lands before the first ``anext`` retires the node
+    with an active lease and keeps it open instead of closing it under the
+    request. Every close path (normal end, inner exception, consumer
+    cancellation, a close whose inner ``aclose`` is itself cancelled or
+    raises, and an ``aclose`` of a stream that never started) releases the
+    lease in a nested ``finally``, exactly once.
+    """
+
+    __slots__ = ("_inner", "_leases", "_released")
+
+    def __init__(self, leases: MediaLeases, inner: AsyncIterator[MediaChunk]) -> None:
+        leases.acquire()
+        self._leases = leases
+        self._inner = inner
+        self._released = False
+
+    def __aiter__(self) -> _LeasedStream:
+        return self
+
+    async def __anext__(self) -> MediaChunk:
+        if self._released:
+            raise StopAsyncIteration
+        try:
+            return await self._inner.__anext__()
+        except BaseException:
+            await self._close_inner()
+            raise
+
+    async def aclose(self) -> None:
+        await self._close_inner()
+
+    async def _close_inner(self) -> None:
+        if self._released:
+            return
+        try:
+            with contextlib.suppress(Exception):
+                await maybe_await_aclose(self._inner)
         finally:
-            with self._lock:
-                self._closed = True
-                self._closing = False
+            self._released = True
+            self._leases.release()
 
 
-async def leased_stream(
+def leased_stream(
     leases: MediaLeases, inner: AsyncIterator[MediaChunk]
 ) -> AsyncIterator[MediaChunk]:
     """Hold a lease for one stream's whole life; release when it ends or closes.
 
     The wrapper passes every chunk through unchanged and closes the inner
-    stream in its own ``finally``, so a consumer that stops early (a client
-    hang-up, a committed failure, a cancelled task) still runs the leaf's
-    response cleanup before the lease is given back.
+    stream on close, so a consumer that stops early (a client hang-up, a
+    committed failure, a cancelled task) still runs the leaf's response
+    cleanup before the lease is given back. The lease is taken here, when the
+    stream is opened, and given back in a ``finally`` nested inside the close:
+    even a ``CancelledError`` raised by the inner close cannot skip the
+    release. The inner close itself is not shielded -- a cancelled consumer
+    does not keep closing a stream it no longer owns.
     """
 
-    leases.acquire()
-    try:
-        async for chunk in inner:
-            yield chunk
-    finally:
-        with contextlib.suppress(Exception):
-            await maybe_await_aclose(inner)
-        leases.release()
+    return _LeasedStream(leases, inner)

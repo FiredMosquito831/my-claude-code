@@ -76,7 +76,12 @@ from my_claude_code.core.upstream_ladder import (
 )
 from my_claude_code.core.waiting_clock import waited_seconds
 
-from .ports import MediaProviderPort, MediaProviderResolver, PooledMediaPort
+from .ports import (
+    MediaProviderPort,
+    MediaProviderResolver,
+    MediaStackClosedError,
+    PooledMediaPort,
+)
 from .request import MediaAttempt, MediaChunk, MediaPlan
 
 #: Announced before an attempt is tried, like the chat ``AttemptObserver``.
@@ -89,6 +94,81 @@ _STALL_DECISION_TOLERANCE = 0.05
 
 class _MediaDeadlineExceeded(Exception):
     """Internal marker: our own wait elapsed, not an upstream timeout."""
+
+
+class _FailedMediaStream:
+    """An attempt stream whose ``provider.execute`` failed before returning.
+
+    The failure is re-raised on the first iteration, so the attempt loop
+    classifies it exactly like an ``execute`` exception raised in place
+    (R15 keeps the attempt and fallback order unchanged).
+    """
+
+    __slots__ = ("_error",)
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    def __aiter__(self) -> _FailedMediaStream:
+        return self
+
+    async def __anext__(self) -> MediaChunk:
+        raise self._error
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _ExecutorStream:
+    """The executor's outer stream and its aclose-safe first-stream owner.
+
+    The first attempt's provider stream is opened (and its lease acquired) at
+    resolution, before this stream is returned to the caller (R15). A body
+    that is closed without ever being iterated -- an ASGI response never
+    started -- would not run the attempt loop's own ``finally``; closing this
+    wrapper closes that held stream too, releasing the lease.
+    """
+
+    __slots__ = ("_closed", "_held", "_inner")
+
+    def __init__(
+        self,
+        inner: AsyncIterator[MediaChunk],
+        held: list[AsyncIterator[MediaChunk] | None],
+    ) -> None:
+        self._inner = inner
+        self._held = held
+        self._closed = False
+
+    def __aiter__(self) -> _ExecutorStream:
+        return self
+
+    async def __anext__(self) -> MediaChunk:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            return await self._inner.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            with contextlib.suppress(Exception):
+                await self._inner.aclose()
+        finally:
+            held = self._held[0]
+            self._held[0] = None
+            if held is not None:
+                await close_stream_input(
+                    held,
+                    owner="media_executor",
+                    source="api",
+                    preserved_error=None,
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,15 +333,22 @@ class MediaExecutor:
             if not failures:
                 raise _unsupported_failure(plan.primary.request.operation)
             raise _all_quota_failure(failures) or failures[-1]
+        # The first attempt's stream was opened in _prepare_from (its lease is
+        # held from resolution); the wrapper owns it until the attempt loop
+        # adopts it, so a never-started or closed stream still releases it.
+        held_stream: list[AsyncIterator[MediaChunk] | None] = [prepared[2]]
 
         retried_positions: set[int] = set()
         probed_positions: set[int] = set()
         rate_limit_attempts: dict[int, int] = {}
 
         async def provider_body() -> AsyncIterator[MediaChunk]:
-            position, provider = prepared
+            position, provider, pending_stream = prepared
             committed = False
             while True:
+                provider_stream: AsyncIterator[MediaChunk] | None = pending_stream
+                pending_stream = None
+                held_stream[0] = provider_stream
                 index = order[position]
                 attempt = attempts[index]
                 model_ref = attempt.resolved.provider_model_ref
@@ -273,13 +360,12 @@ class MediaExecutor:
                     if attempt_deadline is None
                     else max(0.0, attempt_deadline - time.monotonic())
                 )
-                provider_stream: AsyncIterator[MediaChunk] | None = None
                 uncommitted_failure: Exception | None = None
                 committed_failure: Exception | None = None
                 held: list[MediaChunk] = []
                 try:
                     record_credential(0, provider.credential_label)
-                    provider_stream = provider.execute(attempt, request_id=request_id)
+                    assert provider_stream is not None
                     chunks = provider_stream.__aiter__()
                     seen_chunk = False
                     last_progress = time.monotonic()
@@ -326,6 +412,7 @@ class MediaExecutor:
                             source="api",
                             preserved_error=sys.exception(),
                         )
+                        held_stream[0] = None
                 if committed_failure is not None:
                     # Nothing can move a stream the client has already seen to
                     # another model. With FALLBACK_END_CLEANLY_AFTER_COMMIT the
@@ -390,7 +477,7 @@ class MediaExecutor:
                         ledger=ledger,
                     )
                     if following is not None:
-                        position, provider = following
+                        position, provider, pending_stream = following
                         continue
                 self._trace_fallback(
                     attempt, uncommitted_failure, request_id=request_id, index=index
@@ -447,7 +534,7 @@ class MediaExecutor:
                 if following is None:
                     ledger.publish()
                     raise _all_quota_failure(failures) or uncommitted_failure
-                position, provider = following
+                position, provider, pending_stream = following
 
         async def guarded_provider_body() -> AsyncIterator[MediaChunk]:
             inner = provider_body()
@@ -466,7 +553,7 @@ class MediaExecutor:
                     preserved_error=sys.exception(),
                 )
 
-        return guarded_provider_body()
+        return _ExecutorStream(guarded_provider_body(), held_stream)
 
     # ------------------------------------------------------------------ copies
     def _charge_failure(self, model_ref: str, exc: Exception) -> None:
@@ -705,6 +792,40 @@ class MediaExecutor:
             )
         return _RateLimitRoute()
 
+    def _execute_attempt(
+        self,
+        attempt: MediaAttempt,
+        provider: MediaProviderPort,
+        *,
+        request_id: str,
+    ) -> tuple[MediaProviderPort, AsyncIterator[MediaChunk]]:
+        """Open an attempt's stream now (R15: the lease is acquired here).
+
+        A node that closed between resolution and this call is re-resolved
+        once for this same attempt -- never moved to the next candidate -- so
+        the request is not failed by a stack replaced under it. Any other
+        ``execute`` failure is deferred to the stream's first iteration, where
+        the attempt loop classifies it exactly as before.
+        """
+
+        last_error: BaseException | None = None
+        for resolve_again in (False, True):
+            try:
+                stream = provider.execute(attempt, request_id=request_id)
+                return provider, stream
+            except MediaStackClosedError as exc:
+                last_error = exc
+                if resolve_again:
+                    break
+                try:
+                    provider = self._provider_resolver(attempt.resolved.provider_id)
+                except Exception as resolver_exc:
+                    return provider, _FailedMediaStream(resolver_exc)
+            except Exception as exc:
+                return provider, _FailedMediaStream(exc)
+        assert last_error is not None
+        return provider, _FailedMediaStream(last_error)
+
     def _prepare_from(
         self,
         attempts: Sequence[MediaAttempt],
@@ -717,7 +838,7 @@ class MediaExecutor:
         deadline: float | None = None,
         ledger: _MediaLedger | None = None,
         prefer_provider: str | None = None,
-    ) -> tuple[int, MediaProviderPort] | None:
+    ) -> tuple[int, MediaProviderPort, AsyncIterator[MediaChunk]] | None:
         """Chat's ``_prepare_from`` plus the uncharged capability gate."""
         for position in self._candidate_order(attempts, order, start, prefer_provider):
             index = order[position]
@@ -791,7 +912,10 @@ class MediaExecutor:
                 ):
                     return None
                 continue
-            return position, provider
+            provider, stream = self._execute_attempt(
+                attempt, provider, request_id=request_id
+            )
+            return position, provider, stream
         return None
 
     @staticmethod
