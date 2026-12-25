@@ -11074,7 +11074,7 @@ class RequestLogStore:
             " COUNT(*) AS requests"
         )
         result: dict[str, Any] = {}
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             # 7.91.1: a search's matched rows, copied into this connection once
             # for the many reads below rather than looked up again by each.
             where, args = self._rows_once(conn, where, args, matched)
@@ -12014,7 +12014,7 @@ class RequestLogStore:
             exit=exit,
             matched=matched,
         )
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             # 7.91.1: a search's matched rows, copied into this connection once
             # for the many reads below rather than looked up again by each.
             where, args = self._rows_once(conn, where, args, matched)
@@ -12382,7 +12382,7 @@ class RequestLogStore:
             harness=harness,
         )
         sums = ", ".join(f"COALESCE(SUM({name}), 0)" for name in _ROLLUP_COUNTER_NAMES)
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             if self._meta_get(conn, _ROLLUP_BACKFILL_KEY) is None:
                 return None
             row = conn.execute(
@@ -13243,7 +13243,7 @@ class RequestLogStore:
             exit=exit,
             matched=matched,
         )
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             # 7.91.1: a search's matched rows, copied into this connection once
             # for the many reads below rather than looked up again by each.
             where, args = self._rows_once(conn, where, args, matched)
@@ -13871,7 +13871,7 @@ class RequestLogStore:
         days = max(1, days)
         where, args = self._where(since=since, until=until)
         connector = " AND" if where else " WHERE"
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             # The retained-row count is its own statement, so SQLite can answer
             # it from an index (``idx_requests_ts`` for a window, else any
             # covering one) instead of walking the base table beside the rule
