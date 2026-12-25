@@ -16607,28 +16607,40 @@ class RequestLogStore:
         the accumulators are in memory only), merges the new kinds into the
         plan and writes it. A rolled-back pass calls ``_retired_reset`` so
         what it owed is re-owed by the next slice.
+
+        The plan state is held under ``_retired_lock``, as the sweep slice
+        and ``clear`` hold it (PR554-C-C0-1): ``clear``'s post-commit reset
+        can neither land between the merge below and its save (which would
+        write an empty plan and drop the debt) nor resurrect a marker it
+        erased. The caller already holds the write lock of the transaction
+        the marker is written in; ``clear`` releases its transaction before
+        it takes this lock, so the order is always SQLite, then this lock.
         """
 
-        if not self._retired_loaded:
-            self._retired_plan = self._read_retired_plan(conn)
-            self._retired_loaded = True
-            self._retired_named.clear()
-            self._retired_owed.update(kinds)
-        present = {kind.kind for kind in self._retired_plan}
-        for name in _RETIRED_SWEEP_TABLES:
-            if name not in present and (name in kinds or name in self._retired_owed):
-                self._retired_plan.append(_RetiredKind(name))
-        self._retired_plan.sort(key=lambda k: _RETIRED_SWEEP_TABLES.index(k.kind))
-        self._retired_owed.clear()
-        self._save_retired_plan(conn)
+        with self._retired_lock:
+            if not self._retired_loaded:
+                self._retired_plan = self._read_retired_plan(conn)
+                self._retired_loaded = True
+                self._retired_named.clear()
+                self._retired_owed.update(kinds)
+            present = {kind.kind for kind in self._retired_plan}
+            for name in _RETIRED_SWEEP_TABLES:
+                if name not in present and (
+                    name in kinds or name in self._retired_owed
+                ):
+                    self._retired_plan.append(_RetiredKind(name))
+            self._retired_plan.sort(key=lambda k: _RETIRED_SWEEP_TABLES.index(k.kind))
+            self._retired_owed.clear()
+            self._save_retired_plan(conn)
 
     def _retired_reset(self, *owed: str) -> None:
         """Forget the in-memory plan after a rollback; keep what it owed."""
 
-        self._retired_plan = []
-        self._retired_loaded = False
-        self._retired_named.clear()
-        self._retired_owed.update(owed)
+        with self._retired_lock:
+            self._retired_plan = []
+            self._retired_loaded = False
+            self._retired_named.clear()
+            self._retired_owed.update(owed)
 
     def _retired_plan_state(self) -> dict[str, Any]:
         return {
@@ -16693,8 +16705,10 @@ class RequestLogStore:
 
         R16: the plan state is held under ``_retired_lock`` so ``clear``,
         which resets it after erasing the log, never interleaves with a
-        slice. Each delete transaction decides from the live references it
-        reads itself under the write lock (see ``_retired_delete_step``).
+        slice. The prune's owe and rollback reset take the same lock
+        (PR554-C-C0-1). Each delete transaction decides from the live
+        references it reads itself under the write lock (see
+        ``_retired_delete_step``).
         """
 
         with self._retired_lock:
@@ -17012,14 +17026,20 @@ class RequestLogStore:
         hint kept in ``_retired_named``: the delete transaction takes the whole
         mark from ``request_attempt_skips`` under the write lock, so a set a
         row names survives whether or not it was noted here.
+
+        Reads the plan under ``_retired_lock`` like the sweep and ``clear``
+        (PR554-C-C0-1). Called from the writer thread inside its own
+        transaction, never from inside the sweep slice, so the order stays
+        SQLite, then this lock.
         """
 
-        if not self._retired_plan:
-            return
-        if self._retired_plan[0].kind != "attempt_skip_sets":
-            return
-        for set_id in set_ids:
-            self._retired_named.add(int(set_id))
+        with self._retired_lock:
+            if not self._retired_plan:
+                return
+            if self._retired_plan[0].kind != "attempt_skip_sets":
+                return
+            for set_id in set_ids:
+                self._retired_named.add(int(set_id))
 
     def clear(self) -> int:
         """Erase the stored history, including the permanent counters.
