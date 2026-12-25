@@ -233,7 +233,8 @@ async def test_a_flush_during_a_debounced_write_waits_and_installs_the_newest(
 
     The worker is held on its own thread, so an unserialized flush would write
     its newer document immediately and the worker would then install its older
-    one over it -- exactly the torn-corpus path the fix closes.
+    one over it -- exactly the torn-corpus path the fix closes. R02: the
+    loop-facing flush is ``flush_async``; the oracle is unchanged.
     """
 
     path = tmp_path / "learned_facts.json"
@@ -274,7 +275,7 @@ async def test_a_flush_during_a_debounced_write_waits_and_installs_the_newest(
     helper.start()
     flush_called.set()
     try:
-        assert store.flush() is True
+        assert await store.flush_async() is True
     finally:
         flush_returned.set()
         release_worker.set()
@@ -296,7 +297,8 @@ async def test_a_flush_after_the_snapshot_but_before_the_worker_writes_wins(
     The debounce task has taken its snapshot without ``m3`` and handed it to
     the executor; the flush is made on the loop in that gap. A flush that did
     not wait would write the newest document first and the worker would then
-    replace it with the snapshot taken before ``m3`` was learned.
+    replace it with the snapshot taken before ``m3`` was learned. R02: the
+    loop-facing flush is ``flush_async``; the oracle is unchanged.
     """
 
     path = tmp_path / "learned_facts.json"
@@ -306,6 +308,8 @@ async def test_a_flush_after_the_snapshot_but_before_the_worker_writes_wins(
     writes: list[list[str]] = []
     flush_called = threading.Event()
     flush_returned = threading.Event()
+    flush_tasks: list[asyncio.Task[bool]] = []
+    injected: list[bool] = []
     original_write = store_module.write_json_document_atomically_if_changed
     original_start = store._start_write
 
@@ -318,12 +322,15 @@ async def test_a_flush_after_the_snapshot_but_before_the_worker_writes_wins(
 
     def flush_on_the_loop() -> None:
         flush_called.set()
-        try:
-            store.flush()
-        finally:
-            flush_returned.set()
+        flush_task = asyncio.ensure_future(store.flush_async())
+        flush_tasks.append(flush_task)
+        flush_task.add_done_callback(lambda _task: flush_returned.set())
 
     def start_then_flush(snapshot_path: Path, facts: tuple[LearnedFact, ...]):
+        if injected:
+            # The flush's own write (flush_async uses the same _start_write).
+            return original_start(snapshot_path, facts)
+        injected.append(True)
         store.record("custom_x", "m3", FACT_OUTPUT_CAP, 1024)
         write = original_start(snapshot_path, facts)
         # Queued, not called here: the write has been handed to a worker but
@@ -351,6 +358,7 @@ async def test_a_flush_after_the_snapshot_but_before_the_worker_writes_wins(
     helper.join(10.0)
 
     assert task.exception() is None
+    assert await asyncio.gather(*flush_tasks) == [True]
     assert writes == [["m1", "m2"], ["m1", "m2", "m3"]]
     assert _models_on_disk(path) == ["m1", "m2", "m3"]
     assert list(tmp_path.glob("*fcc-tmp*")) == []
