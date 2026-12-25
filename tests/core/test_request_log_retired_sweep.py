@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -1247,12 +1248,14 @@ class _PlanListHook(list[Any]):
     Clear Log's post-commit reset on another thread.
     """
 
-    def __init__(self, on_sort: Any) -> None:
+    def __init__(self, on_sort: Callable[[], None]) -> None:
         super().__init__()
-        self._on_sort = on_sort
+        self._on_sort: Callable[[], None] | None = on_sort
 
     def sort(self, *, key: Any = None, reverse: bool = False) -> None:
-        hook, self._on_sort = self._on_sort, None
+        hook = self._on_sort
+        self._on_sort = None
+        assert hook is not None
         hook()
         super().sort(key=key, reverse=reverse)
 
@@ -1260,12 +1263,14 @@ class _PlanListHook(list[Any]):
 class _OwedSetHook(set[Any]):
     """An owed set whose ``update`` calls back before returning."""
 
-    def __init__(self, on_update: Any) -> None:
+    def __init__(self, on_update: Callable[[], None]) -> None:
         super().__init__()
-        self._on_update = on_update
+        self._on_update: Callable[[], None] | None = on_update
 
     def update(self, *others: Any) -> None:
-        hook, self._on_update = self._on_update, None
+        hook = self._on_update
+        self._on_update = None
+        assert hook is not None
         hook()
         super().update(*others)
 

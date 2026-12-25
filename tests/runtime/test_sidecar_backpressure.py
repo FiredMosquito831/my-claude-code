@@ -635,6 +635,7 @@ def test_a_pump_gap_does_not_poison_later_subscriptions_on_the_same_client() -> 
             # jump chunk the closing viewer did not get (or the whole live
             # tail it could not receive, when those frames arrived first).
             assert excinfo.value.from_seq == 3
+            assert excinfo.value.to_seq is not None
             assert 5 <= excinfo.value.to_seq <= 9
             with contextlib.suppress(Exception):
                 await first.aclose()

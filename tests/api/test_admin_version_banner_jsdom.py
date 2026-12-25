@@ -198,7 +198,7 @@ def test_computing_payload_sub_tables_say_counting_not_zero_state(
     """PR557-C4: option-A payloads paint the computing state, not zero claims."""
 
     computing = version_banner["computingPayload"]
-    for _name, table in computing["tables"].items():
+    for table in computing["tables"].values():
         assert "Still counting this breakdown" in table
         for claim in _ZERO_CLAIMS:
             assert claim not in table
@@ -212,7 +212,9 @@ def test_computing_payload_sub_tables_say_counting_not_zero_state(
     assert "Still computing the optimiser ledger" in computing["scope"]
 
     zero = version_banner["zeroState"]
-    assert "No provider activity in this range." in zero["tables"]["reqProviderBreakdown"]
+    assert (
+        "No provider activity in this range." in zero["tables"]["reqProviderBreakdown"]
+    )
     assert "No harness activity in this range." in zero["tables"]["reqHarnessBreakdown"]
     assert "No per-key data yet." in zero["tables"]["reqKeyBreakdown"]
     assert "No errors in this range." in zero["tables"]["reqTopErrors"]

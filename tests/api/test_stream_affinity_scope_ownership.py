@@ -765,7 +765,7 @@ async def test_a_close_failure_of_the_messages_transport_stream_is_traced(
     monkeypatch.setattr(
         transport._provider, "stream_response", lambda *_args, **_kwargs: source
     )
-    stream = transport.stream(
+    stream: Any = transport.stream(
         _messages_request(),
         input_tokens=0,
         reasoning=DEFAULT_REASONING_POLICY,
