@@ -1541,3 +1541,52 @@ def test_a_queued_recent_answers_leader_cancelled_before_it_starts_wakes_followe
             pool.inner.shutdown(wait=False)
 
     asyncio.run(scenario())
+
+
+def test_an_older_refresh_does_not_overwrite_a_newer_cold_flight_document(
+    tmp_path: Path,
+) -> None:
+    """PR557-C5: a still-wanted refresh job ordered before a newer cold flight.
+
+    The refresh worker checked only that its job was still wanted. A newer
+    cold-flight document committed for the same name while that refresh was
+    computing was then overwritten by the older refresh. The worker now
+    applies the same per-name order gate _commit_document does.
+    """
+
+    cache = _RecordingCache(tmp_path / "derived")
+    name = "r21-refresh-vs-newer-cold"
+    cached_payload(name, key="k1", compute=lambda: {"total": 1}, cache=cache)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_refresh() -> dict[str, Any]:
+        started.set()
+        release.wait(10.0)
+        return {"total": 2}
+
+    stale_answer = cached_payload(
+        name, key="k2", compute=slow_refresh, cache=cache, serve_stale=True
+    )
+    assert stale_answer["stale"] is True and stale_answer["total"] == 1
+    assert started.wait(10.0)
+    # A newer computation (a cold flight, serve_stale off) commits its own
+    # document for the same name while the older refresh is still computing.
+    fresh = cached_payload(
+        name,
+        key="k3",
+        compute=lambda: {"total": 3},
+        cache=cache,
+        serve_stale=False,
+    )
+    assert fresh["total"] == 3 and fresh["stale"] is False
+    stored = cache.read(name)
+    assert stored is not None and stored.key == "k3"
+    # The older refresh finishes while its job is still the wanted one, but
+    # its order is behind the document that landed: it must not be written.
+    release.set()
+    _settle(name)
+    stored = cache.read(name)
+    assert stored is not None and stored.key == "k3"
+    assert stored.payload == {"total": 3}
+    assert [key for _name, key in cache.writes] == ["k1", "k3"]

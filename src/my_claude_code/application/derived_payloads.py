@@ -445,9 +445,14 @@ def _refresh_worker(name: str, cache: DerivedCache) -> None:
                 # instead of queueing a second computation. The per-name commit
                 # lock serialises this replace against a cold leader's, and the
                 # order gate refuses an older document once a newer landed.
+                # PR557-C5: the same order gate as _commit_document -- a still
+                # wanted job requested before a newer cold-flight document for
+                # this name must not overwrite it.
                 with _name_write_lock(name):
                     with _refresh_lock:
-                        wanted = _refreshing.get(name) is job
+                        wanted = _refreshing.get(name) is job and not (
+                            job.order < _write_order.get(name, -1)
+                        )
                     if wanted:
                         write_key = (
                             job.key_of(payload) if job.key_of is not None else job.key
