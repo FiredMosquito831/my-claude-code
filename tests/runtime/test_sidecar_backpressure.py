@@ -458,3 +458,280 @@ def test_normal_close_and_process_exit_race(
         await tcp.wait_closed()
 
     asyncio.run(run())
+
+
+def test_a_pump_gap_does_not_poison_later_subscriptions_on_the_same_client() -> None:
+    """PR558-C1: a pump gap is reported once to the viewers attached then.
+
+    A ``gap`` frame (and the live sequence jump after it) used to set the
+    client-wide terminal overflow flags, so every later ``subscribe()`` on
+    the same SidecarPtyClient replayed and then raised PtySubscriberOverflow
+    for ever (ws 1013 -> 1.5 s reconnect loop, no live terminal). The gap now
+    reaches the viewers attached at that moment; a later subscription replays
+    the retained scrollback and continues with live output, no duplicate.
+    """
+
+    async def run() -> None:
+        chunks = {
+            1: b"c1",
+            2: b"c2",
+            5: b"c5",
+            6: b"c6",
+            7: b"c7",
+            8: b"c8",
+            9: b"c9",
+            10: b"c10",
+        }
+        release_tail = asyncio.Event()
+        tail_sent = asyncio.Event()
+        release_more = asyncio.Event()
+        more_sent = asyncio.Event()
+        stop = asyncio.Event()
+
+        async def handler(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await reader.readline()  # auth
+                hello = {
+                    "type": "hello",
+                    "session_id": "rc_gap_live",
+                    "pid": 1,
+                    "sidecar_pid": 1,
+                    "scrollback_b64": base64.b64encode(b"c1c2").decode("ascii"),
+                    "seq_from": 1,
+                    "seq_to": 3,
+                    "next_seq": 3,
+                    "truncated": False,
+                    "gaps": [],
+                    "running": True,
+                }
+                writer.write((json.dumps(hello) + "\n").encode())
+                await writer.drain()
+                await release_tail.wait()
+                for frame in [
+                    {"type": "gap", "from_seq": 3, "to_seq": 5},
+                    _output_frame(5, chunks[5]),
+                    _output_frame(6, chunks[6]),
+                    _output_frame(7, chunks[7]),
+                    _output_frame(8, chunks[8]),
+                ]:
+                    writer.write((json.dumps(frame) + "\n").encode())
+                await writer.drain()
+                tail_sent.set()
+                await release_more.wait()
+                for seq in (9, 10):
+                    writer.write(
+                        (json.dumps(_output_frame(seq, chunks[seq])) + "\n").encode()
+                    )
+                await writer.drain()
+                more_sent.set()
+                await stop.wait()
+            finally:
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await writer.wait_closed()
+
+        tcp = await asyncio.start_server(handler, "127.0.0.1", 0)
+        sockets = tcp.sockets
+        assert sockets
+        port = int(sockets[0].getsockname()[1])
+        client = await SidecarPtyClient.connect(
+            session_id="rc_gap_live",
+            host="127.0.0.1",
+            port=port,
+            secret=SECRET,
+            sidecar_pid=1,
+            on_exit=lambda _rc: None,
+        )
+        try:
+            assert client.scrollback_bytes() == b"c1c2"
+            # Viewer #1 is attached when the pump gap is reported.
+            first = client.subscribe()
+            assert await asyncio.wait_for(anext(first), 5.0) == b"c1c2"
+            release_tail.set()
+            await asyncio.wait_for(tail_sent.wait(), 5.0)
+            await _wait_until(lambda: client.last_seq == 8, timeout=5.0)
+            with pytest.raises(PtySubscriberOverflow) as excinfo:
+                await asyncio.wait_for(anext(first), 5.0)
+            # The lost range starts at the gap; its end reaches at least the
+            # jump chunk the closing viewer did not get (or the whole live
+            # tail it could not receive, when those frames arrived first).
+            assert excinfo.value.from_seq == 3
+            assert 5 <= excinfo.value.to_seq <= 9
+            with contextlib.suppress(Exception):
+                await first.aclose()
+            # The gap is not this client's terminal overflow.
+            assert client._overflowed_bytes == 0
+            assert client._overflowed_from_seq is None
+            assert client._overflowed_to_seq is None
+
+            # Viewer #2 -- the reconnect on the same client: replay, then live.
+            second = client.subscribe()
+            assert await asyncio.wait_for(anext(second), 5.0) == b"c1c2c5c6c7c8"
+            release_more.set()
+            await asyncio.wait_for(more_sent.wait(), 5.0)
+            assert await asyncio.wait_for(anext(second), 5.0) == b"c9"
+            assert await asyncio.wait_for(anext(second), 5.0) == b"c10"
+            with contextlib.suppress(Exception):
+                await second.aclose()
+
+            # Viewer #3 replays every chunk exactly once and stays live.
+            third = client.subscribe()
+            assert await asyncio.wait_for(anext(third), 5.0) == (b"c1c2c5c6c7c8c9c10")
+            with contextlib.suppress(Exception):
+                await third.aclose()
+        finally:
+            release_tail.set()
+            release_more.set()
+            stop.set()
+            with contextlib.suppress(Exception):
+                await client.detach()
+            tcp.close()
+            await tcp.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_a_viewer_attaching_after_the_gap_frame_gets_the_live_tail() -> None:
+    """PR558-C1: the jump chunk after a reported gap is live for a new viewer.
+
+    The sequence jump the gap frame already reported is not a second loss
+    report, and the chunk after the gap is offered to the viewers attached
+    since their replay (which predates it).
+    """
+
+    async def run() -> None:
+        client = SidecarPtyClient(
+            session_id="rc_gap_tail",
+            host="127.0.0.1",
+            port=1,
+            secret=SECRET,
+            pid=None,
+            sidecar_pid=None,
+        )
+        client._append_scrollback(b"c1c2")
+        client._last_seq = 2
+        client._note_gap_range(3, 5)
+        viewer = client.subscribe()
+        assert await asyncio.wait_for(anext(viewer), 5.0) == b"c1c2"
+        client._append_scrollback(b"c5", seq=5)
+        assert await asyncio.wait_for(anext(viewer), 5.0) == b"c5"
+        client._append_scrollback(b"c6", seq=6)
+        assert await asyncio.wait_for(anext(viewer), 5.0) == b"c6"
+        await viewer.aclose()
+        assert client._subscribers._snapshot() == []
+        assert client._overflowed_from_seq is None
+        assert client._overflowed_to_seq is None
+
+    asyncio.run(run())
+
+
+def test_a_live_sequence_jump_is_reported_to_current_viewers_only() -> None:
+    """PR558-C1: a live jump without a gap frame marks only attached viewers."""
+
+    async def run() -> None:
+        client = SidecarPtyClient(
+            session_id="rc_jump",
+            host="127.0.0.1",
+            port=1,
+            secret=SECRET,
+            pid=None,
+            sidecar_pid=None,
+        )
+        client._append_scrollback(b"c1c2")
+        client._last_seq = 2
+        viewer = client.subscribe()
+        assert await asyncio.wait_for(anext(viewer), 5.0) == b"c1c2"
+        client._append_scrollback(b"c5", seq=5)
+        with pytest.raises(PtySubscriberOverflow) as excinfo:
+            await asyncio.wait_for(anext(viewer), 5.0)
+        assert (excinfo.value.from_seq, excinfo.value.to_seq) == (3, 5)
+        with contextlib.suppress(Exception):
+            await viewer.aclose()
+        assert client._overflowed_from_seq is None
+        assert client._overflowed_to_seq is None
+        later = client.subscribe()
+        assert await asyncio.wait_for(anext(later), 5.0) == b"c1c2c5"
+        client._append_scrollback(b"c6", seq=6)
+        assert await asyncio.wait_for(anext(later), 5.0) == b"c6"
+        await later.aclose()
+
+    asyncio.run(run())
+
+
+def test_hello_gaps_from_a_fresh_connect_do_not_trip_the_terminal_overflow() -> None:
+    """PR558-C1: a fresh connect whose hello reports retained gaps streams."""
+
+    async def run() -> None:
+        release_live = asyncio.Event()
+        live_sent = asyncio.Event()
+        stop = asyncio.Event()
+
+        async def handler(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await reader.readline()  # auth
+                hello = {
+                    "type": "hello",
+                    "session_id": "rc_hello_gaps",
+                    "pid": 1,
+                    "sidecar_pid": 1,
+                    "scrollback_b64": base64.b64encode(b"c5c6").decode("ascii"),
+                    "seq_from": 5,
+                    "seq_to": 7,
+                    "next_seq": 7,
+                    "truncated": True,
+                    "gaps": [{"from_seq": 1, "to_seq": 5}],
+                    "running": True,
+                }
+                writer.write((json.dumps(hello) + "\n").encode())
+                await writer.drain()
+                await release_live.wait()
+                writer.write((json.dumps(_output_frame(7, b"c7")) + "\n").encode())
+                await writer.drain()
+                live_sent.set()
+                await stop.wait()
+            finally:
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await writer.wait_closed()
+
+        tcp = await asyncio.start_server(handler, "127.0.0.1", 0)
+        sockets = tcp.sockets
+        assert sockets
+        port = int(sockets[0].getsockname()[1])
+        client = await SidecarPtyClient.connect(
+            session_id="rc_hello_gaps",
+            host="127.0.0.1",
+            port=port,
+            secret=SECRET,
+            sidecar_pid=1,
+            on_exit=lambda _rc: None,
+        )
+        try:
+            assert client.history_truncated is True
+            assert client.history_from_seq == 5
+            assert client._overflowed_from_seq is None
+            assert client._overflowed_to_seq is None
+            stream = client.subscribe()
+            assert await asyncio.wait_for(anext(stream), 5.0) == b"c5c6"
+            release_live.set()
+            await asyncio.wait_for(live_sent.wait(), 5.0)
+            assert await asyncio.wait_for(anext(stream), 5.0) == b"c7"
+            with contextlib.suppress(Exception):
+                await stream.aclose()
+            again = client.subscribe()
+            assert await asyncio.wait_for(anext(again), 5.0) == b"c5c6c7"
+            with contextlib.suppress(Exception):
+                await again.aclose()
+        finally:
+            release_live.set()
+            stop.set()
+            with contextlib.suppress(Exception):
+                await client.detach()
+            tcp.close()
+            await tcp.wait_closed()
+
+    asyncio.run(run())
