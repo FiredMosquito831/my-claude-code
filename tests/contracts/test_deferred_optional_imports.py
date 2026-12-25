@@ -13,6 +13,7 @@ and the first real caller still validates, renders and builds a provider.
 """
 
 import json
+import os
 import subprocess
 import sys
 
@@ -136,3 +137,133 @@ def test_first_websearch_provider_still_resolves_its_adapter() -> None:
 
     assert provider.PROVIDER_ID == "ddgs"
     assert ADAPTER_CLASSES["ddgs"] is type(provider)
+
+
+# ------------------------------------------------ first-use placement (R24a)
+# The deferral moved a first-use import from startup onto the first caller.
+# PR #551's claim that none of it lands on a model request door was refuted:
+# the tool salvage/recovery path in providers/openai_chat reaches
+# validate_tool_input -> import jsonschema, and the first server-side
+# web_search builds a runtime provider -> the websearch.adapters package
+# (ddgs, primp). These two pins freeze that reality so it cannot be
+# re-asserted silently: the model-door caller does load the deferred package
+# on first use, and the provider build does so on a worker thread (R24a).
+
+_TOOL_SALVAGE_PROBE = "\n".join(
+    (
+        "import json, sys",
+        "import my_claude_code.providers.openai_chat.tool_calls as tool_calls",
+        "before = 'jsonschema' in sys.modules",
+        "from my_claude_code.core.anthropic.models import Message, MessagesRequest",
+        "from my_claude_code.core.anthropic.streaming import AnthropicStreamLedger",
+        "ledger = AnthropicStreamLedger('msg_1', 'model')",
+        "ledger.start_tool_block(0, 'toolu_1', 'Read')",
+        'ledger.emit_tool_delta(0, \'{"path": "a.txt"}\')',
+        "request = MessagesRequest(",
+        "    model='model',",
+        "    max_tokens=8,",
+        "    messages=[Message(role='user', content='hi')],",
+        "    tools=[{",
+        "        'name': 'Read',",
+        "        'input_schema': {",
+        "            'type': 'object',",
+        "            'properties': {'path': {'type': 'string'}},",
+        "        },",
+        "    }],",
+        ")",
+        "complete = tool_calls.all_emitted_tools_complete(ledger, request)",
+        "print(json.dumps({",
+        "    'before': before,",
+        "    'complete': complete,",
+        "    'after': 'jsonschema' in sys.modules,",
+        "}))",
+    )
+)
+
+
+@pytest.mark.local_serial
+def test_the_tool_salvage_path_imports_jsonschema_on_first_use() -> None:
+    """``all_emitted_tools_complete`` (the salvage path) loads jsonschema."""
+    completed = subprocess.run(
+        [sys.executable, "-c", _TOOL_SALVAGE_PROBE],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    result = json.loads(completed.stdout.strip())
+    assert result == {"before": False, "complete": True, "after": True}
+
+
+_FIRST_WEBSEARCH_BUILD_PROBE = "\n".join(
+    (
+        "import asyncio, json, sys, threading",
+        "import my_claude_code.api.web_tools.search_providers as search_providers",
+        "before = {",
+        "    'adapters': 'my_claude_code.websearch.adapters' in sys.modules,",
+        "    'ddgs': 'ddgs' in sys.modules,",
+        "}",
+        "seen = []",
+        "real_build = search_providers.build_provider",
+        "def spy(settings, provider_id):",
+        "    try:",
+        "        asyncio.get_running_loop()",
+        "        on_loop = True",
+        "    except RuntimeError:",
+        "        on_loop = False",
+        "    seen.append({",
+        "        'main_thread': threading.current_thread() is threading.main_thread(),",
+        "        'on_loop': on_loop,",
+        "    })",
+        "    return real_build(settings, provider_id)",
+        "search_providers.build_provider = spy",
+        "from my_claude_code.config.settings import Settings",
+        "async def main():",
+        "    provider = await search_providers.runtime_provider(Settings(), 'ddgs')",
+        "    provider_id = provider.PROVIDER_ID",
+        "    await search_providers.reset_runtime_providers()",
+        "    return provider_id",
+        "provider_id = asyncio.run(main())",
+        "after = {",
+        "    'adapters': 'my_claude_code.websearch.adapters' in sys.modules,",
+        "    'ddgs': 'ddgs' in sys.modules,",
+        "}",
+        "print(json.dumps({",
+        "    'before': before,",
+        "    'after': after,",
+        "    'provider_id': provider_id,",
+        "    'seen': seen,",
+        "}))",
+    )
+)
+
+
+@pytest.mark.local_serial
+def test_the_first_web_search_provider_build_imports_the_adapters(
+    tmp_path,
+) -> None:
+    """``runtime_provider`` loads the adapters on first use, off the event loop."""
+    config = tmp_path / "config"
+    config.mkdir()
+    environment = dict(os.environ)
+    environment["MCC_CONFIG_DIR"] = str(config)
+    environment["HOME"] = str(tmp_path)
+    environment["USERPROFILE"] = str(tmp_path)
+    environment["PORT"] = "8199"
+    environment["HOST"] = "127.0.0.1"
+
+    completed = subprocess.run(
+        [sys.executable, "-c", _FIRST_WEBSEARCH_BUILD_PROBE],
+        capture_output=True,
+        check=False,
+        text=True,
+        env=environment,
+    )
+
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    result = json.loads(completed.stdout.strip())
+    assert result["before"] == {"adapters": False, "ddgs": False}
+    assert result["after"] == {"adapters": True, "ddgs": True}
+    assert result["provider_id"] == "ddgs"
+    assert result["seen"] == [{"main_thread": False, "on_loop": False}]
