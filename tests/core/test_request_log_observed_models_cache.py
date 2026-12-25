@@ -128,6 +128,37 @@ def test_the_memo_is_scoped_and_a_failure_is_never_remembered(tmp_path, monkeypa
     ] == ["gpt-fixed"]
 
 
+def test_a_malformed_db_path_declines_instead_of_raising(tmp_path, monkeypatch):
+    """PR559-C1: a malformed db_path is a decline like base's is_file probe."""
+
+    now = [2_000.0]
+    monkeypatch.setattr(
+        request_log, "_observed_served_models_monotonic", lambda: now[0]
+    )
+    log = tmp_path / "malformed-peer.db"
+    _write_log(log, [("2026-09-04T00:00:00Z", "chatgpt_oauth", "gpt-a", "success")])
+    assert [
+        item.model_id for item in observed_served_models("chatgpt_oauth", db_path=log)
+    ] == ["gpt-a"]
+
+    # stat raises ValueError for an embedded NUL and for a lone surrogate
+    # (UnicodeEncodeError); both decline with an empty tuple, never raise.
+    assert (
+        observed_served_models("chatgpt_oauth", db_path="bad" + chr(0) + "path.db")
+        == ()
+    )
+    assert (
+        observed_served_models("chatgpt_oauth", db_path="lone" + chr(0xD800) + ".db")
+        == ()
+    )
+    # A directory is still a decline, as it was.
+    assert observed_served_models("chatgpt_oauth", db_path=tmp_path) == ()
+    # None of those disturbed the memo: the good path answers inside its TTL.
+    assert [
+        item.model_id for item in observed_served_models("chatgpt_oauth", db_path=log)
+    ] == ["gpt-a"]
+
+
 # --------------------------------------------------------------- R23 edges ---
 # The memo's three documented edges: an explicit action must answer freshly;
 # a slow older query finishing later must not replace a newer answer; and a

@@ -18626,7 +18626,11 @@ def observed_served_models(
         return ()
     try:
         st = path.stat()
-    except OSError:
+    except OSError, ValueError:
+        # ValueError too: a malformed path (an embedded NUL, a lone surrogate)
+        # raises it from stat, and the pathlib probe this stat replaced
+        # declined on those as well. "Every failure returns ()" holds
+        # (PR559-C1).
         return ()
     if not _observed_served_models_is_file(st):
         return ()
