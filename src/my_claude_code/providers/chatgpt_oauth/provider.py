@@ -3,6 +3,7 @@
 import asyncio
 import json
 import platform
+import sys
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from compression import zstd
@@ -68,7 +69,7 @@ from my_claude_code.core.reasoning import (
     top_stated_effort,
 )
 from my_claude_code.core.request_log import observed_served_models
-from my_claude_code.core.trace import trace_event
+from my_claude_code.core.trace import close_stream_input, trace_event
 from my_claude_code.core.upstream_ladder import note_recovery_rung, note_response_head
 from my_claude_code.core.version import package_version
 from my_claude_code.core.wire_capture import (
@@ -2021,8 +2022,29 @@ class ChatGPTOAuthProvider(BaseProvider):
                     )
                     raise failure from error
 
-        async for chunk in _stream():
-            yield chunk
+        inner = _stream()
+        try:
+            async for chunk in inner:
+                yield chunk
+        finally:
+            # R06 (F-ST-6 follow-up): forward the close to the inner generator
+            # here, in this task and before aclose() returns. ``async for`` does
+            # not close what it iterates: closing the outer generator at a
+            # yield used to leave the inner one to asyncio's asyncgen finalizer,
+            # so ``response.aclose()`` and the rate-limiter slot release ran
+            # about two loop turns AFTER the caller's close had returned (a
+            # fallback could start while the previous upstream response was
+            # still open, and a failing close became an unretrieved task
+            # exception instead of a traced close error). ``close_stream_input``
+            # reports an ordinary close failure as ``stream.input.close_failed``
+            # and leaves cancellation as control flow; the prologue above stays
+            # on its worker thread.
+            await close_stream_input(
+                inner,
+                owner="chatgpt_oauth",
+                source="provider",
+                preserved_error=sys.exception(),
+            )
 
     def _learned_schema_refusals(self) -> tuple[SchemaKeywordRefusal, ...]:
         """Every schema-keyword class this host has been proven to refuse.

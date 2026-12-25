@@ -1745,3 +1745,165 @@ async def test_provider_adaptive_and_unspecified_on_use_top_rung_and_clamp_via_c
         )
     ]
     assert sent_bodies[2]["reasoning"] == {"effort": "xhigh", "summary": "auto"}
+
+
+# --------------------------------------------------------------------------
+# R06: closing the outer stream closes the inner generator's response now
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_closing_stream_response_mid_stream_closes_the_response_before_aclose_returns() -> (
+    None
+):
+    """R06: the inner response closes inside aclose(), before it returns."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from my_claude_code.providers.rate_limit import ProviderRateLimiter
+
+    class _SingleSlotLimiter(ProviderRateLimiter):
+        def __init__(self) -> None:
+            super().__init__(rate_limit=1_000_000, rate_window=1.0, max_concurrency=1)
+
+        async def execute_with_retry(self, fn, *args, **kwargs):
+            kwargs.pop("provider_failure_override", None)
+            return await fn(*args, **kwargs)
+
+    limiter = _SingleSlotLimiter()
+    provider = ChatGPTOAuthProvider(
+        _provider_config(max_concurrency=1),
+        rate_limiter=limiter,
+        account_id="test_account_id",
+    )
+    parked = asyncio.Event()
+
+    async def _raw_stream():
+        yield b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+        await parked.wait()
+
+    fake_response = MagicMock()
+    fake_response.status_code = 200
+    fake_response.headers = {}
+    fake_response.aiter_raw = _raw_stream
+    fake_response.aclose = AsyncMock()
+    client = provider._client
+    client.build_request = MagicMock(return_value=MagicMock())
+    client.send = AsyncMock(return_value=fake_response)
+
+    request = MessagesRequest(
+        model="gpt-5", messages=[Message(role="user", content="hi")]
+    )
+    stream = provider.stream_response(request, request_id="req_early_close")
+    first = await anext(stream)
+    assert first
+    assert fake_response.aclose.await_count == 0
+    assert limiter._concurrency_sem.locked() is True
+
+    await stream.aclose()
+    # No loop turn in between: the response close and the concurrency-slot
+    # release already ran inside the aclose() call.
+    assert fake_response.aclose.await_count == 1
+    assert limiter._concurrency_sem.locked() is False
+    parked.set()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_stream_response_mid_stream_closes_the_response_and_reports_close_failure(
+    monkeypatch,
+) -> None:
+    """R06: a failing inner close mid-stream is traced, not left to a finalizer."""
+    import asyncio
+    from typing import Any
+    from unittest.mock import MagicMock
+
+    import my_claude_code.core.trace as trace_module
+
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        trace_module, "trace_event", lambda **fields: events.append(fields)
+    )
+    parked = asyncio.Event()
+
+    async def _raw_stream():
+        yield b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+        await parked.wait()
+
+    provider = ChatGPTOAuthProvider(
+        _provider_config(),
+        rate_limiter=passthrough_rate_limiter(),
+        account_id="test_account_id",
+    )
+    fake_response = MagicMock()
+    fake_response.status_code = 200
+    fake_response.headers = {}
+    fake_response.aiter_raw = _raw_stream
+    fake_response.aclose = AsyncMock(side_effect=RuntimeError("close boom"))
+    client = provider._client
+    client.build_request = MagicMock(return_value=MagicMock())
+    client.send = AsyncMock(return_value=fake_response)
+
+    request = MessagesRequest(
+        model="gpt-5", messages=[Message(role="user", content="hi")]
+    )
+    stream = provider.stream_response(request, request_id="req_close_fail")
+    first = await anext(stream)
+    assert first
+
+    await stream.aclose()
+    assert fake_response.aclose.await_count == 1
+    close_failed = [
+        entry for entry in events if entry.get("event") == "stream.input.close_failed"
+    ]
+    assert len(close_failed) == 1
+    assert close_failed[0]["owner"] == "chatgpt_oauth"
+    assert close_failed[0]["source"] == "provider"
+    # The inner stream classifies its own close failure exactly as it classifies
+    # any request failure (unchanged); the outer close reports it as the close
+    # error with the GeneratorExit it was closing under preserved.
+    assert close_failed[0]["close_exc_type"] == "ExecutionFailure"
+    assert close_failed[0]["preserved_exc_type"] == "GeneratorExit"
+
+    # A consumer task cancelled while parked mid-stream closes the response as
+    # the inner stream unwinds, exactly once, before the task finishes.
+    parked_cancel = asyncio.Event()
+
+    async def _raw_stream_2():
+        yield b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+        await parked_cancel.wait()
+
+    provider2 = ChatGPTOAuthProvider(
+        _provider_config(),
+        rate_limiter=passthrough_rate_limiter(),
+        account_id="test_account_id",
+    )
+    fake_response2 = MagicMock()
+    fake_response2.status_code = 200
+    fake_response2.headers = {}
+    fake_response2.aiter_raw = _raw_stream_2
+    fake_response2.aclose = AsyncMock()
+    client2 = provider2._client
+    client2.build_request = MagicMock(return_value=MagicMock())
+    client2.send = AsyncMock(return_value=fake_response2)
+    stream2 = provider2.stream_response(
+        MessagesRequest(model="gpt-5", messages=[Message(role="user", content="hi")]),
+        request_id="req_cancel_mid",
+    )
+    assert await anext(stream2)
+    # Drain the events the converter buffered from the one frame until the
+    # next read parks on the still-open upstream, then cancel that read.
+    for _ in range(50):
+        pending = asyncio.create_task(anext(stream2))
+        await asyncio.sleep(0.01)
+        if pending.done():
+            assert pending.result()
+            continue
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        break
+    else:  # pragma: no cover - the stream would have to end on its own
+        raise AssertionError("the stream never parked on the upstream read")
+    assert fake_response2.aclose.await_count == 1
+    parked.set()
+    parked_cancel.set()
