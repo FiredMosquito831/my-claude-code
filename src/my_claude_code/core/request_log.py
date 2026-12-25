@@ -352,6 +352,13 @@ _PRUNE_VACUUM_BUDGET_SECONDS = 0.25
 # written while the mark ran; the skip-set mark walks ``request_attempt_skips``
 # by its text key, takes in-process writes from a hook and falls back to the
 # exact whole mark under the write lock when another store may have written.
+# R16 (audit P0): the mark and the catch-up only narrow candidates now. Each
+# delete transaction re-reads the live references from the current database
+# under its own ``BEGIN IMMEDIATE`` lock -- the exact whole-table statement
+# the reference sweep runs -- and deletes only what that set does not name, so
+# a reused rowid, a rewritten row, a Clear log, a history-conversion move or a
+# foreign store's write between the mark and the delete cannot lose metadata a
+# retained request still refers to.
 _RETIRED_SWEEP_KEY = "retired_sweep_v1"
 _RETIRED_SWEEP_TABLES = ("tool_catalogues", "request_values", "attempt_skip_sets")
 _RETIRED_SWEEP_ROWS = 4_096
@@ -4286,6 +4293,9 @@ class RequestLogStore:
         # The writer's own session row, so the sweep can tell this store's
         # heartbeat from another store's (``_foreign_session_active``).
         self._writer_session_id: int | None = None
+        # R16: serialises the retired sweep's plan state between the writer's
+        # idle job and ``clear``, which resets it after erasing the log.
+        self._retired_lock = threading.Lock()
         # One sweeper at a time. The writer is the only caller in production;
         # this keeps a direct ``prune`` call from another thread (tests, an
         # admin tool) from walking the same plan beside it.
@@ -16579,50 +16589,60 @@ class RequestLogStore:
         Loads the plan once per process (merging what this process owes),
         then steps the first kind until the slice's budget is spent or a
         request is queued. True when nothing is owed any more. F-DB-4b.
+
+        R16: the plan state is held under ``_retired_lock`` so ``clear``,
+        which resets it after erasing the log, never interleaves with a
+        slice. Each delete transaction decides from the live references it
+        reads itself under the write lock (see ``_retired_delete_step``).
         """
 
-        try:
-            if not self._retired_loaded:
-                self._retired_plan = self._read_retired_plan(conn)
-                self._retired_loaded = True
-                self._retired_named.clear()
-                added = False
-                present = {kind.kind for kind in self._retired_plan}
-                for name in _RETIRED_SWEEP_TABLES:
-                    if name in self._retired_owed and name not in present:
-                        self._retired_plan.append(_RetiredKind(name))
-                        added = True
-                self._retired_plan.sort(
-                    key=lambda k: _RETIRED_SWEEP_TABLES.index(k.kind)
-                )
-                self._retired_owed.clear()
-                if added:
-                    with conn:
-                        self._save_retired_plan(conn)
-            while self._retired_plan:
-                if time.monotonic() >= deadline or not self._queue.empty():
-                    return False
-                kind = self._retired_plan[0]
-                if kind.phase == "mark" and not self._retired_mark_step(conn, kind):
-                    continue
-                if self._retired_delete_step(conn, kind):
-                    self._retired_plan.pop(0)
+        with self._retired_lock:
+            try:
+                if not self._retired_loaded:
+                    self._retired_plan = self._read_retired_plan(conn)
+                    self._retired_loaded = True
                     self._retired_named.clear()
-                    with conn:
-                        self._save_retired_plan(conn)
-                elif kind.phase == "delete":
-                    # The catch-up found more than one step covers: the kind
-                    # is back in its mark and keeps going next step.
-                    continue
-            return True
-        except sqlite3.Error as exc:
-            logger.warning("Request log metadata sweep paused: {}", exc)
-            with contextlib.suppress(sqlite3.Error):
-                conn.rollback()
-            return False
+                    added = False
+                    present = {kind.kind for kind in self._retired_plan}
+                    for name in _RETIRED_SWEEP_TABLES:
+                        if name in self._retired_owed and name not in present:
+                            self._retired_plan.append(_RetiredKind(name))
+                            added = True
+                    self._retired_plan.sort(
+                        key=lambda k: _RETIRED_SWEEP_TABLES.index(k.kind)
+                    )
+                    self._retired_owed.clear()
+                    if added:
+                        with conn:
+                            self._save_retired_plan(conn)
+                while self._retired_plan:
+                    if time.monotonic() >= deadline or not self._queue.empty():
+                        return False
+                    kind = self._retired_plan[0]
+                    if kind.phase == "mark" and not self._retired_mark_step(conn, kind):
+                        continue
+                    if self._retired_delete_step(conn, kind):
+                        self._retired_plan.pop(0)
+                        self._retired_named.clear()
+                        with conn:
+                            self._save_retired_plan(conn)
+                    elif kind.phase == "delete":
+                        # The catch-up found more than one step covers: the kind
+                        # is back in its mark and keeps going next step.
+                        continue
+                return True
+            except sqlite3.Error as exc:
+                logger.warning("Request log metadata sweep paused: {}", exc)
+                with contextlib.suppress(sqlite3.Error):
+                    conn.rollback()
+                return False
 
     def _retired_mark_step(self, conn: sqlite3.Connection, kind: _RetiredKind) -> bool:
-        """One bounded slice of a kind's mark; True when the mark is complete."""
+        """One bounded slice of a kind's mark; True when the mark is complete.
+
+        R16: the names collected here are a candidate hint only. The delete
+        transaction decides from the live references it reads itself.
+        """
 
         if kind.kind == "attempt_skip_sets":
             if kind.through is None:
@@ -16708,6 +16728,15 @@ class RequestLogStore:
         delete. True when the kind is finished (the caller drops it from the
         plan); False when the rows written while the mark ran need more than
         one catch-up step -- the mark is extended and the step is over.
+
+        R16 (audit P0): the rows each helper deletes are decided by the live
+        references read from the current database inside this ``BEGIN
+        IMMEDIATE`` transaction -- the same whole-table statement the
+        reference sweep (``_sweep_*``) runs -- never by the mark's in-memory
+        set alone. The mark and the catch-up may only narrow candidates: they
+        were collected before this write lock was held, so a reused rowid, a
+        rewritten row, a Clear log, a history-conversion rowid move or another
+        store's write can all have changed what is live since.
         """
 
         conn.execute("BEGIN IMMEDIATE")
@@ -16734,6 +16763,9 @@ class RequestLogStore:
         Returns the top rowid when the catch-up is complete (nothing left
         between ``covered`` and now), or None when rows beyond one bounded
         step were written -- the caller then extends the mark instead.
+
+        R16: candidate narrowing only; the delete transaction re-reads every
+        live reference under its own write lock.
         """
 
         top = int(
@@ -16780,14 +16812,28 @@ class RequestLogStore:
     ) -> bool:
         if self._retired_catch_up_rows(conn, kind) is None:
             return False
+        # R16: the live catalogues are the ones retained requests name right
+        # now, read under this transaction's write lock (the check
+        # ``_sweep_tool_catalogues`` makes); the mark's set is dropped rather
+        # than trusted. A catalogue or schema a reused rowid, a rewrite or a
+        # foreign write referred to since the mark is kept.
+        self._retired_named.clear()
+        live_catalogues = {
+            bytes(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT tool_catalogue_sha FROM requests"
+                " WHERE tool_catalogue_sha IS NOT NULL"
+            )
+            if isinstance(row[0], bytes)
+        }
         catalogues = [
             (bytes(row[0]), bytes(row[1]))
             for row in conn.execute("SELECT sha, member_shas FROM tool_catalogues")
         ]
-        dead = [sha for sha, _member in catalogues if sha not in self._retired_named]
+        dead = [sha for sha, _member in catalogues if sha not in live_catalogues]
         live: set[bytes] = set()
         for sha, member in catalogues:
-            if sha in self._retired_named:
+            if sha in live_catalogues:
                 live.update(split_member_shas(member))
         dead_schemas = [
             bytes(row[0])
@@ -16810,10 +16856,24 @@ class RequestLogStore:
     ) -> bool:
         if self._retired_catch_up_rows(conn, kind) is None:
             return False
+        # R16: one authoritative pass over every current reference column,
+        # under this transaction's write lock (the mark ``_sweep_request_values``
+        # runs, spelled out here as that sweep's own statement so the audit
+        # probe's extracted method body needs no module globals). The mark's
+        # set is dropped rather than trusted: an id a row names now is live
+        # whatever the earlier mark saw.
+        self._retired_named.clear()
+        named: set[int] = set()
+        for row in conn.execute(
+            "SELECT headers_ref, route_chain_ref, params_ref FROM requests"
+            " WHERE headers_ref IS NOT NULL OR route_chain_ref IS NOT NULL"
+            " OR params_ref IS NOT NULL"
+        ):
+            named.update(int(value) for value in row if value is not None)
         dead = [
             (int(row[0]),)
             for row in conn.execute("SELECT id FROM request_values")
-            if int(row[0]) not in self._retired_named
+            if int(row[0]) not in named
         ]
         if dead:
             conn.executemany("DELETE FROM request_values WHERE id = ?", dead)
@@ -16822,23 +16882,21 @@ class RequestLogStore:
     def _retired_delete_skip_sets(
         self, conn: sqlite3.Connection, kind: _RetiredKind
     ) -> bool:
-        since = max(0.0, kind.started_at - _SWEEP_FOREIGN_SESSION_SECONDS)
-        if self._foreign_session_active(conn, self._writer_session_id, since=since):
-            # Another store may have written ``request_attempt_skips`` since
-            # the mark ran (its inserts never go through this process's hook):
-            # take the whole mark here, under the write lock -- the exact
-            # statement the sweep has always run.
-            self._retired_named.clear()
-            self._retired_named.update(
-                int(row[0])
-                for row in conn.execute(
-                    "SELECT DISTINCT set_id FROM request_attempt_skips"
-                )
-            )
+        # R16: the unconditional whole mark under the write lock -- the exact
+        # statement ``_sweep_skip_sets`` runs. No heartbeat test decides: a
+        # foreign store whose heartbeat went stale (a long busy retry, a dead
+        # process) may still have written rows, and ``_retired_note_skip_sets``
+        # only records an in-process hint. The rows that name a set now are
+        # what keeps it.
+        self._retired_named.clear()
+        named = {
+            int(row[0])
+            for row in conn.execute("SELECT DISTINCT set_id FROM request_attempt_skips")
+        }
         dead = [
             (int(row[0]),)
             for row in conn.execute("SELECT id FROM attempt_skip_sets")
-            if int(row[0]) not in self._retired_named
+            if int(row[0]) not in named
         ]
         if dead:
             conn.executemany("DELETE FROM attempt_skip_sets WHERE id = ?", dead)
@@ -16849,9 +16907,10 @@ class RequestLogStore:
 
         Called on the writer thread right after a skip row is inserted
         (``_store_skip_packs``; the history conversion's
-        ``_compact_request_skips``), so the key-range mark of
-        ``attempt_skip_sets`` -- which new rows may join anywhere in key order
-        -- still names them when it deletes (F-DB-4b).
+        ``_compact_request_skips``). Under R16 this is only a cheap in-process
+        hint kept in ``_retired_named``: the delete transaction takes the whole
+        mark from ``request_attempt_skips`` under the write lock, so a set a
+        row names survives whether or not it was noted here.
         """
 
         if not self._retired_plan:
@@ -16904,7 +16963,26 @@ class RequestLogStore:
             conn.execute("DELETE FROM tool_catalogues")
             conn.execute("DELETE FROM tool_schemas")
             conn.execute("DELETE FROM request_values")
+            # R16: Clear log erases every metadata table a retired sweep
+            # collects for, so the debt written by an earlier prune goes with
+            # them -- in the same transaction, so a rolled-back clear keeps
+            # it. Without this, a sweep in flight would keep trusting its old
+            # mark (or its old rowid cursors) over a log whose rowids start
+            # again from 1.
+            conn.execute(
+                "DELETE FROM request_log_meta WHERE key = ?", (_RETIRED_SWEEP_KEY,)
+            )
             removed = cursor.rowcount
+        # The durable marker is gone; forget the in-memory plan with it, under
+        # the lock the writer's retired-sweep slices hold, so no slice can go
+        # on collecting for a log that is empty now. Every row written after
+        # this point is judged by the live references the next delete
+        # transaction reads.
+        with self._retired_lock:
+            self._retired_plan = []
+            self._retired_loaded = False
+            self._retired_named.clear()
+            self._retired_owed.clear()
         # After the erase has committed: rowids start again from 1, so rows a
         # search matched before it must never stand for rows written after.
         # The bump and the index's own erase are one step under
