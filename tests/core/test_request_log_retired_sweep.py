@@ -10,11 +10,13 @@ bounded steps. The rows deleted are the ones the whole-table sweeps delete.
 """
 
 import dataclasses
+import json
 import random
 import shutil
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -1237,3 +1239,206 @@ def test_the_fixed_sweep_matches_the_reference_sweeps_on_identical_copies(
                         (seed, table, produced[table], expected.get(table))
                     )
             raise AssertionError((seed, "missing tables", sorted(expected)))
+
+
+class _PlanListHook(list[Any]):
+    """A plan list whose ``sort`` (between the owe's merge and its save) calls back.
+
+    Stands for a thread switch at the merge's sort key; the callback starts
+    Clear Log's post-commit reset on another thread.
+    """
+
+    def __init__(self, on_sort: Callable[[], None]) -> None:
+        super().__init__()
+        self._on_sort: Callable[[], None] | None = on_sort
+
+    def sort(self, *, key: Any = None, reverse: bool = False) -> None:
+        hook = self._on_sort
+        self._on_sort = None
+        assert hook is not None
+        hook()
+        super().sort(key=key, reverse=reverse)
+
+
+class _OwedSetHook(set[Any]):
+    """An owed set whose ``update`` calls back before returning."""
+
+    def __init__(self, on_update: Callable[[], None]) -> None:
+        super().__init__()
+        self._on_update: Callable[[], None] | None = on_update
+
+    def update(self, *others: Any) -> None:
+        hook = self._on_update
+        self._on_update = None
+        assert hook is not None
+        hook()
+        super().update(*others)
+
+
+def _clear_reset(store: RequestLogStore) -> None:
+    """The exact statements of ``clear()``'s post-commit in-memory reset."""
+
+    with store._retired_lock:
+        store._retired_plan = []
+        store._retired_loaded = False
+        store._retired_named.clear()
+        store._retired_owed.clear()
+
+
+def test_clear_reset_never_interleaves_inside_the_prunes_owe(tmp_path: Path) -> None:
+    """PR554-C-C0-1: Clear Log's in-memory reset vs the prune's owe.
+
+    A prune that removed rows owes the three metadata sweeps inside its own
+    transaction. Clear Log's reset runs on the admin thread right after its
+    erase commits. Without a shared lock the reset can land between the owe's
+    merge and its save: the save then reads the emptied plan and deletes the
+    marker -- the newly owed kinds are neither persisted nor in memory (dead
+    metadata lingers until a later owe or a restart). Under the lock the two
+    are serialised: either the reset ran first and the owe writes the marker
+    truthfully from the empty plan, or the owe writes it first and the reset
+    that follows leaves that truthful marker for the next idle slice.
+    """
+
+    path = _build(tmp_path / "requests.db", count=12)
+    store = _store_for(path)
+    # The state an earlier prune left: the plan is loaded and on disk.
+    store._retired_loaded = True
+    store._retired_plan = []
+    store._retired_owed = set()
+    conn = store._connect()
+    try:
+        with conn:
+            store._owe_retired_sweeps(conn, *request_log_module._RETIRED_SWEEP_TABLES)
+    finally:
+        conn.close()
+    assert _meta(path, _RETIRED_KEY) is not None
+
+    reset_threads: list[threading.Thread] = []
+    finished_inside: list[bool] = []
+
+    def reset_on_the_admin_thread() -> None:
+        thread = threading.Thread(target=_clear_reset, args=(store,))
+        reset_threads.append(thread)
+        thread.start()
+        # Bounded: under the lock the reset cannot complete until this owe
+        # returns; without it the reset finishes at once.
+        thread.join(0.5)
+        finished_inside.append(not thread.is_alive())
+
+    store._retired_plan = _PlanListHook(reset_on_the_admin_thread)
+    writer = store._connect()
+    try:
+        with writer:
+            writer.execute(
+                "DELETE FROM requests WHERE id IN ("
+                " SELECT id FROM requests ORDER BY ts_epoch DESC LIMIT -1 OFFSET 2)"
+            )
+            store._owe_retired_sweeps(writer, *request_log_module._RETIRED_SWEEP_TABLES)
+    finally:
+        writer.close()
+    for thread in reset_threads:
+        thread.join(30)
+        assert not thread.is_alive()
+    assert finished_inside == [False], "the clear reset ran inside the owe"
+
+    marker = _meta(path, _RETIRED_KEY)
+    assert marker is not None, "the prune's owed sweeps were lost: no marker, no memory"
+    owed = {entry["kind"] for entry in json.loads(marker)["plan"]}
+    assert owed == set(request_log_module._RETIRED_SWEEP_TABLES)
+    # The truthfully owed marker is paid against what is left of the log.
+    _pay(store)
+    assert _meta(path, _RETIRED_KEY) is None
+    _assert_no_dangling(path)
+
+
+def test_clear_reset_before_the_prunes_owe_is_re_owed_truthfully(
+    tmp_path: Path,
+) -> None:
+    """PR554-C-C0-1, the other serialised order: reset first, then the owe."""
+
+    path = _build(tmp_path / "requests.db", count=12)
+    store = _store_for(path)
+    store._retired_loaded = True
+    store._retired_plan = [_RetiredKind("request_values")]
+    store._retired_owed = set()
+    _clear_reset(store)
+    writer = store._connect()
+    try:
+        with writer:
+            writer.execute("DELETE FROM requests WHERE id = 'r0001'")
+            store._owe_retired_sweeps(writer, *request_log_module._RETIRED_SWEEP_TABLES)
+    finally:
+        writer.close()
+    marker = _meta(path, _RETIRED_KEY)
+    assert marker is not None
+    owed = {entry["kind"] for entry in json.loads(marker)["plan"]}
+    assert owed == set(request_log_module._RETIRED_SWEEP_TABLES)
+    assert store._retired_loaded is True
+    assert {kind.kind for kind in store._retired_plan} == owed
+    _pay(store)
+    assert _meta(path, _RETIRED_KEY) is None
+    _assert_no_dangling(path)
+
+
+def test_the_rollback_reset_keeps_its_owe_against_a_clear_reset(
+    tmp_path: Path,
+) -> None:
+    """PR554-C-C0-1: a Clear Log reset arriving during the rollback reset."""
+
+    path = _build(tmp_path / "requests.db", count=4)
+    store = _store_for(path)
+    store._retired_loaded = True
+    store._retired_plan = []
+    store._retired_owed = set()
+    reset_threads: list[threading.Thread] = []
+    finished_inside: list[bool] = []
+
+    def reset_on_the_admin_thread() -> None:
+        thread = threading.Thread(target=_clear_reset, args=(store,))
+        reset_threads.append(thread)
+        thread.start()
+        thread.join(0.5)
+        finished_inside.append(not thread.is_alive())
+
+    store._retired_owed = _OwedSetHook(reset_on_the_admin_thread)
+    store._retired_reset(*request_log_module._RETIRED_SWEEP_TABLES)
+    for thread in reset_threads:
+        thread.join(30)
+        assert not thread.is_alive()
+    assert finished_inside == [False], "the clear reset ran inside the reset"
+    assert store._retired_plan == []
+    assert store._retired_loaded is False
+
+
+def test_every_retired_plan_mutator_takes_the_retired_lock(
+    tmp_path: Path,
+) -> None:
+    """PR554-C-C0-1: the owe, the rollback reset and the skip-set hint all lock."""
+
+    path = _build(tmp_path / "requests.db", count=4)
+    store = _store_for(path)
+    acquired: list[str] = []
+
+    class _RecordingLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+
+        def __enter__(self) -> bool:
+            self._inner.acquire()
+            acquired.append(threading.current_thread().name)
+            return True
+
+        def __exit__(self, *_exc: object) -> None:
+            self._inner.release()
+
+    store.__dict__["_retired_lock"] = _RecordingLock()
+    conn = store._connect()
+    try:
+        with conn:
+            store._owe_retired_sweeps(conn, "request_values")
+        store._retired_reset("request_values")
+        store._retired_plan = [_RetiredKind("attempt_skip_sets")]
+        store._retired_note_skip_sets((1,))
+    finally:
+        conn.close()
+    assert len(acquired) == 3

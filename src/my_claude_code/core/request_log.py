@@ -352,12 +352,13 @@ _PRUNE_VACUUM_BUDGET_SECONDS = 0.25
 # written while the mark ran; the skip-set mark walks ``request_attempt_skips``
 # by its text key, takes in-process writes from a hook and falls back to the
 # exact whole mark under the write lock when another store may have written.
-# R16 (audit P0): the mark and the catch-up only narrow candidates now. Each
-# delete transaction re-reads the live references from the current database
-# under its own ``BEGIN IMMEDIATE`` lock -- the exact whole-table statement
-# the reference sweep runs -- and deletes only what that set does not name, so
-# a reused rowid, a rewritten row, a Clear log, a history-conversion move or a
-# foreign store's write between the mark and the delete cannot lose metadata a
+# R16 (audit P0): the mark and the catch-up narrow no decision -- their name
+# set (``_retired_named``) has no readers (PR554-C-C0-4). Each delete
+# transaction re-reads the live references from the current database under its
+# own ``BEGIN IMMEDIATE`` lock -- the exact whole-table statement the reference
+# sweep runs -- and deletes only what that set does not name, so a reused
+# rowid, a rewritten row, a Clear log, a history-conversion move or a foreign
+# store's write between the mark and the delete cannot lose metadata a
 # retained request still refers to.
 _RETIRED_SWEEP_KEY = "retired_sweep_v1"
 _RETIRED_SWEEP_TABLES = ("tool_catalogues", "request_values", "attempt_skip_sets")
@@ -9494,6 +9495,12 @@ class RequestLogStore:
             # Not the clause ``_where`` wrote for this set: leave it as the
             # JSON lookup, which is the same answer, only slower.
             return where, args
+        # Inside an outer read snapshot (``_read_snapshot``) the transaction is
+        # already open and belongs to the caller: the temp-table rows are
+        # visible to this connection all the same, and the caller ends the
+        # transaction. Committing there would end the snapshot and every
+        # statement after this one would take a fresh WAL snapshot (PR557-C2).
+        outer = not conn.in_transaction
         # In memory rather than a temporary file. The pragma has to come before
         # the table, and failing to set it costs only speed.
         with contextlib.suppress(sqlite3.Error):
@@ -9508,9 +9515,11 @@ class RequestLogStore:
             " SELECT value FROM json_each(?)",
             (matched.rowids,),
         )
-        # Only the connection's own temporary table was written; committing
-        # here keeps every read after it in autocommit, as it always was.
-        conn.commit()
+        # Only the connection's own temporary table was written. Outside any
+        # outer transaction, committing here keeps every read after it in
+        # autocommit, as it always was.
+        if outer:
+            conn.commit()
         return (
             where.replace(_MATCHED_ROWS_SQL, _MATCHED_TABLE_SQL, 1),
             [*args[:position], *args[position + 1 :]],
@@ -16607,28 +16616,40 @@ class RequestLogStore:
         the accumulators are in memory only), merges the new kinds into the
         plan and writes it. A rolled-back pass calls ``_retired_reset`` so
         what it owed is re-owed by the next slice.
+
+        The plan state is held under ``_retired_lock``, as the sweep slice
+        and ``clear`` hold it (PR554-C-C0-1): ``clear``'s post-commit reset
+        can neither land between the merge below and its save (which would
+        write an empty plan and drop the debt) nor resurrect a marker it
+        erased. The caller already holds the write lock of the transaction
+        the marker is written in; ``clear`` releases its transaction before
+        it takes this lock, so the order is always SQLite, then this lock.
         """
 
-        if not self._retired_loaded:
-            self._retired_plan = self._read_retired_plan(conn)
-            self._retired_loaded = True
-            self._retired_named.clear()
-            self._retired_owed.update(kinds)
-        present = {kind.kind for kind in self._retired_plan}
-        for name in _RETIRED_SWEEP_TABLES:
-            if name not in present and (name in kinds or name in self._retired_owed):
-                self._retired_plan.append(_RetiredKind(name))
-        self._retired_plan.sort(key=lambda k: _RETIRED_SWEEP_TABLES.index(k.kind))
-        self._retired_owed.clear()
-        self._save_retired_plan(conn)
+        with self._retired_lock:
+            if not self._retired_loaded:
+                self._retired_plan = self._read_retired_plan(conn)
+                self._retired_loaded = True
+                self._retired_named.clear()
+                self._retired_owed.update(kinds)
+            present = {kind.kind for kind in self._retired_plan}
+            for name in _RETIRED_SWEEP_TABLES:
+                if name not in present and (
+                    name in kinds or name in self._retired_owed
+                ):
+                    self._retired_plan.append(_RetiredKind(name))
+            self._retired_plan.sort(key=lambda k: _RETIRED_SWEEP_TABLES.index(k.kind))
+            self._retired_owed.clear()
+            self._save_retired_plan(conn)
 
     def _retired_reset(self, *owed: str) -> None:
         """Forget the in-memory plan after a rollback; keep what it owed."""
 
-        self._retired_plan = []
-        self._retired_loaded = False
-        self._retired_named.clear()
-        self._retired_owed.update(owed)
+        with self._retired_lock:
+            self._retired_plan = []
+            self._retired_loaded = False
+            self._retired_named.clear()
+            self._retired_owed.update(owed)
 
     def _retired_plan_state(self) -> dict[str, Any]:
         return {
@@ -16693,8 +16714,10 @@ class RequestLogStore:
 
         R16: the plan state is held under ``_retired_lock`` so ``clear``,
         which resets it after erasing the log, never interleaves with a
-        slice. Each delete transaction decides from the live references it
-        reads itself under the write lock (see ``_retired_delete_step``).
+        slice. The prune's owe and rollback reset take the same lock
+        (PR554-C-C0-1). Each delete transaction decides from the live
+        references it reads itself under the write lock (see
+        ``_retired_delete_step``).
         """
 
         with self._retired_lock:
@@ -16741,8 +16764,9 @@ class RequestLogStore:
     def _retired_mark_step(self, conn: sqlite3.Connection, kind: _RetiredKind) -> bool:
         """One bounded slice of a kind's mark; True when the mark is complete.
 
-        R16: the names collected here are a candidate hint only. The delete
-        transaction decides from the live references it reads itself.
+        R16: the names collected here are recorded in ``_retired_named`` and
+        read by nothing (PR554-C-C0-4). The delete transaction decides from
+        the live references it reads itself.
         """
 
         if kind.kind == "attempt_skip_sets":
@@ -16834,10 +16858,11 @@ class RequestLogStore:
         references read from the current database inside this ``BEGIN
         IMMEDIATE`` transaction -- the same whole-table statement the
         reference sweep (``_sweep_*``) runs -- never by the mark's in-memory
-        set alone. The mark and the catch-up may only narrow candidates: they
-        were collected before this write lock was held, so a reused rowid, a
-        rewritten row, a Clear log, a history-conversion rowid move or another
-        store's write can all have changed what is live since.
+        set. The mark and the catch-up are not consulted: their names were
+        collected before this write lock was held (and nothing reads them,
+        PR554-C-C0-4), so a reused rowid, a rewritten row, a Clear log, a
+        history-conversion rowid move or another store's write can all have
+        changed what is live since.
         """
 
         conn.execute("BEGIN IMMEDIATE")
@@ -16865,8 +16890,9 @@ class RequestLogStore:
         between ``covered`` and now), or None when rows beyond one bounded
         step were written -- the caller then extends the mark instead.
 
-        R16: candidate narrowing only; the delete transaction re-reads every
-        live reference under its own write lock.
+        R16: progress only -- the names it records are read by nothing
+        (PR554-C-C0-4); the delete transaction re-reads every live reference
+        under its own write lock.
         """
 
         top = int(
@@ -17012,14 +17038,20 @@ class RequestLogStore:
         hint kept in ``_retired_named``: the delete transaction takes the whole
         mark from ``request_attempt_skips`` under the write lock, so a set a
         row names survives whether or not it was noted here.
+
+        Reads the plan under ``_retired_lock`` like the sweep and ``clear``
+        (PR554-C-C0-1). Called from the writer thread inside its own
+        transaction, never from inside the sweep slice, so the order stays
+        SQLite, then this lock.
         """
 
-        if not self._retired_plan:
-            return
-        if self._retired_plan[0].kind != "attempt_skip_sets":
-            return
-        for set_id in set_ids:
-            self._retired_named.add(int(set_id))
+        with self._retired_lock:
+            if not self._retired_plan:
+                return
+            if self._retired_plan[0].kind != "attempt_skip_sets":
+                return
+            for set_id in set_ids:
+                self._retired_named.add(int(set_id))
 
     def clear(self) -> int:
         """Erase the stored history, including the permanent counters.
@@ -18598,7 +18630,11 @@ def observed_served_models(
         return ()
     try:
         st = path.stat()
-    except OSError:
+    except OSError, ValueError:
+        # ValueError too: a malformed path (an embedded NUL, a lone surrogate)
+        # raises it from stat, and the pathlib probe this stat replaced
+        # declined on those as well. "Every failure returns ()" holds
+        # (PR559-C1).
         return ()
     if not _observed_served_models_is_file(st):
         return ()

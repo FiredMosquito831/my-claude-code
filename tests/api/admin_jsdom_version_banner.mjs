@@ -42,6 +42,10 @@ export function prepareVersionBannerScenario({ window, ROUTES }) {
     check: null,
     upgrade: null,
     gets: [],
+    // Phase J (PR557-C3): a pending promise a version GET or POST /check waits
+    // on, so a tick can be in flight when a manual check starts.
+    holdGet: null,
+    holdCheck: null,
   };
 
   const respond = (status, data, busy) => ({
@@ -98,9 +102,11 @@ export function prepareVersionBannerScenario({ window, ROUTES }) {
         latest: payload.latest ?? null,
         error: payload.error || null,
       });
+      if (VERSION.holdGet) await VERSION.holdGet;
       return respond(200, payload, false);
     }
     if (path === "/admin/api/version/check" && method === "POST") {
+      if (VERSION.holdCheck) await VERSION.holdCheck;
       return respond(200, clone(VERSION.check), false);
     }
     if (path === "/admin/api/version/upgrade" && method === "POST") {
@@ -140,6 +146,13 @@ export function prepareVersionBannerScenario({ window, ROUTES }) {
   const updateDisabled = () =>
     Boolean(window.document.getElementById("versionUpdateButton")?.disabled);
   const getsSince = (mark) => VERSION.gets.slice(mark);
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  };
 
   async function run(scriptErrors, consoleErrors) {
     const out = {};
@@ -339,6 +352,128 @@ export function prepareVersionBannerScenario({ window, ROUTES }) {
       panel: panelText(),
       message: messageText(),
       updateDisabled: updateDisabled(),
+    };
+
+    // ---- phase J (PR557-C3): a recheck tick already in flight when the user
+    // clicks Check must not re-arm a timer behind the manual action. The
+    // check's own stop() must survive the in-flight tick's reschedule: no
+    // stray GET may fire while the check is pending. Afterwards the normal
+    // restart (trackVersionState) re-arms the bounded schedule.
+    VERSION.mode = "unknown";
+    VERSION.check = { current: "8.0.0", latest: null, update_available: false };
+    await window.eval("checkForUpdates(document.getElementById('versionCheckButton'))");
+    const markJ = VERSION.gets.length;
+    const holdGet = deferred();
+    VERSION.holdGet = holdGet.promise;
+    await clock.advance(1000); // the bounded schedule's first recheck is due
+    const getsInFlight = VERSION.gets.length - markJ;
+    const holdCheck = deferred();
+    VERSION.holdCheck = holdCheck.promise;
+    VERSION.check = {
+      current: "8.0.0",
+      latest: "9.0.0",
+      update_available: true,
+      checked_at: 1790000000,
+    };
+    let checkDone = false;
+    const checkPromise = window
+      .eval("checkForUpdates(document.getElementById('versionCheckButton'))")
+      .then(() => {
+        checkDone = true;
+      });
+    const markReleased = VERSION.gets.length;
+    holdGet.resolve(); // the in-flight recheck GET answers (generation mismatch)
+    VERSION.holdGet = null;
+    await clock.advance(15000); // the check is still pending: no stray GET
+    out.stopDuringInFlight = {
+      getsInFlight,
+      strayWhileCheckPending: VERSION.gets.length - markReleased,
+      checkDone,
+    };
+    holdCheck.resolve();
+    VERSION.holdCheck = null;
+    await checkPromise;
+    out.stopDuringInFlight.message = messageText();
+    out.stopDuringInFlight.banner = bannerText();
+    // Normal restart re-arms: a cold check answer leaves the state unknown,
+    // so trackVersionState restarts the bounded schedule and a read arrives.
+    VERSION.mode = "unknown";
+    VERSION.check = { current: "8.0.0", latest: null, update_available: false };
+    await window.eval("checkForUpdates(document.getElementById('versionCheckButton'))");
+    const markRestart = VERSION.gets.length;
+    await clock.advance(1500);
+    out.stopDuringInFlight.restartGets = VERSION.gets.length - markRestart;
+
+    // ---- phase K (PR557-C4): the option-A computing payload paints the
+    // computing state in every sub-table, never a zero-state claim; a real
+    // zero state still shows the zero message.
+    const COMPUTING = {
+      enabled: true,
+      computing: true,
+      refreshing: true,
+      stale: true,
+      computed_at: null,
+      counting: true,
+    };
+    const ZERO = {
+      enabled: true,
+      total: 0,
+      success: 0,
+      error: 0,
+      cancelled: 0,
+      by_provider: [],
+      by_model: [],
+      by_key: [],
+      by_harness: [],
+      top_errors: [],
+      upstream_statuses: [],
+      fallback_routes: [],
+      diverted_routes: [],
+      series: [],
+      harness_labels: {},
+    };
+    const containerText = (id) =>
+      (window.document.getElementById(id)?.textContent || "")
+        .replace(/\s+/g, " ")
+        .trim();
+    const subTables = [
+      "reqProviderBreakdown",
+      "reqHarnessBreakdown",
+      "reqKeyBreakdown",
+      "reqTopErrors",
+      "reqUpstreamStatuses",
+      "reqFallbackRoutes",
+      "reqDivertedRoutes",
+    ];
+    const textOf = (ids) =>
+      Object.fromEntries(ids.map((id) => [id, containerText(id)]));
+    ROUTES["/admin/api/requests/stats"] = COMPUTING;
+    ROUTES["/admin/api/requests/optimization-stats"] = { ...COMPUTING };
+    await window.eval("loadRequestsView()");
+    await window.eval("loadOptimizerView({ force: true })");
+    out.computingPayload = {
+      tables: textOf(subTables),
+      cards: containerText("reqStatsCards"),
+      rules: containerText("optRules"),
+      cache: containerText("optCache"),
+      kpis: containerText("optKpis"),
+      scope: containerText("optLedgerScope"),
+    };
+    ROUTES["/admin/api/requests/stats"] = ZERO;
+    ROUTES["/admin/api/requests/optimization-stats"] = {
+      enabled: true,
+      series_days: 14,
+      total_requests: 0,
+      answered_locally: 0,
+      tokens_saved: 0,
+      rules: [],
+    };
+    await window.eval("loadRequestsView()");
+    await window.eval("loadOptimizerView({ force: true })");
+    out.zeroState = {
+      tables: textOf(subTables),
+      rules: containerText("optRules"),
+      cache: containerText("optCache"),
     };
 
     out.messages = messages;

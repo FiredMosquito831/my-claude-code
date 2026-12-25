@@ -44,6 +44,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.types import Message as AsgiMessage
 from starlette.types import Scope
 
+import my_claude_code.core.trace as trace_module
 from my_claude_code.api.request_capture import RequestCapture
 from my_claude_code.api.response_streams import (
     ANTHROPIC_KEEPALIVE_FRAME,
@@ -720,3 +721,66 @@ async def test_keepalive_off_messages_transport_retry_still_scopes_every_attempt
         for entry in seen
     )
     assert _ACTIVE_AFFINITY.get() is None
+
+
+class _CloseFailingProviderStream:
+    """A provider stream whose own close fails after its first event."""
+
+    def __init__(self, frames: list[str]) -> None:
+        self._frames = frames
+        self._sent = False
+        self.close_calls = 0
+
+    def __aiter__(self) -> _CloseFailingProviderStream:
+        return self
+
+    async def __anext__(self) -> str:
+        if self._sent:
+            raise StopAsyncIteration
+        self._sent = True
+        return self._frames[0]
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+        raise RuntimeError("close failed")
+
+
+@pytest.mark.asyncio
+async def test_a_close_failure_of_the_messages_transport_stream_is_traced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR555-C7: R01's close of the Messages inner stream traces a close failure.
+
+    ``close_stream_input`` reports an ordinary close failure as
+    ``stream.input.close_failed`` (as the R06 paths do) and leaves the
+    GeneratorExit the generator is closing under untouched.
+    """
+
+    traced: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        trace_module, "trace_event", lambda **fields: traced.append(fields)
+    )
+    transport = _transport(monkeypatch)
+    source = _CloseFailingProviderStream(ANSWER)
+    monkeypatch.setattr(
+        transport._provider, "stream_response", lambda *_args, **_kwargs: source
+    )
+    stream: Any = transport.stream(
+        _messages_request(),
+        input_tokens=0,
+        reasoning=DEFAULT_REASONING_POLICY,
+    )
+    assert await anext(stream) == ANSWER[0]
+    await stream.aclose()
+
+    assert source.close_calls == 1
+    assert traced == [
+        {
+            "stage": "lifecycle",
+            "event": "stream.input.close_failed",
+            "source": "provider",
+            "owner": "openai_chat_messages",
+            "close_exc_type": "RuntimeError",
+            "preserved_exc_type": "GeneratorExit",
+        }
+    ]

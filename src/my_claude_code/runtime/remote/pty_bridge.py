@@ -145,6 +145,19 @@ class PtySubscribers:
         """Offer one chunk to every live subscriber without blocking (on the loop)."""
         self.deliver(self._snapshot(), chunk, seq)
 
+    def offer_to_healthy(self, chunk: bytes, seq: int | None = None) -> None:
+        """Offer one chunk to the live subscribers that have not overflowed.
+
+        PR558-C1: after a pump gap was reported, the viewers attached at that
+        moment end with the gap and count nothing more as lost; the chunk that
+        follows the gap is live for whoever subscribed since (their replay
+        predates it), and must not be counted as a drop on the closing ones.
+        """
+
+        self.deliver(
+            [sub for sub in self._snapshot() if not sub.overflowed], chunk, seq
+        )
+
     def finish(self, recipients: Sequence[_Subscriber] | None = None) -> None:
         """Signal end-of-stream to every subscriber (best effort if a queue is full)."""
         targets = self._snapshot() if recipients is None else recipients

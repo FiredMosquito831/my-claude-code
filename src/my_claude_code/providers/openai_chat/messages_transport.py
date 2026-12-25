@@ -62,6 +62,7 @@ rather than dressed up. What it changes today is that such a model is
 *reachable* the moment one returns, instead of being listed as unservable.
 """
 
+import sys
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -79,10 +80,10 @@ from my_claude_code.core.anthropic.openai_tool_names import (
     OPENAI_TOOL_NAME_MAX_LENGTH,
     OpenAIToolNameCodec,
 )
-from my_claude_code.core.async_iterators import try_close_async_iterator
 from my_claude_code.core.client_fingerprint import current_fingerprint
 from my_claude_code.core.failures import ExecutionFailure
 from my_claude_code.core.reasoning import ReasoningPolicy
+from my_claude_code.core.trace import close_stream_input
 from my_claude_code.core.upstream_ladder import note_recovery_rung
 from my_claude_code.providers.anthropic_messages import (
     ANTHROPIC_API_VERSION,
@@ -657,8 +658,16 @@ class MessagesTransport:
                 finally:
                     # ``async for`` does not close what it iterates: the
                     # provider stream under it has to be closed here, in the
-                    # task that resumed this generator.
-                    await try_close_async_iterator(stream)
+                    # task that resumed this generator. ``close_stream_input``
+                    # reports an ordinary close failure as
+                    # ``stream.input.close_failed`` (PR555-C7) like the R06
+                    # paths do, without replacing the stream's own outcome.
+                    await close_stream_input(
+                        stream,
+                        owner="openai_chat_messages",
+                        source="provider",
+                        preserved_error=sys.exception(),
+                    )
                 return
             except Exception as error:
                 if committed:

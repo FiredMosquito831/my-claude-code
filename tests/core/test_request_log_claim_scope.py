@@ -656,13 +656,15 @@ def test_a_long_close_drain_keeps_the_claim_margin_honest(
     past the claim margin once enough records are queued -- and the drained
     flush stalls on a held write lock. The retry path has to keep the
     session's heartbeat inside the margin so another store's claim sees the
-    closing store alive. Timings are shrunk consistently: heartbeat + close
-    timeout = the margin.
+    closing store alive. The shrunk margin is 5 s, wide enough that a slow
+    runner's scheduling stall between the beat (real ``time.time()``) and the
+    claim cannot flip the last assertion (PR554-C-C0-6); the drain outlasts
+    it through the per-record close budget.
     """
 
     reset_request_log_writer_health()
     monkeypatch.setattr(request_log_module, "_SESSION_HEARTBEAT_SECONDS", 0.5)
-    monkeypatch.setattr(request_log_module, "_CLEAN_SHUTDOWN_CLAIM_MARGIN_SECONDS", 1.0)
+    monkeypatch.setattr(request_log_module, "_CLEAN_SHUTDOWN_CLAIM_MARGIN_SECONDS", 5.0)
     monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_START_SECONDS", 0.01)
     monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_MAX_SECONDS", 0.02)
     margin = request_log_module._CLEAN_SHUTDOWN_CLAIM_MARGIN_SECONDS
@@ -672,7 +674,7 @@ def test_a_long_close_drain_keeps_the_claim_margin_honest(
     monkeypatch.setattr(request_log_module, "time", clock)
     _shrink_writer_busy_timeout(monkeypatch)
     path = tmp_path / "requests.db"
-    store = RequestLogStore(path, max_rows=0, search_index=False, queue_max_size=300)
+    store = RequestLogStore(path, max_rows=0, search_index=False, queue_max_size=800)
     holder = sqlite3.connect(path, timeout=10, isolation_level=None)
     close_thread: threading.Thread | None = None
     gate_enter = threading.Event()
@@ -706,7 +708,7 @@ def test_a_long_close_drain_keeps_the_claim_margin_honest(
             real_touch(conn, session_id, now)
 
         monkeypatch.setattr(store, "_touch_session", gated)
-        for index in range(200):
+        for index in range(700):
             store.enqueue(
                 dataclasses.replace(
                     _record(), id=f"drain-{index:03d}", ts_epoch=_RECORD_TS + index

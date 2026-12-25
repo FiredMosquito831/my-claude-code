@@ -157,3 +157,78 @@ def test_upgrade_reconnect_does_not_false_report_current(version_banner) -> None
     assert "Update available: v9.0.0" in later["banner"]
     assert later["updateDisabled"] is False
     assert "Updated and restarted on v8.0.1" in later["message"]
+
+
+def test_a_stopped_poller_is_not_rearmed_by_an_in_flight_tick(
+    version_banner,
+) -> None:
+    """PR557-C3: Check clicked while a recheck tick is in flight.
+
+    ``stop()`` only cleared the timer; the in-flight tick used to reschedule
+    from ``intervalMs()`` after its answer, so a 2 s timer re-armed during the
+    manual check and a stray GET fired. With the paused flag the tick honours
+    the stop, and the normal restart after the check re-arms the schedule.
+    """
+
+    stopped = version_banner["stopDuringInFlight"]
+    assert stopped["getsInFlight"] == 1
+    assert stopped["checkDone"] is False
+    assert stopped["strayWhileCheckPending"] == 0
+    assert stopped["message"] == "Update available: v9.0.0"
+    assert "Update available: v9.0.0" in stopped["banner"]
+    assert stopped["restartGets"] >= 1
+
+
+_ZERO_CLAIMS = [
+    "No provider activity in this range.",
+    "No harness activity in this range.",
+    "No per-key data yet.",
+    "No errors in this range.",
+    "No upstream retries recorded in this range.",
+    "No request fell back to another model in this window.",
+    "No request was diverted to a vision model in this window.",
+    "No optimization rules are registered.",
+    "No provider traffic recorded yet.",
+]
+
+
+def test_computing_payload_sub_tables_say_counting_not_zero_state(
+    version_banner,
+) -> None:
+    """PR557-C4: option-A payloads paint the computing state, not zero claims."""
+
+    computing = version_banner["computingPayload"]
+    for table in computing["tables"].values():
+        assert "Still counting this breakdown" in table
+        for claim in _ZERO_CLAIMS:
+            assert claim not in table
+    assert "counting" in computing["cards"]
+    assert "0.0%" not in computing["cards"]
+    assert "Still counting the optimisation rules" in computing["rules"]
+    assert "No optimization rules are registered." not in computing["rules"]
+    assert "Still counting cache effectiveness" in computing["cache"]
+    assert "No provider traffic recorded yet." not in computing["cache"]
+    assert "still being computed" in computing["kpis"]
+    assert "Still computing the optimiser ledger" in computing["scope"]
+
+    zero = version_banner["zeroState"]
+    assert (
+        "No provider activity in this range." in zero["tables"]["reqProviderBreakdown"]
+    )
+    assert "No harness activity in this range." in zero["tables"]["reqHarnessBreakdown"]
+    assert "No per-key data yet." in zero["tables"]["reqKeyBreakdown"]
+    assert "No errors in this range." in zero["tables"]["reqTopErrors"]
+    assert (
+        "No upstream retries recorded in this range."
+        in zero["tables"]["reqUpstreamStatuses"]
+    )
+    assert (
+        "No request fell back to another model in this window."
+        in zero["tables"]["reqFallbackRoutes"]
+    )
+    assert (
+        "No request was diverted to a vision model in this window."
+        in zero["tables"]["reqDivertedRoutes"]
+    )
+    assert "No optimization rules are registered." in zero["rules"]
+    assert "No provider traffic recorded yet." in zero["cache"]

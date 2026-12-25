@@ -574,6 +574,12 @@ class SidecarServer:
             if frame is None:
                 if out.overflowed:
                     await _write_notice()
+                    # PR558-C2: close the connection as the loop-top overflow
+                    # exit does. The overflow sentinel fit the queue when the
+                    # client was marked (a pending-bound overflow with room), so
+                    # this is the exit that is taken; without the close the
+                    # sidecar kept the socket and its read loop open.
+                    writer.close()
                 return
             writer.write((json.dumps(frame) + "\n").encode("utf-8"))
             await writer.drain()
@@ -917,9 +923,14 @@ class SidecarPtyClient:
         #: an explicit sidecar ``overflow`` frame reported as undelivered.
         self._subscribers = PtySubscribers()
         self._overflowed_bytes = 0
-        #: R19: the exact half-open chunk range an overflow/gap frame reported.
+        #: R19: the exact half-open chunk range an overflow frame reported (or
+        #: a resume cursor missed in hello). A terminal state of the client.
         self._overflowed_from_seq: int | None = None
         self._overflowed_to_seq: int | None = None
+        #: PR558-C1: pump gaps reported by ``gap`` frames, as half-open
+        #: sequence ranges. Lost-range notes for the viewers attached then,
+        #: never a terminal overflow of the client.
+        self._gap_ranges: list[tuple[int, int]] = []
         #: R19: last chunk sequence appended to the scrollback (None until a
         #: sequence-aware sidecar says otherwise; old frames carry no seq).
         self._last_seq: int | None = None
@@ -981,6 +992,16 @@ class SidecarPtyClient:
         to_seq: int | None,
         dropped_bytes: int = 0,
     ) -> None:
+        """Record a terminal overflow of this connection and mark its viewers.
+
+        A genuine ``overflow`` frame (the sidecar's own per-client queue
+        overflowed and it closes the connection), or the range a
+        ``resume_after_seq`` cursor missed in hello, lands here: every later
+        subscription is told about it. A pump ``gap`` frame is a lost-range
+        note for the viewers attached at the time and goes through
+        ``_mark_gap_range`` instead (PR558-C1).
+        """
+
         if from_seq is not None and (
             self._overflowed_from_seq is None or from_seq < self._overflowed_from_seq
         ):
@@ -993,10 +1014,44 @@ class SidecarPtyClient:
             dropped_bytes, from_seq=from_seq, to_seq=to_seq
         )
 
+    def _mark_gap_range(
+        self,
+        from_seq: int | None,
+        to_seq: int | None,
+    ) -> None:
+        """Report a pump gap to the viewers attached right now (PR558-C1).
+
+        A ``gap`` frame -- or a live output whose sequence jumped past chunks
+        this connection never got -- names chunks lost in the stream. It is
+        not a terminal state of the client: the viewers attached at this
+        moment end with ``PtySubscriberOverflow`` carrying the exact lost
+        range and reconnect, while a later subscription replays the retained
+        scrollback and continues with live output -- no duplicate, no endless
+        overflow.
+        """
+
+        self._subscribers.mark_overflowed(0, from_seq=from_seq, to_seq=to_seq)
+
+    def _note_gap_range(self, from_seq: int, to_seq: int) -> None:
+        """Record a gap frame's range and tell the viewers attached now."""
+
+        with self._lock:
+            self._gap_ranges.append((from_seq, to_seq))
+        self._mark_gap_range(from_seq, to_seq)
+
+    def _gap_already_reported(self, from_seq: int, to_seq: int) -> bool:
+        """Whether a gap frame already named this whole lost range."""
+
+        with self._lock:
+            return any(
+                start <= from_seq and to_seq <= end for start, end in self._gap_ranges
+            )
+
     def _append_scrollback(self, chunk: bytes, seq: int | None = None) -> None:
         if not chunk:
             return
         gap: tuple[int, int] | None = None
+        reported = False
         with self._lock:
             if seq is not None and self._last_seq is not None:
                 if seq <= self._last_seq:
@@ -1005,6 +1060,13 @@ class SidecarPtyClient:
                     return
                 if seq > self._last_seq + 1:
                     gap = (self._last_seq + 1, seq)
+                    # PR558-C1: the live jump a gap frame already reported is
+                    # the same lost range, not a new one (its own live tail
+                    # continues after the gap): skip that delta's report.
+                    reported = any(
+                        start <= gap[0] and gap[1] <= end
+                        for start, end in self._gap_ranges
+                    )
             self._scrollback.append(chunk)
             self._scrollback_bytes += len(chunk)
             while self._scrollback_bytes > _SCROLLBACK_MAX_BYTES and self._scrollback:
@@ -1013,9 +1075,16 @@ class SidecarPtyClient:
             if seq is not None:
                 self._last_seq = seq
         if gap is not None:
-            # A live sequence jump: the range the server skipped is reported
-            # explicitly; live viewers end with the gap and reconnect to replay.
-            self._mark_overflow_range(gap[0], gap[1], 0)
+            if reported:
+                # The range was named by a gap frame: the viewers attached
+                # then already have it (their stream ends with the gap); this
+                # chunk itself is live for whoever attached since.
+                self._subscribers.offer_to_healthy(chunk, seq)
+            else:
+                # A live sequence jump: the range the server skipped is
+                # reported to the viewers attached now; a later subscription
+                # replays the retained scrollback and continues live.
+                self._mark_gap_range(gap[0], gap[1])
         else:
             self._subscribers.offer(chunk, seq)
 
@@ -1126,12 +1195,27 @@ class SidecarPtyClient:
             client._last_seq = hello_next - 1
         gaps = hello.get("gaps")
         if isinstance(gaps, list):
+            # PR558-C1: hello's gaps carry two kinds. With resume_after_seq the
+            # range between the cursor this client asked to resume from and
+            # the retained window is lost history the resumer must be told
+            # about: it stays the terminal lost range (the R19 resume
+            # contract). A fresh connection (no cursor) has no such claim: it
+            # starts from the retained scrollback, and gaps inside it (pump
+            # gaps) are chunks that were already gone before this viewer
+            # existed -- they do not set the client's terminal overflow, so a
+            # fresh viewer streams replay and live output.
+            resumed = resume_after_seq is not None
             for item in gaps:
                 if not isinstance(item, dict):
                     continue
                 gap_from = SidecarServer._frame_seq(item.get("from_seq"))
                 gap_to = SidecarServer._frame_seq(item.get("to_seq"))
-                if gap_from is not None and gap_to is not None and gap_from < gap_to:
+                if (
+                    gap_from is not None
+                    and gap_to is not None
+                    and gap_from < gap_to
+                    and resumed
+                ):
                     client._mark_overflow_range(gap_from, gap_to, 0)
         if hello.get("running") is False:
             client._closed = True
@@ -1288,6 +1372,9 @@ class SidecarPtyClient:
                 elif ftype == "gap":
                     # R19: the sidecar pump could not replay a range of chunks
                     # from its retained scrollback; report it explicitly.
+                    # PR558-C1: a lost-range note for the viewers attached now,
+                    # not a terminal overflow of the client: a later
+                    # subscription replays and continues live.
                     gap_from = SidecarServer._frame_seq(frame.get("from_seq"))
                     gap_to = SidecarServer._frame_seq(frame.get("to_seq"))
                     if (
@@ -1295,7 +1382,7 @@ class SidecarPtyClient:
                         and gap_to is not None
                         and gap_from < gap_to
                     ):
-                        self._mark_overflow_range(gap_from, gap_to, 0)
+                        self._note_gap_range(gap_from, gap_to)
                 elif ftype == "exited":
                     saw_exit = True
                     rc = int(frame.get("returncode") or 0)

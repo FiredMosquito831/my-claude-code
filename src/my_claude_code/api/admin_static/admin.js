@@ -32915,6 +32915,11 @@ const versionState = {
   rechecks: 0,
   generation: 0,
   ttlTimer: null,
+  // PR557-C3: true from the moment a manual check or an upgrade stops the
+  // poller until trackVersionState re-arms it. versionRecheckIntervalMs reads
+  // 0 while it is set, so a tick already in flight when stop() ran cannot
+  // re-arm a timer behind the manual action.
+  paused: false,
 };
 
 /** Whether nothing conclusive is known about the latest release yet. */
@@ -32926,6 +32931,7 @@ function versionStateUnknown() {
 /** `createPoller` asks this before every schedule: 0 means stop. */
 function versionRecheckIntervalMs() {
   if (!versionState.armed) return 0;
+  if (versionState.paused) return 0;
   if (!versionState.refreshing && !versionStateUnknown()) return 0;
   const delay = VERSION_RECHECK_DELAYS_MS[versionState.rechecks];
   return delay == null ? 0 : delay;
@@ -32985,6 +32991,7 @@ function trackVersionState() {
   versionState.armed = true;
   versionState.refreshing = false;
   versionState.rechecks = 0;
+  versionState.paused = false;
   if (versionStateUnknown()) {
     if (versionState.ttlTimer != null) {
       window.clearTimeout(versionState.ttlTimer);
@@ -33251,6 +33258,7 @@ async function checkForUpdates(button) {
   // re-reads and ignore any answer already in flight (the generation) so one
   // cannot land its older answer over this one.
   versionState.generation += 1;
+  versionState.paused = true;
   versionPoller.stop();
   try {
     state.versionInfo = await api("/admin/api/version/check", {
@@ -33395,6 +33403,7 @@ async function runVersionUpgrade(button) {
       // R11: the reconnect read below is authoritative; stop the automatic
       // re-reads for the hand-over so a stale answer cannot land mid-upgrade.
       versionState.generation += 1;
+      versionState.paused = true;
       versionPoller.stop();
       state.versionInfo = await waitForUpdatedServer(
         result.installed_version,
@@ -33431,6 +33440,12 @@ async function runVersionUpgrade(button) {
     }
   } catch (error) {
     showMessage(`Update failed: ${error.message}`, "error");
+    // PR557-C3: the poller was paused for the hand-over; a failed upgrade
+    // must not leave it stopped for good.
+    if (versionState.paused) {
+      versionState.paused = false;
+      versionPoller.restart();
+    }
   } finally {
     state.versionUpgrading = false;
     if (button) button.textContent = "Update now";
@@ -39485,6 +39500,14 @@ function isStillComputing(payload) {
   return Boolean(payload && payload.computing === true);
 }
 
+/** The one sentence a sub-table shows in place of its rows while the figures
+ * are still being computed (PR557-C4). The same words the no-answer breakdown
+ * already uses when it is handed an option-A payload: a zero-state message
+ * ("No provider activity…", "No optimization rules are registered.") would
+ * state an absence nobody measured. */
+const STILL_COMPUTING_BREAKDOWN =
+  "Still counting this breakdown — the computation is still running.";
+
 /** Record when a panel's numbers were computed and repaint the captions.
  *
  * `computed_at` (epoch seconds) is what a cached answer carries; without it
@@ -39918,16 +39941,19 @@ async function loadRequestsView({ auto = false } = {}) {
   renderRequestRetentionNote(stats);
   renderRequestLifetime(lifetime);
   renderRequestCoverage(stats);
-  renderReqSeriesChart(stats.series || []);
-  renderReqModelChart(stats.by_model || []);
+  // PR557-C4: option A (still computing, no older answer) carries no figures.
+  // Every sub-table shows the computing state, never a zero-state claim.
+  const statsComputing = isStillComputing(stats);
+  renderReqSeriesChart(stats.series || [], statsComputing);
+  renderReqModelChart(stats.by_model || [], statsComputing);
   populateRequestFilterOptions(stats);
-  renderRequestProviderBreakdown(stats.by_provider || []);
-  renderRequestHarnessBreakdown(stats.by_harness || []);
-  renderRequestKeyBreakdown(stats.by_key || []);
-  renderRequestTopErrors(stats.top_errors || []);
-  renderRequestUpstreamStatuses(stats.upstream_statuses || []);
-  renderRequestFallbackRoutes(stats.fallback_routes || []);
-  renderRequestDivertedRoutes(stats.diverted_routes || []);
+  renderRequestProviderBreakdown(stats.by_provider || [], statsComputing);
+  renderRequestHarnessBreakdown(stats.by_harness || [], statsComputing);
+  renderRequestKeyBreakdown(stats.by_key || [], statsComputing);
+  renderRequestTopErrors(stats.top_errors || [], statsComputing);
+  renderRequestUpstreamStatuses(stats.upstream_statuses || [], statsComputing);
+  renderRequestFallbackRoutes(stats.fallback_routes || [], statsComputing);
+  renderRequestDivertedRoutes(stats.diverted_routes || [], statsComputing);
   renderReqBreakdownTruncatedNote(stats);
   // Likewise the deferred count: once it has landed for this load, the list's
   // own "total deferred" is older news and must not put "counting..." back.
@@ -40458,16 +40484,17 @@ function paintRequestSearchStats(loadId, settled) {
     renderRequestStatsCards(stats);
     renderRequestRetentionNote(stats);
     renderRequestCoverage(stats);
-    renderReqSeriesChart(stats.series || []);
-    renderReqModelChart(stats.by_model || []);
+    const statsComputing = isStillComputing(stats);
+    renderReqSeriesChart(stats.series || [], statsComputing);
+    renderReqModelChart(stats.by_model || [], statsComputing);
     populateRequestFilterOptions(stats);
-    renderRequestProviderBreakdown(stats.by_provider || []);
-    renderRequestHarnessBreakdown(stats.by_harness || []);
-    renderRequestKeyBreakdown(stats.by_key || []);
-    renderRequestTopErrors(stats.top_errors || []);
-    renderRequestUpstreamStatuses(stats.upstream_statuses || []);
-    renderRequestFallbackRoutes(stats.fallback_routes || []);
-    renderRequestDivertedRoutes(stats.diverted_routes || []);
+    renderRequestProviderBreakdown(stats.by_provider || [], statsComputing);
+    renderRequestHarnessBreakdown(stats.by_harness || [], statsComputing);
+    renderRequestKeyBreakdown(stats.by_key || [], statsComputing);
+    renderRequestTopErrors(stats.top_errors || [], statsComputing);
+    renderRequestUpstreamStatuses(stats.upstream_statuses || [], statsComputing);
+    renderRequestFallbackRoutes(stats.fallback_routes || [], statsComputing);
+    renderRequestDivertedRoutes(stats.diverted_routes || [], statsComputing);
     renderReqBreakdownTruncatedNote(stats);
   } catch (_error) {
     /* The page already rendered its rows; a failed paint is not a failed page. */
@@ -40739,15 +40766,16 @@ function renderRequestRouteTrace(row) {
   container.appendChild(list);
 }
 
-function renderRequestDivertedRoutes(rows) {
+function renderRequestDivertedRoutes(rows, computing = false) {
   const container = byId("reqDivertedRoutes");
   if (!container) return;
   container.innerHTML = "";
-  if (!rows.length) {
+  if (computing || !rows.length) {
     const empty = document.createElement("p");
     empty.className = "analytics-empty";
-    empty.textContent =
-      "No request was diverted to a vision model in this window.";
+    empty.textContent = computing
+      ? STILL_COMPUTING_BREAKDOWN
+      : "No request was diverted to a vision model in this window.";
     container.appendChild(empty);
     return;
   }
@@ -40777,14 +40805,16 @@ function renderRequestDivertedRoutes(rows) {
   });
 }
 
-function renderRequestFallbackRoutes(rows) {
+function renderRequestFallbackRoutes(rows, computing = false) {
   const container = byId("reqFallbackRoutes");
   if (!container) return;
   container.innerHTML = "";
-  if (!rows.length) {
+  if (computing || !rows.length) {
     const empty = document.createElement("p");
     empty.className = "analytics-empty";
-    empty.textContent = "No request fell back to another model in this window.";
+    empty.textContent = computing
+      ? STILL_COMPUTING_BREAKDOWN
+      : "No request fell back to another model in this window.";
     container.appendChild(empty);
     return;
   }
@@ -42452,9 +42482,10 @@ function latencyAsOfNote(latency) {
 }
 
 /* Same as the key breakdown: COALESCE-d sums, so a zero here was counted. */
-function renderRequestProviderBreakdown(rows) {
+function renderRequestProviderBreakdown(rows, computing = false) {
   const container = byId("reqProviderBreakdown");
   container.innerHTML = "";
+  const shown = computing ? [] : rows;
   container.appendChild(
     analyticsTable(
       [
@@ -42467,7 +42498,7 @@ function renderRequestProviderBreakdown(rows) {
         "Tokens out",
         "Avg latency",
       ],
-      rows.map((row) => {
+      shown.map((row) => {
         const requests = Number(row.requests || 0);
         const errors = Number(row.errors || 0);
         return [
@@ -42481,7 +42512,7 @@ function renderRequestProviderBreakdown(rows) {
           row.avg_duration_ms != null ? `${row.avg_duration_ms} ms` : "—",
         ];
       }),
-      "No provider activity in this range.",
+      computing ? STILL_COMPUTING_BREAKDOWN : "No provider activity in this range.",
     ),
   );
 }
@@ -42498,13 +42529,14 @@ function harnessDisplayLabel(harness) {
 }
 
 /* Same COALESCE-d sums as the provider breakdown: a zero here was counted. */
-function renderRequestHarnessBreakdown(rows) {
+function renderRequestHarnessBreakdown(rows, computing = false) {
   const container = byId("reqHarnessBreakdown");
   container.innerHTML = "";
+  const shown = computing ? [] : rows;
   container.appendChild(
     analyticsTable(
       ["Harness", "Requests", "Error rate", "Tokens in", "Tokens out", "Avg latency"],
-      rows.map((row) => {
+      shown.map((row) => {
         const requests = Number(row.requests || 0);
         const errors = Number(row.errors || 0);
         return [
@@ -42516,7 +42548,7 @@ function renderRequestHarnessBreakdown(rows) {
           row.avg_duration_ms != null ? `${row.avg_duration_ms} ms` : "—",
         ];
       }),
-      "No harness activity in this range.",
+      computing ? STILL_COMPUTING_BREAKDOWN : "No harness activity in this range.",
     ),
   );
 }
@@ -42717,9 +42749,10 @@ function keyBreakdownLabel(key) {
   return name ? `${name} (${key})` : key;
 }
 
-function renderRequestKeyBreakdown(rows) {
+function renderRequestKeyBreakdown(rows, computing = false) {
   const container = byId("reqKeyBreakdown");
   container.innerHTML = "";
+  const shown = computing ? [] : rows;
   container.appendChild(
     analyticsTable(
       [
@@ -42732,7 +42765,7 @@ function renderRequestKeyBreakdown(rows) {
         "Tokens out",
         "Avg latency",
       ],
-      rows.map((row) => {
+      shown.map((row) => {
         const requests = Number(row.requests || 0);
         const errors = Number(row.errors || 0);
         return [
@@ -42746,22 +42779,23 @@ function renderRequestKeyBreakdown(rows) {
           row.avg_duration_ms != null ? `${row.avg_duration_ms} ms` : "—",
         ];
       }),
-      "No per-key data yet.",
+      computing ? STILL_COMPUTING_BREAKDOWN : "No per-key data yet.",
     ),
   );
 }
 
-function renderRequestTopErrors(rows) {
+function renderRequestTopErrors(rows, computing = false) {
   const container = byId("reqTopErrors");
   container.innerHTML = "";
+  const shown = computing ? [] : rows;
   container.appendChild(
     analyticsTable(
       ["Message", "Count"],
-      rows.map((row) => [
+      shown.map((row) => [
         row.message || "Unknown error",
         formatAnalyticsNumber(row.count || 0),
       ]),
-      "No errors in this range.",
+      computing ? STILL_COMPUTING_BREAKDOWN : "No errors in this range.",
     ),
   );
 }
@@ -42774,19 +42808,22 @@ function renderRequestTopErrors(rows) {
  * This block counts every try. It is empty on a database whose rows all
  * predate the ladder -- nothing was measured, so nothing is claimed.
  */
-function renderRequestUpstreamStatuses(rows) {
+function renderRequestUpstreamStatuses(rows, computing = false) {
   const container = byId("reqUpstreamStatuses");
   if (!container) return;
   container.innerHTML = "";
+  const shown = computing ? [] : rows;
   container.appendChild(
     analyticsTable(
       ["Status", "Count", "Requests"],
-      rows.map((row) => [
+      shown.map((row) => [
         String(row.status),
         formatAnalyticsNumber(row.count || 0),
         formatAnalyticsNumber(row.requests || 0),
       ]),
-      "No upstream retries recorded in this range.",
+      computing
+        ? STILL_COMPUTING_BREAKDOWN
+        : "No upstream retries recorded in this range.",
     ),
   );
 }
@@ -45241,7 +45278,28 @@ function formatChartCount(value) {
   return formatAnalyticsNumber(Number(value) || 0);
 }
 
-function renderReqSeriesChart(series) {
+/** PR557-C4: a chart whose figures are still being computed draws nothing.
+ *
+ * No empty axes (which read as zero), no stale drawing of the last view, no
+ * screen-reader table, and no readout: the option-A payload carries no
+ * figures at all. The next answer paints the chart as usual. */
+function clearChartWhileComputing(canvas) {
+  if (!canvas) return;
+  chartSpecs.delete(canvas.id);
+  chartFocus.delete(canvas.id);
+  clearChart(canvas);
+  const readout = document.getElementById(`${canvas.id}Readout`);
+  if (readout) readout.textContent = "";
+  const host = canvas.parentElement;
+  const previous = host && host.querySelector(":scope > .chart-data-table");
+  if (previous) previous.remove();
+}
+
+function renderReqSeriesChart(series, computing = false) {
+  if (computing) {
+    clearChartWhileComputing(byId("reqSeriesChart"));
+    return;
+  }
   const points = series || [];
   renderChart("reqSeriesChart", {
     kind: "v-bars",
@@ -45258,7 +45316,11 @@ function renderReqSeriesChart(series) {
   });
 }
 
-function renderReqModelChart(byModel) {
+function renderReqModelChart(byModel, computing = false) {
+  if (computing) {
+    clearChartWhileComputing(byId("reqModelChart"));
+    return;
+  }
   const top = (byModel || []).slice(0, 10);
   // Total input, not just the uncached slice, or a warm model reads as idle.
   const modelTokens = (m) => totalInputTokens(m) + Number(m.tokens_out || 0);
@@ -51007,6 +51069,15 @@ function renderOptimizerRules() {
   const container = byId("optRules");
   if (!container) return;
   const stats = optState.stats || {};
+  if (stats.enabled !== false && isStillComputing(stats)) {
+    // R21 option A (PR557-C4): the route sends no `rules` while the scan is
+    // still running, so an empty table here would claim no rule is
+    // registered. Say what is happening instead of drawing zeroes.
+    container.replaceChildren(
+      optEmpty("Still counting the optimisation rules — the scan is still running."),
+    );
+    return;
+  }
   const rules = stats.rules || [];
   const rows = rules.map((rule) => {
     const name = document.createElement("div");
@@ -51175,6 +51246,14 @@ function renderOptimizerCache() {
         stats.error ||
           "Request logging is off, so cache effectiveness cannot be measured.",
       ),
+    );
+    return;
+  }
+  if (isStillComputing(stats)) {
+    // R21 option A (PR557-C4): the request stats are still being computed; an
+    // empty cache table would claim no provider traffic was recorded.
+    container.replaceChildren(
+      optEmpty("Still counting cache effectiveness — the stats are still being computed."),
     );
     return;
   }

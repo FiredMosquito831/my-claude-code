@@ -406,6 +406,14 @@ class ProviderRuntimeManager:
         # refresh). Each operation removes only its own token, so finishing one
         # refresh can never clear another's in-flight state.
         self._refresh_flights: set[int] = set()
+        # PR555-C1: the sweep-level flights -- periodic tick, manual and
+        # background sweeps -- whose presence makes the targeted-retry entry
+        # point (``refresh_providers``, the discovery timer's due transients)
+        # skip, as the pre-R10 ``refresh_in_flight`` did. A one-provider
+        # refresh and a connected-account refresh are visible in
+        # ``_refresh_flights`` but not here: they serialise on
+        # ``_replace_lock`` and must not make a due retry be dropped.
+        self._sweep_flights: set[int] = set()
         # R10: monotonic sequence assigned when a refresh's fetch starts; it is
         # also the flight's token. ``_published_refresh_epoch`` remembers, per
         # provider id, the highest sequence whose outcome has been accepted.
@@ -1315,7 +1323,7 @@ class ProviderRuntimeManager:
     ) -> ProviderModelRefreshResult:
         """Refresh a targeted subset of providers for bounded transient retries."""
 
-        if self._closing or self._closed or self.refresh_in_flight or not provider_ids:
+        if self._closing or self._closed or self.sweep_in_flight or not provider_ids:
             return ProviderModelRefreshResult()
         async with self._replace_lock:
             if self._closing or self._closed:
@@ -1520,7 +1528,7 @@ class ProviderRuntimeManager:
         # done callback removes it even if the task is cancelled before it
         # starts. The sweep itself takes its own sequence token in
         # _refresh_generation when the fetch starts.
-        scheduled = self._begin_refresh_flight()
+        scheduled = self._begin_refresh_flight(sweep=True)
         task = asyncio.create_task(
             self._refresh_generation_in_background(generation, only_missing=True)
         )
@@ -1552,22 +1560,38 @@ class ProviderRuntimeManager:
 
         return bool(self._refresh_flights)
 
-    def _begin_refresh_flight(self) -> int:
+    def _begin_refresh_flight(self, *, sweep: bool = False) -> int:
         """Start one refresh flight and return its token (R10).
 
         The token is the flight's own: only the operation that began it hands
         it to ``_end_refresh_flight``. The monotonic sequence doubles as the
         per-provider freshness epoch assigned when a refresh's fetch starts, so
         a result is ordered against every other refresh by when it began.
+        ``sweep`` marks a sweep-level flight for ``sweep_in_flight``.
         """
         self._refresh_sequence += 1
         token = self._refresh_sequence
         self._refresh_flights.add(token)
+        if sweep:
+            self._sweep_flights.add(token)
         return token
+
+    @property
+    def sweep_in_flight(self) -> bool:
+        """Whether a sweep-level refresh flight is running right now (R10).
+
+        Only the periodic tick, the manual and the background sweeps: the
+        targeted-retry guard consults this, so a one-provider refresh or a
+        connected-account refresh in flight does not drop due transient
+        retries (PR555-C1), exactly as the pre-R10 sweep flag behaved.
+        """
+
+        return bool(self._sweep_flights)
 
     def _end_refresh_flight(self, token: int) -> None:
         """Remove only this flight's own token (never another flight's)."""
         self._refresh_flights.discard(token)
+        self._sweep_flights.discard(token)
 
     def _refresh_publish_acceptor(self, sequence: int) -> Callable[[str], bool]:
         """Per-provider freshness check for a result fetched at ``sequence`` (R10).
@@ -1743,7 +1767,7 @@ class ProviderRuntimeManager:
             return ProviderModelRefreshResult()
         # The flight token is this refresh's sequence: assigned before the
         # fetch starts so a later-started refresh has a higher one.
-        sequence = self._begin_refresh_flight()
+        sequence = self._begin_refresh_flight(sweep=True)
         # Same lease bookkeeping as _refresh_generation, taken synchronously
         # with the generation read so nothing can retire and clean it up
         # before the fetch starts.
@@ -1879,7 +1903,7 @@ class ProviderRuntimeManager:
             self._trace_retired(previous, reason=reason)
 
             if background_refresh:
-                scheduled = self._begin_refresh_flight()
+                scheduled = self._begin_refresh_flight(sweep=True)
                 task = asyncio.create_task(
                     self._refresh_generation_in_background(
                         candidate, only_missing=False
@@ -2030,8 +2054,6 @@ class ProviderRuntimeManager:
         generation.active_leases -= 1
         if generation.active_leases != 0:
             return
-        if generation.active_leases != 0:
-            return
         if generation.runtime.has_pending_constructions():
             # R04: a worker construction is still in flight. Ownership of the
             # generation stays with it: drained is not set and nothing is
@@ -2052,7 +2074,7 @@ class ProviderRuntimeManager:
     ) -> ProviderModelRefreshResult:
         # R10: the flight token is this refresh's sequence, assigned when its
         # fetch starts; a later-started refresh therefore has a higher one.
-        sequence = self._begin_refresh_flight()
+        sequence = self._begin_refresh_flight(sweep=True)
         try:
             if generation.closed:
                 return ProviderModelRefreshResult()

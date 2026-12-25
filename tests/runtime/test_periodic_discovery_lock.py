@@ -22,6 +22,7 @@ from my_claude_code.application.ports import RequestRuntimePort
 from my_claude_code.config.settings import Settings
 from my_claude_code.providers.base import BaseProvider
 from my_claude_code.providers.runtime import ProviderRuntime
+from my_claude_code.runtime.discovery_timer import ProviderDiscoveryTimer
 from my_claude_code.runtime.provider_manager import ProviderRuntimeManager
 
 
@@ -480,4 +481,117 @@ async def test_a_disjoint_provider_in_a_stale_periodic_sweep_is_still_published(
     assert manager.cached_model_ids()["nvidia_nim"] == newer
     assert manager.cached_model_ids()["groq"] == frozenset({"groq-listed"})
     assert publisher.events.count("publish") >= 2
+    await manager.close()
+
+
+def _retry_timer(manager: ProviderRuntimeManager) -> ProviderDiscoveryTimer:
+    return ProviderDiscoveryTimer(
+        sweep=lambda skipped: None,
+        interval_seconds=lambda: 3600.0,
+        retry_providers=manager.refresh_providers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_due_transient_retry_runs_while_a_one_provider_refresh_is_in_flight() -> (
+    None
+):
+    """PR555-C1: a one-provider refresh no longer drops a due transient retry."""
+
+    factory = RuntimeFactory()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"), runtime_factory=factory
+    )
+    runtime = factory.runtimes[0]
+    refresh = asyncio.create_task(manager.refresh_provider_models("nvidia_nim"))
+    await asyncio.wait_for(runtime.entered.wait(), timeout=5.0)
+    # R10 still reports the flight, but it is not a sweep-level one.
+    assert manager.refresh_in_flight is True
+
+    timer = _retry_timer(manager)
+    timer._retry_queue["nvidia_nim"] = (1, 0.0)
+    retry = asyncio.create_task(timer.run_due_retries(now=time.time() + 1.0))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    # It waits on the replacement lock the one-provider refresh holds; the
+    # due provider stays queued instead of being popped with an empty outcome.
+    assert not retry.done()
+    assert "nvidia_nim" in timer.pending_retries()
+    assert manager.sweep_in_flight is False
+
+    runtime.gate.set()
+    done = await asyncio.wait_for(refresh, timeout=5.0)
+    assert done.refreshed_provider_ids == ("nvidia_nim",)
+    due = await asyncio.wait_for(retry, timeout=5.0)
+    assert due.refreshed_provider_ids == ("nvidia_nim",)
+    assert timer.pending_retries() == {}
+    assert manager.refresh_in_flight is False
+    assert manager.sweep_in_flight is False
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_due_transient_retry_runs_while_a_connected_refresh_is_in_flight() -> (
+    None
+):
+    """PR555-C1: a connected-account refresh no longer drops a due transient retry."""
+
+    factory = RuntimeFactory()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"), runtime_factory=factory
+    )
+    runtime = factory.runtimes[0]
+    connected = asyncio.create_task(
+        manager.connected_provider_changed("nvidia_nim", connected=True)
+    )
+    await asyncio.wait_for(runtime.entered.wait(), timeout=5.0)
+    assert manager.refresh_in_flight is True
+
+    timer = _retry_timer(manager)
+    timer._retry_queue["nvidia_nim"] = (1, 0.0)
+    retry = asyncio.create_task(timer.run_due_retries(now=time.time() + 1.0))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not retry.done()
+    assert "nvidia_nim" in timer.pending_retries()
+    assert manager.sweep_in_flight is False
+
+    runtime.gate.set()
+    await asyncio.wait_for(connected, timeout=5.0)
+    due = await asyncio.wait_for(retry, timeout=5.0)
+    assert due.refreshed_provider_ids == ("nvidia_nim",)
+    assert timer.pending_retries() == {}
+    assert manager.refresh_in_flight is False
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_periodic_sweep_in_flight_still_suppresses_targeted_retries() -> None:
+    """PR555-C1: the sweep-level exclusion semantics are kept as they were."""
+
+    factory = RuntimeFactory()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"), runtime_factory=factory
+    )
+    runtime = factory.runtimes[0]
+    sweep = asyncio.create_task(manager.refresh_model_list_cache_periodic())
+    await asyncio.wait_for(runtime.entered.wait(), timeout=5.0)
+    assert manager.refresh_in_flight is True
+
+    timer = _retry_timer(manager)
+    timer._retry_queue["nvidia_nim"] = (1, 0.0)
+    due = await asyncio.wait_for(
+        timer.run_due_retries(now=time.time() + 1.0), timeout=5.0
+    )
+    assert manager.sweep_in_flight is True
+    assert due.refreshed_provider_ids == ()
+    assert timer.pending_retries() == {}
+    assert (
+        await manager.refresh_providers(("nvidia_nim",))
+    ).refreshed_provider_ids == ()
+
+    runtime.gate.set()
+    await asyncio.wait_for(sweep, timeout=5.0)
+    assert manager.refresh_in_flight is False
+    assert manager.sweep_in_flight is False
     await manager.close()
