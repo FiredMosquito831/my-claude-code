@@ -114,6 +114,23 @@ _SECRET_KEY_SUBSTRINGS = (
 # substrings.
 _SECRET_KEY_EXACT = frozenset({"key", "token", "auth", "authentication"})
 
+# R05 hardening (pre-existing since #206, outside the R05 regression): the
+# same two lists compiled with ``re.IGNORECASE``, for keys that are not ASCII.
+# ``str.lower()`` does not fold U+0130/U+0131 (dotted/dotless I, matching
+# ``i``) or U+017F (long s, matching ``s``) the way the regex engine does, so
+# a look-alike key such as a dotted-I ``api_key`` or a long-s ``secret``
+# escaped the substring check. ASCII keys keep the ``.lower()`` fast path,
+# which is equivalent for them; only non-ASCII keys take the regex, and the
+# lists themselves are unchanged.
+_SECRET_KEY_EXACT_RE = re.compile(
+    "(?i)(?:" + "|".join(re.escape(word) for word in sorted(_SECRET_KEY_EXACT)) + ")"
+)
+_SECRET_KEY_SUBSTRING_RE = re.compile(
+    "(?i)(?:"
+    + "|".join(re.escape(word) for word in sorted(_SECRET_KEY_SUBSTRINGS))
+    + ")"
+)
+
 # Fields whose value is prompt text under some dialect. Their *structure* is
 # kept; their characters are not.
 _CONTENT_FIELDS = ("messages", "input", "system", "prompt", "instructions")
@@ -251,6 +268,13 @@ def redact_string_value(text: str, *, known_ids: frozenset[str] = frozenset()) -
 
 
 def _is_secret_key(key: str) -> bool:
+    if not key.isascii():
+        # R05 hardening: match the same lists with the regex engine's
+        # Unicode-aware case folding, the way the value-shape patterns in
+        # ``core.diagnostics`` match their keywords.
+        if _SECRET_KEY_EXACT_RE.fullmatch(key) is not None:
+            return True
+        return _SECRET_KEY_SUBSTRING_RE.search(key) is not None
     lowered = key.lower()
     if lowered in _SECRET_KEY_EXACT:
         return True
