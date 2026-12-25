@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -2370,3 +2371,152 @@ def test_the_orphan_query_runs_and_is_still_exact_when_links_are_uncovered(
     assert {"rows": rows, "covered": covered} == expected
     assert any("LEFT JOIN requests" in sql for sql in statements), statements
     store.close()
+
+
+# ----------------------------------------- R22: index prune / connect edges
+
+
+def test_a_connect_failure_removing_pruned_index_entries_re_owes_the_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R22 (b): a failed index connect owes the sweep and prune reports its rows.
+
+    ``_remove_pruned_index_entries`` opened the index connection outside its
+    ``try``: the failure escaped into prune's ``except sqlite3.Error``, which
+    logged the pass as failed and returned 0 although the log DELETE had
+    committed, and never set ``_search_sweep_due``. On v8.96.14 prune()
+    returned 0 and the flag stayed False.
+    """
+
+    path = tmp_path / "requests.db"
+    _settled_store(path, _shared_records())
+    store = RequestLogStore(path, max_rows=0)
+    store.close()
+    _full_sweep(store)
+    assert store._search_sweep_due is False
+    assert store._search is not None
+    search_path = store._search.path.resolve()
+    real_connect = sqlite3.connect
+    failures = {"left": 1}
+
+    def flaky_connect(
+        database: Any = None, *args: Any, **kwargs: Any
+    ) -> sqlite3.Connection:
+        if (
+            database is not None
+            and Path(str(database)).resolve() == search_path
+            and failures["left"]
+        ):
+            failures["left"] -= 1
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(rl.sqlite3, "connect", flaky_connect)
+    store._max_rows = 32
+    assert store.prune() == 16, "prune misreported the rows it committed"
+    assert store._search_sweep_due is True, "the failed removal did not owe the sweep"
+    assert store._search_prune_removed == 0
+    # The next idle tick's sweep removes the stale entries the removal missed.
+    log = store._connect()
+    index = sqlite3.connect(store._search.path)
+    try:
+        store._search_conn = index
+        store._search_conn_thread = threading.get_ident()
+        deadline = time.monotonic() + 30.0
+        while store._search_sweep_due and time.monotonic() < deadline:
+            store._run_search_index(log)
+        assert store._search_sweep_due is False
+    finally:
+        store._search_conn = None
+        store._search_conn_thread = None
+        index.close()
+        log.close()
+    assert _orphans(path) == (0, 0, 0)
+    _assert_identical(store, ("shared", "unique"))
+
+
+def test_a_reinserted_body_keeps_correct_search_after_the_entry_was_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    force_index: list[int],
+) -> None:
+    """R22 (a): a body re-inserted after a prune stays findable.
+
+    Another writer re-inserts the same content-addressed body between the
+    prune's commit and this pass's index removal; the pass then removes the
+    entry. The index query's fallback predicate has to keep the row -- the
+    plain scan stays authoritative and the index answers the same rows. The
+    indexed branch is forced here, so a branch that treated the uncovered row
+    as no match would fail.
+    """
+
+    template = tmp_path / "template" / "requests.db"
+    template.parent.mkdir()
+    _settled_store(template, _shared_records())
+    path = tmp_path / "run" / "requests.db"
+    path.parent.mkdir()
+    shutil.copyfile(template, path)
+    shutil.copyfile(rs.search_index_path(template), rs.search_index_path(path))
+    store = RequestLogStore(path, max_rows=0)
+    store.close()
+    assert store._search is not None
+    log = store._connect()
+    index = sqlite3.connect(store._search.path)
+    store._search_conn = index
+    store._search_conn_thread = threading.get_ident()
+    real_remove = RequestLogStore._remove_pruned_index_entries
+    resurrected = _record(200, 2_000.0, input_text="unique prompt 3 " * 20)
+    inserted = {"done": False}
+
+    def raced_remove(shas: set[str], epoch: int) -> None:
+        if not inserted["done"]:
+            inserted["done"] = True
+            # The second writer's request, same body text: stored after the
+            # prune's log DELETE committed and before the entries go.
+            store._flush([resurrected], log)
+        real_remove(store, shas, epoch)
+
+    monkeypatch.setattr(store, "_remove_pruned_index_entries", raced_remove)
+    try:
+        store._max_rows = 32
+        assert store.prune() == 16
+        assert inserted["done"], "the prune named its rows and never called the removal"
+        # The body is back in the log, linked to the resurrected request...
+        with closing(sqlite3.connect(path)) as raw:
+            link = raw.execute(
+                "SELECT input_sha FROM request_bodies WHERE request_id = 'rec-00200'"
+            ).fetchone()
+            assert link is not None and link[0] is not None
+            sha = str(link[0])
+            assert (
+                raw.execute("SELECT 1 FROM body_blobs WHERE sha = ?", (sha,)).fetchone()
+                is not None
+            )
+            rid = int(
+                raw.execute(
+                    "SELECT rowid FROM requests WHERE id = 'rec-00200'"
+                ).fetchone()[0]
+            )
+        # ...while the raced removal took its index entry.
+        with closing(sqlite3.connect(store._search.path)) as idx:
+            assert (
+                idx.execute(
+                    "SELECT 1 FROM blobs WHERE sha = unhex(?)", (sha,)
+                ).fetchone()
+                is None
+            )
+        # Searching still finds it -- through the index's own fallback -- and
+        # answers exactly what the plain scan answers.
+        expected = scan_rows(store, "unique", local="all")
+        got = index_rows(store, "unique", local="all")
+        assert got == expected
+        assert (rid, 2_000.0) in expected
+        assert (rid, 2_000.0) in got
+        assert force_index, "the index prepared the search"
+        _assert_identical(store, ("unique", "shared"))
+    finally:
+        monkeypatch.setattr(store, "_remove_pruned_index_entries", real_remove)
+        store._search_conn = None
+        store._search_conn_thread = None
+        index.close()
+        log.close()

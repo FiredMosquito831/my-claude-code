@@ -39,6 +39,7 @@ from my_claude_code.core import request_log as request_log_module
 from my_claude_code.core.request_log import (
     RequestLogStore,
     RequestRecord,
+    request_log_writer_health,
     reset_request_log_writer_health,
 )
 
@@ -366,3 +367,91 @@ def test_only_busy_and_locked_sqlite_errors_are_transient() -> None:
     assert not check(sqlite3.OperationalError("disk I/O error"))
     assert not check(sqlite3.DatabaseError("database is locked"))
     assert not check(RuntimeError("database is locked"))
+
+
+def test_the_drop_counters_add_up_across_losses_and_a_reopened_store_reports_them(
+    tmp_path, monkeypatch
+) -> None:
+    """R07 disposition: drop counters are accurate, observable and cumulative.
+
+    A queue-full drop moves dropped_rows only; a discarded batch moves
+    dropped_batches and its rows; the last error and time name the latest
+    loss; writer_health carries the queue block beside them; and the counters
+    are process-global, so a second store opened in the same process reports
+    the same numbers.
+    """
+
+    first_db = tmp_path / "first.db"
+    store = RequestLogStore(first_db, max_rows=0, search_index=False)
+    try:
+        assert _wait_for(lambda: _writer_ready(first_db))
+        real_put = store._queue.put_nowait
+        refused = {"left": 2}
+
+        def refuse(item: RequestRecord) -> None:
+            if refused["left"]:
+                refused["left"] -= 1
+                raise queue.Full
+            real_put(item)
+
+        monkeypatch.setattr(store._queue, "put_nowait", refuse)
+        store.enqueue(_record("r1"))
+        store.enqueue(_record("r2"))
+        store.enqueue(_record("r3"))
+        health = store.writer_health()
+        assert health["dropped_rows"] == 2
+        assert health["dropped_batches"] == 0
+        assert "queue was full" in str(health["last_error"])
+        assert health["writer_alive"] is True
+        monkeypatch.setattr(store._queue, "put_nowait", real_put)
+
+        # A batch _flush cannot write (a malformed record): a batch and its rows.
+        original_row = RequestLogStore._record_to_row
+        boom = {"left": 1}
+
+        def explode(self: RequestLogStore, record: RequestRecord) -> tuple[Any, ...]:
+            if boom["left"]:
+                boom["left"] -= 1
+                raise TypeError("a malformed record")
+            return original_row(self, record)
+
+        monkeypatch.setattr(RequestLogStore, "_record_to_row", explode)
+        conn = store._connect()
+        try:
+            store._flush([_record("bad-1"), _record("bad-2")], conn)
+        finally:
+            conn.close()
+        monkeypatch.setattr(RequestLogStore, "_record_to_row", original_row)
+        health = store.writer_health()
+        assert health["dropped_rows"] == 4
+        assert health["dropped_batches"] == 1
+        assert health["last_error"] == "TypeError: a malformed record"
+        drop_at = health["last_drop_at"]
+        assert isinstance(drop_at, float) and abs(drop_at - time.time()) < 60.0
+        assert set(health["queue"]) >= {
+            "records",
+            "bytes",
+            "peak_bytes",
+            "largest_record_bytes",
+        }
+        assert health["writer_alive"] is True
+        assert request_log_writer_health() == {
+            "dropped_batches": 1,
+            "dropped_rows": 4,
+            "last_error": "TypeError: a malformed record",
+            "last_drop_at": drop_at,
+        }
+        # The record the queue accepted still lands: a drop is counted, the rest goes.
+        assert _wait_for(lambda: store.get_request("r3") is not None)
+    finally:
+        store.close(timeout=10)
+    # Process-global: a store opened later in this process reports the same totals.
+    second_db = tmp_path / "second.db"
+    second = RequestLogStore(second_db, max_rows=0, search_index=False)
+    try:
+        assert _wait_for(lambda: _writer_ready(second_db))
+        again = second.writer_health()
+        for key in ("dropped_batches", "dropped_rows", "last_error", "last_drop_at"):
+            assert again[key] == health[key]
+    finally:
+        second.close(timeout=10)
