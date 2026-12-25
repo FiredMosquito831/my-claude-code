@@ -574,6 +574,12 @@ class SidecarServer:
             if frame is None:
                 if out.overflowed:
                     await _write_notice()
+                    # PR558-C2: close the connection as the loop-top overflow
+                    # exit does. The overflow sentinel fit the queue when the
+                    # client was marked (a pending-bound overflow with room), so
+                    # this is the exit that is taken; without the close the
+                    # sidecar kept the socket and its read loop open.
+                    writer.close()
                 return
             writer.write((json.dumps(frame) + "\n").encode("utf-8"))
             await writer.drain()

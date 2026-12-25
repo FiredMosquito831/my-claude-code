@@ -222,6 +222,83 @@ def test_overflow_notice_reports_exact_undelivered_range_and_queued_frames_deliv
     asyncio.run(run())
 
 
+def test_an_overflow_notice_whose_sentinel_fit_the_queue_closes_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR558-C2: the room-in-queue overflow path closes the connection too.
+
+    The pending-bound overflow marks a client while its queue has room, so
+    the overflow sentinel is enqueued behind the frames still waiting and the
+    drain takes the ``frame is None`` exit rather than the loop-top one. That
+    exit wrote the notice and returned without ``writer.close()``, leaving
+    the connection open until the client detached.
+    """
+
+    async def run() -> None:
+        monkeypatch.setattr(sidecar_module, "_CLIENT_OUT_QUEUE_MAX", 3)
+        monkeypatch.setattr(sidecar_module, "_CLIENT_OUT_PENDING_MAX", 1)
+        monkeypatch.setattr(sidecar_module, "_CLIENT_OUT_WAIT_SECONDS", 30.0)
+        server = _server()
+        out = _ClientOut()
+        server._clients.add(out)
+        frames = [_output_frame(seq, b"x") for seq in range(1, 6)]
+        for frame in frames[:3]:
+            await server._broadcast_output(frame, raw_size=1, seq=frame["seq"])
+        assert out.queue.qsize() == 3 and out.overflowed is False
+        # The fourth frame goes to the pending list and its flush task waits
+        # for room in the client's queue.
+        await server._broadcast_output(frames[3], raw_size=1, seq=4)
+        flush_task = out.flush_task
+        assert flush_task is not None and not flush_task.done()
+        assert len(out.pending) == 1
+        # One queued frame is consumed; before the flush task resumes, the
+        # fifth frame hits the pending bound: the client overflows with its
+        # queue holding room, so the None sentinel is enqueued behind the two
+        # frames left.
+        await out.queue.get()
+        await server._broadcast_output(frames[4], raw_size=1, seq=5)
+        assert out.overflowed is True
+        assert out.queue.qsize() == 3
+        assert out.dropped_bytes == 2
+        assert (out.dropped_from_seq, out.dropped_to_seq) == (4, 6)
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await flush_task
+
+        class FakeWriter:
+            def __init__(self) -> None:
+                self.data = bytearray()
+                self.closed = False
+
+            def write(self, data: bytes) -> None:
+                self.data.extend(data)
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                self.closed = True
+
+        writer = FakeWriter()
+        await asyncio.wait_for(server._drain_client_out(out, cast(Any, writer)), 2.0)
+        lines = [
+            json.loads(line)
+            for line in writer.data.decode("utf-8").splitlines()
+            if line
+        ]
+        # The two frames still queued came first, in order, then the notice.
+        assert lines[:2] == frames[1:3]
+        assert lines[2] == {
+            "type": "overflow",
+            "dropped_bytes": 2,
+            "from_seq": 4,
+            "to_seq": 6,
+        }
+        assert len(lines) == 3
+        assert writer.closed is True
+
+    asyncio.run(run())
+
+
 def test_pump_overflow_replay_has_no_duplicate_and_reports_gap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
