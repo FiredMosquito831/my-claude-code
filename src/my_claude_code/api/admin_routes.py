@@ -815,7 +815,8 @@ def _accepts_gzip(header: str | None) -> bool:
     needs it: an explicit ``gzip`` weight wins over ``*``; a missing or
     malformed header means identity; ``gzip;q=0`` refuses gzip; ``*;q=0``
     accepts nothing and gets the identity fallback; an explicit ``identity``
-    weight only turns gzip down when it is strictly higher.
+    weight only turns gzip down when it is strictly higher. A weight that is
+    malformed, non-finite or outside 0..1 counts as 0 (not an acceptance).
     """
 
     if not header:
@@ -836,7 +837,12 @@ def _accepts_gzip(header: str | None) -> bool:
                     q = float(value.strip())
                 except ValueError:
                     q = 0.0
-                if q < 0 or q > 1:
+                # RFC 9110 q-values are 0..1. Checked as a range test, not
+                # ``q < 0 or q > 1``: nan compares false with both bounds and
+                # would otherwise pass through as an accepted weight (R25.1);
+                # nan, inf, negatives and values above 1 are malformed here
+                # and treated as q=0, i.e. not an acceptance.
+                if not (q >= 0.0 and q <= 1.0):
                     q = 0.0
         if coding == "gzip":
             q_gzip = q if q_gzip is None else max(q_gzip, q)

@@ -122,6 +122,26 @@ def _clean_gzip_cache(monkeypatch):
         ("gzip;q=bogus", False),
         ("gzip;q=2", False),
         ("gzip;q=-1", False),
+        # R25.1: non-finite or out-of-range weights are malformed too.
+        ("gzip;q=nan", False),
+        ("gzip;q=NaN", False),
+        ("gzip;q=inf", False),
+        ("gzip;q=-inf", False),
+        ("gzip;q=Infinity", False),
+        ("gzip;q=-0.0001", False),
+        ("gzip;q=1.0001", False),
+        ("gzip;q=", False),
+        ("gzip;q", False),
+        ("gzip;q=1..0", False),
+        ("gzip;q=0.5;q=nan", False),
+        ("*;q=nan", False),
+        ("gzip;q=nan, *;q=0.5", False),
+        ("*, gzip;q=nan", False),
+        # Valid edge weights still negotiate as before.
+        ("gzip;q=1.0", True),
+        ("gzip;q=0.001", True),
+        ("gzip;q=0.5, identity;q=nan", True),
+        ("gzip;q=nan, identity;q=0.5", False),
     ),
 )
 def test_accept_encoding_negotiation(header, expected) -> None:
@@ -228,6 +248,39 @@ def test_gzip_is_chosen_when_it_outranks_identity(
     assert response.status_code == 200
     assert response.headers["content-encoding"] == "gzip"
     assert response.content == (STATIC_DIR / "admin.css").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "accept", ("gzip;q=nan", "gzip;q=NaN", "gzip;q=inf", "gzip;q=-inf", "gzip;q=2")
+)
+def test_a_non_finite_or_out_of_range_weight_gets_the_identity_representation(
+    monkeypatch, tmp_path, accept
+) -> None:
+    """R25.1: malformed weights fall back to identity, headers and caching kept."""
+    _isolated_home(monkeypatch, tmp_path)
+    client = _local_client(_app())
+    path = STATIC_DIR / "admin.js"
+    raw = path.read_bytes()
+
+    response = client.get("/admin/assets/admin.js", headers={"Accept-Encoding": accept})
+
+    assert response.status_code == 200
+    assert "content-encoding" not in response.headers
+    assert response.headers["vary"] == "Accept-Encoding"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["content-length"] == str(len(raw))
+    assert response.content == raw
+    assert "last-modified" in response.headers
+    assert not response.headers["etag"].startswith('"gzip-')
+    # The same client with a valid fractional weight is still compressed.
+    packed = client.get(
+        "/admin/assets/admin.js", headers={"Accept-Encoding": "gzip;q=0.5"}
+    )
+    assert packed.status_code == 200
+    assert packed.headers["content-encoding"] == "gzip"
+    assert packed.headers["vary"] == "Accept-Encoding"
+    assert packed.headers["cache-control"] == "no-store"
+    assert packed.content == raw
 
 
 def test_the_gzip_and_identity_representations_have_distinct_content_types_same(
