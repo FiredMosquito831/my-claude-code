@@ -105,6 +105,10 @@ class _InnerStream:
             raise self._close_error
 
 
+async def _next_of(stream: Any) -> Any:
+    return await anext(stream)
+
+
 def test_leased_stream_releases_lease_when_inner_aclose_raises_cancelled() -> None:
     async def run() -> None:
         calls: list[str] = []
@@ -149,7 +153,7 @@ def test_leased_stream_releases_on_second_cancel_during_close() -> None:
         assert await anext(stream) == b"chunk"
         leases.retire()
         assert leases.active == 1
-        pending = asyncio.create_task(anext(stream))
+        pending = asyncio.create_task(_next_of(stream))
         await asyncio.sleep(0)
         # First cancellation lands while the inner stream is being read: its
         # close starts and waits.
@@ -185,7 +189,7 @@ def test_leased_stream_consumer_cancel_mid_iteration_releases() -> None:
         inner = _InnerStream([b"one"])
         stream = leased_stream(leases, inner)
         assert await anext(stream) == b"one"
-        pending = asyncio.create_task(anext(stream))
+        pending = asyncio.create_task(_next_of(stream))
         await asyncio.sleep(0)
         pending.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -375,14 +379,14 @@ def test_a_closing_node_is_re_resolved_for_the_same_attempt() -> None:
                 ClosingProvider.calls += 1
                 raise MediaStackClosedError("closed before use")
 
-        resolved = [ClosingProvider(), None]
+        handed_out = [False]
 
         def resolver(provider_id: str) -> Any:
-            if resolved[1] is None:
+            if not handed_out[0]:
                 # First resolution hands out the closing node; the re-resolve
                 # returns the real registry's node for the same provider.
-                resolved[1] = object()
-                return resolved[0]
+                handed_out[0] = True
+                return ClosingProvider()
             return registry.resolve(provider_id, settings)
 
         stream = MediaExecutor(resolver).execute(plan, request_id="req-re-resolve")

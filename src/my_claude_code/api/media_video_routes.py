@@ -24,7 +24,7 @@ import dataclasses
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
@@ -752,7 +752,7 @@ class _ContentBodyStream:
 
     def __init__(
         self,
-        body: AsyncIterator[bytes],
+        body: AsyncGenerator[bytes],
         abandon: Callable[[], Awaitable[None]] | None,
     ) -> None:
         self._body = body
@@ -811,7 +811,7 @@ async def _content_body(
     tee: MediaFileTee | None,
     finished: Callable[[MediaFileTee], Awaitable[None]],
     release: Callable[[], Awaitable[None]] | None = None,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes]:
     """Forward the host's bytes as they come; hash (and keep) them off the loop.
 
     A client that hangs up closes this generator with ``GeneratorExit``, and

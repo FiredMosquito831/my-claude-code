@@ -32,7 +32,7 @@ import asyncio
 import contextlib
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -133,7 +133,7 @@ class _ExecutorStream:
 
     def __init__(
         self,
-        inner: AsyncIterator[MediaChunk],
+        inner: AsyncGenerator[MediaChunk],
         held: list[AsyncIterator[MediaChunk] | None],
     ) -> None:
         self._inner = inner
@@ -280,7 +280,7 @@ class MediaExecutor:
         on_attempt: MediaAttemptObserver | None = None,
         on_attempt_result: AttemptResultObserver | None = None,
         commit_error_frames: CommitErrorFrames | None = None,
-    ) -> AsyncIterator[MediaChunk]:
+    ) -> _ExecutorStream:
         """Preflight synchronously, then return the attempt stream.
 
         Mirrors ``ProviderExecutor.stream``: attempts are tried in order until
@@ -536,7 +536,7 @@ class MediaExecutor:
                     raise _all_quota_failure(failures) or uncommitted_failure
                 position, provider, pending_stream = following
 
-        async def guarded_provider_body() -> AsyncIterator[MediaChunk]:
+        async def guarded_provider_body() -> AsyncGenerator[MediaChunk]:
             inner = provider_body()
             try:
                 async for chunk in inner:

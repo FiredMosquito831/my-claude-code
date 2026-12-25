@@ -280,7 +280,7 @@ class _LeasedStream:
 
 def leased_stream(
     leases: MediaLeases, inner: AsyncIterator[MediaChunk]
-) -> AsyncIterator[MediaChunk]:
+) -> _LeasedStream:
     """Hold a lease for one stream's whole life; release when it ends or closes.
 
     The wrapper passes every chunk through unchanged and closes the inner

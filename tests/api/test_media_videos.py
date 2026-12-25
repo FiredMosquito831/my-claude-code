@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from email.parser import BytesParser
 from email.policy import HTTP
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -1245,7 +1245,7 @@ def test_video_content_never_started_body_releases_pinned_lease(
         monkeypatch, tmp_path
     )
     node = registry.resolve("open_router", settings)
-    leases = node._leases
+    leases: Any = cast(Any, node)._leases
     assert leases.active == 0
 
     class FakeLease:
@@ -1259,7 +1259,7 @@ def test_video_content_never_started_body_releases_pinned_lease(
     async def run() -> None:
         lease = FakeLease()
         response = await media_video_routes._content(
-            lease, registry, video["id"], {}, "req-never-started"
+            cast(Any, lease), registry, video["id"], {}, "req-never-started"
         )
         assert isinstance(response, ManagedStreamingResponse)
         # The pinned job client's lease is held for the body's lifetime...
@@ -1300,7 +1300,7 @@ def test_video_content_bind_failure_releases_request_lease(
         monkeypatch, tmp_path
     )
     node = registry.resolve("open_router", settings)
-    leases = node._leases
+    leases: Any = cast(Any, node)._leases
     assert leases.active == 0
     released: list[str] = []
 
@@ -1336,7 +1336,7 @@ def test_video_content_bind_failure_releases_request_lease(
     async def run() -> None:
         with pytest.raises(RuntimeError, match="bind exploded"):
             await media_video_routes.video_content(
-                video["id"], request, services=FakeServices(), _auth=None
+                video["id"], request, services=cast(Any, FakeServices()), _auth=None
             )
         assert released == ["request-leases"]
         # The response that was never bound still released the media lease
@@ -1381,7 +1381,9 @@ def test_abandon_cancelled_during_tee_abort_still_releases(
 
         monkeypatch.setattr(media_video_routes.asyncio, "to_thread", slow_to_thread)
         task = asyncio.create_task(
-            media_video_routes._abandon(Download(), Tee(), release)
+            media_video_routes._abandon(
+                cast(Any, Download()), cast(Any, Tee()), release
+            )
         )
         await asyncio.wait_for(started.wait(), 2.0)
         task.cancel()
@@ -1398,7 +1400,9 @@ def test_abandon_cancelled_during_tee_abort_still_releases(
         )
         released.clear()
         with pytest.raises(OSError, match="FAKE_VALUE"):
-            await media_video_routes._abandon(Download(), RaisingTee(), release)
+            await media_video_routes._abandon(
+                cast(Any, Download()), cast(Any, RaisingTee()), release
+            )
         assert released == ["release"]
 
     asyncio.run(run())
@@ -1411,7 +1415,7 @@ def test_a_rebuild_during_the_download_body_keeps_the_pinned_key_and_bytes(
         monkeypatch, tmp_path
     )
     old_node = registry.resolve("open_router", settings)
-    old_leases = old_node._leases
+    old_leases: Any = cast(Any, old_node)._leases
     assert old_leases.active == 0
 
     class FakeLease:
@@ -1423,7 +1427,7 @@ def test_a_rebuild_during_the_download_body_keeps_the_pinned_key_and_bytes(
 
     async def run() -> None:
         response = await media_video_routes._content(
-            FakeLease(), registry, video["id"], {}, "req-rebuild-body"
+            cast(Any, FakeLease()), registry, video["id"], {}, "req-rebuild-body"
         )
         assert isinstance(response, ManagedStreamingResponse)
         assert old_leases.active == 1
@@ -1438,7 +1442,8 @@ def test_a_rebuild_during_the_download_body_keeps_the_pinned_key_and_bytes(
         assert old_leases.retired is True
         assert old_leases.closed is False
         assert old_leases.active == 1
-        body = b"".join([chunk async for chunk in response.body_iterator])
+        body_iterator: Any = response.body_iterator
+        body = b"".join([chunk async for chunk in body_iterator])
         assert body == MP4
         assert response.media_type == "video/mp4"
         content_calls = [

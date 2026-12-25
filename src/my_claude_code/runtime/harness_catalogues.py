@@ -275,7 +275,7 @@ class HarnessCatalogueFanoutPublisher:
         spec_id: str,
         path: Path,
         token: int | None,
-        write: Callable[[], None],
+        write: Callable[[], object],
     ) -> bool:
         """Run one document write while this publication is newest for *path*.
 
