@@ -1496,13 +1496,16 @@ class ProviderRuntimeManager:
         if self._refresh_task is not None and not self._refresh_task.done():
             return
         generation = self._current
-        token = self._begin_refresh_flight()
+        # R10: a flight token registered synchronously at scheduling makes the
+        # refresh visible to refresh_in_flight before the task first runs; the
+        # done callback removes it even if the task is cancelled before it
+        # starts. The sweep itself takes its own sequence token in
+        # _refresh_generation when the fetch starts.
+        scheduled = self._begin_refresh_flight()
         task = asyncio.create_task(
-            self._refresh_generation_in_background(
-                generation, only_missing=True, flight_token=token
-            )
+            self._refresh_generation_in_background(generation, only_missing=True)
         )
-        task.add_done_callback(lambda _task: self._end_refresh_flight(token))
+        task.add_done_callback(lambda _task: self._end_refresh_flight(scheduled))
         self._refresh_task = task
 
     async def refresh_model_list_cache(self) -> ProviderModelRefreshResult:
@@ -1857,13 +1860,15 @@ class ProviderRuntimeManager:
             self._trace_retired(previous, reason=reason)
 
             if background_refresh:
-                token = self._begin_refresh_flight()
+                scheduled = self._begin_refresh_flight()
                 task = asyncio.create_task(
                     self._refresh_generation_in_background(
-                        candidate, only_missing=False, flight_token=token
+                        candidate, only_missing=False
                     )
                 )
-                task.add_done_callback(lambda _task: self._end_refresh_flight(token))
+                task.add_done_callback(
+                    lambda _task: self._end_refresh_flight(scheduled)
+                )
                 self._refresh_task = task
             if previous.active_leases == 0:
                 await self._close_generation(previous, forced=False)
@@ -2025,15 +2030,10 @@ class ProviderRuntimeManager:
         only_missing: bool,
         quiet: bool = False,
         skip_provider_ids: frozenset[str] = frozenset(),
-        flight_token: int | None = None,
     ) -> ProviderModelRefreshResult:
-        # R10: the token is the refresh sequence. A task created by
-        # ``start_model_list_refresh``/``replace`` passes its token in (so the
-        # in-flight state is visible from the moment the task was created);
-        # a direct caller (the manual refresh) begins and ends its own here.
-        sequence = (
-            flight_token if flight_token is not None else self._begin_refresh_flight()
-        )
+        # R10: the flight token is this refresh's sequence, assigned when its
+        # fetch starts; a later-started refresh therefore has a higher one.
+        sequence = self._begin_refresh_flight()
         try:
             if generation.closed:
                 return ProviderModelRefreshResult()
@@ -2151,12 +2151,9 @@ class ProviderRuntimeManager:
         generation: _ProviderGeneration,
         *,
         only_missing: bool,
-        flight_token: int | None = None,
     ) -> None:
         try:
-            await self._refresh_generation(
-                generation, only_missing=only_missing, flight_token=flight_token
-            )
+            await self._refresh_generation(generation, only_missing=only_missing)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
