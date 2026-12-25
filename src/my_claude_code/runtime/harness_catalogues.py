@@ -42,11 +42,16 @@ the exercise.
 """
 
 import asyncio
+import contextlib
+import functools
+import itertools
 import json
 import os
-from collections.abc import Generator, Mapping
+import threading
+from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
@@ -99,6 +104,87 @@ from my_claude_code.config.server_urls import local_proxy_root_url
 from my_claude_code.config.settings import Settings
 from my_claude_code.providers.runtime.models_dev import pinned_models_dev_generation
 
+# ---------------------------------------------------- publication ordering --
+#
+# R20: a harness document write is a worker-thread flight that a cancelled
+# owner cannot cancel. Ordering is therefore owned by the publication, not by
+# the asyncio task that happened to start it:
+#
+# * every publication reserves a monotonically newer epoch per path it will
+#   write (the file it owns and, for a two-document harness, its sidecar); a
+#   newer publication for the same path always has a newer epoch;
+# * commits to one path are serialised by that path's own lock (never a
+#   global lock), and the epoch is re-checked under that lock immediately
+#   before the (atomic) write helper runs -- a superseded publication skips
+#   the write and logs it instead of overwriting a newer document.
+#
+# Process-local by design: independent publishers in this process (two
+# publisher instances, the no-loop synchronous path on a worker thread) share
+# this registry, while a second server process shares the user document only
+# through its own ownership rules (existing behaviour, unchanged).
+
+_EPOCH_LOCK = threading.Lock()
+_EPOCH_COUNTER = itertools.count(1)
+_LATEST_PATH_EPOCH: dict[Path, int] = {}
+_COMMIT_LOCKS_GUARD = threading.Lock()
+_PATH_COMMIT_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _reserve_publication_epochs(paths: Iterable[Path]) -> dict[Path, int]:
+    """Give each path a fresh epoch for one publication (the newest wins)."""
+
+    tokens: dict[Path, int] = {}
+    with _EPOCH_LOCK:
+        for path in paths:
+            token = next(_EPOCH_COUNTER)
+            _LATEST_PATH_EPOCH[path] = token
+            tokens[path] = token
+    return tokens
+
+
+def _epoch_is_latest(path: Path, token: int | None) -> bool:
+    if token is None:
+        return True
+    with _EPOCH_LOCK:
+        return _LATEST_PATH_EPOCH.get(path) == token
+
+
+def _path_commit_lock(path: Path) -> threading.RLock:
+    # Re-entrant: a harness's sidecar document is committed inside that same
+    # harness's primary commit window, and a test override may even resolve
+    # both to one path.
+    with _COMMIT_LOCKS_GUARD:
+        lock = _PATH_COMMIT_LOCKS.get(path)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_COMMIT_LOCKS[path] = lock
+        return lock
+
+
+async def _await_worker_flight(future: asyncio.Future[Any]) -> None:
+    """Await an off-loop publication write; cancellation waits for settlement.
+
+    R20: the worker thread cannot be cancelled. A cancelled owner must not be
+    treated as finished while its write still runs, so cancellation is held
+    here until the flight settles and is then restored to the caller.
+    """
+
+    try:
+        await asyncio.shield(future)
+        return
+    except asyncio.CancelledError as cancelled:
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if future.done() and not future.cancelled():
+            with contextlib.suppress(BaseException):
+                future.exception()
+        raise cancelled
+
 
 @dataclass(slots=True)
 class _HarnessPublication:
@@ -125,6 +211,9 @@ class HarnessCatalogueFanoutPublisher:
         #: ``harness_catalogue_path`` so every generated file stays under
         #: ``~/.mcc``.
         self._catalogue_paths = dict(catalogue_paths or {})
+        #: R20: the worker-flight future currently owned for each path, kept
+        #: referenced until it settles.
+        self._inflight: dict[Path, asyncio.Future[Any]] = {}
 
     def ensure_exists(self, runtime: RequestRuntimePort) -> None:
         """Write every MCC-owned catalogue at startup, creating what is absent."""
@@ -159,6 +248,7 @@ class HarnessCatalogueFanoutPublisher:
 
         settings = runtime.current_settings()
         proxy_root_url, targets = self._plan(settings)
+        epochs = _reserve_publication_epochs(self._target_paths(targets))
         for step in self._publish_steps(runtime, settings, proxy_root_url, targets):
             if isinstance(step, _HarnessPublication):
                 self._publish_one(
@@ -167,20 +257,59 @@ class HarnessCatalogueFanoutPublisher:
                     step.models,
                     step.proxy_root_url,
                     step.settings,
+                    epochs=epochs,
                 )
+
+    def _target_paths(self, targets: list[tuple[HarnessSpec, Path]]) -> list[Path]:
+        """Every primary document path one publication may write.
+
+        The bundle's second document (aider's sidecar) is written inside its
+        harness's own commit window, so the harness's primary path serialises
+        and orders that pair too; it needs no channel of its own.
+        """
+
+        return [path for _spec, path in targets]
+
+    def _commit_document(
+        self,
+        spec_id: str,
+        path: Path,
+        token: int | None,
+        write: Callable[[], None],
+    ) -> bool:
+        """Run one document write while this publication is newest for *path*.
+
+        The per-path lock serialises in-process commits to that file; the
+        epoch is checked while holding it, right before the atomic write helper
+        runs. A superseded publication skips the write and says so (R20).
+        """
+
+        with _path_commit_lock(path):
+            if not _epoch_is_latest(path, token):
+                logger.info(
+                    "Harness catalogue publication superseded; skipping stale "
+                    "write: harness={} path={}",
+                    spec_id,
+                    path,
+                )
+                return False
+            write()
+            return True
 
     async def _publish_sliced(self, runtime: RequestRuntimePort) -> None:
         # Settings first: a merge target's write is gated on whether the file
         # already names *this* server, which is a read of the user's document.
         # Both that check and every per-harness document read/write run on a
-        # worker thread here (F-SW-7 / R15): one ``asyncio.to_thread`` per
-        # harness, a loop turn after each, so a slow or shared config file
-        # cannot hold the event loop -- and the documents are still written
-        # one at a time, in registry order, byte for byte as before.
+        # worker thread here (F-SW-7 / R15): one worker flight per harness, a
+        # loop turn after each, so a slow or shared config file cannot hold the
+        # event loop -- and the documents are still written one at a time, in
+        # registry order, byte for byte as before.
         settings = runtime.current_settings()
         proxy_root_url, targets = await asyncio.to_thread(self._plan, settings)
         if not targets:
             return
+        epochs = _reserve_publication_epochs(self._target_paths(targets))
+        loop = asyncio.get_running_loop()
         steps = self._publish_steps(runtime, settings, proxy_root_url, targets)
         try:
             while True:
@@ -189,14 +318,24 @@ class HarnessCatalogueFanoutPublisher:
                 except StopIteration:
                     return
                 if isinstance(step, _HarnessPublication):
-                    await asyncio.to_thread(
-                        self._publish_one,
-                        step.spec,
-                        step.path,
-                        step.models,
-                        step.proxy_root_url,
-                        step.settings,
+                    future = loop.run_in_executor(
+                        None,
+                        functools.partial(
+                            self._publish_one,
+                            step.spec,
+                            step.path,
+                            step.models,
+                            step.proxy_root_url,
+                            step.settings,
+                            epochs=epochs,
+                        ),
                     )
+                    self._inflight[step.path] = future
+                    try:
+                        await _await_worker_flight(future)
+                    finally:
+                        if self._inflight.get(step.path) is future:
+                            del self._inflight[step.path]
                 await asyncio.sleep(0)
         finally:
             # A cancelled publication must run the generator's own cleanup --
@@ -339,10 +478,13 @@ class HarnessCatalogueFanoutPublisher:
         models: tuple[CatalogueModel, ...],
         proxy_root_url: str,
         settings: Settings,
+        *,
+        epochs: Mapping[Path, int] | None = None,
     ) -> None:
         catalogue = spec.catalogue
         if catalogue is None:
             return
+        token = None if epochs is None else epochs.get(path)
         try:
             document, defaulted = serialise(catalogue.format_id, models)
             # Before the branch, not inside one: the harness-id sentinel can
@@ -384,24 +526,32 @@ class HarnessCatalogueFanoutPublisher:
                     # The token is passed rather than resolved inside the
                     # engine so this write and the launcher's cannot disagree
                     # about which settings object they mean (8.20.3).
-                    configure_owned_block(
-                        merge=merge,
-                        path=path,
-                        document=document,
-                        proxy_root_url=proxy_root_url,
-                        subject=spec.id,
-                        claim=False,
-                        proxy_token=settings.anthropic_auth_token,
-                    )
+                    def _write_merge_preserve() -> None:
+                        configure_owned_block(
+                            merge=merge,
+                            path=path,
+                            document=document,
+                            proxy_root_url=proxy_root_url,
+                            subject=spec.id,
+                            claim=False,
+                            proxy_token=settings.anthropic_auth_token,
+                        )
+
+                    self._commit_document(spec.id, path, token, _write_merge_preserve)
                 else:
-                    merge_owned_block(
-                        path=path,
-                        owned_key_path=merge.owned_key_path,
-                        block=with_base_url(
-                            owned_block(document, merge.owned_key_path), proxy_root_url
-                        ),
-                        backup_suffix=merge.backup_suffix,
+                    block = with_base_url(
+                        owned_block(document, merge.owned_key_path), proxy_root_url
                     )
+
+                    def _write_merge() -> None:
+                        merge_owned_block(
+                            path=path,
+                            owned_key_path=merge.owned_key_path,
+                            block=block,
+                            backup_suffix=merge.backup_suffix,
+                        )
+
+                    self._commit_document(spec.id, path, token, _write_merge)
             elif catalogue.document_format == "toml":
                 # Kimi Code's ``config.toml`` is the one generated document
                 # that is not JSON, and the one whose provider block carries
@@ -410,12 +560,19 @@ class HarnessCatalogueFanoutPublisher:
                 # provider type entirely. The file is MCC's own, under
                 # ``~/.mcc`` beside the ``.env`` that already holds the same
                 # value; nothing is written into a file the user owns.
-                write_toml_document_atomically_if_changed(
+                toml_document = with_kimi_credentials(
+                    document,
+                    proxy_root_url=proxy_root_url,
+                    api_key=proxy_auth_token(settings.anthropic_auth_token),
+                )
+                self._commit_document(
+                    spec.id,
                     path,
-                    with_kimi_credentials(
-                        document,
-                        proxy_root_url=proxy_root_url,
-                        api_key=proxy_auth_token(settings.anthropic_auth_token),
+                    token,
+                    functools.partial(
+                        write_toml_document_atomically_if_changed,
+                        path,
+                        toml_document,
                     ),
                 )
             else:
@@ -454,8 +611,15 @@ class HarnessCatalogueFanoutPublisher:
                     # Cline discards the whole file on any unrecognised root
                     # key, so MCC's bookkeeping never reaches disk.
                     document = strip_mcc_keys(document)
-                write_json_document_atomically_if_changed(path, document)
-                self._publish_sidecar(catalogue, models)
+
+                def _write_json() -> None:
+                    write_json_document_atomically_if_changed(path, document)
+                    # Aider's second document is part of the same harness
+                    # commit window, so the harness's primary epoch/path lock
+                    # orders and serialises the pair too.
+                    self._publish_sidecar(catalogue, models, spec_id=spec.id)
+
+                self._commit_document(spec.id, path, token, _write_json)
         except Exception as exc:
             logger.warning(
                 "Harness catalogue publication failed: harness={} exc_type={}",
@@ -471,7 +635,11 @@ class HarnessCatalogueFanoutPublisher:
             )
 
     def _publish_sidecar(
-        self, catalogue: HarnessCatalogue, models: tuple[CatalogueModel, ...]
+        self,
+        catalogue: HarnessCatalogue,
+        models: tuple[CatalogueModel, ...],
+        *,
+        spec_id: str = "",
     ) -> None:
         """Write the second document, for the one harness that reads two."""
 
@@ -480,8 +648,14 @@ class HarnessCatalogueFanoutPublisher:
         sidecar = serialise_sidecar(catalogue.format_id, models)
         if sidecar is None:
             return
-        write_json_document_atomically_if_changed(
-            harness_catalogue_path(catalogue.sidecar_filename), sidecar
+        sidecar_path = harness_catalogue_path(catalogue.sidecar_filename)
+        self._commit_document(
+            spec_id or catalogue.sidecar_filename,
+            sidecar_path,
+            None,
+            functools.partial(
+                write_json_document_atomically_if_changed, sidecar_path, sidecar
+            ),
         )
 
     def _path_for(self, spec: HarnessSpec) -> Path | None:
