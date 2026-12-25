@@ -63,7 +63,7 @@ rather than dressed up. What it changes today is that such a model is
 """
 
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -79,6 +79,7 @@ from my_claude_code.core.anthropic.openai_tool_names import (
     OPENAI_TOOL_NAME_MAX_LENGTH,
     OpenAIToolNameCodec,
 )
+from my_claude_code.core.async_iterators import try_close_async_iterator
 from my_claude_code.core.client_fingerprint import current_fingerprint
 from my_claude_code.core.failures import ExecutionFailure
 from my_claude_code.core.reasoning import ReasoningPolicy
@@ -444,6 +445,21 @@ class MessagesTransport:
             dedicated_session=self._session_identity,
         )
 
+    def _affinity_step_scope(
+        self, affinity_policy: RequestAffinityPolicy | None
+    ) -> AbstractContextManager[None]:
+        """One fresh per-step policy scope for the Messages stream (R01).
+
+        A ``ContextVar`` token is single-use and may only be reset in the
+        context that set it, so every step of the stream enters its own scope
+        and closes it in the same task (``_stream_with_recovery``). Nothing is
+        scoped when the caller passed no policy, which is what the previous
+        single ``policy_scope`` did.
+        """
+        if affinity_policy is None:
+            return nullcontext()
+        return affinity_policy_scope(self._provider_id, affinity_policy)
+
     def _no_offer_override(self, error: Exception) -> ExecutionFailure | None:
         """Agree with the door about the one 402 that is not out of credits."""
 
@@ -613,26 +629,36 @@ class MessagesTransport:
                 # R7b: the request-aware header hook runs inside the policy
                 # scope the logical request already resolved, so the Messages
                 # surface does not stat the policy store again per attempt.
-                policy_scope = (
-                    affinity_policy_scope(self._provider_id, affinity_policy)
-                    if affinity_policy is not None
-                    else nullcontext()
+                # R01: the scope is per step, not held across the yields --
+                # with keepalives off the first step runs in the handler's
+                # task and every later step in the streaming response's own
+                # task, and a token may only be reset where it was set.
+                stream = self._provider.stream_response(
+                    current,
+                    input_tokens,
+                    request_id=request_id,
+                    reasoning=reasoning,
+                    wire_surface=surface_label,
+                    tool_names=codec,
                 )
-                with policy_scope:
-                    stream = self._provider.stream_response(
-                        current,
-                        input_tokens,
-                        request_id=request_id,
-                        reasoning=reasoning,
-                        wire_surface=surface_label,
-                        tool_names=codec,
-                    )
-                    async for event in stream:
+                iterator = aiter(stream)
+                try:
+                    while True:
+                        with self._affinity_step_scope(affinity_policy):
+                            try:
+                                event = await anext(iterator)
+                            except StopAsyncIteration:
+                                break
                         if not committed:
                             committed = True
                             for learned in pending:
                                 self._remember(current, learned)
                         yield event
+                finally:
+                    # ``async for`` does not close what it iterates: the
+                    # provider stream under it has to be closed here, in the
+                    # task that resumed this generator.
+                    await try_close_async_iterator(stream)
                 return
             except Exception as error:
                 if committed:

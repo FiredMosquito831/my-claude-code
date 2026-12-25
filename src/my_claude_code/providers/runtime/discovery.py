@@ -407,10 +407,13 @@ class ProviderModelDiscovery:
         # A timer-driven sweep says nothing per provider unless the set moved.
         self._quiet = quiet
 
-    async def warm_referenced_model_cache(self) -> ProviderModelRefreshResult:
+    async def warm_referenced_model_cache(
+        self, *, accept_provider: Callable[[str], bool] | None = None
+    ) -> ProviderModelRefreshResult:
         """Synchronously cache model metadata for routed providers."""
         return await self._refresh_model_infos(
-            tuple(referenced_provider_ids(self._settings))
+            tuple(referenced_provider_ids(self._settings)),
+            accept_provider=accept_provider,
         )
 
     def sweep_provider_ids(
@@ -450,19 +453,28 @@ class ProviderModelDiscovery:
         *,
         only_missing: bool = False,
         skip_provider_ids: frozenset[str] = frozenset(),
+        accept_provider: Callable[[str], bool] | None = None,
     ) -> ProviderModelRefreshResult:
         """Best-effort refresh of model lists for usable providers."""
 
         return await self._refresh_model_infos(
             self.sweep_provider_ids(
                 only_missing=only_missing, skip_provider_ids=skip_provider_ids
-            )
+            ),
+            accept_provider=accept_provider,
         )
 
-    async def refresh_provider(self, provider_id: str) -> ProviderModelRefreshResult:
+    async def refresh_provider(
+        self,
+        provider_id: str,
+        *,
+        accept_provider: Callable[[str], bool] | None = None,
+    ) -> ProviderModelRefreshResult:
         """Refresh exactly one dynamically changed provider."""
 
-        return await self._refresh_model_infos((provider_id,))
+        return await self._refresh_model_infos(
+            (provider_id,), accept_provider=accept_provider
+        )
 
     async def fetch_model_lists(
         self, provider_ids: tuple[str, ...]
@@ -530,9 +542,20 @@ class ProviderModelDiscovery:
         )
 
     async def cache_fetched_model_lists(
-        self, fetched: FetchedModelLists
+        self,
+        fetched: FetchedModelLists,
+        *,
+        accept_provider: Callable[[str], bool] | None = None,
     ) -> ProviderModelRefreshResult:
-        """Enrich and cache what :meth:`fetch_model_lists` fetched."""
+        """Enrich and cache what :meth:`fetch_model_lists` fetched.
+
+        ``accept_provider`` is the owner's freshness check (R10): asked for a
+        provider immediately before its outcome is cached or its failure
+        recorded, and asked again after the per-provider yield right before
+        the synchronous cache write, so a result a later-started refresh has
+        already superseded is skipped -- never cached, recorded, or reported
+        as refreshed or failed.
+        """
 
         refreshed_provider_ids: list[str] = []
         failed_provider_ids: list[str] = []
@@ -540,6 +563,8 @@ class ProviderModelDiscovery:
         for outcome in fetched.outcomes:
             provider_id = outcome.provider_id
             if outcome.failure is not None or outcome.listing is None:
+                if accept_provider is not None and not accept_provider(provider_id):
+                    continue
                 if outcome.failure is not None:
                     failures.append(outcome.failure)
                 failed_provider_ids.append(provider_id)
@@ -550,6 +575,8 @@ class ProviderModelDiscovery:
             # the loop back between them rather than publish all of them in
             # one uninterruptible block.
             await asyncio.sleep(0)
+            if accept_provider is not None and not accept_provider(provider_id):
+                continue
             try:
                 await cache_enriched_model_infos(
                     provider_id,
@@ -571,10 +598,14 @@ class ProviderModelDiscovery:
         )
 
     async def _refresh_model_infos(
-        self, provider_ids: tuple[str, ...]
+        self,
+        provider_ids: tuple[str, ...],
+        *,
+        accept_provider: Callable[[str], bool] | None = None,
     ) -> ProviderModelRefreshResult:
         return await self.cache_fetched_model_lists(
-            await self.fetch_model_lists(provider_ids)
+            await self.fetch_model_lists(provider_ids),
+            accept_provider=accept_provider,
         )
 
     def _record_discovery_failure(

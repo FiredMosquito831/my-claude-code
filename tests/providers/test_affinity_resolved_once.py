@@ -257,3 +257,42 @@ def test_the_surface_scope_answers_with_the_resolved_policy_without_reading(
     assert calls["n"] == 2
     assert "X-Next-Aff" in headers_after
     assert "X-Scoped-Aff" not in headers_after
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "door"),
+    [("commandcode", "messages"), ("commandcode", "messages-transport")],
+)
+def test_per_step_scope_headers_equal_the_resolved_policy_on_and_off(
+    monkeypatch: pytest.MonkeyPatch, provider_id: str, door: str
+) -> None:
+    """R01 header equality, policy enabled and disabled.
+
+    The same request captured with the policy stored and with the store empty:
+    every header and body byte is identical except the one affinity header the
+    resolved policy adds (the deterministic digest), and the Messages surface
+    still adds no body field. The per-step scope answers with the same one
+    resolved policy, so the capture is the one the whole-request scope produced
+    on both sides of the change; a store read per step would also fail the
+    single-read count.
+    """
+    save_affinity_policies({})
+    disabled = asyncio.run(wire._capture(provider_id, door, preflight=True))
+    _store_policies()
+    calls = _count_reads(monkeypatch)
+    enabled = asyncio.run(wire._capture(provider_id, door, preflight=True))
+    assert calls["n"] == 1
+    assert len(enabled) == len(disabled) == 1
+    off_headers = {k.lower(): v for k, v in disabled[0]["headers"].items()}
+    on_headers = {k.lower(): v for k, v in enabled[0]["headers"].items()}
+    expected = (
+        "mcc-aff-"
+        + hashlib.sha256(
+            ("mcc:cache-affinity:v1:header:" + str(wire.ROOT_SESSION)).encode()
+        ).hexdigest()[:32]
+    )
+    assert on_headers.pop("x-cc-aff", None) == expected
+    assert on_headers == off_headers
+    assert enabled[0]["path"] == disabled[0]["path"]
+    assert enabled[0]["raw_body"] == disabled[0]["raw_body"]
+    assert "cc_aff_key" not in enabled[0]["json"]

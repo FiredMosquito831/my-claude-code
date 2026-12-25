@@ -9,23 +9,27 @@ for the first one while the SDK was cold, and every request that arrived in
 that window waited for the loop.
 
 The construction now runs in a worker thread (``asyncio.to_thread``). The part
-that needs care is cancellation. Cancelling the awaiting coroutine does *not*
-stop a thread already inside ``create_provider``; the provider lands in the
-generation's runtime when the worker returns, whatever the task's state. If
-the sweep dropped its generation lease at the instant of cancellation, a
-replaced (retired) generation could be cleaned up while that worker still
-inserted its provider into it -- an abandoned task mutating a retired
-generation (owner Q7).
+that needs care is ownership across cancellation. Cancelling the awaiting
+coroutine does *not* stop a thread already inside ``create_provider``, nor one
+still queued in the executor; the provider lands in the generation's runtime
+when the worker returns, whatever the task's state.
 
-So a cancelled await waits for the worker to land before the ``CancelledError``
-is propagated. The sweep (or validator) holds a generation lease for its whole
-run, and that lease is what keeps the generation out of cleanup until the
-provider has been published into it; cleanup then closes every provider the
-generation holds, including that one, exactly once. During a stop the wait is
-bounded by the shared stop deadline: a worker still running past it is logged,
-and the lease that task still holds keeps the generation unclosed (the
-shutdown reports itself incomplete and stays retryable -- the same contract
-:meth:`ProviderRuntimeManager._drain` has).
+R04: the runtime counts its own in-flight constructions
+(``ProviderRuntime.resolve_provider``): while one is pending the generation's
+lease is not released and its cleanup does not run, and a construction that
+finishes late on a closed runtime is never published and is closed exactly
+once by the runtime's late closer. A worker still queued when its generation
+closes constructs nothing on landing (the closed runtime refuses it).
+
+Without a stop request a cancelled await keeps waiting for the worker to land
+before the ``CancelledError`` is propagated. During a stop the wait is bounded
+by the shared stop deadline: a worker still running past it is logged and the
+``CancelledError`` is raised at once (the stop never hangs). The caller's
+``finally`` releases its lease, but the runtime's pending-flight accounting
+keeps the generation owned; ``ProviderRuntimeManager.close()`` reports the
+shutdown incomplete and stays retryable, and the landing flight closes the
+retired generation (the same contract :meth:`ProviderRuntimeManager._drain`
+has).
 """
 
 import asyncio
@@ -75,7 +79,8 @@ async def resolve_provider_off_loop[T](
                     worker.exception()
                 logger.warning(
                     "Provider construction for {} did not finish within the "
-                    "graceful shutdown budget; its generation lease is still held.",
+                    "graceful shutdown budget; its generation stays owned until "
+                    "the worker lands.",
                     provider_id,
                 )
                 raise asyncio.CancelledError from None

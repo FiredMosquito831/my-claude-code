@@ -159,9 +159,13 @@ _PREFLIGHT_AFFINITY: ContextVar[tuple[int, str, RequestAffinityPolicy] | None] =
 )
 
 #: The policy of the logical request a per-request surface hook runs for (the
-#: Messages surface header hook, CommandCode's native Messages hook). Nested
-#: scopes restore their outer token, so concurrent tasks and interleaved
-#: streams never share an answer.
+#: Messages surface header hook, CommandCode's native Messages hook). Every
+#: step of a stream enters its own scope around a single ``anext`` and resets
+#: it in the same task; the token is never held across a ``yield`` (R01: a
+#: ``ContextVar`` token may only be reset in the context that set it, and with
+#: keepalives off the first step runs in the handler's task while the rest run
+#: in the streaming response's child task). Nested scopes restore their outer
+#: token, so concurrent tasks and interleaved streams never share an answer.
 _ACTIVE_AFFINITY: ContextVar[tuple[str, RequestAffinityPolicy] | None] = ContextVar(
     "mcc_active_affinity_policy", default=None
 )
@@ -196,7 +200,13 @@ def take_request_affinity_policy(
 def affinity_policy_scope(
     provider_id: str, policy: RequestAffinityPolicy
 ) -> Iterator[None]:
-    """Answer :func:`current_request_affinity_policy` with ``policy`` here."""
+    """Answer :func:`current_request_affinity_policy` with ``policy`` here.
+
+    Enter and leave this inside one task, around one awaited step of the
+    stream (R01). The token belongs to the context that set it, so the scope
+    must never be held across a ``yield`` that another task resumes -- the
+    wrapper generators open a fresh scope for each ``anext`` instead.
+    """
     token = _ACTIVE_AFFINITY.set((provider_id, policy))
     try:
         yield

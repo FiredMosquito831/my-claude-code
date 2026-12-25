@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -375,3 +376,189 @@ def test_a_fresh_process_imports_the_closure_once_and_never_races_client_models(
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
     assert completed.stdout.strip() == "OK 6"
+
+
+# --------------------------------------------------------------------------
+# R03: the owner outlives its waiter, and a start failure is retryable
+# --------------------------------------------------------------------------
+
+
+async def _wait_for_event(event: threading.Event, timeout: float = 5.0) -> None:
+    """Wait for a worker-set Event without queueing on the default executor."""
+    deadline = time.monotonic() + timeout
+    while not event.is_set():
+        if time.monotonic() >= deadline:
+            raise AssertionError("the worker event was not set in time")
+        await asyncio.sleep(0.002)
+
+
+def _sync_truth_in_thread() -> list[bool]:
+    results: list[bool] = []
+    thread = threading.Thread(
+        target=lambda: results.append(openai_sdk.ensure_openai_sdk_sync()),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive(), "the sync caller is still blocked"
+    return results
+
+
+@pytest.mark.asyncio
+async def test_a_queued_owner_cancelled_before_its_worker_starts_still_settles_later_callers(
+    monkeypatch, fresh_sdk_state
+) -> None:
+    """A saturated executor + a cancellation while queued must not strand."""
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def occupy() -> None:
+        entered.set()
+        assert release.wait(timeout=10.0)
+
+    def fake_import() -> None:
+        calls.append(threading.get_ident())
+
+    monkeypatch.setattr(openai_sdk, "_import_closure", fake_import)
+    occupied = loop.run_in_executor(None, occupy)
+    await _wait_for_event(entered)
+    owner = asyncio.create_task(openai_sdk.ensure_openai_sdk())
+    for _ in range(500):
+        if openai_sdk._OWNER_CLAIMED:
+            break
+        await asyncio.sleep(0.002)
+    assert openai_sdk._OWNER_CLAIMED is True
+    # The work item is queued behind the blocker, not started.
+    assert calls == []
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    release.set()
+    await occupied
+    assert await asyncio.wait_for(openai_sdk.ensure_openai_sdk(), timeout=5.0) is True
+    assert _sync_truth_in_thread() == [True]
+    assert len(calls) == 1
+    pool.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_owner_before_submit_never_strands_sync_callers(
+    monkeypatch, fresh_sdk_state
+) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(
+        openai_sdk, "_import_closure", lambda: calls.append(threading.get_ident())
+    )
+    owner = asyncio.create_task(openai_sdk.ensure_openai_sdk())
+    owner.cancel()  # cancelled before its first step: nothing claimed or queued
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert calls == []
+    assert openai_sdk._OWNER_CLAIMED is False
+    assert _sync_truth_in_thread() == [True]
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_import_that_raises_after_the_owner_was_cancelled_still_settles_everyone(
+    monkeypatch, fresh_sdk_state
+) -> None:
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def occupy() -> None:
+        entered.set()
+        assert release.wait(timeout=10.0)
+
+    def failing_import() -> None:
+        calls.append(threading.get_ident())
+        raise ImportError("openai is not installed")
+
+    monkeypatch.setattr(openai_sdk, "_import_closure", failing_import)
+    occupied = loop.run_in_executor(None, occupy)
+    await _wait_for_event(entered)
+    owner = asyncio.create_task(openai_sdk.ensure_openai_sdk())
+    for _ in range(500):
+        if openai_sdk._OWNER_CLAIMED:
+            break
+        await asyncio.sleep(0.002)
+    assert openai_sdk._OWNER_CLAIMED is True
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    release.set()
+    await occupied
+    assert _sync_truth_in_thread() == [False]
+    assert await asyncio.wait_for(openai_sdk.ensure_openai_sdk(), timeout=5.0) is False
+    assert len(calls) == 1
+    pool.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_waiter_does_not_remove_the_owners_settlement(
+    monkeypatch, fresh_sdk_state
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def fake_import() -> None:
+        calls.append(threading.get_ident())
+        started.set()
+        assert release.wait(timeout=10.0)
+
+    monkeypatch.setattr(openai_sdk, "_import_closure", fake_import)
+    owner = asyncio.create_task(openai_sdk.ensure_openai_sdk())
+    await _wait_for_event(started)
+    doomed = asyncio.create_task(openai_sdk.ensure_openai_sdk())
+    keeper = asyncio.create_task(openai_sdk.ensure_openai_sdk())
+    for _ in range(500):
+        if len(openai_sdk._WAITERS) >= 3:
+            break
+        await asyncio.sleep(0.002)
+    assert len(openai_sdk._WAITERS) == 3
+    doomed.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await doomed
+    # The cancelled waiter removed only its own entry: the owner's and the
+    # keeper's wait are still registered and still receive the settlement.
+    assert len(openai_sdk._WAITERS) == 2
+    release.set()
+    assert await asyncio.wait_for(owner, timeout=5.0) is True
+    assert await asyncio.wait_for(keeper, timeout=5.0) is True
+    assert len(calls) == 1
+    assert openai_sdk._WAITERS == []
+
+
+@pytest.mark.asyncio
+async def test_an_owner_that_cannot_start_releases_the_claim_for_a_later_attempt(
+    monkeypatch, fresh_sdk_state
+) -> None:
+    """Executor shutdown before submit: wake waiters False, release ownership."""
+    loop = asyncio.get_running_loop()
+    closed_pool = ThreadPoolExecutor(max_workers=1)
+    closed_pool.shutdown(wait=True)
+    loop.set_default_executor(closed_pool)
+    calls: list[int] = []
+    monkeypatch.setattr(
+        openai_sdk, "_import_closure", lambda: calls.append(threading.get_ident())
+    )
+    # The owner cannot be submitted: every waiter wakes with False and the
+    # claim is released, so a later caller is not stranded by the failed start.
+    assert await asyncio.wait_for(openai_sdk.ensure_openai_sdk(), timeout=5.0) is False
+    assert openai_sdk._OWNER_CLAIMED is False
+    assert openai_sdk._DONE.is_set() is False
+    assert calls == []
+    worker = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(worker)
+    assert await asyncio.wait_for(openai_sdk.ensure_openai_sdk(), timeout=5.0) is True
+    assert len(calls) == 1
+    worker.shutdown(wait=True)

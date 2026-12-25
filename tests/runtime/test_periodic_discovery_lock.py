@@ -205,3 +205,279 @@ async def test_a_periodic_tick_skips_while_the_background_sweep_is_running(
     assert refresh_task is not None
     await refresh_task
     await manager.close()
+
+
+# --------------------------------------------------------------------------
+# R10: per-provider refresh ordering and per-flight in-flight state
+# --------------------------------------------------------------------------
+
+STALE = frozenset({ProviderModelInfo("stale-model")})
+NEWER = frozenset({ProviderModelInfo("new-model"), ProviderModelInfo("extra-model")})
+STALE_IDS = frozenset({"stale-model"})
+NEWER_IDS = frozenset({"new-model", "extra-model"})
+
+
+class SequenceListingRuntime(ProviderRuntime):
+    """Lists STALE for the first (gated) call, NEWER for every call after."""
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self.entered = asyncio.Event()
+        self.gate = asyncio.Event()
+        self.calls = 0
+        self.cleanup_calls = 0
+        self.provider = MagicMock()
+        self.provider.list_model_infos = AsyncMock(side_effect=self._list_model_infos)
+        self.provider.cleanup = AsyncMock()
+
+    async def _list_model_infos(self) -> frozenset[ProviderModelInfo]:
+        self.calls += 1
+        if self.calls == 1:
+            self.entered.set()
+            await self.gate.wait()
+            return STALE
+        return NEWER
+
+    def is_cached(self, provider_id: str) -> bool:
+        return False
+
+    def resolve_provider(self, provider_id: str) -> BaseProvider:
+        return cast(BaseProvider, self.provider)
+
+    async def cleanup(self) -> None:
+        self.cleanup_calls += 1
+        await self.provider.cleanup()
+
+
+class SequenceRuntimeFactory:
+    def __init__(self) -> None:
+        self.runtimes: list[SequenceListingRuntime] = []
+
+    def __call__(self, settings: Settings) -> ProviderRuntime:
+        runtime = SequenceListingRuntime(settings)
+        self.runtimes.append(runtime)
+        return runtime
+
+
+@pytest.mark.asyncio
+async def test_a_manual_refresh_in_the_same_generation_is_not_overwritten_by_a_stale_periodic_result() -> (
+    None
+):
+    factory = SequenceRuntimeFactory()
+    publisher = RecordingPublisher()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"),
+        runtime_factory=factory,
+        model_catalog_publisher=publisher,
+    )
+    runtime = factory.runtimes[0]
+    sweep = asyncio.create_task(manager.refresh_model_list_cache_periodic())
+    await asyncio.wait_for(runtime.entered.wait(), timeout=5.0)
+
+    manual = await asyncio.wait_for(manager.refresh_model_list_cache(), timeout=5.0)
+    assert manual.refreshed_provider_ids == ("nvidia_nim",)
+    assert manager.cached_model_ids() == {"nvidia_nim": NEWER_IDS}
+    events_after_manual = list(publisher.events)
+    assert events_after_manual
+
+    runtime.gate.set()
+    stale = await asyncio.wait_for(sweep, timeout=5.0)
+    assert stale.refreshed_provider_ids == ()
+    assert stale.failed_provider_ids == ()
+    # The newer same-generation result survives the stale periodic sweep.
+    assert manager.cached_model_ids() == {"nvidia_nim": NEWER_IDS}
+    assert publisher.events == events_after_manual
+
+    from my_claude_code.runtime.catalogue_store import (
+        catalogue_scope_key,
+        read_stored_catalogue,
+    )
+
+    stored = read_stored_catalogue(
+        catalogue_scope_key(manager._model_cache.cached_scope())
+    )
+    assert stored is not None
+    catalogues, _written_at = stored
+    assert {info.model_id for info in catalogues["nvidia_nim"]} == set(NEWER_IDS)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_targeted_provider_refresh_is_not_overwritten_by_an_inflight_periodic_sweep() -> (
+    None
+):
+    factory = SequenceRuntimeFactory()
+    publisher = RecordingPublisher()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"),
+        runtime_factory=factory,
+        model_catalog_publisher=publisher,
+    )
+    runtime = factory.runtimes[0]
+    sweep = asyncio.create_task(manager.refresh_model_list_cache_periodic())
+    await asyncio.wait_for(runtime.entered.wait(), timeout=5.0)
+
+    targeted = await asyncio.wait_for(
+        manager.refresh_provider_models("nvidia_nim"), timeout=5.0
+    )
+    assert targeted.refreshed_provider_ids == ("nvidia_nim",)
+    assert manager.cached_model_ids() == {"nvidia_nim": NEWER_IDS}
+    events_after_targeted = list(publisher.events)
+    # A targeted refresh_providers call skips while the periodic sweep is in
+    # flight (its flight token is still active).
+    assert (
+        await manager.refresh_providers(("nvidia_nim",))
+    ).refreshed_provider_ids == ()
+
+    runtime.gate.set()
+    stale = await asyncio.wait_for(sweep, timeout=5.0)
+    assert stale.refreshed_provider_ids == ()
+    assert manager.cached_model_ids() == {"nvidia_nim": NEWER_IDS}
+    assert publisher.events == events_after_targeted
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_finishing_one_refresh_does_not_clear_another_refreshs_in_flight_state() -> (
+    None
+):
+    factory = SequenceRuntimeFactory()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"), runtime_factory=factory
+    )
+    runtime = factory.runtimes[0]
+    sweep = asyncio.create_task(manager.refresh_model_list_cache_periodic())
+    await asyncio.wait_for(runtime.entered.wait(), timeout=5.0)
+    assert manager.refresh_in_flight is True
+
+    manual = await asyncio.wait_for(manager.refresh_model_list_cache(), timeout=5.0)
+    assert manual.refreshed_provider_ids == ("nvidia_nim",)
+    # The manual refresh finished; the periodic sweep's own flight token is
+    # still present, so the manager still reports a refresh in flight and the
+    # tick / targeted entry points still skip.
+    assert manager.refresh_in_flight is True
+    assert (
+        await manager.refresh_model_list_cache_periodic()
+    ).refreshed_provider_ids == ()
+    assert (
+        await manager.refresh_providers(("nvidia_nim",))
+    ).refreshed_provider_ids == ()
+
+    runtime.gate.set()
+    assert (await asyncio.wait_for(sweep, timeout=5.0)).refreshed_provider_ids == ()
+    assert manager.refresh_in_flight is False
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_periodic_tick_started_during_a_manual_refresh_is_skipped() -> None:
+    factory = SequenceRuntimeFactory()
+    manager = ProviderRuntimeManager(
+        _settings("nvidia_nim/one"), runtime_factory=factory
+    )
+    runtime = factory.runtimes[0]
+    manual_task = asyncio.create_task(manager.refresh_model_list_cache())
+    await asyncio.wait_for(runtime.entered.wait(), timeout=5.0)
+    assert manager.refresh_in_flight is True
+
+    tick = await asyncio.wait_for(
+        manager.refresh_model_list_cache_periodic(), timeout=5.0
+    )
+    assert tick.refreshed_provider_ids == ()
+    assert not manual_task.done()
+
+    runtime.gate.set()
+    manual = await asyncio.wait_for(manual_task, timeout=5.0)
+    assert manual.refreshed_provider_ids == ("nvidia_nim",)
+    assert manager.cached_model_ids() == {"nvidia_nim": STALE_IDS}
+    await manager.close()
+
+
+class PerProviderRuntime(ProviderRuntime):
+    """Distinct listing per provider; nvidia_nim's first call is gated."""
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self.entered = asyncio.Event()
+        self.gate = asyncio.Event()
+        self.calls: dict[str, int] = {}
+        self.providers: dict[str, MagicMock] = {}
+        self.cleanup_calls = 0
+
+    def _provider_for(self, provider_id: str) -> MagicMock:
+        provider = self.providers.get(provider_id)
+        if provider is None:
+            provider = MagicMock()
+            provider.cleanup = AsyncMock()
+
+            async def _listing() -> frozenset[ProviderModelInfo]:
+                return await self._list_model_infos(provider_id)
+
+            provider.list_model_infos = AsyncMock(side_effect=_listing)
+            self.providers[provider_id] = provider
+        return provider
+
+    async def _list_model_infos(self, provider_id: str) -> frozenset[ProviderModelInfo]:
+        count = self.calls.get(provider_id, 0) + 1
+        self.calls[provider_id] = count
+        if provider_id == "nvidia_nim":
+            if count == 1:
+                self.entered.set()
+                await self.gate.wait()
+                return frozenset({ProviderModelInfo("stale-nim")})
+            return frozenset(
+                {ProviderModelInfo("new-nim"), ProviderModelInfo("extra-nim")}
+            )
+        return frozenset({ProviderModelInfo(f"{provider_id}-listed")})
+
+    def is_cached(self, provider_id: str) -> bool:
+        return False
+
+    def resolve_provider(self, provider_id: str) -> BaseProvider:
+        return cast(BaseProvider, self._provider_for(provider_id))
+
+    async def cleanup(self) -> None:
+        self.cleanup_calls += 1
+        for provider in self.providers.values():
+            await provider.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_disjoint_provider_in_a_stale_periodic_sweep_is_still_published() -> (
+    None
+):
+    runtimes: list[PerProviderRuntime] = []
+
+    def factory(settings: Settings) -> ProviderRuntime:
+        runtime = PerProviderRuntime(settings)
+        runtimes.append(runtime)
+        return runtime
+
+    settings = _settings("nvidia_nim/one").model_copy(
+        update={"groq_api_key": "test-key"}
+    )
+    publisher = RecordingPublisher()
+    manager = ProviderRuntimeManager(
+        settings, runtime_factory=factory, model_catalog_publisher=publisher
+    )
+    runtime = runtimes[0]
+    sweep = asyncio.create_task(manager.refresh_model_list_cache_periodic())
+    await asyncio.wait_for(runtime.entered.wait(), timeout=5.0)
+
+    targeted = await asyncio.wait_for(
+        manager.refresh_provider_models("nvidia_nim"), timeout=5.0
+    )
+    assert targeted.refreshed_provider_ids == ("nvidia_nim",)
+    newer = frozenset({"new-nim", "extra-nim"})
+    assert manager.cached_model_ids()["nvidia_nim"] == newer
+
+    runtime.gate.set()
+    stale = await asyncio.wait_for(sweep, timeout=5.0)
+    # Per provider: the stale nvidia_nim outcome is superseded, while the
+    # disjoint provider's result from the same sweep is still accepted.
+    assert "nvidia_nim" not in stale.refreshed_provider_ids
+    assert "groq" in stale.refreshed_provider_ids
+    assert manager.cached_model_ids()["nvidia_nim"] == newer
+    assert manager.cached_model_ids()["groq"] == frozenset({"groq-listed"})
+    assert publisher.events.count("publish") >= 2
+    await manager.close()

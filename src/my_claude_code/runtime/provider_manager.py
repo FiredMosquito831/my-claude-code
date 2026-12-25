@@ -382,7 +382,16 @@ class ProviderRuntimeManager:
             model_cache_provider_ids_for_settings(settings, connected_provider_ids())
         )
         self._refresh_task: asyncio.Task[None] | None = None
-        self._sweep_in_flight = False
+        # R10: one token per refresh flight in flight (periodic tick, manual
+        # or background sweep, targeted one-provider refresh, connected-account
+        # refresh). Each operation removes only its own token, so finishing one
+        # refresh can never clear another's in-flight state.
+        self._refresh_flights: set[int] = set()
+        # R10: monotonic sequence assigned when a refresh's fetch starts; it is
+        # also the flight's token. ``_published_refresh_epoch`` remembers, per
+        # provider id, the highest sequence whose outcome has been accepted.
+        self._refresh_sequence = 0
+        self._published_refresh_epoch: dict[str, int] = {}
         self._discovery_status: dict[str, dict[str, Any]] = {}
         self._discovery_result_listener: (
             Callable[[ProviderModelRefreshResult], None] | None
@@ -431,6 +440,9 @@ class ProviderRuntimeManager:
         # never reused while it has an entry.
         self._holders: dict[int, int] = {}
         self._unpublished: set[ProviderRuntime] = set()
+        # R04: background closes scheduled when a construction flight lands on
+        # a retired generation; held so the task is not collected mid-run.
+        self._background_close_tasks: set[asyncio.Task[bool]] = set()
         self._closing = False
         self._closed = False
         self._current = _ProviderGeneration(
@@ -438,6 +450,7 @@ class ProviderRuntimeManager:
             settings=settings,
             runtime=runtime_factory(settings),
         )
+        self._bind_generation_runtime(self._current)
         self._trace_published(self._current, previous=None, reason="startup")
         _install_credential_digests(settings)
 
@@ -1128,18 +1141,22 @@ class ProviderRuntimeManager:
     async def warm_referenced_model_cache(self) -> ProviderModelRefreshResult:
         """Warm routed provider catalogs before clients perform model discovery."""
         lease = await self.acquire()
+        token = self._begin_refresh_flight()
         try:
             discovery = ProviderModelDiscovery(
                 lease.settings,
                 lease.resolve_provider,
                 self._model_cache,
             )
-            result = await discovery.warm_referenced_model_cache()
+            result = await discovery.warm_referenced_model_cache(
+                accept_provider=self._refresh_publish_acceptor(token)
+            )
             await self._ensure_model_catalog_async(
                 "publishing the model catalogue (the referenced model cache was warmed)"
             )
             return result
         finally:
+            self._end_refresh_flight(token)
             await lease.release()
 
     def _on_models_dev_refreshed(self, _path: Path) -> None:
@@ -1254,18 +1271,25 @@ class ProviderRuntimeManager:
                 )
                 return ProviderModelRefreshResult()
             self._model_cache.add_provider(provider_id)
-            discovery = ProviderModelDiscovery(
-                self._current.settings,
-                self._current.runtime.resolve_provider,
-                self._model_cache,
-                self._connected_provider_ids(),
-            )
-            result = await discovery.refresh_provider(provider_id)
-            self._record_discovery_results(result)
-            await self._publish_model_catalog_async(
-                "publishing the model catalogue (a provider connected)"
-            )
-            return result
+            token = self._begin_refresh_flight()
+            try:
+                discovery = ProviderModelDiscovery(
+                    self._current.settings,
+                    self._current.runtime.resolve_provider,
+                    self._model_cache,
+                    self._connected_provider_ids(),
+                )
+                result = await discovery.refresh_provider(
+                    provider_id,
+                    accept_provider=self._refresh_publish_acceptor(token),
+                )
+                self._record_discovery_results(result)
+                await self._publish_model_catalog_async(
+                    "publishing the model catalogue (a provider connected)"
+                )
+                return result
+            finally:
+                self._end_refresh_flight(token)
 
     async def refresh_providers(
         self, provider_ids: tuple[str, ...], *, quiet: bool = True
@@ -1285,20 +1309,27 @@ class ProviderRuntimeManager:
             targets = tuple(pid for pid in provider_ids if pid in active)
             if not targets:
                 return ProviderModelRefreshResult()
-            discovery = ProviderModelDiscovery(
-                self._current.settings,
-                self._current.runtime.resolve_provider,
-                self._model_cache,
-                self._connected_provider_ids(),
-                quiet=quiet,
-            )
-            result = await discovery._refresh_model_infos(targets)
-            self._record_discovery_results(result, notify=False)
-            if result.refreshed_provider_ids:
-                await self._publish_model_catalog_async(
-                    "publishing the model catalogue (a targeted refresh)"
+            token = self._begin_refresh_flight()
+            try:
+                discovery = ProviderModelDiscovery(
+                    self._current.settings,
+                    self._current.runtime.resolve_provider,
+                    self._model_cache,
+                    self._connected_provider_ids(),
+                    quiet=quiet,
                 )
-            return result
+                result = await discovery._refresh_model_infos(
+                    targets,
+                    accept_provider=self._refresh_publish_acceptor(token),
+                )
+                self._record_discovery_results(result, notify=False)
+                if result.refreshed_provider_ids:
+                    await self._publish_model_catalog_async(
+                        "publishing the model catalogue (a targeted refresh)"
+                    )
+                return result
+            finally:
+                self._end_refresh_flight(token)
 
     async def refresh_provider_models(
         self,
@@ -1313,30 +1344,42 @@ class ProviderRuntimeManager:
         first ``/models`` query -- a gateway that has not finished propagating
         the key answers 403 once and then serves the list fine. One retry turns
         that into a non-event; a periodic sweep is deliberately not the answer,
-        because the sweep is what caused the race this replaces.
+        because the sweep is what caused the race this replaces. R10: the
+        refresh owns its own flight token and per-provider freshness sequence,
+        so an in-flight periodic sweep's older result for this provider cannot
+        overwrite it.
         """
 
-        async with self._replace_lock:
-            if self._closing or self._closed:
-                raise ApplicationUnavailableError("Provider runtime is shutting down.")
-            discovery = ProviderModelDiscovery(
-                self._current.settings,
-                self._current.runtime.resolve_provider,
-                self._model_cache,
-                self._connected_provider_ids(),
-            )
-            result = ProviderModelRefreshResult()
-            for attempt in range(max(1, attempts)):
-                if attempt:
-                    await asyncio.sleep(retry_delay)
-                result = await discovery.refresh_provider(provider_id)
-                if not result.failed_provider_ids:
-                    break
-            self._record_discovery_results(result)
-            await self._publish_model_catalog_async(
-                "publishing the model catalogue (one provider refreshed)"
-            )
-            return result
+        token = self._begin_refresh_flight()
+        try:
+            async with self._replace_lock:
+                if self._closing or self._closed:
+                    raise ApplicationUnavailableError(
+                        "Provider runtime is shutting down."
+                    )
+                discovery = ProviderModelDiscovery(
+                    self._current.settings,
+                    self._current.runtime.resolve_provider,
+                    self._model_cache,
+                    self._connected_provider_ids(),
+                )
+                accept = self._refresh_publish_acceptor(token)
+                result = ProviderModelRefreshResult()
+                for attempt in range(max(1, attempts)):
+                    if attempt:
+                        await asyncio.sleep(retry_delay)
+                    result = await discovery.refresh_provider(
+                        provider_id, accept_provider=accept
+                    )
+                    if not result.failed_provider_ids:
+                        break
+                self._record_discovery_results(result)
+                await self._publish_model_catalog_async(
+                    "publishing the model catalogue (one provider refreshed)"
+                )
+                return result
+        finally:
+            self._end_refresh_flight(token)
 
     def _sync_declared_endpoints_snapshot(self) -> None:
         set_declared_endpoints_snapshot(
@@ -1453,9 +1496,17 @@ class ProviderRuntimeManager:
         if self._refresh_task is not None and not self._refresh_task.done():
             return
         generation = self._current
-        self._refresh_task = asyncio.create_task(
+        # R10: a flight token registered synchronously at scheduling makes the
+        # refresh visible to refresh_in_flight before the task first runs; the
+        # done callback removes it even if the task is cancelled before it
+        # starts. The sweep itself takes its own sequence token in
+        # _refresh_generation when the fetch starts.
+        scheduled = self._begin_refresh_flight()
+        task = asyncio.create_task(
             self._refresh_generation_in_background(generation, only_missing=True)
         )
+        task.add_done_callback(lambda _task: self._end_refresh_flight(scheduled))
+        self._refresh_task = task
 
     async def refresh_model_list_cache(self) -> ProviderModelRefreshResult:
         """Run an explicit full refresh without racing replacement.
@@ -1478,11 +1529,51 @@ class ProviderRuntimeManager:
 
     @property
     def refresh_in_flight(self) -> bool:
-        """Whether a background sweep is running right now."""
+        """Whether any model-list refresh flight is running right now (R10)."""
 
-        return self._sweep_in_flight or (
-            self._refresh_task is not None and not self._refresh_task.done()
-        )
+        return bool(self._refresh_flights)
+
+    def _begin_refresh_flight(self) -> int:
+        """Start one refresh flight and return its token (R10).
+
+        The token is the flight's own: only the operation that began it hands
+        it to ``_end_refresh_flight``. The monotonic sequence doubles as the
+        per-provider freshness epoch assigned when a refresh's fetch starts, so
+        a result is ordered against every other refresh by when it began.
+        """
+        self._refresh_sequence += 1
+        token = self._refresh_sequence
+        self._refresh_flights.add(token)
+        return token
+
+    def _end_refresh_flight(self, token: int) -> None:
+        """Remove only this flight's own token (never another flight's)."""
+        self._refresh_flights.discard(token)
+
+    def _refresh_publish_acceptor(self, sequence: int) -> Callable[[str], bool]:
+        """Per-provider freshness check for a result fetched at ``sequence`` (R10).
+
+        Accepts one provider's outcome when no later-started refresh has
+        already published that provider (its published epoch is not higher),
+        and records this sequence as the provider's published epoch. Returns
+        False for a provider a later-started refresh already published, so the
+        older result is never cached, recorded, published or stored.
+        """
+
+        def accept(provider_id: str) -> bool:
+            published = self._published_refresh_epoch.get(provider_id, 0)
+            if published > sequence:
+                logger.debug(
+                    "Provider discovery result for {} superseded: a refresh "
+                    "started later already published it",
+                    provider_id,
+                )
+                return False
+            if published < sequence:
+                self._published_refresh_epoch[provider_id] = sequence
+            return True
+
+        return accept
 
     @property
     def catalogue_from_store(self) -> bool:
@@ -1590,16 +1681,7 @@ class ProviderRuntimeManager:
     async def refresh_model_list_cache_periodic(
         self, skip_provider_ids: frozenset[str] = frozenset()
     ) -> ProviderModelRefreshResult:
-        """One timer tick's sweep, through the same seam an operator uses.
-
-        Deliberately not a second code path. ``refresh_provider_models`` says
-        in its own docstring that *a periodic sweep is deliberately not the
-        answer, because the sweep is what caused the race this replaces* -- so
-        the timer takes ``_replace_lock`` and cancels any in-flight refresh
-        exactly as the manual button does, which means a config apply always
-        wins over a tick rather than racing it. It also refuses to queue: a
-        tick that lands while a sweep is running is skipped and logged at
-        DEBUG, never held.
+        """One timer tick's sweep: fetched without the lock, ordered per provider.
 
         F-ST-7a: the *network* half of the sweep runs outside
         ``_replace_lock``. Holding the lock for the whole fetch made an admin
@@ -1612,6 +1694,17 @@ class ProviderRuntimeManager:
         generation is still the current one. A result that raced a replace is
         discarded, never cached or published (its replacement already chose
         which providers are available).
+
+        R10: the tick does not cancel an in-flight refresh and does not hold
+        ``_replace_lock`` over its fetch (the pre-#543 docstring said it did).
+        Its results are ordered per provider by a monotonic refresh sequence
+        assigned when the fetch starts: each provider's outcome is accepted
+        only if no later-started refresh -- the manual button, a targeted
+        one-provider refresh, a connected-account change, a background sweep --
+        has already published that provider in the meantime. A stale tick can
+        therefore neither overwrite a newer same-generation listing nor lose a
+        disjoint provider's result, and a tick that lands while any refresh is
+        in flight is skipped and logged at DEBUG, never held or queued.
 
         The only difference from the manual path is that it is quiet: 57
         "discovery cached" lines an hour would drown the log, so a
@@ -1629,12 +1722,14 @@ class ProviderRuntimeManager:
         generation = self._current
         if generation.closed:
             return ProviderModelRefreshResult()
+        # The flight token is this refresh's sequence: assigned before the
+        # fetch starts so a later-started refresh has a higher one.
+        sequence = self._begin_refresh_flight()
         # Same lease bookkeeping as _refresh_generation, taken synchronously
         # with the generation read so nothing can retire and clean it up
         # before the fetch starts.
         generation.active_leases += 1
         generation.drained.clear()
-        self._sweep_in_flight = True
         try:
             discovery = ProviderModelDiscovery(
                 generation.settings,
@@ -1657,10 +1752,10 @@ class ProviderRuntimeManager:
                     )
                     return ProviderModelRefreshResult()
                 return await self._publish_fetched_generation(
-                    generation, discovery, fetched
+                    generation, discovery, fetched, sequence=sequence
                 )
         finally:
-            self._sweep_in_flight = False
+            self._end_refresh_flight(sequence)
             await self._release(generation)
 
     async def replace(
@@ -1739,6 +1834,7 @@ class ProviderRuntimeManager:
                 settings=settings,
                 runtime=candidate_runtime,
             )
+            self._bind_generation_runtime(candidate)
             # After the commit and before the swap, with no await in between: a
             # carried object never enters a runtime the failure path above
             # would clean up, and nothing can observe a half-carried runtime.
@@ -1764,11 +1860,16 @@ class ProviderRuntimeManager:
             self._trace_retired(previous, reason=reason)
 
             if background_refresh:
-                self._refresh_task = asyncio.create_task(
+                scheduled = self._begin_refresh_flight()
+                task = asyncio.create_task(
                     self._refresh_generation_in_background(
                         candidate, only_missing=False
                     )
                 )
+                task.add_done_callback(
+                    lambda _task: self._end_refresh_flight(scheduled)
+                )
+                self._refresh_task = task
             if previous.active_leases == 0:
                 await self._close_generation(previous, forced=False)
             return candidate.generation_id
@@ -1832,18 +1933,91 @@ class ProviderRuntimeManager:
             )
         except TimeoutError:
             held = sum(max(0, generation.active_leases) for generation in generations)
+            pending = sum(
+                generation.runtime.pending_construction_count()
+                for generation in generations
+            )
             logger.warning(
                 "Provider drain did not finish within the graceful shutdown "
-                "budget; {} lease(s) still held across {} generation(s).",
+                "budget; {} lease(s) still held and {} provider construction(s) "
+                "still in flight across {} generation(s).",
                 held,
+                pending,
                 len(generations),
             )
+
+    def _bind_generation_runtime(self, generation: _ProviderGeneration) -> None:
+        """Let the runtime report a landed construction flight to this manager (R04)."""
+        generation.runtime.set_construction_settled_listener(
+            lambda: self._construction_settled(generation)
+        )
+        self._record_runtime_loop(generation)
+
+    @staticmethod
+    def _record_runtime_loop(generation: _ProviderGeneration) -> None:
+        """Tell the runtime which loop its landing notification runs on (R04)."""
+        with contextlib.suppress(RuntimeError):
+            generation.runtime.record_event_loop(asyncio.get_running_loop())
+
+    def _construction_settled(self, generation: _ProviderGeneration) -> None:
+        """A worker construction flight of ``generation`` has landed (R04).
+
+        Runs on the event loop from the worker future's done callback. While
+        the flight was pending the generation stayed owned: ``_release`` did
+        not mark it drained and ``_close_generation`` refused to close it.
+        Once its last flight lands and no lease is held it is quiescent: mark
+        it drained, and close it if it was retired -- the provider the worker
+        just published is closed with the rest of its generation, exactly
+        once, and a retried ``close()`` then succeeds.
+        """
+        if generation.runtime.has_pending_constructions():
+            return
+        if generation.active_leases != 0:
+            return
+        generation.drained.set()
+        if generation.retired and not generation.closed:
+            self._schedule_generation_close(generation)
+
+    def _schedule_generation_close(self, generation: _ProviderGeneration) -> None:
+        """Close a retired generation that just became quiescent, in the background."""
+        if generation.closed:
+            return
+        task = generation.cleanup_task
+        if task is not None and not task.done():
+            return
+
+        async def close_once() -> bool:
+            return await self._close_generation(generation, forced=False)
+
+        close_task: asyncio.Task[bool] = asyncio.create_task(
+            close_once(),
+            name=f"provider-generation-close-{generation.generation_id}",
+        )
+        self._background_close_tasks.add(close_task)
+
+        def _closed(done: asyncio.Task[bool]) -> None:
+            self._background_close_tasks.discard(done)
+            if not done.cancelled():
+                # A cleanup that failed has already logged itself; retrieve so
+                # an unexpected failure is not an unretrieved task exception.
+                done.exception()
+
+        close_task.add_done_callback(_closed)
 
     async def _release(self, generation: _ProviderGeneration) -> None:
         if generation.active_leases <= 0:
             return
+        self._record_runtime_loop(generation)
         generation.active_leases -= 1
         if generation.active_leases != 0:
+            return
+        if generation.active_leases != 0:
+            return
+        if generation.runtime.has_pending_constructions():
+            # R04: a worker construction is still in flight. Ownership of the
+            # generation stays with it: drained is not set and nothing is
+            # closed underneath it; the landing flight finishes the release
+            # (see ``_construction_settled``).
             return
         generation.drained.set()
         if generation.retired and not self._closing:
@@ -1857,12 +2031,14 @@ class ProviderRuntimeManager:
         quiet: bool = False,
         skip_provider_ids: frozenset[str] = frozenset(),
     ) -> ProviderModelRefreshResult:
-        if generation.closed:
-            return ProviderModelRefreshResult()
-        generation.active_leases += 1
-        generation.drained.clear()
-        self._sweep_in_flight = True
+        # R10: the flight token is this refresh's sequence, assigned when its
+        # fetch starts; a later-started refresh therefore has a higher one.
+        sequence = self._begin_refresh_flight()
         try:
+            if generation.closed:
+                return ProviderModelRefreshResult()
+            generation.active_leases += 1
+            generation.drained.clear()
             discovery = ProviderModelDiscovery(
                 generation.settings,
                 generation.runtime.resolve_provider,
@@ -1894,10 +2070,10 @@ class ProviderRuntimeManager:
                 )
                 return ProviderModelRefreshResult()
             return await self._publish_fetched_generation(
-                generation, discovery, fetched
+                generation, discovery, fetched, sequence=sequence
             )
         finally:
-            self._sweep_in_flight = False
+            self._end_refresh_flight(sequence)
             await self._release(generation)
 
     async def _publish_fetched_generation(
@@ -1905,6 +2081,8 @@ class ProviderRuntimeManager:
         generation: _ProviderGeneration,
         discovery: ProviderModelDiscovery,
         fetched: FetchedModelLists,
+        *,
+        sequence: int | None = None,
     ) -> ProviderModelRefreshResult:
         """Cache, record, publish and store one sweep's fetched listings.
 
@@ -1912,9 +2090,33 @@ class ProviderRuntimeManager:
         tick calls it under ``_replace_lock`` after checking its generation is
         still current; the manual/background paths call it from
         ``_refresh_generation`` exactly where they always did.
+
+        R10: ``sequence`` is the refresh sequence assigned when this sweep's
+        fetch started. Each provider's outcome is accepted only when no
+        later-started refresh already published that provider; a result whose
+        every provider was superseded is not recorded, published or stored.
+        ``None`` -- a direct call outside any refresh -- applies no ordering.
         """
 
-        result = await discovery.cache_fetched_model_lists(fetched)
+        if fetched.outcomes:
+            accept = (
+                None if sequence is None else self._refresh_publish_acceptor(sequence)
+            )
+            result = await discovery.cache_fetched_model_lists(
+                fetched, accept_provider=accept
+            )
+            if (
+                accept is not None
+                and not result.refreshed_provider_ids
+                and not result.failed_provider_ids
+            ):
+                logger.debug(
+                    "Provider model discovery results superseded: a newer "
+                    "refresh published every provider in this sweep"
+                )
+                return result
+        else:
+            result = await discovery.cache_fetched_model_lists(fetched)
         self._last_refresh_at = time.time()
         self._catalogue_from_store = False
         self._record_discovery_results(result, at=self._last_refresh_at)
@@ -2066,7 +2268,13 @@ class ProviderRuntimeManager:
     ) -> bool:
         if generation.closed:
             return True
-        if generation.active_leases != 0:
+        self._record_runtime_loop(generation)
+        if (
+            generation.active_leases != 0
+            or generation.runtime.has_pending_constructions()
+        ):
+            # R04: a construction still in flight owns the generation until it
+            # lands; closing now would close underneath a running worker.
             return False
         task = generation.cleanup_task
         if task is None:

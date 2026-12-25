@@ -112,13 +112,33 @@ def _commandcode_session_headers(
 async def _scoped_messages_stream(
     policy: RequestAffinityPolicy, stream: AsyncIterator[str]
 ) -> AsyncIterator[str]:
-    """Run the native Messages delegate under the request's resolved policy (R7b)."""
-    with affinity_policy_scope(COMMANDCODE_PROVIDER_ID, policy):
-        try:
-            async for event in stream:
-                yield event
-        finally:
-            await try_close_async_iterator(stream)
+    """Run the native Messages delegate under the request's resolved policy (R7b).
+
+    The scope is per step (R01), not held across the whole stream. With
+    keepalives off the first frame is prefetched in the handler's task and the
+    rest of the stream is consumed in the streaming response's own task; a
+    ``ContextVar`` token may only be reset in the context that set it, so a
+    scope held across a ``yield`` raised ``ValueError: ... was created in a
+    different Context`` after a normal ``message_stop`` as much as on a client
+    disconnect. Opening and closing the scope around each ``anext`` keeps set
+    and reset in one task and one context, whichever task asks for the next
+    frame; ``yield`` sits outside it, so suspending the generator never leaves
+    the slot set in a context that will not reset it (the same per-step shape
+    as ``application.execution._client_family_scoped``, 8.96.2 F-ST-4).
+    """
+    iterator = aiter(stream)
+    try:
+        while True:
+            with affinity_policy_scope(COMMANDCODE_PROVIDER_ID, policy):
+                try:
+                    event = await anext(iterator)
+                except StopAsyncIteration:
+                    break
+            yield event
+    finally:
+        # ``async for`` does not close what it iterates: the delegate stream
+        # has to be closed here, in the task that resumed this generator.
+        await try_close_async_iterator(stream)
 
 
 COMMANDCODE_PROVIDER_ID = "commandcode"
