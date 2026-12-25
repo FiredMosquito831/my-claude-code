@@ -280,6 +280,7 @@ from my_claude_code.core.request_log import (
     LOCAL_FILTER_VALUES,
     MatchedRows,
     RequestLogStore,
+    reset_observed_served_models_cache,
     store_from_settings,
     store_from_settings_off_loop,
 )
@@ -4046,6 +4047,11 @@ async def refresh_models(
     services: ApiServices = Depends(get_services),
 ):
     require_loopback_admin(request)
+    # R23: an explicit Refresh models must not be answered from the
+    # observed-served-models memo a background listing built earlier -- drop
+    # it (with its epoch) before the provider listing runs. The route itself
+    # is the operator's action; background listings keep the 60 s TTL.
+    reset_observed_served_models_cache()
     result = await services.admin.refresh_models()
     return await asyncio.to_thread(_model_options, services, refresh_result=result)
 
