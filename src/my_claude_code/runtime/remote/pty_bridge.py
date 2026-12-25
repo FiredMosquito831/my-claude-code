@@ -9,6 +9,7 @@ import sys
 import threading
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from loguru import logger
@@ -38,13 +39,38 @@ _SUBSCRIBER_QUEUE_MAX_CHUNKS = 1024
 class _Subscriber:
     """One attached viewer: a bounded chunk queue and its overflow state."""
 
-    __slots__ = ("dropped_bytes", "finished", "overflowed", "queue")
+    __slots__ = (
+        "dropped_bytes",
+        "dropped_from_seq",
+        "dropped_to_seq",
+        "finished",
+        "overflowed",
+        "queue",
+    )
 
     def __init__(self, max_chunks: int) -> None:
-        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=max_chunks)
+        self.queue: asyncio.Queue[tuple[int | None, bytes] | None] = asyncio.Queue(
+            maxsize=max_chunks
+        )
         self.overflowed = False
         self.finished = False
         self.dropped_bytes = 0
+        #: R19: the exact half-open chunk-sequence range this subscriber never
+        #: received, when every dropped item carried a sequence number.
+        self.dropped_from_seq: int | None = None
+        self.dropped_to_seq: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PtySequenceGap:
+    """A range of chunk sequences that is no longer retained for replay (R19)."""
+
+    from_seq: int
+    to_seq: int
+
+    @property
+    def lost_chunks(self) -> int:
+        return max(0, self.to_seq - self.from_seq)
 
 
 class PtySubscribers:
@@ -52,7 +78,11 @@ class PtySubscribers:
 
     Shared by ``PtySession`` (the reader thread posts to the loop) and
     ``SidecarPtyClient`` (its reader runs on the loop). Registration is guarded
-    by a thread lock; ``offer``/``finish``/``stream`` run on the owner's loop.
+    by a thread lock; ``deliver``/``offer``/``finish``/``mark_overflowed``/
+    ``stream`` run on the owner's loop. Every queued item is ``(seq, chunk)``
+    (``seq`` is ``None`` on paths that carry no sequence information, such as
+    an old sidecar server's frames); ``stream`` yields the bytes unchanged and
+    ``stream_sequenced`` yields the paired ``(seq, bytes)``.
     """
 
     def __init__(self, *, max_chunks: int = _SUBSCRIBER_QUEUE_MAX_CHUNKS) -> None:
@@ -78,20 +108,32 @@ class PtySubscribers:
         with self._lock:
             return list(self._subs)
 
-    def offer(self, chunk: bytes) -> None:
-        """Offer one chunk to every live subscriber without blocking (on the loop)."""
-        for sub in self._snapshot():
+    def _record_drop(self, sub: _Subscriber, size: int, seq: int | None) -> None:
+        sub.dropped_bytes += size
+        self.overflow_bytes += size
+        if seq is not None:
+            if sub.dropped_from_seq is None:
+                sub.dropped_from_seq = seq
+            if sub.dropped_to_seq is None or seq + 1 > sub.dropped_to_seq:
+                sub.dropped_to_seq = seq + 1
+
+    def deliver(
+        self,
+        recipients: Sequence[_Subscriber],
+        chunk: bytes,
+        seq: int | None = None,
+    ) -> None:
+        """Offer one chunk to the recipients chosen when it was emitted (on the loop)."""
+        for sub in recipients:
             if sub.overflowed:
-                sub.dropped_bytes += len(chunk)
-                self.overflow_bytes += len(chunk)
+                self._record_drop(sub, len(chunk), seq)
                 continue
             try:
-                sub.queue.put_nowait(chunk)
+                sub.queue.put_nowait((seq, chunk))
             except asyncio.QueueFull:
                 sub.overflowed = True
-                sub.dropped_bytes += len(chunk)
                 self.overflow_events += 1
-                self.overflow_bytes += len(chunk)
+                self._record_drop(sub, len(chunk), seq)
                 logger.warning(
                     "PTY subscriber fell behind its {}-chunk queue; its terminal "
                     "stream ends with an explicit overflow after {} undelivered bytes",
@@ -99,14 +141,25 @@ class PtySubscribers:
                     sub.dropped_bytes,
                 )
 
-    def finish(self) -> None:
+    def offer(self, chunk: bytes, seq: int | None = None) -> None:
+        """Offer one chunk to every live subscriber without blocking (on the loop)."""
+        self.deliver(self._snapshot(), chunk, seq)
+
+    def finish(self, recipients: Sequence[_Subscriber] | None = None) -> None:
         """Signal end-of-stream to every subscriber (best effort if a queue is full)."""
-        for sub in self._snapshot():
+        targets = self._snapshot() if recipients is None else recipients
+        for sub in targets:
             sub.finished = True
             with contextlib.suppress(asyncio.QueueFull):
                 sub.queue.put_nowait(None)
 
-    def mark_overflowed(self, dropped_bytes: int) -> None:
+    def mark_overflowed(
+        self,
+        dropped_bytes: int,
+        *,
+        from_seq: int | None = None,
+        to_seq: int | None = None,
+    ) -> None:
         """Tell every subscriber its stream lost bytes (e.g. an upstream sidecar gap)."""
         for sub in self._snapshot():
             if sub.overflowed:
@@ -115,29 +168,65 @@ class PtySubscribers:
             sub.dropped_bytes += max(0, int(dropped_bytes))
             self.overflow_events += 1
             self.overflow_bytes += max(0, int(dropped_bytes))
+            if from_seq is not None and (
+                sub.dropped_from_seq is None or from_seq < sub.dropped_from_seq
+            ):
+                sub.dropped_from_seq = from_seq
+            if to_seq is not None and (
+                sub.dropped_to_seq is None or to_seq > sub.dropped_to_seq
+            ):
+                sub.dropped_to_seq = to_seq
             # Wake a viewer waiting on an empty queue so it sees the gap now.
             with contextlib.suppress(asyncio.QueueFull):
                 sub.queue.put_nowait(None)
+
+    def _overflow_error(self, sub: _Subscriber) -> PtySubscriberOverflow:
+        return PtySubscriberOverflow(
+            sub.dropped_bytes,
+            from_seq=sub.dropped_from_seq,
+            to_seq=sub.dropped_to_seq,
+        )
 
     async def stream(self, sub: _Subscriber) -> AsyncGenerator[bytes]:
         """Yield a subscriber's queued chunks, then raise on any gap.
 
         Every chunk that did make it into the bounded queue is still delivered;
         once the queue is empty a flagged overflow raises
-        ``PtySubscriberOverflow`` with the undelivered byte count, and a normal
-        end returns. A gap is therefore never mistaken for a clean end.
+        ``PtySubscriberOverflow`` with the undelivered byte count (and lost
+        chunk range when known), and a normal end returns. A gap is therefore
+        never mistaken for a clean end.
         """
         try:
             while True:
                 if sub.queue.empty():
                     if sub.overflowed:
-                        raise PtySubscriberOverflow(sub.dropped_bytes)
+                        raise self._overflow_error(sub)
                     if sub.finished:
                         return
                 item = await sub.queue.get()
                 if item is None:
                     if sub.overflowed:
-                        raise PtySubscriberOverflow(sub.dropped_bytes)
+                        raise self._overflow_error(sub)
+                    return
+                yield item[1]
+        finally:
+            self.discard(sub)
+
+    async def stream_sequenced(
+        self, sub: _Subscriber
+    ) -> AsyncGenerator[tuple[int | None, bytes]]:
+        """Like :meth:`stream`, but yields the ``(seq, chunk)`` pairs."""
+        try:
+            while True:
+                if sub.queue.empty():
+                    if sub.overflowed:
+                        raise self._overflow_error(sub)
+                    if sub.finished:
+                        return
+                item = await sub.queue.get()
+                if item is None:
+                    if sub.overflowed:
+                        raise self._overflow_error(sub)
                     return
                 yield item
         finally:
@@ -325,8 +414,11 @@ class PtySession:
         self._closed = False
         self._exit_code: int | None = None
         self._on_exit: Callable[[int], None] | None = None
-        self._scrollback: deque[bytes] = deque()
+        self._scrollback: deque[tuple[int, bytes]] = deque()
         self._scrollback_bytes = 0
+        #: R19: every emitted chunk carries a monotonic sequence number (1-based),
+        #: so replay and live output share one cursor.
+        self._next_seq = 1
         #: F-MEM-4: bounded per-viewer queues; see PtySubscribers.
         self._subscribers = PtySubscribers()
         self._lock = threading.Lock()
@@ -353,38 +445,115 @@ class PtySession:
 
     def scrollback_bytes(self) -> bytes:
         with self._lock:
-            return b"".join(self._scrollback)
+            return b"".join(chunk for _seq, chunk in self._scrollback)
+
+    @property
+    def next_seq(self) -> int:
+        """The sequence number the next non-empty emitted chunk will carry."""
+
+        with self._lock:
+            return self._next_seq
 
     def _append_output(self, chunk: bytes) -> None:
         if not chunk:
             return
         with self._lock:
-            self._scrollback.append(chunk)
+            seq = self._next_seq
+            self._next_seq += 1
+            self._scrollback.append((seq, chunk))
             self._scrollback_bytes += len(chunk)
             while self._scrollback_bytes > _SCROLLBACK_MAX_BYTES and self._scrollback:
-                dropped = self._scrollback.popleft()
+                _dropped_seq, dropped = self._scrollback.popleft()
                 self._scrollback_bytes -= len(dropped)
+            # Recipients are chosen under the same lock as the scrollback append
+            # and a subscriber's replay snapshot + registration: a viewer that
+            # subscribes after this point gets the chunk only in its replay, and
+            # one registered before it gets it only as live data (R13).
+            recipients = self._subscribers._snapshot()
         loop = self._loop
         if loop is not None and not loop.is_closed():
             # Bounded queues and the overflow state live on the owner's loop.
-            loop.call_soon_threadsafe(self._subscribers.offer, chunk)
+            loop.call_soon_threadsafe(self._subscribers.deliver, recipients, chunk, seq)
 
     def _finish_subscribers(self) -> None:
-        loop = self._loop
+        with self._lock:
+            recipients = self._subscribers._snapshot()
+            loop = self._loop
         if loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(self._subscribers.finish)
+            loop.call_soon_threadsafe(self._subscribers.finish, recipients)
 
     async def subscribe(self) -> AsyncGenerator[bytes]:
         with self._lock:
-            initial = b"".join(self._scrollback)
+            initial = b"".join(chunk for _seq, chunk in self._scrollback)
             already_closed = self._closed
             sub = None if already_closed else self._subscribers.register()
-        if initial:
-            yield initial
-        if already_closed or sub is None:
-            return
-        async for item in self._subscribers.stream(sub):
-            yield item
+        stream = self._subscribers.stream(sub) if sub is not None else None
+        try:
+            if initial:
+                yield initial
+            if already_closed or sub is None or stream is None:
+                return
+            async for item in stream:
+                yield item
+        finally:
+            # R14: a viewer that closes at the first replay (before the inner
+            # stream was ever entered) must still be discarded right here, not
+            # only through the inner generator's finaliser.
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    await stream.aclose()
+            if sub is not None:
+                self._subscribers.discard(sub)
+
+    async def subscribe_sequenced(
+        self, *, after_seq: int | None = None
+    ) -> AsyncGenerator[tuple[int, bytes] | PtySequenceGap]:
+        """Replay retained chunks after *after_seq* (each with its sequence
+        number), report an explicit :class:`PtySequenceGap` for any emitted
+        range that is no longer retained, then stream live ``(seq, chunk)``
+        pairs. Registration and the replay snapshot are taken under the same
+        lock as ``_append_output``: nothing is replayed twice and nothing is
+        lost at the history -> live boundary (R19).
+        """
+        with self._lock:
+            entries = list(self._scrollback)
+            already_closed = self._closed
+            next_seq = self._next_seq
+            if after_seq is None:
+                replay = entries
+                gap = None
+            else:
+                replay = [(seq, chunk) for seq, chunk in entries if seq > after_seq]
+                available_from = replay[0][0] if replay else next_seq
+                gap = (
+                    PtySequenceGap(after_seq + 1, available_from)
+                    if after_seq + 1 < available_from
+                    else None
+                )
+            sub = None if already_closed else self._subscribers.register()
+        stream = self._subscribers.stream_sequenced(sub) if sub is not None else None
+        try:
+            if gap is not None:
+                yield gap
+            for entry in replay:
+                yield entry
+            if already_closed or sub is None or stream is None:
+                return
+            async for item_seq, item in stream:
+                # PtySession always assigns a sequence, and live items are
+                # always newer than the cursor; an unsequenced or stale item
+                # cannot be ordered and is skipped.
+                if item_seq is None:
+                    continue
+                if after_seq is not None and item_seq <= after_seq:
+                    continue
+                yield (item_seq, item)
+        finally:
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    await stream.aclose()
+            if sub is not None:
+                self._subscribers.discard(sub)
 
     async def spawn(
         self,

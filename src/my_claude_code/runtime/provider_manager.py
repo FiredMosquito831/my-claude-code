@@ -223,8 +223,27 @@ class _CataloguePublicationQueue:
                 with loop_health().working(run.reason):
                     await run.publication(runtime)
             except asyncio.CancelledError:
+                # R20: the run's waiters are cancelled only now -- the
+                # publication itself holds its worker flight until that write
+                # settles before its cancellation reaches here. A queued
+                # follow-up is promoted to its own drive rather than stranded,
+                # and _current/_task are cleared so a later request() starts a
+                # fresh publication instead of attaching to a dead run.
                 self._settle(run, cancel=True)
-                self._cancel_next()
+                following = self._next
+                self._next = None
+                self._current = None
+                self._task = None
+                if following is not None:
+                    try:
+                        task = asyncio.get_running_loop().create_task(
+                            self._drive(following, runtime)
+                        )
+                    except RuntimeError:  # pragma: no cover - loop shutting down
+                        self._settle(following, cancel=True)
+                    else:
+                        self._current = following
+                        self._task = task
                 raise
             except Exception as exc:
                 # What ``_run_model_catalog_publication`` has done for the

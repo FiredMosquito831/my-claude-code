@@ -20,6 +20,15 @@ from .request import (
 )
 
 
+class MediaStackClosedError(RuntimeError):
+    """A media stack was asked to serve after it had been closed.
+
+    Lives on the application port layer (re-exported by
+    ``providers.media.leases``) so the media executor can recognise a closing
+    node and re-resolve it for the same attempt without importing providers.
+    """
+
+
 class MediaProviderPort(Protocol):
     """One provider's media side: its own keys, proxies and health books."""
 

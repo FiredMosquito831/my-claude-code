@@ -19,11 +19,12 @@ documents a delete, so ``DELETE`` forgets MCC's record of the job.
 """
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
@@ -722,21 +723,87 @@ async def delete_video(
 # ------------------------------------------------------------------ content
 
 
+#: R15: abandoned downloads still closing/aborting stay referenced until they
+#: settle, so a bounded shutdown can see (or wait out) in-flight cleanup.
+_ABANDON_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _forget_abandon_task(task: asyncio.Task[None]) -> None:
+    _ABANDON_TASKS.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+class _ContentBodyStream:
+    """aclose-safe wrapper around ``_content_body`` (R15).
+
+    Python runs an async generator's ``finally`` only if it was started. A
+    response body that is never iterated -- the ASGI stack aborts before the
+    first send, or the response is cleaned up before iteration -- would
+    therefore never release the pinned job client's lease (or close the open
+    upstream download). When the body has not started, this wrapper's
+    ``aclose`` runs the abandon cleanup (close the download, abort any partial
+    tee, release the lease). Once the body has started, ``_content_body`` /
+    ``_abandon`` own that order, so the wrapper only closes the inner
+    generator.
+    """
+
+    __slots__ = ("_abandon", "_body", "_started")
+
+    def __init__(
+        self,
+        body: AsyncGenerator[bytes],
+        abandon: Callable[[], Awaitable[None]] | None,
+    ) -> None:
+        self._body = body
+        self._abandon = abandon
+        self._started = False
+
+    def __aiter__(self) -> _ContentBodyStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        self._started = True
+        try:
+            return await self._body.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if not self._started:
+            with contextlib.suppress(Exception):
+                await self._body.aclose()
+            abandon = self._abandon
+            self._abandon = None
+            if abandon is not None:
+                await abandon()
+            return
+        with contextlib.suppress(Exception):
+            await self._body.aclose()
+
+
 async def _abandon(
     download: MediaDownload,
     tee: MediaFileTee | None,
     release: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """A download that did not finish: close the host, drop the partial copy."""
+    """A download that did not finish: close the host, drop the partial copy.
+
+    R15: the lease release sits in its own ``finally`` around the tee abort, so
+    a cancellation or failure during ``to_thread(tee.abort)`` cannot skip it.
+    """
     try:
         await download.close()
     except Exception as exc:
         logger.debug("MEDIA JOB: download close failed: {}", type(exc).__name__)
     finally:
-        if tee is not None:
-            await asyncio.to_thread(tee.abort)
-        if release is not None:
-            await release()
+        try:
+            if tee is not None:
+                await asyncio.to_thread(tee.abort)
+        finally:
+            if release is not None:
+                await release()
 
 
 async def _content_body(
@@ -744,7 +811,7 @@ async def _content_body(
     tee: MediaFileTee | None,
     finished: Callable[[MediaFileTee], Awaitable[None]],
     release: Callable[[], Awaitable[None]] | None = None,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes]:
     """Forward the host's bytes as they come; hash (and keep) them off the loop.
 
     A client that hangs up closes this generator with ``GeneratorExit``, and
@@ -782,7 +849,9 @@ async def _content_body(
                 if release is not None:
                     await release()
         else:
-            asyncio.ensure_future(_abandon(download, tee, release))
+            task = asyncio.ensure_future(_abandon(download, tee, release))
+            _ABANDON_TASKS.add(task)
+            task.add_done_callback(_forget_abandon_task)
 
 
 async def _open_download(
@@ -939,8 +1008,14 @@ async def _content(
             if stored and cap > 0:
                 await asyncio.to_thread(store.trim_media_store, cap)
 
+        async def abandon_unstarted() -> None:
+            await _abandon(download, tee, client.release)
+
         response = ManagedStreamingResponse(
-            _content_body(download, tee, finished, release=client.release),
+            _ContentBodyStream(
+                _content_body(download, tee, finished, release=client.release),
+                abandon_unstarted,
+            ),
             media_type=download.content_type,
         )
         handed_to_stream = True
@@ -967,6 +1042,7 @@ async def video_content(
     if media is None:
         return _no_media()
     lease = await services.requests.acquire()
+    response: Response | None = None
     try:
         response = await _content(
             lease,
@@ -975,9 +1051,15 @@ async def video_content(
             dict(request.query_params),
             get_request_id(request),
         )
+        bound = await bind_response_lifetime(response, lease.release)
     except BaseException:
         await lease.release()
+        if isinstance(response, ManagedStreamingResponse):
+            # A response that was never handed to the body cleanup still owns
+            # the pinned job client's lease through its close-safe body
+            # wrapper (R15): closing it releases the media lease too.
+            with contextlib.suppress(Exception):
+                await response.aclose()
         raise
-    bound = await bind_response_lifetime(response, lease.release)
     assert isinstance(bound, Response)
     return bound

@@ -14,13 +14,16 @@ from collections.abc import Callable, Mapping
 from email.parser import BytesParser
 from email.policy import HTTP
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 
+from my_claude_code.api import media_video_routes
+from my_claude_code.api.response_streams import ManagedStreamingResponse
 from my_claude_code.api.wire_surfaces import wire_api_for_path
 from my_claude_code.config.credential_names import credential_fingerprint
 from my_claude_code.config.provider_registry import get_provider_registry
@@ -1205,3 +1208,259 @@ def test_agnes_multipart_refusal_recovers_and_learns_json_for_subsequent_calls(
             json.loads(upstream.seen[0].content)["video"]
             == "https://cdn.example/base.mp4"
         )
+
+
+# ------------------------------------------------------------------ R15
+
+
+def _completed_openrouter_job(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[Settings, Upstream, MediaRegistry, dict[str, Any]]:
+    settings = _settings(monkeypatch, tmp_path)
+    job_id = "or-job-r15"
+    upstream = Upstream(
+        {
+            ("POST", OPENROUTER, OR_VIDEOS): [_job(job_id, "pending", 202)],
+            ("GET", OPENROUTER, f"{OR_VIDEOS}/{job_id}"): [
+                _job(job_id, "completed", duration=4)
+            ],
+            ("GET", OPENROUTER, f"{OR_VIDEOS}/{job_id}/content"): [
+                httpx.Response(200, content=MP4, headers={"content-type": "video/mp4"})
+            ],
+        }
+    )
+    client, registry = _client(settings, upstream)
+    with client:
+        video = client.post("/v1/videos", json={"prompt": "p"}).json()
+        polled = client.get(f"/v1/videos/{video['id']}")
+        assert polled.status_code == 200, polled.text
+    request_log.reset_request_log_stores()
+    return settings, upstream, registry, video
+
+
+def test_video_content_never_started_body_releases_pinned_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings, upstream, registry, video = _completed_openrouter_job(
+        monkeypatch, tmp_path
+    )
+    node = registry.resolve("open_router", settings)
+    leases: Any = cast(Any, node)._leases
+    assert leases.active == 0
+
+    class FakeLease:
+        def __init__(self) -> None:
+            self.settings = settings
+            self.release_calls = 0
+
+        async def release(self) -> None:
+            self.release_calls += 1
+
+    async def run() -> None:
+        lease = FakeLease()
+        response = await media_video_routes._content(
+            cast(Any, lease), registry, video["id"], {}, "req-never-started"
+        )
+        assert isinstance(response, ManagedStreamingResponse)
+        # The pinned job client's lease is held for the body's lifetime...
+        assert leases.active == 1
+        # ...and a body that was never iterated is cleaned up by the response
+        # close (as ManagedStreamingResponse._cleanup does for an aborted send).
+        await response.aclose()
+        assert leases.active == 0
+        assert leases.release_underflows == 0
+        # Closing again is harmless and releases nothing twice.
+        await response.aclose()
+        assert leases.active == 0
+        assert leases.release_underflows == 0
+        conn = _db(tmp_path)
+        try:
+            row = conn.execute(
+                "SELECT content_sha FROM media_jobs WHERE job_id = ?", (video["id"],)
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        assert row["content_sha"] is None
+        assert (
+            upstream.calls().count(
+                ("GET", OPENROUTER, f"{OR_VIDEOS}/or-job-r15/content")
+            )
+            == 1
+        )
+
+    asyncio.run(run())
+    asyncio.run(registry.close())
+
+
+def test_video_content_bind_failure_releases_request_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings, _upstream, registry, video = _completed_openrouter_job(
+        monkeypatch, tmp_path
+    )
+    node = registry.resolve("open_router", settings)
+    leases: Any = cast(Any, node)._leases
+    assert leases.active == 0
+    released: list[str] = []
+
+    class FakeLease:
+        def __init__(self) -> None:
+            self.settings = settings
+
+        async def release(self) -> None:
+            released.append("request-leases")
+
+    class FakeRequests:
+        async def acquire(self) -> FakeLease:
+            return FakeLease()
+
+    class FakeServices:
+        media = registry
+        requests = FakeRequests()
+
+    async def failing_bind(response: Any, release: Any) -> Any:
+        raise RuntimeError("bind exploded")
+
+    monkeypatch.setattr(media_video_routes, "bind_response_lifetime", failing_bind)
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": f"/v1/videos/{video['id']}/content",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+
+    async def run() -> None:
+        with pytest.raises(RuntimeError, match="bind exploded"):
+            await media_video_routes.video_content(
+                video["id"], request, services=cast(Any, FakeServices()), _auth=None
+            )
+        assert released == ["request-leases"]
+        # The response that was never bound still released the media lease
+        # through its close-safe body wrapper.
+        assert leases.active == 0
+        assert leases.release_underflows == 0
+
+    asyncio.run(run())
+    asyncio.run(registry.close())
+
+
+def test_abandon_cancelled_during_tee_abort_still_releases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        closed = asyncio.Event()
+
+        class Download:
+            async def close(self) -> None:
+                closed.set()
+
+        class Tee:
+            def abort(self) -> None:
+                return None
+
+        class RaisingTee:
+            def abort(self) -> None:
+                raise OSError("FAKE_VALUE disk error")
+
+        released: list[str] = []
+
+        async def release() -> None:
+            released.append("release")
+
+        started = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def slow_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+            started.set()
+            await gate.wait()
+            return func(*args, **kwargs)
+
+        monkeypatch.setattr(media_video_routes.asyncio, "to_thread", slow_to_thread)
+        task = asyncio.create_task(
+            media_video_routes._abandon(
+                cast(Any, Download()), cast(Any, Tee()), release
+            )
+        )
+        await asyncio.wait_for(started.wait(), 2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set()
+        assert released == ["release"]
+
+        async def immediate_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+            return func(*args, **kwargs)
+
+        monkeypatch.setattr(
+            media_video_routes.asyncio, "to_thread", immediate_to_thread
+        )
+        released.clear()
+        with pytest.raises(OSError, match="FAKE_VALUE"):
+            await media_video_routes._abandon(
+                cast(Any, Download()), cast(Any, RaisingTee()), release
+            )
+        assert released == ["release"]
+
+    asyncio.run(run())
+
+
+def test_a_rebuild_during_the_download_body_keeps_the_pinned_key_and_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings, upstream, registry, video = _completed_openrouter_job(
+        monkeypatch, tmp_path
+    )
+    old_node = registry.resolve("open_router", settings)
+    old_leases: Any = cast(Any, old_node)._leases
+    assert old_leases.active == 0
+
+    class FakeLease:
+        def __init__(self) -> None:
+            self.settings = settings
+
+        async def release(self) -> None:
+            return None
+
+    async def run() -> None:
+        response = await media_video_routes._content(
+            cast(Any, FakeLease()), registry, video["id"], {}, "req-rebuild-body"
+        )
+        assert isinstance(response, ManagedStreamingResponse)
+        assert old_leases.active == 1
+        # The accepted job is mid-download; a rebuild replaces the provider's
+        # stack with a new key. The old stack stays open for this job and its
+        # request keeps going out on the key that accepted it.
+        rebuilt = registry.resolve(
+            "open_router",
+            settings.model_copy(update={"open_router_api_key": OR_KEY_2}),
+        )
+        assert rebuilt is not old_node
+        assert old_leases.retired is True
+        assert old_leases.closed is False
+        assert old_leases.active == 1
+        body_iterator: Any = response.body_iterator
+        body = b"".join([chunk async for chunk in body_iterator])
+        assert body == MP4
+        assert response.media_type == "video/mp4"
+        content_calls = [
+            request
+            for request in upstream.seen
+            if request.url.path == f"{OR_VIDEOS}/or-job-r15/content"
+        ]
+        assert len(content_calls) == 1
+        assert content_calls[0].headers["authorization"] == f"Bearer {OR_KEY}"
+        assert content_calls[0].headers["authorization"] != f"Bearer {OR_KEY_2}"
+        assert old_leases.active == 0
+        loop_deadline = asyncio.get_running_loop().time() + 2.0
+        while not old_leases.closed:
+            assert asyncio.get_running_loop().time() < loop_deadline
+            await asyncio.sleep(0)
+        await registry.drain_retired()
+        assert registry._retired == []
+
+    asyncio.run(run())
+    asyncio.run(registry.close())

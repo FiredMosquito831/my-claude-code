@@ -329,3 +329,62 @@ async def test_the_coalesced_final_state_equals_serial_execution(
     document = burst_path.read_text(encoding="utf-8")
     assert "nvidia_nim/model-0" in document
     assert "nvidia_nim/model-1" in document
+
+
+@pytest.mark.asyncio
+async def test_queue_recovers_after_cancelled_drive() -> None:
+    """R20: a cancelled drive leaves no stranded _current/_task.
+
+    The cancelled run's waiters are cancelled; a follow-up queued during the
+    walk is promoted to its own drive (not stranded), and with no follow-up a
+    later request() starts a brand-new publication and resolves.
+    """
+
+    publisher = _GatedPublisher()
+    manager = _manager(publisher)
+    queue = manager._catalogue_publications
+    try:
+        first = queue.request("first", publisher.publish_async, manager)
+        await _wait_until(lambda: len(publisher.starts) == 1)
+        second = queue.request("second", publisher.publish_async, manager)
+        assert queue._current is not None and queue._current.reason == "first"
+        task = queue._task
+        assert task is not None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert first.cancelled()
+        # The queued follow-up is driven on its own rather than left behind.
+        await _wait_until(lambda: len(publisher.starts) == 2)
+        assert queue._current is not None and queue._current.reason == "second"
+        assert not second.done()
+        publisher.release.set()
+        await asyncio.wait_for(second, 5.0)
+        assert second.result() is None
+        await _wait_until(lambda: queue._current is None and queue._task is None)
+    finally:
+        await manager.close()
+
+    publisher_two = _GatedPublisher()
+    manager_two = _manager(publisher_two)
+    queue_two = manager_two._catalogue_publications
+    try:
+        first = queue_two.request("first", publisher_two.publish_async, manager_two)
+        await _wait_until(lambda: len(publisher_two.starts) == 1)
+        task = queue_two._task
+        assert task is not None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert first.cancelled()
+        assert queue_two._current is None
+        assert queue_two._task is None
+        publisher_two.release.set()
+        recovered = queue_two.request(
+            "recovered", publisher_two.publish_async, manager_two
+        )
+        await asyncio.wait_for(recovered, 5.0)
+        assert recovered.result() is None
+        assert len(publisher_two.starts) == 2
+    finally:
+        await manager_two.close()
