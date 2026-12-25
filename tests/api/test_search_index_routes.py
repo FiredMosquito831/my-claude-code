@@ -1,6 +1,8 @@
 """The search index's routes on the Requests page (7.92.0)."""
 
+import asyncio
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -320,3 +322,140 @@ def test_a_python_without_the_index_says_why_and_refuses_the_build(
     assert status["coverage"] is None
     assert refused.status_code == 409
     assert refused.json()["detail"] == reason
+
+
+# ----------------------------------------------- S1: Clear log drops the count
+
+
+def test_clear_log_drops_the_cached_coverage_count(
+    client: TestClient, store: RequestLogStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clear log erased the rows the cached coverage count described (S1)."""
+
+    counted = _counting_coverage(store, monkeypatch)
+    first = client.get("/admin/api/requests/search-index").json()
+    assert first["coverage"] == {"rows": 80, "covered": 80}
+    assert len(counted) == 1
+
+    cleared = client.request(
+        "DELETE",
+        "/admin/api/requests?confirm=delete-all-request-log-rows",
+        headers={"Origin": "http://127.0.0.1:8082"},
+    )
+
+    assert cleared.status_code == 200
+    assert cleared.json() == {"cleared": 80}
+    after = client.get("/admin/api/requests/search-index").json()
+    assert after["coverage"] == {"rows": 0, "covered": 0}
+    assert len(counted) == 2
+    # The post-clear count is ordinary again: reused by background reads.
+    client.get("/admin/api/requests/search-index")
+    assert len(counted) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_count_from_an_invalidated_epoch_is_not_reused(
+    store: RequestLogStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An entry from before an invalidation is counted again, never served."""
+
+    counted = _counting_coverage(store, monkeypatch)
+    first = await admin_routes._search_index_coverage(store)
+    assert first == {"rows": 80, "covered": 80}
+    assert len(counted) == 1
+    started, started_wall, future, epoch = admin_routes._search_coverage[id(store)]
+    # The same still-unexpired entry, stamped with an epoch that predates the
+    # current one (as it would be had a clear happened after it was stored).
+    admin_routes._search_coverage[id(store)] = (
+        started,
+        started_wall,
+        future,
+        epoch - 1,
+    )
+
+    again = await admin_routes._search_index_coverage(store)
+
+    assert again == first
+    assert len(counted) == 2
+    assert admin_routes._search_coverage[id(store)][3] == epoch
+
+
+@pytest.mark.asyncio
+async def test_a_count_started_before_clear_cannot_repopulate_the_cache(
+    store: RequestLogStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A count that began before the clear finishes into an empty cache."""
+
+    original = store.search_index_coverage
+    reads = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def gated() -> dict[str, int] | None:
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            snapshot = original()
+            reads.set()
+            assert release.wait(10.0), "test never released the pre-clear count"
+            return snapshot
+        return original()
+
+    monkeypatch.setattr(store, "search_index_coverage", gated)
+    task = asyncio.create_task(admin_routes._search_index_coverage(store))
+    try:
+        assert await asyncio.to_thread(reads.wait, 10.0)
+        await asyncio.to_thread(store.clear)
+        admin_routes._invalidate_search_coverage(store)
+        release.set()
+        stale = await task
+    finally:
+        release.set()
+
+    # The caller that asked before the clear receives its own answer...
+    assert stale == {"rows": 80, "covered": 80}
+    # ...but nothing was stored, so the next read counts the emptied log.
+    assert id(store) not in admin_routes._search_coverage
+    fresh = await admin_routes._search_index_coverage(store)
+    assert fresh == {"rows": 0, "covered": 0}
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_late_failure_from_before_clear_cannot_drop_the_new_count(
+    store: RequestLogStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An obsolete count that fails late must not pop the new cached entry."""
+
+    original = store.search_index_coverage
+    reads = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def gated() -> dict[str, int] | None:
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            reads.set()
+            assert release.wait(10.0), "test never released the pre-clear count"
+            raise RuntimeError("pre-clear count failed")
+        return original()
+
+    monkeypatch.setattr(store, "search_index_coverage", gated)
+    old_task = asyncio.create_task(admin_routes._search_index_coverage(store))
+    try:
+        assert await asyncio.to_thread(reads.wait, 10.0)
+        await asyncio.to_thread(store.clear)
+        admin_routes._invalidate_search_coverage(store)
+        new = await admin_routes._search_index_coverage(store)
+        assert new == {"rows": 0, "covered": 0}
+        assert len(calls) == 2
+        new_entry = admin_routes._search_coverage[id(store)]
+        release.set()
+        old = await old_task
+    finally:
+        release.set()
+
+    assert old is None
+    assert admin_routes._search_coverage.get(id(store)) is new_entry
+    reused = await admin_routes._search_index_coverage(store)
+    assert reused == new
+    assert len(calls) == 2

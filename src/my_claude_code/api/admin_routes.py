@@ -280,6 +280,7 @@ from my_claude_code.core.request_log import (
     LOCAL_FILTER_VALUES,
     MatchedRows,
     RequestLogStore,
+    reset_observed_served_models_cache,
     store_from_settings,
     store_from_settings_off_loop,
 )
@@ -814,7 +815,8 @@ def _accepts_gzip(header: str | None) -> bool:
     needs it: an explicit ``gzip`` weight wins over ``*``; a missing or
     malformed header means identity; ``gzip;q=0`` refuses gzip; ``*;q=0``
     accepts nothing and gets the identity fallback; an explicit ``identity``
-    weight only turns gzip down when it is strictly higher.
+    weight only turns gzip down when it is strictly higher. A weight that is
+    malformed, non-finite or outside 0..1 counts as 0 (not an acceptance).
     """
 
     if not header:
@@ -835,7 +837,12 @@ def _accepts_gzip(header: str | None) -> bool:
                     q = float(value.strip())
                 except ValueError:
                     q = 0.0
-                if q < 0 or q > 1:
+                # RFC 9110 q-values are 0..1. Checked as a range test, not
+                # ``q < 0 or q > 1``: nan compares false with both bounds and
+                # would otherwise pass through as an accepted weight (R25.1);
+                # nan, inf, negatives and values above 1 are malformed here
+                # and treated as q=0, i.e. not an acceptance.
+                if not (q >= 0.0 and q <= 1.0):
                     q = 0.0
         if coding == "gzip":
             q_gzip = q if q_gzip is None else max(q_gzip, q)
@@ -4046,6 +4053,11 @@ async def refresh_models(
     services: ApiServices = Depends(get_services),
 ):
     require_loopback_admin(request)
+    # R23: an explicit Refresh models must not be answered from the
+    # observed-served-models memo a background listing built earlier -- drop
+    # it (with its epoch) before the provider listing runs. The route itself
+    # is the operator's action; background listings keep the 60 s TTL.
+    reset_observed_served_models_cache()
     result = await services.admin.refresh_models()
     return await asyncio.to_thread(_model_options, services, refresh_result=result)
 
@@ -6921,7 +6933,41 @@ async def start_origin_backfill(
 #: live status, so only the trailing coverage phrase waits on this window.
 SEARCH_COVERAGE_MAX_AGE_SECONDS = 300.0
 SEARCH_COVERAGE_AGE_FACTOR = 10.0
-_search_coverage: dict[int, tuple[float, float, asyncio.Future[Any]]] = {}
+#: ``(started_monotonic, started_wall, future, epoch)`` per store id.
+_search_coverage: dict[int, tuple[float, float, asyncio.Future[Any], int]] = {}
+#: Invalidation epoch for the cached counts (S1, owner Q24): Clear log bumps
+#: it, so a count started before the clear is fenced off -- its entry no
+#: longer matches the current epoch and cannot be reused, and its late
+#: failure cannot pop an entry created after the clear.
+_search_coverage_epoch = 0
+
+
+def _invalidate_search_coverage(store: RequestLogStore | None) -> None:
+    """Drop the cached coverage count for ``store`` and fence off counts in flight (S1).
+
+    Clear log removes every request row, so a count of the rows the index
+    covered describes a log that no longer exists. Bumping the epoch makes
+    any count that was already running when the clear committed unusable and
+    keeps its outcome (a result or a failure) from replacing what the next
+    count establishes. Ordinary background reads keep the five-minute reuse.
+    """
+
+    global _search_coverage_epoch
+    _search_coverage_epoch += 1
+    if store is not None:
+        _search_coverage.pop(id(store), None)
+
+
+def _discard_search_coverage_entry(store_id: int, future: asyncio.Future[Any]) -> None:
+    """Forget ``store_id``'s entry only while it is still ``future``.
+
+    A count started before an invalidation that fails later must not pop the
+    entry a newer count stored in its place.
+    """
+
+    entry = _search_coverage.get(store_id)
+    if entry is not None and entry[2] is future:
+        _search_coverage.pop(store_id, None)
 
 
 def _last_search_coverage(store: RequestLogStore) -> dict[str, int] | None:
@@ -6933,7 +6979,7 @@ def _last_search_coverage(store: RequestLogStore) -> dict[str, int] | None:
     """
 
     entry = _search_coverage.get(id(store))
-    if entry is None:
+    if entry is None or entry[3] != _search_coverage_epoch:
         return None
     future = entry[2]
     if not future.done() or future.cancelled() or future.exception() is not None:
@@ -6957,12 +7003,19 @@ async def _search_index_coverage(
     ``fresh_after`` (a wall-clock time, the build's finish) makes a count
     that started before it too old: the page stops asking once a build is
     done, so the first answer after that must already be the final count.
+    A count from before an invalidation (a different epoch) is never reused.
     """
 
     now = time.monotonic()
-    entry = _search_coverage.get(id(store))
+    epoch = _search_coverage_epoch
+    store_id = id(store)
+    entry = _search_coverage.get(store_id)
+    if entry is not None and entry[3] != epoch:
+        # Started before Clear log: fenced off, counted again below.
+        _search_coverage.pop(store_id, None)
+        entry = None
     if entry is not None:
-        started, started_wall, future = entry
+        started, started_wall, future, _entry_epoch = entry
         reuse = not future.done()
         if not reuse and not future.cancelled() and future.exception() is None:
             _coverage, seconds = future.result()
@@ -6976,16 +7029,20 @@ async def _search_index_coverage(
             try:
                 return (await asyncio.shield(future))[0]
             except Exception:
-                _search_coverage.pop(id(store), None)
+                _discard_search_coverage_entry(store_id, future)
                 return None
     future = run_on_search_pool(_timed_coverage, store)
-    _search_coverage[id(store)] = (now, time.time(), future)
+    # Checked before storing: no await between capturing the epoch and this
+    # line, and an epoch that moved means the count this entry would carry
+    # was launched for log contents that were invalidated since.
+    if _search_coverage_epoch == epoch:
+        _search_coverage[store_id] = (now, time.time(), future, epoch)
     try:
         return (await asyncio.shield(future))[0]
     except Exception:
         # A count that failed (the log busy, the index unreadable) says
         # nothing; the page shows the build state without it.
-        _search_coverage.pop(id(store), None)
+        _discard_search_coverage_entry(store_id, future)
         return None
 
 
@@ -7134,6 +7191,10 @@ async def clear_request_log(
     # So do the rows a search matched; one still waited for reads again.
     if store is not None:
         search_jobs().forget(store)
+    # S1 (owner Q24): the cached search-index coverage count described the
+    # previous rows; drop it and fence off a count already running
+    # (coordinated with the R23 memo reset inside store.clear()).
+    _invalidate_search_coverage(store)
     return {"cleared": cleared}
 
 

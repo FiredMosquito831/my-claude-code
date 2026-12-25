@@ -1922,62 +1922,94 @@ _DECODED_PAYLOAD_CACHE_MAX_BYTES = 32 * 1024 * 1024
 #: the same way (small entries; 65,536 of them is a dozen needles over a few
 #: thousand rows).
 _MATCH_SEEN_MAX_ENTRIES = 65_536
+#: R25.4: secondary entry-count bound for the decoded-payload cache beside
+#: its byte budget. The byte budget counts decoded payload bytes only, so a
+#: ``None`` (an undecodable row) or an empty payload costs zero bytes and a
+#: run of them could grow the cache without any byte pressure. 65,536 entries
+#: -- the same order as the match memo above -- bounds those entries and the
+#: per-entry metadata; the least recently used entry goes first, exactly as
+#: under the byte budget. Eviction only drops a rebuildable decoded copy; a
+#: miss re-decodes the immutable row to the same bytes.
+_DECODED_PAYLOAD_CACHE_MAX_ENTRIES = 65_536
 
 
 class _DecodedPayloadCache(MutableMapping[object, bytes | None]):
-    """Byte-bounded LRU of decoded search payloads for one reader connection.
+    """Byte- and entry-bounded LRU of decoded search payloads for one reader connection.
 
     Values are the decoded payload bytes (or ``None`` for a row that does not
     decode), keyed by row id. A row's payload never changes once written and
     ids are never reused, so a hit can never be stale; eviction only costs a
-    re-decode of the same bytes.
+    re-decode of the same bytes. Least-recently-used entries are evicted past
+    either the decoded-byte budget or the entry-count bound; zero-size
+    entries count towards the entry bound, and a single value larger than the
+    whole byte budget is used for the current question but not kept.
     """
 
-    def __init__(self, max_bytes: int | None = None) -> None:
+    def __init__(
+        self, max_bytes: int | None = None, max_entries: int | None = None
+    ) -> None:
         limit = _DECODED_PAYLOAD_CACHE_MAX_BYTES if max_bytes is None else max_bytes
+        entry_limit = (
+            _DECODED_PAYLOAD_CACHE_MAX_ENTRIES if max_entries is None else max_entries
+        )
         self._max_bytes = max(1, int(limit))
+        self._max_entries = max(1, int(entry_limit))
         self._entries: OrderedDict[object, bytes | None] = OrderedDict()
         self._bytes = 0
+        self._lock = threading.Lock()
 
     @property
     def held_bytes(self) -> int:
-        return self._bytes
+        with self._lock:
+            return self._bytes
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
 
     @staticmethod
     def _size(value: bytes | None) -> int:
         return 0 if value is None else len(value)
 
     def __getitem__(self, key: object) -> bytes | None:
-        value = self._entries[key]
-        self._entries.move_to_end(key)
-        return value
+        with self._lock:
+            value = self._entries[key]
+            self._entries.move_to_end(key)
+            return value
 
     def __setitem__(self, key: object, value: bytes | None) -> None:
-        if key in self._entries:
-            self._bytes -= self._size(self._entries.pop(key))
         size = self._size(value)
-        if size > self._max_bytes:
-            # Bigger than the whole budget: decoded for this question only,
-            # never kept (storing it would evict everything else and still
-            # exceed the budget).
-            return
-        self._entries[key] = value
-        self._bytes += size
-        while self._bytes > self._max_bytes and len(self._entries) > 1:
-            _old_key, old_value = self._entries.popitem(last=False)
-            self._bytes -= self._size(old_value)
+        with self._lock:
+            if key in self._entries:
+                self._bytes -= self._size(self._entries.pop(key))
+            if size > self._max_bytes:
+                # Bigger than the whole budget: decoded for this question only,
+                # never kept (storing it would evict everything else and still
+                # exceed the budget).
+                return
+            self._entries[key] = value
+            self._bytes += size
+            while len(self._entries) > 1 and (
+                self._bytes > self._max_bytes or len(self._entries) > self._max_entries
+            ):
+                _old_key, old_value = self._entries.popitem(last=False)
+                self._bytes -= self._size(old_value)
 
     def __delitem__(self, key: object) -> None:
-        self._bytes -= self._size(self._entries.pop(key))
+        with self._lock:
+            self._bytes -= self._size(self._entries.pop(key))
 
     def __iter__(self) -> Iterator[object]:
-        return iter(self._entries)
+        with self._lock:
+            return iter(tuple(self._entries))
 
     def __len__(self) -> int:
-        return len(self._entries)
+        with self._lock:
+            return len(self._entries)
 
     def __contains__(self, key: object) -> bool:
-        return key in self._entries
+        with self._lock:
+            return key in self._entries
 
 
 #: One decoded-payload cache per open reader connection (removed by

@@ -17098,6 +17098,13 @@ class RequestLogStore:
         with self._search_clear_lock:
             self._clear_generation += 1
             self._clear_search_index()
+        # R23: Clear log is explicit, so the observed-served-models memo for
+        # this database must not keep answering from what the log held before
+        # it (and a query in flight now cannot repopulate it). The mmap cap
+        # memo goes with it: the rows are erased, the next connection
+        # re-derives the value from the file as it is then.
+        reset_observed_served_models_cache(self._db_path)
+        self._mmap_size_capped = None
         if stored_media:
             delete_media_files(media_root(self._db_path), stored_media)
         return removed
@@ -18522,15 +18529,33 @@ _OBSERVED_SERVED_MODELS_TTL_SECONDS = 60.0
 _OBSERVED_SERVED_MODELS_CACHE_MAX_ENTRIES = 64
 
 _observed_served_models_cache: OrderedDict[
-    tuple[str, str, int], tuple[float, tuple[ServedModelObservation, ...]]
+    tuple[str, int, int, str, int],
+    tuple[float, int, tuple[ServedModelObservation, ...]],
 ] = OrderedDict()
 _observed_served_models_cache_lock = threading.Lock()
+#: Start order of the queries that missed the memo (R23): a query started
+#: later holds a higher number, so when a slow older query finishes second it
+#: finds the entry already carries a newer sequence and does not replace it.
+#: A counter, not the clock: the order holds at any clock resolution.
+_observed_served_models_sequence = 0
+#: Invalidation fence (R23): every explicit reset bumps the global counter, a
+#: path-scoped reset bumps that path's counter. A query captures both before
+#: it runs and stores its answer only when they are unchanged -- an older
+#: computation in flight across an explicit action cannot repopulate the memo.
+_observed_served_models_epoch = 0
+_observed_served_models_path_epochs: dict[str, int] = {}
 
 
 def _observed_served_models_monotonic() -> float:
     """Clock seam for the memo's TTL (tests advance it deterministically)."""
 
     return time.monotonic()
+
+
+def _observed_served_models_is_file(st: os.stat_result) -> bool:
+    """Whether ``st`` is a regular file -- what ``Path.is_file`` answered before."""
+
+    return (st.st_mode & 0o170000) == 0o100000
 
 
 def observed_served_models(
@@ -18548,32 +18573,52 @@ def observed_served_models(
     because a rung that cannot answer declines rather than emptying a picker.
 
     A successful read is memoised for
-    :data:`_OBSERVED_SERVED_MODELS_TTL_SECONDS` by database path, provider and
-    limit, so the startup validation and the sweep beside it (or a repeated
-    listing) do not each run the per-provider aggregate. The staleness bound
-    is that TTL: a model that succeeds after the memo was written appears on
-    the first call once the TTL has passed, never later. A missing file or a
-    failed query is not memoised, so a log that appears or recovers answers
-    immediately.
+    :data:`_OBSERVED_SERVED_MODELS_TTL_SECONDS` by database file identity
+    (its absolute path, device and inode -- so a different file put at the
+    same path is not answered from the old one), provider and limit, so the
+    startup validation and the sweep beside it (or a repeated listing) do
+    not each run the per-provider aggregate. The staleness bound is that TTL:
+    a model that succeeds after the memo was written appears on the first
+    call once the TTL has passed, never later. The expiry is counted from
+    when the query started, and a query that started earlier never replaces
+    the answer of one that started later (R23): a slower, older listing
+    cannot overwrite a newer one. An explicit action -- Refresh models or
+    Clear log -- drops the memo through
+    :func:`reset_observed_served_models_cache`, and the epoch captured before
+    the query keeps an in-flight one from repopulating what was invalidated.
+    A missing file or a failed query is not memoised, so a log that appears
+    or recovers answers immediately.
     """
+    global _observed_served_models_sequence
     if not provider_id.strip():
         return ()
     try:
         path = Path(db_path) if db_path is not None else default_request_log_path()
     except RuntimeError:
         return ()
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
         return ()
-    cache_key = (os.path.abspath(os.fspath(path)), provider_id, int(limit))
+    if not _observed_served_models_is_file(st):
+        return ()
+    abspath = os.path.abspath(os.fspath(path))
+    cache_key = (abspath, int(st.st_dev), int(st.st_ino), provider_id, int(limit))
     now = _observed_served_models_monotonic()
     with _observed_served_models_cache_lock:
         cached = _observed_served_models_cache.get(cache_key)
         if cached is not None:
-            expires_at, value = cached
+            expires_at, _started, value = cached
             if now < expires_at:
                 _observed_served_models_cache.move_to_end(cache_key)
                 return value
             del _observed_served_models_cache[cache_key]
+        epoch = (
+            _observed_served_models_epoch,
+            _observed_served_models_path_epochs.get(abspath, 0),
+        )
+        _observed_served_models_sequence += 1
+        started = _observed_served_models_sequence
     # ``mode=ro`` first, then ``immutable=1``. A WAL database needs a shared
     # -shm segment even to be read, and a reader that cannot get one would
     # otherwise decline outright; ``immutable=1`` reads the main file alone,
@@ -18617,11 +18662,26 @@ def observed_served_models(
         for row in rows
         if str(row[0]).strip()
     )
-    expires_at = (
-        _observed_served_models_monotonic() + _OBSERVED_SERVED_MODELS_TTL_SECONDS
-    )
+    # Counted from when this query started (``now``), not from when it
+    # finished: an answer observed earlier expires no later than one observed
+    # later. ``started`` is the same start order as a counter, so an older
+    # query finishing second never replaces a newer answer already stored,
+    # whatever the clock's resolution (R23).
+    expires_at = now + _OBSERVED_SERVED_MODELS_TTL_SECONDS
     with _observed_served_models_cache_lock:
-        _observed_served_models_cache[cache_key] = (expires_at, result)
+        if epoch != (
+            _observed_served_models_epoch,
+            _observed_served_models_path_epochs.get(abspath, 0),
+        ):
+            # Explicitly invalidated while the query ran: answer this caller,
+            # but do not repopulate the cache with what it read before.
+            return result
+        existing = _observed_served_models_cache.get(cache_key)
+        if existing is not None and existing[1] > started:
+            # A newer observation is already stored for this key: keep it.
+            _observed_served_models_cache.move_to_end(cache_key)
+            return result
+        _observed_served_models_cache[cache_key] = (expires_at, started, result)
         _observed_served_models_cache.move_to_end(cache_key)
         while (
             len(_observed_served_models_cache)
@@ -18629,6 +18689,35 @@ def observed_served_models(
         ):
             _observed_served_models_cache.popitem(last=False)
     return result
+
+
+def reset_observed_served_models_cache(path: Path | str | None = None) -> None:
+    """Drop memoised observed-served-models answers after an explicit action (R23).
+
+    Called by ``POST /admin/api/models/refresh`` (before the provider listing
+    runs) and by ``RequestLogStore.clear()`` for its own database: an explicit
+    operator action must neither be answered from a memo built before it nor
+    leave what it replaced visible for the rest of the 60 s TTL. Without
+    ``path`` every entry goes; with ``path`` only the entries whose database
+    abspath matches. Either way the invalidation epoch moves, so a query that
+    was already in flight finds its epoch stale at store time and does not
+    repopulate the cache. Nothing on a request path calls this and the
+    background polling cadence is unchanged.
+    """
+
+    global _observed_served_models_epoch
+    with _observed_served_models_cache_lock:
+        if path is None:
+            _observed_served_models_cache.clear()
+            _observed_served_models_epoch += 1
+            return
+        abspath = os.path.abspath(os.fspath(path))
+        stale = [key for key in _observed_served_models_cache if key[0] == abspath]
+        for key in stale:
+            del _observed_served_models_cache[key]
+        _observed_served_models_path_epochs[abspath] = (
+            _observed_served_models_path_epochs.get(abspath, 0) + 1
+        )
 
 
 def _int_setting_or_default(settings: Any, name: str, default: int) -> int:
