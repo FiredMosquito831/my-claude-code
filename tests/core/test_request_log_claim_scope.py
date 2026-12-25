@@ -19,9 +19,13 @@ rewrite only what the case needs; the sweep is never driven by the writer
 thread here, so ``_startup_sweeps_owed`` is the consume verdict.
 """
 
+import contextlib
+import dataclasses
 import json
 import sqlite3
+import threading
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -29,7 +33,11 @@ from typing import Any
 import pytest
 
 from my_claude_code.core import request_log as request_log_module
-from my_claude_code.core.request_log import RequestLogStore, RequestRecord
+from my_claude_code.core.request_log import (
+    RequestLogStore,
+    RequestRecord,
+    reset_request_log_writer_health,
+)
 
 _RECORD_TS = 1_790_000_000.0
 
@@ -430,3 +438,322 @@ def test_a_claim_without_a_usable_time_is_refused(
     store, _statements = _open_store(monkeypatch, path)
     _owed_everything(store)
     assert _marker(path) is None
+
+
+# ------------------------------- R22: the heartbeat while a busy flush retries
+
+
+class _SleepProxy:
+    """A ``time`` proxy for request_log: real clock, hooked sleep, frozen monotonic."""
+
+    def __init__(self) -> None:
+        self.frozen: float | None = None
+        self.on_sleep: Callable[[float], None] | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        if self.frozen is not None:
+            return self.frozen
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        if self.on_sleep is not None:
+            self.on_sleep(seconds)
+            return
+        time.sleep(seconds)
+
+
+def _shrink_writer_busy_timeout(
+    monkeypatch: pytest.MonkeyPatch, *, ms: int = 50
+) -> None:
+    """Only the writer thread's connection gives up on a held lock quickly."""
+
+    original = RequestLogStore._connect
+
+    def connect(self: RequestLogStore) -> sqlite3.Connection:
+        conn = original(self)
+        if threading.current_thread().name == "mcc-request-log-writer":
+            conn.execute(f"PRAGMA busy_timeout={int(ms)}")
+        return conn
+
+    monkeypatch.setattr(RequestLogStore, "_connect", connect)
+
+
+def _stale_session_rig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, RequestLogStore, int, float]:
+    """A closed store whose own session row is aged, with small retry timings."""
+
+    monkeypatch.setattr(request_log_module, "_SESSION_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_START_SECONDS", 0.01)
+    monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_MAX_SECONDS", 0.02)
+    path = tmp_path / "requests.db"
+    seed = RequestLogStore(path, max_rows=0, search_index=False)
+    seed.enqueue(_record())
+    seed.close(timeout=30)
+    store = RequestLogStore(path, max_rows=0, search_index=False)
+    store.close(timeout=30)
+    old = time.time() - 10_000.0
+    with closing(sqlite3.connect(path)) as raw, raw:
+        raw.execute("UPDATE server_sessions SET last_seen_at = ?", (old,))
+        cursor = raw.execute(
+            "INSERT INTO server_sessions"
+            " (started_at, last_seen_at, pid, host, port, listening, version)"
+            " VALUES (?, ?, 4242, '127.0.0.1', 8082, 1, 'x')",
+            (old, old),
+        )
+        session = int(cursor.lastrowid or 0)
+    store._writer_session_id = session
+    return path, store, session, old
+
+
+def _flush_through_a_held_lock(
+    path: Path,
+    store: RequestLogStore,
+    record: RequestRecord,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[BaseException], float | None]:
+    """Run one ``_flush`` that meets a held write lock, then beats and commits.
+
+    The retry's sleep is gated: once the flush is inside the retry, the
+    session row is read as it was before any beat, the lock is released and
+    the retry goes on. Returns the flush's exceptions and that read value.
+    """
+
+    clock = _SleepProxy()
+    slept = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+    seen_before: list[float | None] = [None]
+
+    def on_sleep(seconds: float) -> None:
+        del seconds
+        if not slept.is_set():
+            slept.set()
+            release.wait(20.0)
+
+    clock.on_sleep = on_sleep
+    monkeypatch.setattr(request_log_module, "time", clock)
+    holder = sqlite3.connect(path, timeout=10, isolation_level=None)
+
+    def flush() -> None:
+        conn = store._connect()
+        try:
+            conn.execute("PRAGMA busy_timeout=50")
+            store._flush([record], conn)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            conn.close()
+
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        worker = threading.Thread(target=flush)
+        worker.start()
+        assert slept.wait(20.0), "the flush never met the held write lock"
+        session = store._writer_session_id
+        assert session is not None
+        with closing(sqlite3.connect(path)) as probe:
+            row = probe.execute(
+                "SELECT last_seen_at FROM server_sessions WHERE id = ?", (session,)
+            ).fetchone()
+        seen_before[0] = None if row is None else float(row[0])
+        holder.execute("ROLLBACK")
+        release.set()
+        worker.join(20.0)
+        assert not worker.is_alive()
+    finally:
+        release.set()
+        with contextlib.suppress(sqlite3.Error):
+            holder.execute("ROLLBACK")
+        holder.close()
+    return errors, seen_before[0]
+
+
+def test_a_prolonged_busy_retry_still_beats_the_session_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R22 (c): a flush stuck retrying a busy lock beats the session row.
+
+    The heartbeat was written only at the top of the writer loop, so a batch
+    retrying another connection's write lock for longer than the heartbeat
+    interval left ``last_seen_at`` stale. On v8.96.14 nothing touched the
+    session during the retry.
+    """
+
+    reset_request_log_writer_health()
+    path, store, session, old = _stale_session_rig(tmp_path, monkeypatch)
+    record = dataclasses.replace(_record(), id="busy-1")
+    errors, before = _flush_through_a_held_lock(path, store, record, monkeypatch)
+    assert errors == []
+    assert before == old, "the session beat before the retry path did"
+    with closing(sqlite3.connect(path)) as probe:
+        row = probe.execute(
+            "SELECT last_seen_at FROM server_sessions WHERE id = ?", (session,)
+        ).fetchone()
+        stored = probe.execute(
+            "SELECT COUNT(*) FROM requests WHERE id = 'busy-1'"
+        ).fetchone()[0]
+    assert row is not None
+    assert float(row[0]) > old, "the busy retry never beat the session heartbeat"
+    assert stored == 1
+    health = store.writer_health()
+    assert health["dropped_batches"] == 0
+    assert health["dropped_rows"] == 0
+
+
+def test_a_live_store_with_a_stale_heartbeat_disqualifies_a_claim_until_it_beats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R22 (c): a beat inside a long retry makes another store's claim refuse.
+
+    The claim's foreign-session cutoff is the stored heartbeat as before; the
+    beat the retry path writes is what makes the live store visible to it.
+    On v8.96.14 the heartbeat stayed stale and the claim wrongly held.
+    """
+
+    monkeypatch.setattr(request_log_module, "_CLEAN_SHUTDOWN_CLAIM_MARGIN_SECONDS", 1.0)
+    path, store, session, _old = _stale_session_rig(tmp_path, monkeypatch)
+    conn = store._connect()
+    try:
+        claim_session = session + 1
+        stale_claim = {
+            "v": 1,
+            "session": claim_session,
+            "at": time.time(),
+            "watermarks": store._sweep_watermarks(conn),
+        }
+        # Raw values and a stale heartbeat: nothing refuses the claim yet.
+        assert store._clean_shutdown_holds(conn, stale_claim) is True
+    finally:
+        conn.close()
+    record = dataclasses.replace(_record(), id="busy-2")
+    errors, _before = _flush_through_a_held_lock(path, store, record, monkeypatch)
+    assert errors == []
+    conn = store._connect()
+    try:
+        fresh_claim = {
+            "v": 1,
+            "session": claim_session,
+            "at": time.time(),
+            "watermarks": store._sweep_watermarks(conn),
+        }
+        # The store beat during its retry, inside the margin: a claim from
+        # another session written now no longer holds.
+        assert store._clean_shutdown_holds(conn, fresh_claim) is False
+    finally:
+        conn.close()
+
+
+def test_a_long_close_drain_keeps_the_claim_margin_honest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R22 (c): a close drain extended past the claim margin still beats.
+
+    ``close`` waits ``max(timeout, queued * _CLOSE_SECONDS_PER_RECORD)`` --
+    past the claim margin once enough records are queued -- and the drained
+    flush stalls on a held write lock. The retry path has to keep the
+    session's heartbeat inside the margin so another store's claim sees the
+    closing store alive. Timings are shrunk consistently: heartbeat + close
+    timeout = the margin.
+    """
+
+    reset_request_log_writer_health()
+    monkeypatch.setattr(request_log_module, "_SESSION_HEARTBEAT_SECONDS", 0.5)
+    monkeypatch.setattr(request_log_module, "_CLEAN_SHUTDOWN_CLAIM_MARGIN_SECONDS", 1.0)
+    monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_START_SECONDS", 0.01)
+    monkeypatch.setattr(request_log_module, "_WRITER_BUSY_RETRY_MAX_SECONDS", 0.02)
+    margin = request_log_module._CLEAN_SHUTDOWN_CLAIM_MARGIN_SECONDS
+    clock = _SleepProxy()
+    clock.frozen = 1_000.0
+    clock.on_sleep = lambda _seconds: None
+    monkeypatch.setattr(request_log_module, "time", clock)
+    _shrink_writer_busy_timeout(monkeypatch)
+    path = tmp_path / "requests.db"
+    store = RequestLogStore(path, max_rows=0, search_index=False, queue_max_size=300)
+    holder = sqlite3.connect(path, timeout=10, isolation_level=None)
+    close_thread: threading.Thread | None = None
+    gate_enter = threading.Event()
+    gate_go = threading.Event()
+    touch_done = threading.Event()
+    proceed = threading.Event()
+    errors: list[BaseException] = []
+    state = {"gate": True}
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and store._writer_session_id is None:
+            time.sleep(0.01)
+        session = store._writer_session_id
+        assert session is not None, "the writer never opened its session"
+        with closing(sqlite3.connect(path)) as raw, raw:
+            raw.execute("UPDATE server_sessions SET last_seen_at = ?", (1.0,))
+        holder.execute("BEGIN IMMEDIATE")
+        real_touch = RequestLogStore._touch_session
+
+        def gated(conn: sqlite3.Connection, session_id: int | None, now: float) -> None:
+            if state["gate"] and session_id == session:
+                # The first beat: the lock is released for its UPDATE, then
+                # held again while the claim is judged.
+                state["gate"] = False
+                gate_enter.set()
+                gate_go.wait(20.0)
+                real_touch(conn, session_id, now)
+                touch_done.set()
+                proceed.wait(20.0)
+                return
+            real_touch(conn, session_id, now)
+
+        monkeypatch.setattr(store, "_touch_session", gated)
+        for index in range(200):
+            store.enqueue(
+                dataclasses.replace(
+                    _record(), id=f"drain-{index:03d}", ts_epoch=_RECORD_TS + index
+                )
+            )
+
+        def finish_close() -> None:
+            try:
+                store.close(timeout=0.5)
+            except BaseException as exc:
+                errors.append(exc)
+
+        close_thread = threading.Thread(target=finish_close)
+        close_thread.start()
+        assert gate_enter.wait(5.0), "the draining writer never beat the session"
+        assert clock.frozen is not None
+        span = (store._close_deadline or clock.frozen) - clock.frozen
+        assert span > margin, f"the drain {span:.2f}s must outlast the margin"
+        # The lock is released for the heartbeat's UPDATE, then held again.
+        holder.execute("ROLLBACK")
+        gate_go.set()
+        assert touch_done.wait(20.0)
+        holder.execute("BEGIN IMMEDIATE")
+        with closing(sqlite3.connect(path)) as probe:
+            row = probe.execute(
+                "SELECT last_seen_at FROM server_sessions WHERE id = ?", (session,)
+            ).fetchone()
+            assert row is not None
+            claim = {
+                "v": 1,
+                "session": session + 100,
+                "at": time.time(),
+                "watermarks": RequestLogStore._sweep_watermarks(probe),
+            }
+            # The closing store beat inside the margin, so another store's
+            # claim must not treat it as dead.
+            assert store._clean_shutdown_holds(probe, claim) is False
+    finally:
+        state["gate"] = False
+        gate_go.set()
+        proceed.set()
+        with contextlib.suppress(sqlite3.Error):
+            holder.execute("ROLLBACK")
+        holder.close()
+        if close_thread is not None:
+            close_thread.join(20.0)
+            assert not close_thread.is_alive()
+        if not store._closed.is_set():
+            store.close(timeout=1.0)
+    assert errors == []

@@ -9916,6 +9916,9 @@ class RequestLogStore:
             stored_blobs: dict[str, tuple[bytes, str]] = {}
             busy_attempts = 0
             busy_wait_s = _WRITER_BUSY_RETRY_START_SECONDS
+            # R22: when this retry path last refreshed the session heartbeat
+            # (monotonic); None until its first transient failure.
+            busy_heartbeat_at: float | None = None
             # F-DB-5: a write refused with SQLITE_BUSY / SQLITE_LOCKED keeps
             # its batch and tries again -- the transaction rolled back, so
             # nothing of the failed attempt is stored -- until the lock holder
@@ -9994,6 +9997,23 @@ class RequestLogStore:
                         )
                     time.sleep(busy_wait_s)
                     busy_wait_s = min(busy_wait_s * 2.0, _WRITER_BUSY_RETRY_MAX_SECONDS)
+                    # R22: a flush can retry past the writer loop's heartbeat
+                    # interval, and the loop's beat is only checked at its top
+                    # -- never while this batch waits. Beat the session row
+                    # from here through the same helper: after the first
+                    # transient failure, then at most once per interval (no
+                    # extra writes while the wait goes on). If another process
+                    # holds the write lock the UPDATE waits on the connection's
+                    # own busy timeout -- or fails, which the helper ignores:
+                    # a held lock can stop even this beat from being persisted.
+                    heartbeat_now = time.monotonic()
+                    if (
+                        busy_heartbeat_at is None
+                        or heartbeat_now - busy_heartbeat_at
+                        >= _SESSION_HEARTBEAT_SECONDS
+                    ):
+                        busy_heartbeat_at = heartbeat_now
+                        self._touch_session(conn, self._writer_session_id, time.time())
             if busy_attempts:
                 logger.info(
                     "Request log write resumed after {} retries: {} rows committed",
@@ -14370,7 +14390,10 @@ class RequestLogStore:
 
         A failure leaves the entries in the index and owes the sweep again,
         which is what every prune did before this release -- it never costs
-        the pass or its rows.
+        the pass or its rows. R22: the index connection is opened inside the
+        guarded block (and closed only when this call opened it), so a connect
+        failure takes the same path -- the sweep is owed again and the prune
+        still reports the rows it committed.
         """
 
         search = self._search
@@ -14381,11 +14404,14 @@ class RequestLogStore:
         )
         if not addresses:
             return
-        conn = self._search_conn
-        own = conn is None or threading.get_ident() != self._search_conn_thread
-        if own:
-            conn = sqlite3.connect(search.path, timeout=10)
+        shared = self._search_conn
+        own = shared is None or threading.get_ident() != self._search_conn_thread
+        conn: sqlite3.Connection | None = None
         try:
+            if own or shared is None:
+                conn = sqlite3.connect(search.path, timeout=10)
+            else:
+                conn = shared
             with self._search_clear_lock:
                 if search.generation != epoch:
                     return
@@ -14401,7 +14427,7 @@ class RequestLogStore:
             )
             self._search_sweep_due = True
         finally:
-            if own:
+            if own and conn is not None:
                 conn.close()
 
     def _search_wal_pinned(self, sconn: sqlite3.Connection) -> bool:
