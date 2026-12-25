@@ -404,6 +404,78 @@ export function prepareVersionBannerScenario({ window, ROUTES }) {
     await clock.advance(1500);
     out.stopDuringInFlight.restartGets = VERSION.gets.length - markRestart;
 
+    // ---- phase K (PR557-C4): the option-A computing payload paints the
+    // computing state in every sub-table, never a zero-state claim; a real
+    // zero state still shows the zero message.
+    const COMPUTING = {
+      enabled: true,
+      computing: true,
+      refreshing: true,
+      stale: true,
+      computed_at: null,
+      counting: true,
+    };
+    const ZERO = {
+      enabled: true,
+      total: 0,
+      success: 0,
+      error: 0,
+      cancelled: 0,
+      by_provider: [],
+      by_model: [],
+      by_key: [],
+      by_harness: [],
+      top_errors: [],
+      upstream_statuses: [],
+      fallback_routes: [],
+      diverted_routes: [],
+      series: [],
+      harness_labels: {},
+    };
+    const containerText = (id) =>
+      (window.document.getElementById(id)?.textContent || "")
+        .replace(/\s+/g, " ")
+        .trim();
+    const subTables = [
+      "reqProviderBreakdown",
+      "reqHarnessBreakdown",
+      "reqKeyBreakdown",
+      "reqTopErrors",
+      "reqUpstreamStatuses",
+      "reqFallbackRoutes",
+      "reqDivertedRoutes",
+    ];
+    const textOf = (ids) =>
+      Object.fromEntries(ids.map((id) => [id, containerText(id)]));
+    ROUTES["/admin/api/requests/stats"] = COMPUTING;
+    ROUTES["/admin/api/requests/optimization-stats"] = { ...COMPUTING };
+    await window.eval("loadRequestsView()");
+    await window.eval("loadOptimizerView({ force: true })");
+    out.computingPayload = {
+      tables: textOf(subTables),
+      cards: containerText("reqStatsCards"),
+      rules: containerText("optRules"),
+      cache: containerText("optCache"),
+      kpis: containerText("optKpis"),
+      scope: containerText("optLedgerScope"),
+    };
+    ROUTES["/admin/api/requests/stats"] = ZERO;
+    ROUTES["/admin/api/requests/optimization-stats"] = {
+      enabled: true,
+      series_days: 14,
+      total_requests: 0,
+      answered_locally: 0,
+      tokens_saved: 0,
+      rules: [],
+    };
+    await window.eval("loadRequestsView()");
+    await window.eval("loadOptimizerView({ force: true })");
+    out.zeroState = {
+      tables: textOf(subTables),
+      rules: containerText("optRules"),
+      cache: containerText("optCache"),
+    };
+
     out.messages = messages;
     out.scriptErrors = [...scriptErrors];
     out.consoleErrors = [...consoleErrors];
