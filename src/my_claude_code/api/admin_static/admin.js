@@ -887,6 +887,9 @@ function kickDashboardPollers() {
   // A proxy fetch watcher that has re-attached polls now too; when no fetch
   // is being watched its interval reads 0 and `now()` is a no-op.
   proxyFetchPoller.now();
+  // R11: the update state when it is still unknown (or its TTL window came
+  // round) is this tab's to re-read now that it is the one polling.
+  kickVersionRecheck();
 }
 
 function applySavedDashboardControls(savedState) {
@@ -32870,6 +32873,134 @@ async function loadVersionInfo() {
   renderVersionIndicator();
   renderVersionBanners();
   renderVersionPanel();
+  // R11: the first read stays cache-first; if the server's cache was cold it
+  // answered `latest: null`, and the bounded automatic re-reads below bring
+  // the banner in once the background refresh lands.
+  trackVersionState();
+}
+
+/* --------------------------------------------------------------------------
+ * R11: the update state's unknown window (owner Q14)
+ *
+ * `GET /admin/api/version` is cache-first: a cold server answers at once with
+ * `latest: null` and refreshes the release feed in the background. The page
+ * used to read that once at startup, so a banner for the release that landed
+ * a second later never appeared until a reload (or a manual check). While the
+ * state is unknown the page now re-reads the same endpoint a BOUNDED number
+ * of times through `createPoller` -- leader-tab only, no request in a hidden
+ * tab, never two at once, error backoff from the poller -- with short first
+ * delays capped at a few seconds, and stops the moment a result or an error is
+ * known. Once known it waits out the server's own release-cache TTL (6 h) and
+ * reads once more while the page stays open. Nothing here changes the updater,
+ * the installer or the endpoints; the first paint is still the cache-first
+ * read; a hidden tab and a non-leader tab send nothing.
+ * -------------------------------------------------------------------------- */
+
+//: The server's release cache TTL (application/release_updates.py: 6 h). One
+//: fresh read is made after it while the page stays open -- the same window
+//: the server refreshes its own answer on.
+const VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+//: The bounded re-read schedule while `latest` is unknown: short first delays
+//: so the banner appears as soon as the background refresh lands, then a
+//: gentle backoff capped at 5 s. Ten reads at most (~37 s), and the interval
+//: reads 0 the moment a result or an error is known -- never a forever poll.
+const VERSION_RECHECK_DELAYS_MS = [
+  1000, 2000, 3000, 5000, 5000, 5000, 5000, 5000, 5000, 5000,
+];
+
+const versionState = {
+  armed: false,
+  refreshing: false,
+  rechecks: 0,
+  generation: 0,
+  ttlTimer: null,
+};
+
+/** Whether nothing conclusive is known about the latest release yet. */
+function versionStateUnknown() {
+  const info = state.versionInfo;
+  return !info || (!info.error && info.latest == null);
+}
+
+/** `createPoller` asks this before every schedule: 0 means stop. */
+function versionRecheckIntervalMs() {
+  if (!versionState.armed) return 0;
+  if (!versionState.refreshing && !versionStateUnknown()) return 0;
+  const delay = VERSION_RECHECK_DELAYS_MS[versionState.rechecks];
+  return delay == null ? 0 : delay;
+}
+
+async function runVersionRecheck() {
+  versionState.rechecks += 1;
+  const generation = versionState.generation;
+  let info;
+  try {
+    info = await api("/admin/api/version");
+  } catch (error) {
+    // An unreachable server is an error state the panel can show; the
+    // schedule stops on it (intervalMs reads 0) instead of hammering it.
+    info = { ...(state.versionInfo || {}), error: error.message };
+  }
+  if (generation !== versionState.generation) {
+    // A manual check or an upgrade took over while this read was out: its
+    // answer is newer news than this one.
+    return { clean: true };
+  }
+  state.versionInfo = info;
+  renderVersionIndicator();
+  renderVersionBanners();
+  renderVersionPanel();
+  if (!versionStateUnknown()) {
+    versionState.refreshing = false;
+    scheduleVersionTtlRecheck();
+  }
+  return { clean: true };
+}
+
+const versionPoller = createPoller(versionRecheckIntervalMs, () =>
+  runVersionRecheck(),
+);
+
+function scheduleVersionTtlRecheck() {
+  if (versionState.ttlTimer != null) {
+    window.clearTimeout(versionState.ttlTimer);
+    versionState.ttlTimer = null;
+  }
+  if (!versionState.armed) return;
+  versionState.ttlTimer = window.setTimeout(() => {
+    versionState.ttlTimer = null;
+    if (!versionState.armed) return;
+    // The server's release cache is a TTL old now: one fresh read, through
+    // the same bounded schedule.
+    versionState.generation += 1;
+    versionState.rechecks = 0;
+    versionState.refreshing = true;
+    versionPoller.restart();
+  }, VERSION_CACHE_TTL_MS);
+}
+
+/** Arm (or re-arm) the automatic version re-reads from the state as it is. */
+function trackVersionState() {
+  versionState.armed = true;
+  versionState.refreshing = false;
+  versionState.rechecks = 0;
+  if (versionStateUnknown()) {
+    if (versionState.ttlTimer != null) {
+      window.clearTimeout(versionState.ttlTimer);
+      versionState.ttlTimer = null;
+    }
+    versionPoller.restart();
+    return;
+  }
+  versionPoller.stop();
+  scheduleVersionTtlRecheck();
+}
+
+/** A tab that has just become the polling tab catches up on the version too. */
+function kickVersionRecheck() {
+  if (!versionState.armed) return;
+  if (versionState.refreshing || versionStateUnknown()) versionPoller.now();
 }
 
 function renderVersionIndicator() {
@@ -32976,9 +33107,33 @@ function renderVersionBanners() {
     container.appendChild(banner);
   }
 
+  if (info.latest == null) {
+    // R11: the latest release is not known (the cache-first answer came back
+    // without it). Say so plainly -- never "up to date" -- while the bounded
+    // automatic re-reads look for the answer; the update button stays off.
+    const banner = document.createElement("div");
+    banner.className = "version-banner";
+    const body = document.createElement("div");
+    body.className = "version-banner-body";
+    const title = document.createElement("div");
+    title.className = "version-banner-title";
+    const checking = versionState.armed && versionStateUnknown();
+    title.textContent = checking
+      ? "Checking for the latest release…"
+      : "The latest release is not known";
+    const detail = document.createElement("div");
+    detail.className = "version-banner-detail";
+    detail.textContent = checking
+      ? "The update feed has not answered yet; this page re-reads it automatically."
+      : "The update feed has not reported a latest release. Use Check for updates.";
+    body.append(title, detail);
+    banner.appendChild(body);
+    container.appendChild(banner);
+    return;
+  }
+
   if (!info.update_available || !info.latest) return;
   if (localStorage.getItem(versionDismissKey(info.latest)) === "1") return;
-
   const banner = document.createElement("div");
   banner.className = "version-banner";
   const body = document.createElement("div");
@@ -33070,6 +33225,17 @@ function renderVersionPanel() {
     note.textContent = `Could not check for updates: ${info.error}`;
     details.appendChild(note);
   }
+  if (info && !info.error && info.latest == null) {
+    // R11: unknown is a state of its own. The panel never says "up to date"
+    // for it; it says what it is waiting for.
+    const note = document.createElement("p");
+    note.className = "field-description";
+    note.textContent =
+      versionState.armed && versionStateUnknown()
+        ? "Checking for the latest release…"
+        : "The latest release has not been reported yet.";
+    details.appendChild(note);
+  }
 
   if (!state.versionUpgrading) {
     updateButton.disabled = !info?.update_available;
@@ -33081,6 +33247,11 @@ async function checkForUpdates(button) {
   const original = button.textContent;
   button.disabled = true;
   button.textContent = "Checking...";
+  // R11: the manual check is the authoritative read. Pause the automatic
+  // re-reads and ignore any answer already in flight (the generation) so one
+  // cannot land its older answer over this one.
+  versionState.generation += 1;
+  versionPoller.stop();
   try {
     state.versionInfo = await api("/admin/api/version/check", {
       method: "POST",
@@ -33089,17 +33260,30 @@ async function checkForUpdates(button) {
     renderVersionIndicator();
     renderVersionBanners();
     renderVersionPanel();
-    showMessage(
-      state.versionInfo.update_available
-        ? `Update available: v${state.versionInfo.latest}`
-        : "Already up to date",
-      "ok",
-    );
+    const info = state.versionInfo || {};
+    // R11 / owner Q14: "Already up to date" is only said when the check
+    // actually established it -- a latest release was reported and nothing
+    // newer exists. A failed or incomplete check says so instead.
+    if (info.update_available && info.latest) {
+      showMessage(`Update available: v${info.latest}`, "ok");
+    } else if (info.error || !info.latest) {
+      showMessage(
+        info.error
+          ? `Could not check for updates: ${info.error}`
+          : "Could not check for updates.",
+        "error",
+      );
+    } else {
+      showMessage("Already up to date", "ok");
+    }
   } catch (error) {
     showMessage(`Could not check for updates: ${error.message}`, "error");
   } finally {
     button.disabled = false;
     button.textContent = original;
+    // Re-arm from the answer the check got: read on while unknown, or wait
+    // out the release cache TTL once it is known.
+    trackVersionState();
   }
 }
 
@@ -33208,6 +33392,10 @@ async function runVersionUpgrade(button) {
         if (candidate) candidate.textContent = "Restarting — reconnecting...";
       });
       showMessage(result.message || "Update installed; restarting...", "ok");
+      // R11: the reconnect read below is authoritative; stop the automatic
+      // re-reads for the hand-over so a stale answer cannot land mid-upgrade.
+      versionState.generation += 1;
+      versionPoller.stop();
       state.versionInfo = await waitForUpdatedServer(
         result.installed_version,
         (remaining) => {
@@ -33221,6 +33409,9 @@ async function runVersionUpgrade(button) {
       renderVersionIndicator();
       renderVersionBanners();
       renderVersionPanel();
+      // R11: the new process's cache is cold (`latest: null`); the re-reads
+      // bring in a banner for any release newer than the one just installed.
+      trackVersionState();
       const serverHalf = state.versionInfo.current
         ? `Updated and restarted on v${state.versionInfo.current}`
         : "Updated and restarted";

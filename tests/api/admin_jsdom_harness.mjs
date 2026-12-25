@@ -1442,7 +1442,12 @@ const ROUTES = {
   },
   "/admin/api/providers/local-status": { providers: [] },
   "/admin/api/config/validate": { valid: true, errors: [] },
-  "/admin/api/version": { current: "5.47.1" },
+  "/admin/api/version": {
+    current: "5.47.1",
+    latest: "5.47.1",
+    update_available: false,
+    checked_at: 1790000000,
+  },
   "/admin/api/desktop": { available: false },
   "/admin/api/rtk": {
     installed: false,
@@ -5151,6 +5156,16 @@ if (process.env.MCC_JSDOM_SCENARIO === "cache_affinity") {
     "./admin_jsdom_cache_affinity.mjs"
   );
   scenario = prepareCacheAffinityScenario({ window, ROUTES });
+}
+/* MCC_JSDOM_SCENARIO=version_banner (R11): the update banner's bounded,
+ * visibility-aware, leader-only automatic re-reads on a manual clock, the
+ * honest failed manual check and the upgrade reconnect
+ * (admin_jsdom_version_banner.mjs). */
+if (process.env.MCC_JSDOM_SCENARIO === "version_banner") {
+  const { prepareVersionBannerScenario } = await import(
+    "./admin_jsdom_version_banner.mjs"
+  );
+  scenario = prepareVersionBannerScenario({ window, ROUTES });
 }
 
 const scriptErrors = [];
