@@ -16,6 +16,7 @@ from my_claude_code.core import request_log
 from my_claude_code.core.request_log import (
     RequestLogStore,
     RequestRecord,
+    ServedModelObservation,
     observed_served_models,
 )
 
@@ -259,7 +260,7 @@ def test_a_later_finishing_older_query_does_not_replace_a_newer_answer(
     older_read = threading.Event()
     release_older = threading.Event()
     _hold_first_query(monkeypatch, older_read, release_older)
-    result: dict[str, tuple[object, ...]] = {}
+    result: dict[str, tuple[ServedModelObservation, ...]] = {}
 
     def older():
         result["older"] = observed_served_models("chatgpt_oauth", db_path=log)
@@ -317,7 +318,7 @@ def test_a_query_started_before_an_explicit_reset_cannot_repopulate_the_cache(
     older_read = threading.Event()
     release_older = threading.Event()
     _hold_first_query(monkeypatch, older_read, release_older)
-    result: dict[str, tuple[object, ...]] = {}
+    result: dict[str, tuple[ServedModelObservation, ...]] = {}
 
     def older():
         result["older"] = observed_served_models("chatgpt_oauth", db_path=log)
@@ -413,7 +414,7 @@ def test_a_query_started_before_clear_cannot_repopulate_the_memo(tmp_path, monke
         older_read = threading.Event()
         release_older = threading.Event()
         _hold_first_query(monkeypatch, older_read, release_older)
-        result: dict[str, tuple[object, ...]] = {}
+        result: dict[str, tuple[ServedModelObservation, ...]] = {}
 
         def older():
             result["older"] = observed_served_models(
