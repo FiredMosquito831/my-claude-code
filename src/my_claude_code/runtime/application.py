@@ -1144,7 +1144,7 @@ class ApplicationRuntime:
                 fallback_ops.append(surface.operation)
         return tuple(fallback_ops)
 
-    def _record_media_probe_outcomes(
+    async def _record_media_probe_outcomes(
         self,
         provider_id: str,
         model_id: str,
@@ -1166,7 +1166,8 @@ class ApplicationRuntime:
                 )
                 recorded += 1
         if recorded:
-            self._learned_facts.flush()
+            # R02: await the durable flush without blocking the event loop.
+            await self._learned_facts.flush_async()
         return recorded
 
     async def probe_media_model_dialects(
@@ -1267,7 +1268,7 @@ class ApplicationRuntime:
                 break
 
         outcome_tuple = tuple(outcomes)
-        learned_count = self._record_media_probe_outcomes(
+        learned_count = await self._record_media_probe_outcomes(
             provider_id, model_id, outcome_tuple
         )
         statuses = [o.status for o in outcome_tuple]
@@ -1466,7 +1467,9 @@ class ApplicationRuntime:
         )
         if identity is not None:
             results.append(identity.as_payload())
-        self._learned_facts.flush()
+        # R02: await the durable flush without blocking the event loop; the
+        # payload below is unchanged.
+        await self._learned_facts.flush_async()
         payload: dict[str, Any] = {
             "provider_id": provider_id,
             "status": "unprobeable" if unprobeable else "probed",

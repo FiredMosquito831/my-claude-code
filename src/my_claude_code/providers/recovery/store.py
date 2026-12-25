@@ -84,13 +84,15 @@ _ANTHROPIC_THINKING_FIELD = "thinking"
 #: within the same second.
 FLUSH_DEBOUNCE_SECONDS = 5.0
 
-#: F-MEM-4: the longest a synchronous ``flush()`` -- called on the event loop
-#: by the admin probes -- waits for a debounced write already in flight before
-#: giving up *this* attempt. A local atomic write is a few milliseconds; 2 s is
-#: generous for a slow disk under load and short enough that a stalled write
-#: cannot hold the loop for its whole duration. Giving up never drops the
-#: facts: they stay in memory marked dirty and the debounce task (or the next
-#: flush / ``close``) writes the same document.
+#: F-MEM-4: the longest a synchronous ``flush()`` waits for a debounced write
+#: already in flight before giving up *this* attempt. Loop callers use
+#: ``flush_async`` (R02), which awaits the same write on the loop without
+#: blocking it; this bound belongs to the synchronous consumer only. A local
+#: atomic write is a few milliseconds; 2 s is generous for a slow disk under
+#: load and short enough that a stalled write cannot hold a sync caller for
+#: its whole duration. Giving up never drops the facts: they stay in memory
+#: marked dirty and the debounce task (or the next flush / ``close``) writes
+#: the same document.
 FLUSH_WRITE_WAIT_SECONDS = 2.0
 
 
@@ -113,13 +115,21 @@ class LearnedFactStore:
         self._dirty = False
         self._flush_task: asyncio.Task[None] | None = None
         #: The write a debounced flush handed to a worker and is still waiting
-        #: on. ``close`` awaits it rather than racing it to the file.
+        #: on -- or one ``flush_async`` started. ``close`` awaits it rather
+        #: than racing it to the file, and the next serialised writer waits
+        #: for it before taking its own snapshot.
         self._write_in_flight: asyncio.Future[bool | None] | None = None
         #: Set by that worker's own thread the moment its write is finished.
-        #: A synchronous ``flush`` runs ON the loop, so it cannot await a
-        #: future whose completion is a loop callback: it waits on this
-        #: instead, which is bounded by one local file write.
+        #: A synchronous ``flush`` waits on this bounded event (off the loop;
+        #: a blocking wait cannot be cancelled); the loop-facing
+        #: ``flush_async`` awaits the future instead.
         self._write_finished_event: threading.Event | None = None
+        #: R02: one serialised writer step at a time across awaits. Both the
+        #: debounced task and ``flush_async`` take it around "await the write
+        #: in flight -> snapshot -> write -> await that write", so an older
+        #: snapshot can never be installed after a newer one now that the
+        #: loop-facing path no longer blocks the loop while it waits.
+        self._write_lock = asyncio.Lock()
         self._memories: dict[str, RecoveryMemory] = {}
 
     # -- lifecycle ------------------------------------------------------
@@ -247,7 +257,9 @@ class LearnedFactStore:
             # below, and put an older document back on disk. ``wait`` never
             # raises the write's own outcome; ``_write_finished`` handles that.
             await asyncio.wait({write})
-        self.flush()
+        # R02: the final write is the same serialised, worker-thread write the
+        # loop-facing flush uses -- no synchronous disk write on the loop.
+        await self.flush_async()
 
     # -- reads ----------------------------------------------------------
 
@@ -455,12 +467,16 @@ class LearnedFactStore:
         # of those writes mid-iteration -- "dictionary changed size during
         # iteration" -- so the loop takes the snapshot, one tuple of immutable
         # rows, and the worker only renders and writes it.
+        #
+        # R02: the snapshot and the start of its write happen under
+        # ``_write_lock`` after the write already in flight has been awaited
+        # through the loop (``_serialised_write``), so an older snapshot can
+        # never be installed after a newer one.
         while True:
             await asyncio.sleep(self._debounce)
-            snapshot = self._take_snapshot()
-            if snapshot is None:
+            write = await self._serialised_write()
+            if write is None:
                 return
-            write = self._start_write(*snapshot)
             await asyncio.wait({write})
             if _write_failed(write):
                 # Already re-marked dirty and logged once; the next fact, or
@@ -523,18 +539,21 @@ class LearnedFactStore:
         wait the two writes overlap and, whichever replace ran last, the other
         writer's bytes could be replaced by the older document a moment later
         -- and the flush would have returned claiming its document was durable.
-        ``close`` awaits :attr:`_write_in_flight`; this is synchronous and
-        runs on the loop, so it waits on the worker's completion event, set on
+        ``close`` and ``flush_async`` await :attr:`_write_in_flight` through
+        the loop; this synchronous path cannot await a loop-owned future from
+        a sync caller, so it waits on the worker's completion event, set on
         the worker's thread just before the asyncio future can complete. That
         wait is bounded by one local file write, which is what the flush's own
         write costs.
 
         F-MEM-4: the wait is now bounded by :data:`FLUSH_WRITE_WAIT_SECONDS`
-        (``flush_wait_seconds``) instead of waiting forever on the event loop.
-        Returns True when no write is in flight (or it finished in time) and
-        the caller may write; on timeout it returns False after marking the
-        store dirty and arranging another flush, so the facts are never
-        dropped -- only this synchronous write waits for a later one.
+        (``flush_wait_seconds``) instead of waiting forever. Returns True when
+        no write is in flight (or it finished in time) and the caller may
+        write; on timeout it returns False after marking the store dirty and
+        arranging another flush, so the facts are never dropped -- only this
+        synchronous write waits for a later one. (R02: an event-loop caller
+        uses ``flush_async`` instead, which awaits the write without blocking
+        the loop.)
         """
 
         if self._write_in_flight is None:
@@ -557,9 +576,10 @@ class LearnedFactStore:
     def flush(self) -> bool:
         """Write the document now, if anything changed. Never raises.
 
-        Called on the event loop (or with none running). A write that fails
-        leaves the store dirty, so the next flush writes the same facts again
-        rather than the fact being dropped until something else is learned.
+        The synchronous path, for a sync consumer (``close`` uses the async
+        path now). A write that fails leaves the store dirty, so the next
+        flush writes the same facts again rather than the fact being dropped
+        until something else is learned.
         """
 
         if not self._wait_for_the_write_in_flight():
@@ -572,6 +592,55 @@ class LearnedFactStore:
             self._dirty = True
             return False
         return written
+
+    async def flush_async(self) -> bool:
+        """Write the document now from the event loop without blocking it.
+
+        R02: the loop-facing path (the admin probes, and ``close``). It awaits
+        the write already in flight through the loop (never a blocking
+        ``threading.Event.wait``), takes the snapshot only after that wait and
+        under :attr:`_write_lock`, and hands the persistence itself to a
+        worker thread. The write is the store's own future, so a caller that
+        is cancelled while it waits cannot drop a persistence that already
+        started: the worker finishes it, and a failed write re-marks the store
+        dirty for the next attempt.
+
+        Returns True once the newest facts are durable (nothing was pending,
+        or the snapshot written covered everything recorded before the call);
+        False on a failed write, leaving the store dirty.
+        """
+
+        write = await self._serialised_write()
+        if write is None:
+            # Nothing was pending: no path, or nothing recorded since the last
+            # durable write, so memory already matches the disk.
+            return self._path is not None and not self._dirty
+        await asyncio.wait({write})
+        return not _write_failed(write)
+
+    async def _serialised_write(self) -> asyncio.Future[bool | None] | None:
+        """Take the next snapshot and start its write, one writer at a time.
+
+        R02: the debounced task and ``flush_async`` both come through
+        :attr:`_write_lock`. A writer first awaits the write already in flight
+        -- through the loop, never with a blocking event -- so the older
+        snapshot lands first; only then does it take its snapshot (clearing
+        dirty) and hand the write to a worker. The write is the store's own
+        future (``_write_in_flight``), so a caller cancelled after this point
+        cannot drop a persistence that already started, and the next writer
+        waits for it. Returns None when there is nothing to write.
+        """
+
+        async with self._write_lock:
+            while True:
+                pending = self._write_in_flight
+                if pending is None:
+                    break
+                await asyncio.wait({pending})
+            snapshot = self._take_snapshot()
+            if snapshot is None:
+                return None
+            return self._start_write(*snapshot)
 
     def _evict_if_over_capacity(self) -> None:
         if len(self._facts) <= MAX_FACT_ROWS:
