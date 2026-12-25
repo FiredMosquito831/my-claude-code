@@ -258,6 +258,24 @@ def _commit_document(
         return written
 
 
+def _abandon_cold_flight(flight_key: tuple[str, str], flight: _Flight) -> None:
+    """Remove one cold flight and wake its followers.
+
+    The worker's ``finally`` and, for a leader cancelled while its item was
+    still queued on a saturated pool, the cancelled handler itself (PR557-C1)
+    call this. Removing under the lock while checking identity keeps a flight
+    another caller already owns untouched.
+    """
+
+    with _refresh_lock:
+        if _cold_flights.get(flight_key) is flight:
+            _cold_flights.pop(flight_key, None)
+        waiters = flight.waiters
+        flight.waiters = []
+    flight.event.set()
+    _notify_waiters(waiters)
+
+
 def _run_cold_leader(
     store: DerivedCache,
     name: str,
@@ -293,13 +311,7 @@ def _run_cold_leader(
         flight.error = exc
         raise
     finally:
-        with _refresh_lock:
-            if _cold_flights.get(flight_key) is flight:
-                _cold_flights.pop(flight_key, None)
-            waiters = flight.waiters
-            flight.waiters = []
-        flight.event.set()
-        _notify_waiters(waiters)
+        _abandon_cold_flight(flight_key, flight)
 
 
 def derived_cache() -> DerivedCache:
@@ -647,7 +659,10 @@ async def cached_payload_async(
       task being cancelled (the client went away) cancels only its wait.
     * The leader's flight is settled by the computation itself, in the worker's
       ``finally``: a cancelled handler does not abandon the followers, and the
-      flight stays owned until the work truly settles.
+      flight stays owned until the work truly settles. A leader cancelled while
+      its pool item is still queued (a saturated pool) never starts: the
+      cancelled handler settles that flight itself, so followers wake, re-check
+      and the first takes the computation over (PR557-C1).
     * The follower waits at most ``wait_seconds`` (``RECENT_ANSWER_WAIT_SECONDS``
       by default). Past the bound it serves a valid older stored answer for the
       same question marked ``stale: True`` / ``refreshing: True`` when one
@@ -692,18 +707,36 @@ async def cached_payload_async(
             # The leader's computation runs on the dedicated pool and settles
             # the flight itself, so cancelling this handler leaves the work
             # owned and the followers woken when it lands.
-            payload, computed_at = await loop.run_in_executor(
-                pool,
-                _run_cold_leader,
-                store,
-                name,
-                key,
-                compute,
-                flight,
-                flight_key,
-                compact,
-                key_of,
-            )
+            try:
+                future = pool.submit(
+                    _run_cold_leader,
+                    store,
+                    name,
+                    key,
+                    compute,
+                    flight,
+                    flight_key,
+                    compact,
+                    key_of,
+                )
+            except BaseException:
+                # Never submitted (a shut-down pool): no worker will settle it.
+                _abandon_cold_flight(flight_key, flight)
+                raise
+            try:
+                payload, computed_at = await asyncio.wrap_future(future, loop=loop)
+            except asyncio.CancelledError:
+                # PR557-C1: awaiting the executor future cancels its
+                # concurrent future when this handler is cancelled, and a
+                # queued item (a saturated pool) is cancelled before it ever
+                # starts -- the runner's ``finally`` then never runs. When
+                # that happened, settle the flight here; the followers wake,
+                # re-check and the first takes the computation over. An item
+                # already running keeps ownership and settles itself.
+                future.cancel()
+                if future.cancelled():
+                    _abandon_cold_flight(flight_key, flight)
+                raise
             result = dict(payload)
             result["stale"] = False
             result["computed_at"] = computed_at
@@ -935,7 +968,9 @@ class RecentAnswers:
         dedicated executor and settles the flight itself, so cancelling the
         leader's handler does not strand the followers -- they wake on the
         answer it stores, or one of them takes the computation over if it
-        failed.
+        failed. A leader cancelled while its item was still queued never
+        starts: its handler settles the flight so a follower can take over
+        (PR557-C1).
         """
 
         loop = asyncio.get_running_loop()
@@ -963,9 +998,24 @@ class RecentAnswers:
                     waiter = (loop, loop.create_future())
                     flight.waiters.append(waiter)
             if leader:
-                return await loop.run_in_executor(
-                    pool, self._lead_in_flight, owner, key, full_key, compute, flight
-                )
+                try:
+                    future = pool.submit(
+                        self._lead_in_flight, owner, key, full_key, compute, flight
+                    )
+                except BaseException:
+                    # Never submitted (a shut-down pool): no worker settles it.
+                    self._settle_flight(full_key, flight)
+                    raise
+                try:
+                    return await asyncio.wrap_future(future, loop=loop)
+                except asyncio.CancelledError:
+                    # PR557-C1: same as cached_payload_async -- a queued leader
+                    # item cancelled before it starts never reaches
+                    # _lead_in_flight's finally, so settle the flight here.
+                    future.cancel()
+                    if future.cancelled():
+                        self._settle_flight(full_key, flight)
+                    raise
             assert waiter is not None
             try:
                 await asyncio.wait_for(waiter[1], timeout=self._wait_seconds)
@@ -994,13 +1044,26 @@ class RecentAnswers:
         try:
             return self.keep(owner, key, compute())
         finally:
-            with self._lock:
-                if self._computing.get(full_key) is flight:
-                    self._computing.pop(full_key, None)
-                waiters = flight.waiters
-                flight.waiters = []
-            flight.event.set()
-            _notify_waiters(waiters)
+            self._settle_flight(full_key, flight)
+
+    def _settle_flight(
+        self,
+        full_key: tuple[Any, ...],
+        flight: _AnswerFlight,
+    ) -> None:
+        """Remove ``flight`` if still registered and wake its followers.
+
+        Called by the worker's ``finally``, and by the cancelled handler when
+        its leader item never started (PR557-C1).
+        """
+
+        with self._lock:
+            if self._computing.get(full_key) is flight:
+                self._computing.pop(full_key, None)
+            waiters = flight.waiters
+            flight.waiters = []
+        flight.event.set()
+        _notify_waiters(waiters)
 
     def _timed_out_answer(self, full_key: tuple[Any, ...]) -> dict[str, Any]:
         """Option B when a valid older answer exists, otherwise option A.

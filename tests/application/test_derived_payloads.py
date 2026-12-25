@@ -1358,3 +1358,186 @@ def test_two_cold_keys_for_one_name_do_not_overwrite_newer_with_older(
     assert fresh["value"] == "new" and fresh["stale"] is False
     assert calls == ["k_old", "k_new"]
     assert old_result and old_result[0]["value"] == "old"
+
+
+class _SaturatedPool:
+    """A real one-worker executor that queues one submission behind a blocker.
+
+    Models the shared ``_computing_pool`` at saturation: the chosen submission
+    (the leader's compute item) waits behind a blocker that holds the only
+    worker, so cancelling the awaiting handler cancels that item before it
+    starts (PR557-C1).
+    """
+
+    def __init__(self, *, block_on: int) -> None:
+        self.inner = ThreadPoolExecutor(max_workers=1)
+        self._block_on = block_on
+        self.submissions = 0
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+
+    def _occupy(self) -> None:
+        self.blocked.set()
+        self.release.wait(10.0)
+
+    def submit(self, func: Any, *args: Any, **kwargs: Any) -> Any:
+        self.submissions += 1
+        if self.submissions == self._block_on:
+            self.inner.submit(self._occupy)
+        return self.inner.submit(func, *args, **kwargs)
+
+
+def test_a_queued_cold_leader_cancelled_before_it_starts_cleans_up_its_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR557-C1: a cold leader cancelled while its pool item is queued."""
+
+    async def scenario() -> None:
+        cache = DerivedCache(tmp_path / "derived")
+        name = "r21-cancel-before-start-cold"
+        flight_key = (name, "k1")
+        pool = _SaturatedPool(block_on=2)
+        monkeypatch.setattr(derived_payloads, "_computing_pool", lambda: pool)
+        calls: list[str] = []
+
+        def leader_compute() -> dict[str, Any]:
+            calls.append("leader")
+            return {"total": 5}
+
+        def follower_compute() -> dict[str, Any]:
+            calls.append("follower")
+            return {"total": 9}
+
+        try:
+            leader = asyncio.create_task(
+                derived_payloads.cached_payload_async(
+                    name,
+                    key="k1",
+                    compute=leader_compute,
+                    cache=cache,
+                    wait_seconds=0.2,
+                )
+            )
+            for _ in range(500):
+                if pool.blocked.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert pool.blocked.is_set()
+            with derived_payloads._refresh_lock:
+                stuck = derived_payloads._cold_flights.get(flight_key)
+            assert stuck is not None and calls == []
+
+            leader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await leader
+            # The queued item never started: its flight is gone and settled.
+            with derived_payloads._refresh_lock:
+                assert stuck not in derived_payloads._cold_flights.values()
+            assert stuck.event.is_set()
+
+            # A follower arriving now is not parked behind the dead flight:
+            # once the pool frees it computes, and the abandoned leader never
+            # ran and nothing is computed twice.
+            follower = asyncio.create_task(
+                derived_payloads.cached_payload_async(
+                    name,
+                    key="k1",
+                    compute=follower_compute,
+                    cache=cache,
+                    wait_seconds=0.2,
+                )
+            )
+            await asyncio.sleep(0.05)
+            assert not follower.done()
+            pool.release.set()
+            result = await asyncio.wait_for(follower, timeout=5.0)
+            assert result["total"] == 9 and result["stale"] is False
+            assert calls == ["follower"]
+            with derived_payloads._refresh_lock:
+                assert derived_payloads._cold_flights == {}
+        finally:
+            pool.release.set()
+            pool.inner.shutdown(wait=False)
+
+    asyncio.run(scenario())
+
+
+def test_a_queued_recent_answers_leader_cancelled_before_it_starts_wakes_followers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR557-C1: a queued answer leader cancelled before start hands over."""
+
+    async def scenario() -> None:
+        pool = _SaturatedPool(block_on=1)
+        monkeypatch.setattr(derived_payloads, "_computing_pool", lambda: pool)
+        answers = derived_payloads.RecentAnswers(
+            max_age_seconds=60.0, wait_seconds=10.0
+        )
+        owner = object()
+        key = ("stats",)
+        full_key = (id(owner), *key)
+        calls: list[str] = []
+
+        def leader_compute() -> dict[str, Any]:
+            calls.append("leader")
+            return {"total": 5}
+
+        def follower_compute() -> dict[str, Any]:
+            calls.append("follower")
+            return {"total": 9}
+
+        try:
+            leader = asyncio.create_task(
+                answers.answer_async(owner, key, leader_compute)
+            )
+            for _ in range(500):
+                if pool.blocked.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert pool.blocked.is_set()
+            with answers._lock:
+                stuck = answers._computing.get(full_key)
+            assert stuck is not None and calls == []
+
+            follower = asyncio.create_task(
+                answers.answer_async(owner, key, follower_compute)
+            )
+            for _ in range(200):
+                with answers._lock:
+                    if stuck.waiters:
+                        break
+                await asyncio.sleep(0.01)
+            assert len(stuck.waiters) == 1
+
+            leader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await leader
+            # Woken by the cleanup: the follower re-checks, finds no flight
+            # and takes the computation over (its item queues on the pool).
+            for _ in range(200):
+                with answers._lock:
+                    if stuck not in answers._computing.values():
+                        break
+                await asyncio.sleep(0.01)
+            assert stuck not in answers._computing.values()
+            assert stuck.event.is_set()
+            await asyncio.sleep(0.05)
+            assert not follower.done()
+
+            pool.release.set()
+            result = await asyncio.wait_for(follower, timeout=5.0)
+            assert result["total"] == 9
+            assert calls == ["follower"]
+            with answers._lock:
+                assert answers._computing == {}
+            # A later question computes normally: nothing is left stranded.
+            later = await asyncio.wait_for(
+                answers.answer_async(owner, ("ttft",), lambda: {"total": 11}),
+                timeout=5.0,
+            )
+            assert later["total"] == 11
+        finally:
+            pool.release.set()
+            pool.inner.shutdown(wait=False)
+
+    asyncio.run(scenario())
