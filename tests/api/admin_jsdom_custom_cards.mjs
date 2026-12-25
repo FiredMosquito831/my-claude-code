@@ -165,7 +165,12 @@ const ROUTES = {
   "/admin/api/onboarding": { dismissed: true, complete: true, steps: [] },
   "/admin/api/providers/local-status": { providers: [] },
   "/admin/api/config/validate": { valid: true, errors: [] },
-  "/admin/api/version": { current: "9.0.0" },
+  "/admin/api/version": {
+    current: "9.0.0",
+    latest: "9.0.0",
+    update_available: false,
+    checked_at: 1790000000,
+  },
   "/admin/api/desktop": { available: false },
   "/admin/api/rtk": { installed: false },
   "/admin/api/rtk/gain": { available: false, reason: "not_installed", detail: "" },

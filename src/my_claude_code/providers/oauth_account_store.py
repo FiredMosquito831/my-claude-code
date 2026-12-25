@@ -31,6 +31,7 @@ import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,94 @@ class OAuthStorageLockUnavailable(Exception):
     Deliberately not a failure of anything: the only correct response is to
     skip the write, which is what every caller does.
     """
+
+
+# ---------------------------------------------------------------------------
+# Persistence outcomes for explicit mutations (R18, owner Q15)
+# ---------------------------------------------------------------------------
+
+#: What an operator-facing message says when the credential store lock is busy
+#: (another sign-in, refresh or MCC process holds it past the short retry
+#: budget). Used by the admin routes and the CLI alike.
+CREDENTIAL_STORE_BUSY_MESSAGE = "Credential store busy — please try again."
+
+
+class PersistStatus(StrEnum):
+    """What a credential-store mutation actually did.
+
+    ``PERSISTED`` -- the store file was written (or the account removed).
+    ``NO_OP`` -- a genuinely valid no-op: e.g. disconnecting an account that is
+    not stored (the requested end state already holds).
+    ``CONTENTION`` -- the shared store lock was held by another operation or
+    process past the bounded wait (or a compromised hold refused the write);
+    nothing was written and the request should be retried.
+    ``RETRYABLE`` -- a transient write failure after the replace retries (e.g.
+    a Windows sharing violation that outlived them); nothing was persisted.
+    ``PERMANENT`` -- the write failed for a reason a retry will not fix.
+    """
+
+    PERSISTED = "persisted"
+    NO_OP = "no-op"
+    CONTENTION = "contention"
+    RETRYABLE = "retryable-failure"
+    PERMANENT = "permanent-failure"
+
+
+@dataclass(frozen=True, slots=True)
+class PersistOutcome[RecordT]:
+    """The typed result of an explicit credential-store mutation (owner Q15).
+
+    Returned only by the explicit operator paths (``explicit=True`` from the
+    admin API and the CLI); the opportunistic paths keep their historical
+    return shapes. ``record`` is the persisted (or removed) record when there
+    is one; ``None`` for a no-op or a failure, so a caller can never mistake a
+    skipped write for a stored credential.
+    """
+
+    status: PersistStatus
+    record: RecordT | None = None
+    detail: str = ""
+
+    @property
+    def persisted(self) -> bool:
+        return self.status is PersistStatus.PERSISTED
+
+    @property
+    def ok(self) -> bool:
+        """Whether the requested end state holds (persisted, or a valid no-op)."""
+
+        return self.status in (PersistStatus.PERSISTED, PersistStatus.NO_OP)
+
+    @property
+    def busy(self) -> bool:
+        return self.status is PersistStatus.CONTENTION
+
+
+class CredentialStoreBusy(Exception):
+    """The store lock was busy: the mutation was not persisted; retry later."""
+
+    def __init__(self, detail: str = CREDENTIAL_STORE_BUSY_MESSAGE) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+class CredentialStoreWriteError(Exception):
+    """The store could not be written; the mutation was not persisted."""
+
+    def __init__(self, detail: str, *, retryable: bool = False) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.retryable = retryable
+
+
+def failure_status(error: BaseException) -> PersistStatus:
+    """Map a write failure onto the typed outcome: retryable or permanent."""
+
+    return (
+        PersistStatus.RETRYABLE
+        if isinstance(error, PermissionError)
+        else PersistStatus.PERMANENT
+    )
 
 
 @dataclass(frozen=True, slots=True)

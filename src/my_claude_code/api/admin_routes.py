@@ -84,9 +84,11 @@ from my_claude_code.application.derived_payloads import (
     LATENCY_ALL_TIME_ENTRY,
     LATENCY_DEFAULT_ENTRY,
     cached_payload,
+    cached_payload_async,
     cost_breakdown_cache_key,
     cost_breakdown_entry_name,
     latency_by_model_cache_key,
+    latency_by_model_cache_key_from_mark,
     recent_analytics,
 )
 from my_claude_code.application.errors import ApplicationUnavailableError
@@ -409,7 +411,14 @@ from my_claude_code.providers.chatgpt_oauth.oauth_login import (
 from my_claude_code.providers.chatgpt_oauth.response_headers import (
     OBSERVER as CHATGPT_RESPONSE_OBSERVER,
 )
-from my_claude_code.providers.oauth_account_store import ORIGIN_CLAUDE_CODE
+from my_claude_code.providers.oauth_account_store import (
+    CREDENTIAL_STORE_BUSY_MESSAGE,
+    ORIGIN_CLAUDE_CODE,
+    CredentialStoreBusy,
+    CredentialStoreWriteError,
+    PersistOutcome,
+    PersistStatus,
+)
 from my_claude_code.providers.oauth_names import (
     account_name as oauth_account_name,
 )
@@ -4203,6 +4212,58 @@ async def _after_oauth_mutation(
         await sync_fn(provider_id, connected=connected, refresh=refresh_models)
 
 
+def _oauth_store_http_error(
+    exc: CredentialStoreBusy | CredentialStoreWriteError,
+) -> HTTPException:
+    """Map credential-store contention/failure onto the API contract (R18).
+
+    Contention is 409 Conflict (another sign-in or refresh holds the store
+    lock / it was compromised); a retryable write failure is 503 Service
+    Unavailable; a permanent failure keeps the 500 an unexpected write error
+    has always produced. The mutation was NOT persisted, and the message says
+    so -- the caller must never treat any of these as success.
+    """
+
+    if isinstance(exc, CredentialStoreBusy):
+        return HTTPException(
+            status_code=409, detail=str(exc) or CREDENTIAL_STORE_BUSY_MESSAGE
+        )
+    if exc.retryable:
+        return HTTPException(status_code=503, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+def _explicit_outcome(result: Any) -> PersistOutcome[Any]:
+    """The typed outcome an explicit credential-store mutation must return.
+
+    Raises the honest HTTP error for a contention or a write failure and
+    returns the outcome for a persisted mutation or a valid no-op, so the
+    caller can only reach its success path when the store really changed.
+    """
+
+    if not isinstance(result, PersistOutcome):
+        raise HTTPException(
+            status_code=500, detail="Unexpected credential store result."
+        )
+    if result.status is PersistStatus.CONTENTION:
+        raise HTTPException(
+            status_code=409,
+            detail=result.detail or CREDENTIAL_STORE_BUSY_MESSAGE,
+        )
+    if result.status is PersistStatus.RETRYABLE:
+        raise HTTPException(
+            status_code=503,
+            detail=result.detail
+            or "The credential store could not be written — please try again.",
+        )
+    if result.status is PersistStatus.PERMANENT:
+        raise HTTPException(
+            status_code=500,
+            detail=result.detail or "The credential store could not be written.",
+        )
+    return result
+
+
 @router.post("/admin/api/chatgpt-oauth/browser/status")
 async def chatgpt_oauth_browser_status(
     request: Request,
@@ -4267,6 +4328,10 @@ async def chatgpt_oauth_exchange(
         )
     except ChatGPTOAuthLoginFlowError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (CredentialStoreBusy, CredentialStoreWriteError) as exc:
+        # R18: the credential was not persisted; nothing below may report it
+        # as saved and the account caches are not told it is connected.
+        raise _oauth_store_http_error(exc) from exc
 
     if tokens is None:
         return _ChatGPTOAuthExchangeResponse(
@@ -4301,6 +4366,9 @@ async def chatgpt_oauth_import_codex(
         credentials = await asyncio.to_thread(import_codex_cli_tokens)
     except ChatGPTOAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (CredentialStoreBusy, CredentialStoreWriteError) as exc:
+        # R18: the import did not persist; say busy/failed, never "Imported".
+        raise _oauth_store_http_error(exc) from exc
 
     await _after_oauth_mutation(
         services,
@@ -4821,16 +4889,27 @@ async def anthropic_oauth_import_claude_code(
         if uuid or email
         else tokens
     )
-    record = await asyncio.to_thread(
-        lambda: add_anthropic_oauth_account(
-            identified,
-            origin=ORIGIN_CLAUDE_CODE,
-            origin_path=str(claude_credentials_path()),
-            write_back=True,
-            default_email=email,
-            adopt_origin=True,
+    # R18 (owner Q15): an explicit import. A refused store lock is a 409 (or
+    # a write failure a 503/500) and never reaches the success response or
+    # the connected-cache update below.
+    outcome = _explicit_outcome(
+        await asyncio.to_thread(
+            lambda: add_anthropic_oauth_account(
+                identified,
+                origin=ORIGIN_CLAUDE_CODE,
+                origin_path=str(claude_credentials_path()),
+                write_back=True,
+                default_email=email,
+                adopt_origin=True,
+                explicit=True,
+            )
         )
     )
+    record = outcome.record
+    if record is None:
+        raise HTTPException(
+            status_code=500, detail="The credential store returned no record."
+        )
     await _after_oauth_mutation(services, "anthropic_oauth", record.id, connected=True)
     return _AnthropicOAuthImportResponse(
         status="complete",
@@ -4886,6 +4965,10 @@ async def anthropic_oauth_complete(
         tokens = await exchange_anthropic_oauth_code(code, payload.verifier, state)
     except AnthropicOAuthLoginError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (CredentialStoreBusy, CredentialStoreWriteError) as exc:
+        # R18: the sign-in could not be persisted; never "Signed in. Credential
+        # stored" for a credential that is not in the store.
+        raise _oauth_store_http_error(exc) from exc
     await _after_oauth_mutation(
         services,
         "anthropic_oauth",
@@ -5259,8 +5342,14 @@ async def anthropic_oauth_account_disconnect(
     never deleted -- the same promise the whole-store disconnect keeps.
     """
     require_loopback_admin(request)
-    removed = await asyncio.to_thread(remove_anthropic_oauth_account, account_id)
-    if removed is None:
+    # R18 (owner Q15): 409 when the store lock is busy and nothing was removed;
+    # 404 only for "that account is not stored"; 503/500 for a write failure.
+    outcome = _explicit_outcome(
+        await asyncio.to_thread(
+            remove_anthropic_oauth_account, account_id, explicit=True
+        )
+    )
+    if outcome.status is PersistStatus.NO_OP:
         raise HTTPException(
             status_code=404, detail=f"No stored Claude account {account_id}."
         )
@@ -5365,8 +5454,11 @@ async def chatgpt_oauth_account_disconnect(
 ):
     """Disconnect **one** ChatGPT account. The file survives the others."""
     require_loopback_admin(request)
-    removed = await asyncio.to_thread(remove_chatgpt_oauth_account, account_id)
-    if removed is None:
+    # R18 (owner Q15): see the Anthropic twin -- busy is 409, missing is 404.
+    outcome = _explicit_outcome(
+        await asyncio.to_thread(remove_chatgpt_oauth_account, account_id, explicit=True)
+    )
+    if outcome.status is PersistStatus.NO_OP:
         raise HTTPException(
             status_code=404, detail=f"No stored ChatGPT account {account_id}."
         )
@@ -6078,13 +6170,17 @@ async def _recent_analytics_answer(
     still being computed never parks a worker beside the first: it waits on
     the search's own pass (``answer_from_search``) and is computed from the
     rows that pass read.
+
+    R21: ``answer_async`` awaits the computation on the event loop -- the
+    leader's scan runs on the derived-payload executor, a follower holds no
+    worker thread, and a follower past its wait bound gets a valid older
+    answer (marked stale, refreshing) or the honest "computing" status, never
+    a duplicate scan.
     """
 
     key = (name, *(filters[field] for field in sorted(filters)))
     if not is_search(filters.get("q")):
-        return await asyncio.to_thread(
-            recent_analytics().answer, store, key, lambda: compute(None)
-        )
+        return await recent_analytics().answer_async(store, key, lambda: compute(None))
     kept = recent_analytics().recent(store, key)
     if kept is not None:
         return kept
@@ -6179,8 +6275,9 @@ async def request_log_cost(
         # The key moves on every insert, so without a minimum age a busy log
         # kept one thread recomputing these thirteen seconds of scans back to
         # back. Now at most once a minute, and the answer says how old it is.
-        result = await asyncio.to_thread(
-            cached_payload,
+        # R21: awaited on the loop -- the scan runs on the derived-payload
+        # executor and a cold follower never parks a default-executor worker.
+        result = await cached_payload_async(
             entry_name,
             key=key_for_entry,
             compute=compute,
@@ -6274,6 +6371,13 @@ async def request_log_optimization_stats(
         filters,
         lambda _matched: store.optimization_stats(since=since, until=until),
     )
+    if result.get("computing") is True:
+        # R21 option A: the scan is still running and there is no older answer
+        # to serve. Report that status as it is; merging the rule registry in
+        # with zero counts would claim every rule "never fired" with nothing
+        # behind the claim.
+        result["enabled"] = True
+        return result
     measured = {row["rule"]: row for row in result.get("rules", [])}
     merged: list[dict[str, Any]] = []
     for spec in specs:
@@ -6586,8 +6690,18 @@ async def request_log_latency(
             **_latency_totals([]),
         }
 
+    # R21: the data mark the derived document is keyed on is read inside the
+    # SAME read snapshot as the rows (snapshot_mark), so the stored key names
+    # the snapshot its rows were computed from -- never a mark read beside it.
+    snapshot_mark: list[str] = []
+
     def compute(*, fresh: bool = False) -> dict[str, Any]:
-        rows = store.latency_by_model(since=window, fresh=fresh)
+        if fresh:
+            rows = store.latency_by_model(
+                since=window, fresh=True, snapshot_mark=snapshot_mark
+            )
+        else:
+            rows = store.latency_by_model(since=window, fresh=fresh)
         return {"rows": rows, **_latency_totals(rows)}
 
     if entry is None:
@@ -6605,12 +6719,19 @@ async def request_log_latency(
         # Both derived documents compute with ``fresh=True``: their key carries
         # the data mark, so a refresh must not be answered from the store's
         # five-second cache (rows computed under an older mark would be filed
-        # under the new key and shown as fresh).
-        result = await asyncio.to_thread(
-            cached_payload,
+        # under the new key and shown as fresh). The key the document is
+        # stored under is built from the mark its own snapshot returned.
+        # R21: awaited on the loop; the query runs on the derived-payload
+        # executor and a follower never parks a default-executor worker.
+        result = await cached_payload_async(
             entry,
             key=key,
             compute=lambda: compute(fresh=True),
+            key_of=lambda _payload: (
+                latency_by_model_cache_key_from_mark(snapshot_mark[-1], since=window)
+                if snapshot_mark
+                else key
+            ),
             min_age_seconds=(
                 ANALYTICS_MAX_AGE_SECONDS if entry == LATENCY_ALL_TIME_ENTRY else 0.0
             ),

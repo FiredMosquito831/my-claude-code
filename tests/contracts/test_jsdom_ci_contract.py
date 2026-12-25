@@ -66,6 +66,10 @@ _SUITES = (
     # model count from its own source, a re-render while the panel is open,
     # the whole-view ceiling, and two mutation controls.
     "tests/api/test_admin_custom_cards_jsdom.py",
+    # R11 (8.96.18): the update banner's bounded, visibility-aware, leader-only
+    # automatic re-reads after a cold cache-first answer, the honest failed
+    # manual check and the upgrade reconnect (admin_jsdom_version_banner.mjs).
+    "tests/api/test_admin_version_banner_jsdom.py",
     "tests/contracts/test_admin_static_xss.py",
 )
 _JOB_ID = "jsdom"

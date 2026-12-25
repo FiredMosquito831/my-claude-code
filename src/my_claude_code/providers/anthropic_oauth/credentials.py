@@ -53,7 +53,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 import httpx
 from loguru import logger
@@ -62,13 +62,17 @@ from my_claude_code.config.paths import (
     anthropic_oauth_managed_store_path,
 )
 from my_claude_code.providers.oauth_account_store import (
+    CREDENTIAL_STORE_BUSY_MESSAGE,
     ORIGIN_CLAUDE_CODE,
     ORIGIN_CODEX,
     ORIGIN_MCC,
     STORAGE_WRITE_LOCK_NAME,
     OAuthStorageLockUnavailable,
+    PersistOutcome,
+    PersistStatus,
     account_record_fields,
     backup_once,
+    failure_status,
     is_synthetic_account_id,
     monotonic_write_allowed,
     normalise_epoch_seconds,
@@ -82,6 +86,7 @@ from my_claude_code.providers.oauth_file_lock import (
     STORE_WRITE_LOCK_TIMING,
     HeldLock,
     LockBusy,
+    held_lock,
     hold_reentrant,
     hold_sync_or_skip,
     writes_allowed,
@@ -883,6 +888,20 @@ def _match_index(records: Sequence[AccountRecord], tokens: OAuthTokens) -> int |
     return None
 
 
+def _busy_persist_outcome() -> PersistOutcome[Any]:
+    """The contention outcome of an explicit mutation whose lock was refused."""
+
+    held = held_lock(native_refresh_lock_path())
+    detail = CREDENTIAL_STORE_BUSY_MESSAGE
+    if held is not None and held.compromised:
+        detail = (
+            "The credential store lock was compromised, so nothing was "
+            "written — please try again."
+        )
+    return PersistOutcome(PersistStatus.CONTENTION, None, detail)
+
+
+@overload
 def add_or_update_account(
     tokens: OAuthTokens,
     *,
@@ -894,7 +913,39 @@ def add_or_update_account(
     match: OAuthTokens | None = None,
     adopt_origin: bool = False,
     wait: bool = True,
-) -> AccountRecord:
+    explicit: Literal[False] = False,
+) -> AccountRecord: ...
+
+
+@overload
+def add_or_update_account(
+    tokens: OAuthTokens,
+    *,
+    origin: str = ORIGIN_MCC,
+    origin_path: str | None = None,
+    write_back: bool | None = None,
+    default_email: str | None = None,
+    account_id: str | None = None,
+    match: OAuthTokens | None = None,
+    adopt_origin: bool = False,
+    wait: bool = True,
+    explicit: Literal[True],
+) -> PersistOutcome[AccountRecord]: ...
+
+
+def add_or_update_account(
+    tokens: OAuthTokens,
+    *,
+    origin: str = ORIGIN_MCC,
+    origin_path: str | None = None,
+    write_back: bool | None = None,
+    default_email: str | None = None,
+    account_id: str | None = None,
+    match: OAuthTokens | None = None,
+    adopt_origin: bool = False,
+    wait: bool = True,
+    explicit: bool = False,
+) -> AccountRecord | PersistOutcome[AccountRecord]:
     """Add an account, or update the one these tokens already belong to.
 
     ``adopt_origin`` is the operator's explicit action (7.69.1, rule 1): an
@@ -913,8 +964,16 @@ def add_or_update_account(
     rotates the refresh token, so matching a refreshed credential against the
     stored one by token value would fail and silently append a duplicate of
     the account that had just been refreshed.
+
+    ``explicit`` (R18, owner Q15) marks an operator action from the admin API
+    or the CLI and returns a typed :class:`PersistOutcome`: a refused lock is
+    reported as contention and a failed write as retryable/permanent -- never
+    a record that was not stored, and no name is seeded for it. The
+    opportunistic paths keep the historical answer.
     """
     with _store_write_lock(wait=wait) as allowed:
+        if not allowed and explicit:
+            return _busy_persist_outcome()
         records = list(load_accounts())
         index: int | None = None
         if account_id:
@@ -994,26 +1053,62 @@ def add_or_update_account(
                 )
             records[index] = record
         if allowed:
-            save_accounts(records)
-        seed_default_name(
-            PROVIDER_ID,
-            record.id,
-            email=tokens.account_email or default_email,
-            provider_label=PROVIDER_LABEL,
-            ordinal=record.ordinal,
-        )
+            try:
+                save_accounts(records)
+            except OSError as exc:
+                if not explicit:
+                    raise
+                return PersistOutcome(failure_status(exc), None, str(exc))
+            seed_default_name(
+                PROVIDER_ID,
+                record.id,
+                email=tokens.account_email or default_email,
+                provider_label=PROVIDER_LABEL,
+                ordinal=record.ordinal,
+            )
+            if explicit:
+                return PersistOutcome(PersistStatus.PERSISTED, record)
+        # A skipped write (legacy paths only) does not seed a name for a
+        # record that was never persisted.
         return record
 
 
+@overload
 def update_account_record(
-    account_id: str, *, wait: bool = True, **changes: Any
-) -> AccountRecord | None:
+    account_id: str,
+    *,
+    wait: bool = True,
+    explicit: Literal[False] = False,
+    **changes: Any,
+) -> AccountRecord | None: ...
+
+
+@overload
+def update_account_record(
+    account_id: str,
+    *,
+    wait: bool = True,
+    explicit: Literal[True],
+    **changes: Any,
+) -> PersistOutcome[AccountRecord]: ...
+
+
+def update_account_record(
+    account_id: str,
+    *,
+    wait: bool = True,
+    explicit: bool = False,
+    **changes: Any,
+) -> AccountRecord | None | PersistOutcome[AccountRecord]:
     """Replace fields of one stored record in place. ``None`` when it is gone.
 
     The returned record carries the changes even when the store's write lock
     was busy and nothing was written (``wait=False`` on a load path): the
     caller serves the record it now knows about, exactly as the mirror's
-    existing ``OSError`` fallback does, and the next call writes.
+    existing ``OSError`` fallback does, and the next call writes. With
+    ``explicit`` (R18, owner Q15) the answer is a typed outcome instead:
+    ``PERSISTED`` only when the write landed, ``CONTENTION`` for a refused
+    lock, ``NO_OP`` for a record that is not stored.
     """
     with _store_write_lock(wait=wait) as allowed:
         records = list(load_accounts())
@@ -1022,14 +1117,50 @@ def update_account_record(
                 updated = replace(record, **changes)
                 records[index] = updated
                 if allowed:
-                    save_accounts(records)
+                    try:
+                        save_accounts(records)
+                    except OSError as exc:
+                        if not explicit:
+                            raise
+                        return PersistOutcome(failure_status(exc), None, str(exc))
+                    if explicit:
+                        return PersistOutcome(PersistStatus.PERSISTED, updated)
+                    return updated
+                if explicit:
+                    return _busy_persist_outcome()
                 return updated
+        if explicit:
+            return PersistOutcome(PersistStatus.NO_OP, None)
         return None
 
 
+@overload
 def remove_account(
-    account_id: str, *, keep_name: bool = False, wait: bool = True
-) -> AccountRecord | None:
+    account_id: str,
+    *,
+    keep_name: bool = False,
+    wait: bool = True,
+    explicit: Literal[False] = False,
+) -> AccountRecord | None: ...
+
+
+@overload
+def remove_account(
+    account_id: str,
+    *,
+    keep_name: bool = False,
+    wait: bool = True,
+    explicit: Literal[True],
+) -> PersistOutcome[AccountRecord]: ...
+
+
+def remove_account(
+    account_id: str,
+    *,
+    keep_name: bool = False,
+    wait: bool = True,
+    explicit: bool = False,
+) -> AccountRecord | None | PersistOutcome[AccountRecord]:
     """Disconnect one account. The others keep serving.
 
     The removed record is written to ``anthropic_oauth.json.dead-<epoch>``
@@ -1039,15 +1170,22 @@ def remove_account(
 
     ``None`` is returned when the account is not stored **or** when another
     MCC process holds the store's write lock: nothing was changed, and the
-    next attempt can try again.
+    next attempt can try again. With ``explicit`` (R18, owner Q15) the two are
+    told apart: ``NO_OP`` when the account is not stored, ``CONTENTION`` (or a
+    failure status) when the write was refused, ``PERSISTED`` carrying the
+    removed record only when it was actually removed.
     """
     with _store_write_lock(wait=wait) as allowed:
         records = list(load_accounts())
         remaining = [record for record in records if record.id != account_id]
         if len(remaining) == len(records):
+            if explicit:
+                return PersistOutcome(PersistStatus.NO_OP, None)
             return None
         removed = next(record for record in records if record.id == account_id)
         if not allowed:
+            if explicit:
+                return _busy_persist_outcome()
             return None
         path = managed_store_path()
         target = path.with_name(f"{path.name}.dead-{int(time.time())}")
@@ -1055,7 +1193,12 @@ def remove_account(
             _atomic_write_private_json(target, _entry_from_account(removed))
         except OSError as error:  # pragma: no cover - defensive
             logger.warning("Could not set aside the disconnected account: {}", error)
-        save_accounts(remaining)
+        try:
+            save_accounts(remaining)
+        except OSError as exc:
+            if not explicit:
+                raise
+            return PersistOutcome(failure_status(exc), None, str(exc))
         if not keep_name:
             forget_account_name(PROVIDER_ID, account_id)
         logger.info(
@@ -1063,6 +1206,8 @@ def remove_account(
             account_id,
             len(remaining),
         )
+        if explicit:
+            return PersistOutcome(PersistStatus.PERSISTED, removed)
         return removed
 
 

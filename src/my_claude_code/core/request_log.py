@@ -3314,7 +3314,11 @@ def _latency_samples_all_time(
     them faster than widening a band would.
     """
 
-    conn.execute("BEGIN")
+    # Inside an outer read snapshot (``_read_snapshot``) the transaction is
+    # already open and belongs to the caller: use it, never begin or end it.
+    outer = not conn.in_transaction
+    if outer:
+        conn.execute("BEGIN")
     try:
         hi = int(
             conn.execute(
@@ -3351,8 +3355,9 @@ def _latency_samples_all_time(
                 excess = span * 2
             lo = max(0, lo - max(span // 2, excess))
     finally:
-        with contextlib.suppress(sqlite3.Error):
-            conn.rollback()
+        if outer:
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
 
 
 @dataclass(frozen=True, slots=True)
@@ -4213,8 +4218,11 @@ class RequestLogStore:
         # it has reached and the largest single record seen -- reported by
         # writer_health. The sizes ride in a side map keyed by id(record)
         # (a slotted RequestRecord stays unmodified and, being alive in the
-        # queue, its id cannot be reused while listed).
-        self._queue_ledger_lock = threading.Lock()
+        # queue, its id cannot be reused while listed). R17: the map entry and
+        # the queue put are committed together under this lock, so a record
+        # the writer took can never leave a phantom entry behind. Reentrant so
+        # the producer (and a synchronous test seam) cannot deadlock on itself.
+        self._queue_ledger_lock = threading.RLock()
         self._queued_sizes: dict[int, int] = {}
         self._queued_records = 0
         self._queued_bytes = 0
@@ -4734,6 +4742,37 @@ class RequestLogStore:
         try:
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextlib.contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Yield a connection whose statements all read one database snapshot.
+
+        R08 (owner Q16): a multi-statement read -- an aggregate's totals and
+        its breakdowns, a window's rows and its percentile samples, the data
+        mark -- used to run each SELECT in its own implicit transaction on a
+        legacy ``isolation_level=''`` connection. Under WAL the reader then
+        takes a fresh snapshot per statement, so a commit by another
+        connection between two statements is visible to the second and not the
+        first: impossible totals, rules that disagree with their own series.
+
+        A deferred ``BEGIN`` before the first SELECT holds ONE read snapshot
+        for the whole bundle. It is a read transaction only -- in WAL it takes
+        no write lock, so no writer is blocked -- and it lives exactly as long
+        as the ``with`` body: the statements only, never the Python work after
+        them. ``BEGIN IMMEDIATE``/RESERVED would block writers and is wrong
+        here. ``_one_snapshot`` stays the general helper for callers that hold
+        a connection already; this owns the connection too.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("COMMIT")
         finally:
             conn.close()
 
@@ -8318,22 +8357,43 @@ class RequestLogStore:
         record.thinking_text = cap_text(record.thinking_text, self._text_max_chars)
         record.error_message = cap_text(record.error_message, MAX_ERROR_CHARS)
         size = record_retained_bytes(record)
-        try:
-            self._queue.put_nowait(record)
-        except queue.Full:
-            # Counted, not just logged: an overflow is a lost request row, and
-            # until 8.86.1 it moved no number anywhere (R6(c)).
-            _note_dropped_row("the request-log queue was full")
-            logger.warning("Request log queue full; dropping record {}", record.id)
-            return
+        # R17: the ledger entry and the queue publication are one step under
+        # ``_queue_ledger_lock``. Before, ``put_nowait`` ran first and the map
+        # entry was added a few bytecodes later: the writer could take the
+        # record and run ``_note_dequeued`` (which found no entry and returned)
+        # before the producer committed, leaving a phantom entry in
+        # ``_queued_sizes`` that inflated the counters and could later be
+        # popped by a different record that reused the id. The lock order is
+        # ledger -> queue: the producer holds the ledger lock and takes the
+        # queue's mutex inside ``put_nowait`` (non-blocking, bounded); the
+        # writer's ``get`` releases the queue mutex before it calls
+        # ``_note_dequeued``, so it never holds the queue mutex while waiting
+        # for the ledger lock. A reentrant lock so the same-thread seam (and a
+        # future synchronous dequeue path) cannot deadlock on itself.
+        dropped = False
         with self._queue_ledger_lock:
             self._queued_sizes[id(record)] = size
             self._queued_records += 1
             self._queued_bytes += size
-            if self._queued_bytes > self._peak_queued_bytes:
-                self._peak_queued_bytes = self._queued_bytes
-            if size > self._largest_record_bytes:
-                self._largest_record_bytes = size
+            try:
+                self._queue.put_nowait(record)
+            except queue.Full:
+                # Roll the ledger entry back -- the record never reached the
+                # queue, so it is not accounted as queued.
+                self._queued_sizes.pop(id(record), None)
+                self._queued_records = max(0, self._queued_records - 1)
+                self._queued_bytes = max(0, self._queued_bytes - size)
+                dropped = True
+            else:
+                if self._queued_bytes > self._peak_queued_bytes:
+                    self._peak_queued_bytes = self._queued_bytes
+                if size > self._largest_record_bytes:
+                    self._largest_record_bytes = size
+        if dropped:
+            # Counted, not just logged: an overflow is a lost request row, and
+            # until 8.86.1 it moved no number anywhere (R6(c)).
+            _note_dropped_row("the request-log queue was full")
+            logger.warning("Request log queue full; dropping record {}", record.id)
 
     def _note_dequeued(self, item: Any) -> None:
         """F-MEM-4: one record the writer took out of the queue."""
@@ -11038,7 +11098,7 @@ class RequestLogStore:
             " COUNT(*) AS requests"
         )
         result: dict[str, Any] = {}
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             # 7.91.1: a search's matched rows, copied into this connection once
             # for the many reads below rather than looked up again by each.
             where, args = self._rows_once(conn, where, args, matched)
@@ -11978,7 +12038,7 @@ class RequestLogStore:
             exit=exit,
             matched=matched,
         )
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             # 7.91.1: a search's matched rows, copied into this connection once
             # for the many reads below rather than looked up again by each.
             where, args = self._rows_once(conn, where, args, matched)
@@ -12346,7 +12406,7 @@ class RequestLogStore:
             harness=harness,
         )
         sums = ", ".join(f"COALESCE(SUM({name}), 0)" for name in _ROLLUP_COUNTER_NAMES)
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             if self._meta_get(conn, _ROLLUP_BACKFILL_KEY) is None:
                 return None
             row = conn.execute(
@@ -13207,7 +13267,7 @@ class RequestLogStore:
             exit=exit,
             matched=matched,
         )
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             # 7.91.1: a search's matched rows, copied into this connection once
             # for the many reads below rather than looked up again by each.
             where, args = self._rows_once(conn, where, args, matched)
@@ -13527,6 +13587,7 @@ class RequestLogStore:
         since: float | None = None,
         limit: int = _BREAKDOWN_LIMIT,
         fresh: bool = False,
+        snapshot_mark: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Per model and outcome: how long it took to say anything, and to finish.
 
@@ -13580,6 +13641,13 @@ class RequestLogStore:
         carries the log's data mark, and a refresh that read the five-second
         cache could store rows computed under an older mark under the new key,
         presenting them as fresh. F-DB-6a.
+
+        ``snapshot_mark`` (a one-element list, R21): when given, the log's data
+        mark is read inside the SAME read snapshot as the rows and appended to
+        it, so a caller that keys its derived document on that mark names the
+        snapshot the rows were actually computed from -- not a mark read
+        before or after it. The aggregate and the percentile samples also run
+        in that one snapshot (R08).
         """
 
         cache_key = ("latency_by_model", since, limit)
@@ -13593,7 +13661,9 @@ class RequestLogStore:
                         return [dict(row) for row in cached[1]["rows"]]
                     self._drop_stats_locked(cache_key)
         try:
-            with self._connection() as conn:
+            # One read snapshot for the aggregate and the sample pull (R08);
+            # the mark, when asked for, is read in it too (R21).
+            with self._read_snapshot() as conn:
                 # The same dual shape ``reasoning_by_model`` uses, and for the
                 # same reason: the attempt's own ``ts_epoch`` is only a usable
                 # filter once every attempt carries one, and until the backfill
@@ -13730,6 +13800,11 @@ class RequestLogStore:
                         " LIMIT ?",
                         [*args, _LATENCY_SAMPLE_ROWS + 1],
                     ).fetchall()
+                if snapshot_mark is not None:
+                    try:
+                        snapshot_mark.append(self._data_mark_in(conn))
+                    except sqlite3.Error:
+                        snapshot_mark.append("unavailable")
         except sqlite3.Error as exc:
             # A readout, not a control: an unavailable log means "no
             # measurement", never an error banner over the page that asked.
@@ -13820,7 +13895,7 @@ class RequestLogStore:
         days = max(1, days)
         where, args = self._where(since=since, until=until)
         connector = " AND" if where else " WHERE"
-        with self._connection() as conn:
+        with self._read_snapshot() as conn:
             # The retained-row count is its own statement, so SQLite can answer
             # it from an index (``idx_requests_ts`` for a window, else any
             # covering one) instead of walking the base table beside the rule
@@ -17574,16 +17649,27 @@ class RequestLogStore:
         """
 
         try:
-            with self._connection() as conn:
-                high_water = conn.execute(
-                    "SELECT COALESCE(MAX(rowid), 0) FROM requests"
-                ).fetchone()[0]
-                rows = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
-                markers = conn.execute(
-                    "SELECT key, value FROM request_log_meta ORDER BY key"
-                ).fetchall()
+            with self._read_snapshot() as conn:
+                return self._data_mark_in(conn)
         except sqlite3.Error:
             return "unavailable"
+
+    def _data_mark_in(self, conn: sqlite3.Connection) -> str:
+        """The data mark read on ``conn`` (R08/R21: one snapshot with its caller).
+
+        Split out so a bundle of reads can take the mark from the same read
+        transaction as the rows it names -- the latency document's key is this
+        mark (``latency_by_model(..., snapshot_mark=...)``), which keeps rows
+        read under one snapshot from being filed under another's key.
+        """
+
+        high_water = conn.execute(
+            "SELECT COALESCE(MAX(rowid), 0) FROM requests"
+        ).fetchone()[0]
+        rows = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+        markers = conn.execute(
+            "SELECT key, value FROM request_log_meta ORDER BY key"
+        ).fetchall()
         digest = hashlib.sha256()
         digest.update(f"{int(high_water)}:{int(rows)}".encode())
         for row in markers:
