@@ -78,9 +78,9 @@ class PtySubscribers:
         with self._lock:
             return list(self._subs)
 
-    def offer(self, chunk: bytes) -> None:
-        """Offer one chunk to every live subscriber without blocking (on the loop)."""
-        for sub in self._snapshot():
+    def deliver(self, recipients: Sequence[_Subscriber], chunk: bytes) -> None:
+        """Offer one chunk to the recipients chosen when it was emitted (on the loop)."""
+        for sub in recipients:
             if sub.overflowed:
                 sub.dropped_bytes += len(chunk)
                 self.overflow_bytes += len(chunk)
@@ -99,9 +99,14 @@ class PtySubscribers:
                     sub.dropped_bytes,
                 )
 
-    def finish(self) -> None:
+    def offer(self, chunk: bytes) -> None:
+        """Offer one chunk to every live subscriber without blocking (on the loop)."""
+        self.deliver(self._snapshot(), chunk)
+
+    def finish(self, recipients: Sequence[_Subscriber] | None = None) -> None:
         """Signal end-of-stream to every subscriber (best effort if a queue is full)."""
-        for sub in self._snapshot():
+        targets = self._snapshot() if recipients is None else recipients
+        for sub in targets:
             sub.finished = True
             with contextlib.suppress(asyncio.QueueFull):
                 sub.queue.put_nowait(None)
@@ -364,27 +369,45 @@ class PtySession:
             while self._scrollback_bytes > _SCROLLBACK_MAX_BYTES and self._scrollback:
                 dropped = self._scrollback.popleft()
                 self._scrollback_bytes -= len(dropped)
+            # Recipients are chosen under the same lock as the scrollback append
+            # and a subscriber's replay snapshot + registration: a viewer that
+            # subscribes after this point gets the chunk only in its replay, and
+            # one registered before it gets it only as live data (R13).
+            recipients = self._subscribers._snapshot()
         loop = self._loop
         if loop is not None and not loop.is_closed():
             # Bounded queues and the overflow state live on the owner's loop.
-            loop.call_soon_threadsafe(self._subscribers.offer, chunk)
+            loop.call_soon_threadsafe(self._subscribers.deliver, recipients, chunk)
 
     def _finish_subscribers(self) -> None:
-        loop = self._loop
+        with self._lock:
+            recipients = self._subscribers._snapshot()
+            loop = self._loop
         if loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(self._subscribers.finish)
+            loop.call_soon_threadsafe(self._subscribers.finish, recipients)
 
     async def subscribe(self) -> AsyncGenerator[bytes]:
         with self._lock:
             initial = b"".join(self._scrollback)
             already_closed = self._closed
             sub = None if already_closed else self._subscribers.register()
-        if initial:
-            yield initial
-        if already_closed or sub is None:
-            return
-        async for item in self._subscribers.stream(sub):
-            yield item
+        stream = self._subscribers.stream(sub) if sub is not None else None
+        try:
+            if initial:
+                yield initial
+            if already_closed or sub is None or stream is None:
+                return
+            async for item in stream:
+                yield item
+        finally:
+            # R14: a viewer that closes at the first replay (before the inner
+            # stream was ever entered) must still be discarded right here, not
+            # only through the inner generator's finaliser.
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    await stream.aclose()
+            if sub is not None:
+                self._subscribers.discard(sub)
 
     async def spawn(
         self,

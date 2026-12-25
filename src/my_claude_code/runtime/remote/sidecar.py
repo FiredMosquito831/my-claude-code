@@ -719,14 +719,23 @@ class SidecarPtyClient:
             initial = b"".join(self._scrollback)
             already_closed = self._closed
             sub = None if already_closed else self._subscribers.register()
-        if initial:
-            yield initial
-        if self._overflowed_bytes:
-            raise PtySubscriberOverflow(self._overflowed_bytes)
-        if already_closed or sub is None:
-            return
-        async for item in self._subscribers.stream(sub):
-            yield item
+        stream = self._subscribers.stream(sub) if sub is not None else None
+        try:
+            if initial:
+                yield initial
+            if self._overflowed_bytes:
+                raise PtySubscriberOverflow(self._overflowed_bytes)
+            if already_closed or sub is None or stream is None:
+                return
+            async for item in stream:
+                yield item
+        finally:
+            # R14: closing at the first replay must discard the subscriber now.
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    await stream.aclose()
+            if sub is not None:
+                self._subscribers.discard(sub)
 
     @classmethod
     async def connect(
