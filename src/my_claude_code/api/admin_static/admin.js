@@ -39283,6 +39283,17 @@ function withAsOf(text, epochMs) {
   return epochMs ? `${text} · as of ${asOfClock(epochMs)}` : text;
 }
 
+/** R21: a follower past its wait bound and with no older answer to serve.
+ *
+ * The server answers `computing: true` / `computed_at: null` (owner Q13,
+ * option A) instead of figures it does not have. A panel shows that sentence
+ * and draws no numbers: an empty table or a zero here would read as a measured
+ * zero. Option B -- a valid older answer -- carries its real `computed_at`,
+ * `stale: true` and `refreshing: true` instead and is drawn as usual. */
+function isStillComputing(payload) {
+  return Boolean(payload && payload.computing === true);
+}
+
 /** Record when a panel's numbers were computed and repaint the captions.
  *
  * `computed_at` (epoch seconds) is what a cached answer carries; without it
@@ -39290,6 +39301,7 @@ function withAsOf(text, epochMs) {
  * keeps the oldest of its panels, so its caption never claims more than the
  * stalest number under it. */
 function noteAnalyticsAsOf(group, payload, requestedAt) {
+  if (isStillComputing(payload)) return;
   const computed = payload ? Number(payload.computed_at) : 0;
   const at = computed > 0 ? computed * 1000 : requestedAt;
   const before = reqState.asOf[group];
@@ -40770,6 +40782,8 @@ function ttftPercentileText(field) {
   if (!panel) return "measuring…";
   if (panel.error) return "—";
   if (panel.enabled === false) return "—";
+  // R21 option A: the scan is still running and there is no older answer.
+  if (isStillComputing(panel)) return "still computing…";
   if (!panel.measured) return "not measured yet";
   const value = panel[field];
   return value != null ? `${value} ms` : "—";
@@ -40865,6 +40879,17 @@ function renderRequestNoAnswerBreakdown(breakdown) {
   const container = byId("reqNoAnswerBreakdown");
   if (!container) return;
   container.innerHTML = "";
+  if (isStillComputing(breakdown)) {
+    // R21 option A: still counting, no older answer to serve.
+    container.appendChild(
+      analyticsTable(
+        ["What came back", "Requests", "Share of successes", "What it means"],
+        [],
+        "Still counting this breakdown — the computation is still running.",
+      ),
+    );
+    return;
+  }
   const usable =
     breakdown && breakdown.enabled !== false && !breakdown.error && breakdown.counts;
   const successes = usable ? Number(breakdown.successes || 0) : 0;
@@ -41191,6 +41216,17 @@ function renderRequestCost(cost) {
     });
     return;
   }
+  if (isStillComputing(cost)) {
+    // R21 option A: the computation is still running and there is no older
+    // answer. Saying so is the whole answer; no figures are drawn.
+    cards.innerHTML = "";
+    note.textContent =
+      "Still working out what this traffic cost — the computation is still running.";
+    panels.forEach(([id]) => {
+      byId(id).innerHTML = "";
+    });
+    return;
+  }
   const totals = cost.totals || {};
   note.textContent = costPanelNote(cost);
   renderStatCards(cards, [
@@ -41270,7 +41306,7 @@ function paintRequestCostTile() {
   label.textContent = "Cost";
   const note = document.createElement("small");
   const cost = reqState.cost;
-  if (!cost) {
+  if (!cost || isStillComputing(cost)) {
     value.textContent = "…";
     note.textContent = "working out what this window cost";
   } else if (cost.enabled === false) {
@@ -42087,6 +42123,13 @@ function renderRequestModelLatency(latency) {
     renderReqTtftChart(null);
     return;
   }
+  if (isStillComputing(latency)) {
+    // R21 option A: still computing, no older answer to serve.
+    note.textContent =
+      "Still measuring what each model took to say anything — the computation is still running.";
+    renderReqTtftChart(null);
+    return;
+  }
   const rows = latency.rows || [];
   const minimums = generationMinimums(latency);
   // Each model's own total, so an outcome row can say what share of that
@@ -42389,6 +42432,14 @@ function renderRequestOriginBreakdowns(origin) {
   if (origin.error) {
     folderNote.textContent = `Could not count folders: ${origin.error}`;
     sessionNote.textContent = `Could not count sessions: ${origin.error}`;
+    return;
+  }
+  if (isStillComputing(origin)) {
+    // R21 option A: still counting, no older answer to serve.
+    folderNote.textContent =
+      "Still counting folders — the computation is still running.";
+    sessionNote.textContent =
+      "Still counting sessions — the computation is still running.";
     return;
   }
   populateOriginFilterOptions(origin);
@@ -50630,6 +50681,17 @@ function renderOptimizerKpis() {
   const scope = byId("optLedgerScope");
   const cards = [];
 
+  if (stats.enabled !== false && isStillComputing(stats)) {
+    // R21 option A: the optimizer scan is still running and there is no older
+    // answer. No rule counts are drawn: a zero row would claim "never fired".
+    scope.textContent = "Still computing the optimiser ledger — the scan is still running.";
+    container.replaceChildren(
+      optEmpty(
+        "The optimiser figures are still being computed; this page fills in when they land.",
+      ),
+    );
+    return;
+  }
   if (stats.enabled === false) {
     scope.textContent = stats.error
       ? `The request log could not be read: ${stats.error}`

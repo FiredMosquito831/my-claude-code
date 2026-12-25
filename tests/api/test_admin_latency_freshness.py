@@ -227,3 +227,42 @@ def test_a_derived_refresh_reads_past_the_five_second_store_cache(
     # ...and the derived refresh's own compute sees the new row.
     fresh = store.latency_by_model(since=None, fresh=True)
     assert {row["model_ref"] for row in fresh} == {"p1/one", "p1/new"}
+
+
+def test_fresh_latency_uses_one_snapshot_mark(client, latency_store, monkeypatch):
+    """R21: the stored key is the mark the rows' snapshot was read under.
+
+    A commit between the mark a request computed its key from and the rows'
+    own read must not file the rows under the older key. The document's key is
+    built from the data mark read inside the same read transaction as the
+    rows, so the next request for the log as it stands is served as fresh.
+    """
+
+    store = _live(latency_store)
+    original = store.latency_by_model
+    inserted: list[str] = []
+
+    def with_concurrent_insert(**kwargs: Any) -> Any:
+        if kwargs.get("fresh") and not inserted:
+            inserted.append("yes")
+            _append(store, _record("concurrent", "p1/new", time.time() - 30.0))
+        return original(**kwargs)
+
+    monkeypatch.setattr(store, "latency_by_model", with_concurrent_insert)
+    first = client.get(_ROUTE, params={"days": 0}).json()
+
+    assert inserted == ["yes"]
+    assert first["stale"] is False
+    assert {row["model_ref"] for row in first["rows"]} == {"p1/one", "p1/new"}
+    stored = derived_cache().read(LATENCY_ALL_TIME_ENTRY)
+    assert stored is not None
+    live = _live(store)
+    # The key names the mark of the snapshot the rows were read in -- the log
+    # after that commit -- not the mark read before it.
+    assert stored.key == latency_by_model_cache_key(live, since=None)
+    assert stored.key == derived_payloads.latency_by_model_cache_key_from_mark(
+        live.data_mark(), since=None
+    )
+    second = client.get(_ROUTE, params={"days": 0}).json()
+    assert second["stale"] is False
+    assert second["computed_at"] == first["computed_at"]

@@ -6,8 +6,10 @@ than making the reader wait, and a cache hit is the same answer a fresh
 computation would give.
 """
 
+import asyncio
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -794,10 +796,12 @@ def test_a_caller_arriving_as_the_worker_exits_is_not_left_without_an_owner(
     gate = _ReleaseGate(
         derived_payloads._refresh_lock,
         worker_name=f"mcc-derived-{name}",
-        pause_on=3,
+        pause_on=6,
     )
-    # Armed before the worker starts: its third release is the exit out of the
-    # lock acquisition that found no job left (after the k2 write and pop).
+    # Armed before the worker starts. The worker's own releases, in order:
+    # 1 the loop top that took k2; 2 the name-lock lookup; 3 the wanted check;
+    # 4 the write-order update; 5 the pop after the write; 6 the exit out of
+    # the empty-queue acquisition -- the window this test exists for.
     monkeypatch.setattr(derived_payloads, "_refresh_lock", gate)
     first = cached_payload(name, key="k2", compute=lambda: {"total": 2}, cache=cache)
     assert first["stale"] is True and first["refreshing"] is True
@@ -950,3 +954,407 @@ def test_same_key_retry_after_lost_wake_triggers_a_refresh(
     with derived_payloads._refresh_lock:
         assert name not in derived_payloads._refreshing
         assert name not in derived_payloads._refresh_workers
+
+
+# ------------------------- R21: awaited followers, newest-generation commits
+
+
+class _RecordingCache(DerivedCache):
+    """A DerivedCache that records every document it is asked to write."""
+
+    def __init__(self, root: Path | str) -> None:
+        super().__init__(root)
+        self.writes: list[tuple[str, str]] = []
+
+    def write(
+        self,
+        name: str,
+        *,
+        key: str,
+        payload: Any,
+        computed_at: float,
+        compact: bool = False,
+    ) -> bool:
+        self.writes.append((name, key))
+        return super().write(
+            name,
+            key=key,
+            payload=payload,
+            computed_at=computed_at,
+            compact=compact,
+        )
+
+
+def test_a_recent_answers_follower_does_not_wait_forever_on_a_hung_leader() -> None:
+    """Owner Q13: option A after the bound when there is no older answer."""
+
+    async def scenario() -> None:
+        answers = derived_payloads.RecentAnswers(max_age_seconds=60.0, wait_seconds=0.2)
+        owner = object()
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def stuck() -> dict[str, Any]:
+            calls.append("leader")
+            started.set()
+            release.wait(10.0)
+            return {"total": 7}
+
+        def beside() -> dict[str, Any]:
+            calls.append("follower")
+            return {"total": 99}
+
+        leader = asyncio.create_task(answers.answer_async(owner, ("stats",), stuck))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        began = time.monotonic()
+        follower = await asyncio.wait_for(
+            answers.answer_async(owner, ("stats",), beside), timeout=5.0
+        )
+        elapsed = time.monotonic() - began
+        assert elapsed < 5.0
+        # Honest status, no figures, and no second computation started.
+        assert follower["computing"] is True
+        assert follower["refreshing"] is True
+        assert follower["computed_at"] is None
+        assert "total" not in follower
+        assert calls == ["leader"]
+        release.set()
+        assert (await leader)["total"] == 7
+
+    asyncio.run(scenario())
+
+
+def test_a_recent_answers_follower_past_the_bound_gets_the_older_answer_marked_stale(
+    monkeypatch,
+) -> None:
+    """Owner Q13: option B -- a valid older answer with explicit freshness."""
+
+    async def scenario() -> None:
+        answers = derived_payloads.RecentAnswers(max_age_seconds=60.0, wait_seconds=0.2)
+        owner = object()
+        first = answers.answer(owner, ("stats",), lambda: {"total": 1})
+        real_monotonic = time.monotonic
+        offset = {"seconds": 0.0}
+        monkeypatch.setattr(
+            derived_payloads.time,
+            "monotonic",
+            lambda: real_monotonic() + offset["seconds"],
+        )
+        offset["seconds"] = 61.0
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow() -> dict[str, Any]:
+            started.set()
+            release.wait(10.0)
+            return {"total": 2}
+
+        leader = asyncio.create_task(answers.answer_async(owner, ("stats",), slow))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        follower = await asyncio.wait_for(
+            answers.answer_async(owner, ("stats",), lambda: {"total": 3}), timeout=5.0
+        )
+        # The answer that question last produced, with its real age and the
+        # running refresh both named.
+        assert follower["total"] == 1
+        assert follower["computed_at"] == first["computed_at"]
+        assert follower["stale"] is True
+        assert follower["refreshing"] is True
+        release.set()
+        assert (await leader)["total"] == 2
+
+    asyncio.run(scenario())
+
+
+def test_many_same_key_followers_do_not_consume_the_default_executor() -> None:
+    """R21: followers await on the loop; the shared default pool stays free."""
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        single = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(single)
+        answers = derived_payloads.RecentAnswers(max_age_seconds=60.0, wait_seconds=0.2)
+        owner = object()
+        started = threading.Event()
+        release = threading.Event()
+
+        def stuck() -> dict[str, Any]:
+            started.set()
+            release.wait(10.0)
+            return {"total": 7}
+
+        leader = asyncio.create_task(answers.answer_async(owner, ("stats",), stuck))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        followers = [
+            asyncio.create_task(
+                answers.answer_async(owner, ("stats",), lambda: {"total": 99})
+            )
+            for _ in range(12)
+        ]
+        for _ in range(50):
+            with answers._lock:
+                flight = next(iter(answers._computing.values()), None)
+                if flight is not None and len(flight.waiters) >= len(followers):
+                    break
+            await asyncio.sleep(0.01)
+        # With one slot in the default executor, twelve blocking followers
+        # would have queued this behind them until the leader finished.
+        unrelated = await asyncio.wait_for(
+            asyncio.to_thread(lambda: "ran"), timeout=2.0
+        )
+        assert unrelated == "ran"
+        results = await asyncio.wait_for(asyncio.gather(*followers), timeout=5.0)
+        assert all(result["computing"] is True for result in results)
+        release.set()
+        assert (await leader)["total"] == 7
+        single.shutdown(wait=False)
+
+    asyncio.run(scenario())
+
+
+def test_leader_cancellation_does_not_leave_followers_waiting() -> None:
+    """A cancelled leader handler keeps ownership until its work settles."""
+
+    async def scenario() -> None:
+        answers = derived_payloads.RecentAnswers(
+            max_age_seconds=60.0, wait_seconds=10.0
+        )
+        owner = object()
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def compute() -> dict[str, Any]:
+            calls.append("leader")
+            started.set()
+            release.wait(10.0)
+            return {"total": 7}
+
+        def beside() -> dict[str, Any]:
+            calls.append("follower")
+            return {"total": 99}
+
+        leader = asyncio.create_task(answers.answer_async(owner, ("stats",), compute))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        follower = asyncio.create_task(answers.answer_async(owner, ("stats",), beside))
+        for _ in range(50):
+            with answers._lock:
+                flight = next(iter(answers._computing.values()), None)
+                if flight is not None and flight.waiters:
+                    break
+            await asyncio.sleep(0.01)
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+        release.set()
+        result = await asyncio.wait_for(follower, timeout=10.0)
+        assert result["total"] == 7
+        assert calls == ["leader"]
+
+    asyncio.run(scenario())
+
+
+def test_a_cold_follower_awaits_on_the_loop_and_reports_computing_past_the_bound(
+    tmp_path: Path,
+) -> None:
+    """cached_payload_async: option A for a cold entry, one compute only."""
+
+    async def scenario() -> None:
+        cache = DerivedCache(tmp_path / "derived")
+        name = "r21-cold-async-thing"
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def slow() -> dict[str, Any]:
+            calls.append("leader")
+            started.set()
+            release.wait(10.0)
+            return {"total": 5}
+
+        leader = asyncio.create_task(
+            derived_payloads.cached_payload_async(
+                name, key="k1", compute=slow, cache=cache, wait_seconds=0.2
+            )
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        follower = await asyncio.wait_for(
+            derived_payloads.cached_payload_async(
+                name,
+                key="k1",
+                compute=lambda: calls.append("follower") or {"total": 9},
+                cache=cache,
+                wait_seconds=0.2,
+            ),
+            timeout=5.0,
+        )
+        assert follower["computing"] is True
+        assert follower["refreshing"] is True
+        assert follower["computed_at"] is None
+        assert "total" not in follower
+        assert calls == ["leader"]
+        release.set()
+        done = await leader
+        assert done["total"] == 5 and done["stale"] is False
+        fresh = await derived_payloads.cached_payload_async(
+            name, key="k1", compute=lambda: {"total": 99}, cache=cache
+        )
+        assert fresh["total"] == 5 and fresh["stale"] is False
+
+    asyncio.run(scenario())
+
+
+def test_a_sync_and_an_async_cold_caller_share_one_computation(
+    tmp_path: Path,
+) -> None:
+    """Both paths share the flight registry: one compute, both answers."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    name = "r21-shared-flight-thing"
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow() -> dict[str, Any]:
+        calls.append("leader")
+        started.set()
+        release.wait(10.0)
+        return {"total": 8}
+
+    sync_result: list[dict[str, Any]] = []
+    leader = threading.Thread(
+        target=lambda: sync_result.append(
+            cached_payload(name, key="k1", compute=slow, cache=cache)
+        )
+    )
+    leader.start()
+    assert started.wait(10.0)
+
+    async def follower() -> dict[str, Any]:
+        return await derived_payloads.cached_payload_async(
+            name, key="k1", compute=lambda: {"total": 99}, cache=cache
+        )
+
+    async def scenario() -> dict[str, Any]:
+        task = asyncio.create_task(follower())
+        await asyncio.sleep(0.1)
+        release.set()
+        return await asyncio.wait_for(task, timeout=10.0)
+
+    answer = asyncio.run(scenario())
+    leader.join(10.0)
+    assert calls == ["leader"]
+    assert answer["total"] == 8 and answer["stale"] is False
+    assert sync_result and sync_result[0]["total"] == 8
+    assert answer["computed_at"] == sync_result[0]["computed_at"]
+
+
+def test_a_superseded_refresh_is_not_written(tmp_path: Path) -> None:
+    """R21: the older key's answer is discarded unwritten."""
+
+    cache = _RecordingCache(tmp_path / "derived")
+    name = "r21-superseded-thing"
+    cached_payload(name, key="k1", compute=lambda: {"total": 1}, cache=cache)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow() -> dict[str, Any]:
+        started.set()
+        release.wait(10.0)
+        return {"total": 2}
+
+    first = cached_payload(name, key="k2", compute=slow, cache=cache)
+    assert first["stale"] is True and first["refreshing"] is True
+    assert started.wait(10.0)
+    second = cached_payload(name, key="k3", compute=lambda: {"total": 3}, cache=cache)
+    assert second["stale"] is True and second["refreshing"] is True
+    release.set()
+    _wait_for_stored_key(name, "k3", cache)
+    _settle(name)
+    assert [key for _name, key in cache.writes] == ["k1", "k3"]
+    stored = cache.read(name)
+    assert stored is not None and stored.key == "k3"
+    assert stored.payload == {"total": 3}
+
+
+def test_a_failed_newer_refresh_leaves_the_older_document_marked_stale(
+    tmp_path: Path,
+) -> None:
+    """A failed newer key keeps the older document, and it says it is stale."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    name = "r21-failed-newer-thing"
+    cached_payload(name, key="k1", compute=lambda: {"total": 1}, cache=cache)
+    cached_payload(name, key="k2", compute=lambda: {"total": 2}, cache=cache)
+    _wait_for_stored_key(name, "k2", cache)
+    _settle(name)
+
+    def explode() -> dict[str, Any]:
+        raise RuntimeError("the newer refresh failed")
+
+    answer = cached_payload(name, key="k3", compute=explode, cache=cache)
+    assert answer["stale"] is True and answer["total"] == 2
+    _settle(name)
+    stored = cache.read(name)
+    assert stored is not None and stored.key == "k2"
+    assert stored.payload == {"total": 2}
+    again = cached_payload(name, key="k3", compute=lambda: {"total": 3}, cache=cache)
+    assert again["stale"] is True and again["total"] == 2
+    assert again["refreshing"] is True
+    _wait_for_stored_key(name, "k3", cache)
+    _settle(name)
+    fresh = cached_payload(name, key="k3", compute=lambda: {"total": 99}, cache=cache)
+    assert fresh["stale"] is False and fresh["total"] == 3
+
+
+def test_two_cold_keys_for_one_name_do_not_overwrite_newer_with_older(
+    tmp_path: Path,
+) -> None:
+    """R21: two cold keys of one name race on one file; the newer wins."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    name = "r21-two-keys-thing"
+    old_started = threading.Event()
+    old_release = threading.Event()
+    calls: list[str] = []
+    old_result: list[dict[str, Any]] = []
+
+    def old_compute() -> dict[str, Any]:
+        calls.append("k_old")
+        old_started.set()
+        old_release.wait(10.0)
+        return {"value": "old"}
+
+    old = threading.Thread(
+        target=lambda: old_result.append(
+            cached_payload(name, key="k_old", compute=old_compute, cache=cache)
+        )
+    )
+    old.start()
+    assert old_started.wait(10.0)
+    new = cached_payload(
+        name,
+        key="k_new",
+        compute=lambda: calls.append("k_new") or {"value": "new"},
+        cache=cache,
+    )
+    assert new["value"] == "new" and new["stale"] is False
+    stored = cache.read(name)
+    assert stored is not None and stored.key == "k_new"
+    old_release.set()
+    old.join(10.0)
+    stored = cache.read(name)
+    assert stored is not None and stored.key == "k_new"
+    assert stored.payload == {"value": "new"}
+    fresh = cached_payload(
+        name, key="k_new", compute=lambda: {"value": "nope"}, cache=cache
+    )
+    assert fresh["value"] == "new" and fresh["stale"] is False
+    assert calls == ["k_old", "k_new"]
+    assert old_result and old_result[0]["value"] == "old"

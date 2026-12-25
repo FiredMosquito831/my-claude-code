@@ -3314,7 +3314,11 @@ def _latency_samples_all_time(
     them faster than widening a band would.
     """
 
-    conn.execute("BEGIN")
+    # Inside an outer read snapshot (``_read_snapshot``) the transaction is
+    # already open and belongs to the caller: use it, never begin or end it.
+    outer = not conn.in_transaction
+    if outer:
+        conn.execute("BEGIN")
     try:
         hi = int(
             conn.execute(
@@ -3351,8 +3355,9 @@ def _latency_samples_all_time(
                 excess = span * 2
             lo = max(0, lo - max(span // 2, excess))
     finally:
-        with contextlib.suppress(sqlite3.Error):
-            conn.rollback()
+        if outer:
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
 
 
 @dataclass(frozen=True, slots=True)
@@ -4734,6 +4739,37 @@ class RequestLogStore:
         try:
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextlib.contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Yield a connection whose statements all read one database snapshot.
+
+        R08 (owner Q16): a multi-statement read -- an aggregate's totals and
+        its breakdowns, a window's rows and its percentile samples, the data
+        mark -- used to run each SELECT in its own implicit transaction on a
+        legacy ``isolation_level=''`` connection. Under WAL the reader then
+        takes a fresh snapshot per statement, so a commit by another
+        connection between two statements is visible to the second and not the
+        first: impossible totals, rules that disagree with their own series.
+
+        A deferred ``BEGIN`` before the first SELECT holds ONE read snapshot
+        for the whole bundle. It is a read transaction only -- in WAL it takes
+        no write lock, so no writer is blocked -- and it lives exactly as long
+        as the ``with`` body: the statements only, never the Python work after
+        them. ``BEGIN IMMEDIATE``/RESERVED would block writers and is wrong
+        here. ``_one_snapshot`` stays the general helper for callers that hold
+        a connection already; this owns the connection too.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("COMMIT")
         finally:
             conn.close()
 
@@ -13527,6 +13563,7 @@ class RequestLogStore:
         since: float | None = None,
         limit: int = _BREAKDOWN_LIMIT,
         fresh: bool = False,
+        snapshot_mark: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Per model and outcome: how long it took to say anything, and to finish.
 
@@ -13580,6 +13617,13 @@ class RequestLogStore:
         carries the log's data mark, and a refresh that read the five-second
         cache could store rows computed under an older mark under the new key,
         presenting them as fresh. F-DB-6a.
+
+        ``snapshot_mark`` (a one-element list, R21): when given, the log's data
+        mark is read inside the SAME read snapshot as the rows and appended to
+        it, so a caller that keys its derived document on that mark names the
+        snapshot the rows were actually computed from -- not a mark read
+        before or after it. The aggregate and the percentile samples also run
+        in that one snapshot (R08).
         """
 
         cache_key = ("latency_by_model", since, limit)
@@ -13593,7 +13637,9 @@ class RequestLogStore:
                         return [dict(row) for row in cached[1]["rows"]]
                     self._drop_stats_locked(cache_key)
         try:
-            with self._connection() as conn:
+            # One read snapshot for the aggregate and the sample pull (R08);
+            # the mark, when asked for, is read in it too (R21).
+            with self._read_snapshot() as conn:
                 # The same dual shape ``reasoning_by_model`` uses, and for the
                 # same reason: the attempt's own ``ts_epoch`` is only a usable
                 # filter once every attempt carries one, and until the backfill
@@ -13730,6 +13776,11 @@ class RequestLogStore:
                         " LIMIT ?",
                         [*args, _LATENCY_SAMPLE_ROWS + 1],
                     ).fetchall()
+                if snapshot_mark is not None:
+                    try:
+                        snapshot_mark.append(self._data_mark_in(conn))
+                    except sqlite3.Error:
+                        snapshot_mark.append("unavailable")
         except sqlite3.Error as exc:
             # A readout, not a control: an unavailable log means "no
             # measurement", never an error banner over the page that asked.
@@ -17574,16 +17625,27 @@ class RequestLogStore:
         """
 
         try:
-            with self._connection() as conn:
-                high_water = conn.execute(
-                    "SELECT COALESCE(MAX(rowid), 0) FROM requests"
-                ).fetchone()[0]
-                rows = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
-                markers = conn.execute(
-                    "SELECT key, value FROM request_log_meta ORDER BY key"
-                ).fetchall()
+            with self._read_snapshot() as conn:
+                return self._data_mark_in(conn)
         except sqlite3.Error:
             return "unavailable"
+
+    def _data_mark_in(self, conn: sqlite3.Connection) -> str:
+        """The data mark read on ``conn`` (R08/R21: one snapshot with its caller).
+
+        Split out so a bundle of reads can take the mark from the same read
+        transaction as the rows it names -- the latency document's key is this
+        mark (``latency_by_model(..., snapshot_mark=...)``), which keeps rows
+        read under one snapshot from being filed under another's key.
+        """
+
+        high_water = conn.execute(
+            "SELECT COALESCE(MAX(rowid), 0) FROM requests"
+        ).fetchone()[0]
+        rows = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+        markers = conn.execute(
+            "SELECT key, value FROM request_log_meta ORDER BY key"
+        ).fetchall()
         digest = hashlib.sha256()
         digest.update(f"{int(high_water)}:{int(rows)}".encode())
         for row in markers:
