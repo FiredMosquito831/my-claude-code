@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from my_claude_code.application import derived_payloads
 from my_claude_code.application.derived_payloads import (
     cached_payload,
@@ -37,15 +39,82 @@ def _record(request_id: str, **overrides: Any) -> RequestRecord:
 
 
 def _settle(name: str) -> None:
-    """Wait for the background refresh this module may have started."""
+    """Wait for the background refresh this module may have started.
+
+    Both registries must be empty: R12's lost wake left the job pending with
+    no worker, and a helper that only watched ``_refreshing`` could not see it.
+    """
 
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         with derived_payloads._refresh_lock:
-            if name not in derived_payloads._refreshing:
+            if (
+                name not in derived_payloads._refreshing
+                and name not in derived_payloads._refresh_workers
+            ):
                 return
         time.sleep(0.01)
     raise AssertionError(f"refresh of {name} never finished")
+
+
+def _wait_for_stored_key(
+    name: str, key: str, cache: Any, timeout: float = 10.0
+) -> None:
+    """Wait until the stored document under ``name`` carries ``key``."""
+
+    deadline = time.monotonic() + timeout
+    stored_key: str | None = None
+    while time.monotonic() < deadline:
+        entry = cache.read(name)
+        stored_key = entry.key if entry is not None else None
+        if stored_key == key:
+            return
+        time.sleep(0.01)
+    raise AssertionError(
+        f"the stored document under {name} never reached key {key} (last: {stored_key})"
+    )
+
+
+class _ReleaseGate:
+    """A lock stand-in that pauses a worker thread right after it releases.
+
+    Used to hold the exit window open deterministically: ``pause_on`` counts
+    the worker's own releases (not the caller's), and the thread waits inside
+    the ``with _refresh_lock:`` exit -- after the lock is released, before the
+    statement after the ``with`` runs (the ``return`` / the ``finally``).
+    """
+
+    def __init__(self, inner: Any, *, worker_name: str, pause_on: int) -> None:
+        self._inner = inner
+        self._worker_name = worker_name
+        self._pause_on = pause_on
+        self._releases = 0
+        self.paused = threading.Event()
+        self.resume = threading.Event()
+        self.paused_thread: threading.Thread | None = None
+
+    def __enter__(self) -> _ReleaseGate:
+        self._inner.acquire()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._inner.release()
+        if threading.current_thread().name != self._worker_name:
+            return
+        self._releases += 1
+        if self._releases == self._pause_on:
+            self.paused_thread = threading.current_thread()
+            self.paused.set()
+            self.resume.wait(10.0)
+
+    def acquire(self, *args: Any, **kwargs: Any) -> bool:
+        return self._inner.acquire(*args, **kwargs)
+
+    def release(self) -> None:
+        self._inner.release()
+
+    def locked(self) -> bool:
+        return self._inner.locked()
 
 
 # ------------------------------------------------------------- the data mark
@@ -703,3 +772,181 @@ def test_a_superseded_refresh_is_replaced_by_the_newer_answer(
     stored = cache.read("thing")
     assert stored is not None
     assert stored.key == "k3" and stored.payload == {"total": "new"}
+
+
+# ------------------------------------------- R12: no job is stranded unwatched
+
+
+def test_a_caller_arriving_as_the_worker_exits_is_not_left_without_an_owner(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The lost wake: a job accepted after the worker saw an empty queue.
+
+    The worker holds the lock that finds ``_refreshing[name] is None`` and
+    unregisters itself in that same acquisition; the gate pauses it right after
+    the lock is released. A caller arriving in that window must find no owner
+    and start one, so the newer key is written and nothing is left pending.
+    """
+
+    cache = DerivedCache(tmp_path / "derived")
+    name = "r12-gate-thing"
+    cached_payload(name, key="k1", compute=lambda: {"total": 1}, cache=cache)
+    gate = _ReleaseGate(
+        derived_payloads._refresh_lock,
+        worker_name=f"mcc-derived-{name}",
+        pause_on=3,
+    )
+    # Armed before the worker starts: its third release is the exit out of the
+    # lock acquisition that found no job left (after the k2 write and pop).
+    monkeypatch.setattr(derived_payloads, "_refresh_lock", gate)
+    first = cached_payload(name, key="k2", compute=lambda: {"total": 2}, cache=cache)
+    assert first["stale"] is True and first["refreshing"] is True
+    assert gate.paused.wait(10.0)
+    k3_started = threading.Event()
+    k3_release = threading.Event()
+    k3_calls: list[int] = []
+
+    def slow_k3() -> dict[str, Any]:
+        k3_calls.append(1)
+        k3_started.set()
+        k3_release.wait(10.0)
+        return {"total": 3}
+
+    try:
+        answer = cached_payload(name, key="k3", compute=slow_k3, cache=cache)
+        assert answer["refreshing"] is True
+        # The newer job has a live owner before the dying worker's exit resumes.
+        assert k3_started.wait(10.0)
+    finally:
+        gate.resume.set()
+    # The late worker A must leave the new owner B registered while B computes
+    # (a late exit that unregistered "whatever is there" would drop B and let a
+    # hand-over start a second worker beside it -- one compute becomes two).
+    dying_worker = gate.paused_thread
+    assert dying_worker is not None
+    dying_worker.join(10.0)
+    with derived_payloads._refresh_lock:
+        assert name in derived_payloads._refresh_workers
+        assert name in derived_payloads._refreshing
+    k3_release.set()
+    _wait_for_stored_key(name, "k3", cache)
+    _settle(name)
+    assert k3_calls == [1]
+    with derived_payloads._refresh_lock:
+        assert name not in derived_payloads._refreshing
+        assert name not in derived_payloads._refresh_workers
+
+
+def test_a_thread_that_cannot_start_does_not_strand_the_name(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A ``Thread.start`` failure must not leave a dead registration behind."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    name = "r12-startfail-thing"
+    cached_payload(name, key="k1", compute=lambda: {"total": 1}, cache=cache)
+    real_thread = threading.Thread
+    attempts: list[str] = []
+
+    class _UnstartableThread(real_thread):
+        def start(self) -> None:
+            attempts.append("start")
+            if len(attempts) == 1:
+                raise RuntimeError("can't start new thread")
+            real_thread.start(self)
+
+    monkeypatch.setattr(derived_payloads.threading, "Thread", _UnstartableThread)
+    with pytest.raises(RuntimeError):
+        cached_payload(name, key="k2", compute=lambda: {"total": 2}, cache=cache)
+    with derived_payloads._refresh_lock:
+        assert name not in derived_payloads._refreshing
+        assert name not in derived_payloads._refresh_workers
+    # A later ask with a working thread computes and settles.
+    again = cached_payload(name, key="k2", compute=lambda: {"total": 2}, cache=cache)
+    assert again["stale"] is True and again["refreshing"] is True
+    _wait_for_stored_key(name, "k2", cache)
+    _settle(name)
+    fresh = cached_payload(name, key="k2", compute=lambda: {"total": 99}, cache=cache)
+    assert fresh["stale"] is False and fresh["total"] == 2
+
+
+def test_a_dying_worker_with_a_newer_job_pending_does_not_strand_it(
+    tmp_path: Path,
+) -> None:
+    """A BaseException in the old job hands the newer job to a fresh worker."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    name = "r12-dying-thing"
+    cached_payload(name, key="k1", compute=lambda: {"total": 1}, cache=cache)
+    computing = threading.Event()
+    release = threading.Event()
+    ran: list[str] = []
+
+    class _Boom(BaseException):
+        pass
+
+    def dying() -> dict[str, Any]:
+        computing.set()
+        release.wait(10.0)
+        raise _Boom("the worker dies inside compute")
+
+    answer_k2 = cached_payload(name, key="k2", compute=dying, cache=cache)
+    assert answer_k2["refreshing"] is True
+    assert computing.wait(10.0)
+    # A newer key replaces the job while the dying one is still computing; the
+    # worker that raises is the one that would have taken it next.
+    answer_k3 = cached_payload(
+        name, key="k3", compute=lambda: ran.append("k3") or {"total": 3}, cache=cache
+    )
+    assert answer_k3["refreshing"] is True
+    release.set()
+    _wait_for_stored_key(name, "k3", cache)
+    _settle(name)
+    assert ran == ["k3"]
+    with derived_payloads._refresh_lock:
+        assert name not in derived_payloads._refreshing
+        assert name not in derived_payloads._refresh_workers
+
+
+def test_same_key_retry_after_lost_wake_triggers_a_refresh(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A same-key retry after the exit window is answered, never left stale."""
+
+    cache = DerivedCache(tmp_path / "derived")
+    name = "r12-samekey-thing"
+    cached_payload(name, key="k1", compute=lambda: {"total": 1}, cache=cache)
+    gate = _ReleaseGate(
+        derived_payloads._refresh_lock,
+        worker_name=f"mcc-derived-{name}",
+        pause_on=3,
+    )
+    attempts: list[str] = []
+
+    def flaky() -> dict[str, Any]:
+        attempts.append("attempt")
+        if len(attempts) == 1:
+            raise RuntimeError("the first refresh failed")
+        return {"total": 2}
+
+    # Armed before the worker starts: its third release is the empty-queue exit
+    # (the first compute failed, so the stored answer is still k1).
+    monkeypatch.setattr(derived_payloads, "_refresh_lock", gate)
+    first = cached_payload(name, key="k2", compute=flaky, cache=cache)
+    assert first["stale"] is True and first["refreshing"] is True
+    assert gate.paused.wait(10.0)
+    try:
+        # The same key is asked again right as the worker that would have taken
+        # it leaves: the refreshed document must still be produced.
+        retry = cached_payload(name, key="k2", compute=flaky, cache=cache)
+        assert retry["stale"] is True and retry["refreshing"] is True
+    finally:
+        gate.resume.set()
+    _wait_for_stored_key(name, "k2", cache)
+    _settle(name)
+    assert attempts == ["attempt", "attempt"]
+    fresh = cached_payload(name, key="k2", compute=lambda: {"total": 99}, cache=cache)
+    assert fresh["stale"] is False and fresh["total"] == 2
+    with derived_payloads._refresh_lock:
+        assert name not in derived_payloads._refreshing
+        assert name not in derived_payloads._refresh_workers

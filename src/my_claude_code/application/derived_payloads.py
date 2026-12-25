@@ -162,9 +162,19 @@ def _start_refresh(
     job = _RefreshJob(key, compute, compact)
     with _refresh_lock:
         current = _refreshing.get(name)
-        if current is not None and current.key == key:
+        if (
+            current is not None
+            and current.key == key
+            and _refresh_workers.get(name) is not None
+        ):
             return
-        _refreshing[name] = job
+        if current is None or current.key != key:
+            _refreshing[name] = job
+        else:
+            # Same question, but no owner is registered for it (it is not
+            # supposed to happen; a stale state is repaired rather than
+            # answered with nothing running). Keep the accepted job.
+            job = current
         if _refresh_workers.get(name) is None:
             worker = threading.Thread(
                 target=_refresh_worker,
@@ -173,12 +183,23 @@ def _start_refresh(
                 daemon=True,
             )
             _refresh_workers[name] = worker
-            worker.start()
+            try:
+                worker.start()
+            except BaseException:
+                # The thread never ran, so its ``finally`` will never run
+                # either: undo the registration here or every later ask for
+                # this name would believe a worker exists (R12).
+                if _refresh_workers.get(name) is worker:
+                    _refresh_workers.pop(name, None)
+                if _refreshing.get(name) is job:
+                    _refreshing.pop(name, None)
+                raise
 
 
 def _refresh_worker(name: str, cache: DerivedCache) -> None:
     """The one worker of ``name``: compute the wanted job, write, repeat if replaced."""
 
+    thread = threading.current_thread()
     active: _RefreshJob | None = None
     try:
         while True:
@@ -186,6 +207,15 @@ def _refresh_worker(name: str, cache: DerivedCache) -> None:
                 job = _refreshing.get(name)
                 if job is None:
                     active = None
+                    # R12: the worker leaves the registry in the same lock
+                    # acquisition that found nothing left to do, so a caller
+                    # arriving with a new job (which checks this registry under
+                    # the same lock) always sees either a live owner or none
+                    # and starts one. Before, the removal sat in ``finally``
+                    # with the lock released in between and a job accepted in
+                    # that window had no worker for good.
+                    if _refresh_workers.get(name) is thread:
+                        _refresh_workers.pop(name, None)
                     return
                 active = job
             payload: dict[str, Any] | None = None
@@ -223,12 +253,41 @@ def _refresh_worker(name: str, cache: DerivedCache) -> None:
                 continue
     finally:
         with _refresh_lock:
-            if _refresh_workers.get(name) is threading.current_thread():
+            # Keep the worker-identity check: a late worker never removes a
+            # newer owner's registration.
+            if _refresh_workers.get(name) is thread:
                 _refresh_workers.pop(name, None)
-            # A worker that died inside a computation (a BaseException) must
-            # not leave the job it held claiming a refresh is running.
-            if active is not None and _refreshing.get(name) is active:
+            pending = _refreshing.get(name)
+            if active is not None and pending is active:
+                # A worker that died inside a computation or a write (a
+                # BaseException) must not leave the job it held claiming a
+                # refresh is running.
                 _refreshing.pop(name, None)
+                pending = None
+            if pending is not None and _refresh_workers.get(name) is None:
+                # A newer job had already been accepted when this worker died
+                # with the exception. Hand it to a fresh owner here: a job left
+                # in ``_refreshing`` with no worker would be answered "already
+                # refreshing" (same key) or wait (newer key) forever (R12).
+                replacement = threading.Thread(
+                    target=_refresh_worker,
+                    args=(name, cache),
+                    name=f"mcc-derived-{name}",
+                    daemon=True,
+                )
+                _refresh_workers[name] = replacement
+                try:
+                    replacement.start()
+                except BaseException:
+                    if _refresh_workers.get(name) is replacement:
+                        _refresh_workers.pop(name, None)
+                    if _refreshing.get(name) is pending:
+                        _refreshing.pop(name, None)
+                    logger.warning(
+                        "Derived payload {} could not be refreshed: no worker "
+                        "could be started.",
+                        name,
+                    )
 
 
 def cached_payload(
