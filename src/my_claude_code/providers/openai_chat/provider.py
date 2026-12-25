@@ -91,6 +91,7 @@ from my_claude_code.core.request_log import (
     record_recovery_event,
 )
 from my_claude_code.core.trace import (
+    close_stream_input,
     provider_chat_body_snapshot,
     trace_enabled,
     trace_event,
@@ -1701,14 +1702,29 @@ class OpenAIChatProvider(BaseProvider):
             # whichever door ends up sending it.
             record_marketplace_readback(ceiling=choice.wire_note()["marketplace"])
         with marketplace_attempt(MarketplaceAttempt(request.model, choice)):
-            async for event in self._stream_across_surfaces(
+            surfaces_stream = self._stream_across_surfaces(
                 request,
                 input_tokens=input_tokens,
                 request_id=request_id,
                 reasoning=reasoning,
                 affinity_policy=self._resolved_affinity_policy(affinity_policy),
-            ):
-                yield event
+            )
+            try:
+                async for event in surfaces_stream:
+                    yield event
+            finally:
+                # R06 pre-existing shape: ``async for`` does not close what it
+                # iterates. Closing this generator at a yield (client
+                # disconnect, cancellation) has to close the inner surface
+                # stream in the same task before ``aclose()`` returns, not
+                # leave it to asyncio's asyncgen finalizer; a close failure is
+                # traced through ``close_stream_input``.
+                await close_stream_input(
+                    surfaces_stream,
+                    owner="openai_chat_surface",
+                    source="provider",
+                    preserved_error=sys.exception(),
+                )
 
     def _resolved_affinity_policy(
         self, resolved: RequestAffinityPolicy | None
@@ -1891,9 +1907,21 @@ class OpenAIChatProvider(BaseProvider):
                     reasoning=reasoning,
                     affinity_policy=resolved_affinity_policy,
                 )
-                async for event in stream:
-                    committed = True
-                    yield event
+                try:
+                    async for event in stream:
+                        committed = True
+                        yield event
+                finally:
+                    # R06 pre-existing shape: ``async for`` does not close what
+                    # it iterates: the door's stream is closed here, before
+                    # this generator's aclose() returns (the same per-step
+                    # ownership as ``application.execution``'s wrappers).
+                    await close_stream_input(
+                        stream,
+                        owner="openai_chat_door",
+                        source="provider",
+                        preserved_error=sys.exception(),
+                    )
                 return
             except Exception as error:
                 # On a guessed door a 404 is wrong-door evidence too: nothing
