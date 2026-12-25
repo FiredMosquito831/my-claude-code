@@ -919,7 +919,8 @@ def test_same_id_rewrite_does_not_lose_its_new_value(tmp_path: Path) -> None:
     _flush_direct(store, rewritten)
     with closing(sqlite3.connect(path)) as raw:
         row = raw.execute("SELECT rowid FROM requests WHERE id = 'r0003'").fetchone()
-    assert row is not None and int(row[0]) > int(kind.hi), (
+    assert kind.hi is not None
+    assert row is not None and int(row[0]) > kind.hi, (
         "the rewrite was expected to take a rowid above the mark"
     )
     _pay(store)
