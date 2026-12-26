@@ -46,7 +46,12 @@ from my_claude_code.providers.credential_rotation import CredentialRotationState
 from my_claude_code.providers.failure_policy import classify_provider_failure
 from my_claude_code.providers.http import maybe_await_aclose
 
-from .leaf import MediaLeaf, same_host
+from .download import (
+    MediaDownloadBlockedError,
+    is_same_origin,
+    validate_media_download_url_async,
+)
+from .leaf import MediaLeaf
 
 #: Upstream response headers carried onto a buffered answer (never auth).
 _KEPT_HEADERS = ("content-type", "x-request-id", "request-id")
@@ -206,10 +211,10 @@ class PinnedMediaClient:
             if effective_auth_header is None:
                 effective_auth_header = surface.auth_header
         elif url and urlsplit(url).scheme in {"https", "http"}:
-            # A key goes only to the provider's own host: a URL the host
+            # A key goes only to the provider's own origin: a URL the host
             # handed out elsewhere (a storage bucket, a CDN) is fetched bare.
             target, params = url, {}
-            auth = same_host(url, self._leaf.config.base_url)
+            auth = is_same_origin(url, self._leaf.config.base_url)
             if auth and effective_auth_header is None:
                 effective_auth_header = self._job_auth_header(job_dialect=job_dialect)
         else:
@@ -221,6 +226,19 @@ class PinnedMediaClient:
                 ),
                 retryable=False,
             )
+        try:
+            await validate_media_download_url_async(
+                target,
+                trusted_origin=self._leaf.config.base_url,
+                resolve_host=self._leaf.resolve_host,
+            )
+        except MediaDownloadBlockedError as error:
+            raise ExecutionFailure(
+                kind=FailureKind.UPSTREAM,
+                status_code=502,
+                message=f"{self._leaf.provider_id} media download blocked: {error}",
+                retryable=False,
+            ) from error
         stack = contextlib.AsyncExitStack()
         # The slot is held for the body's whole life, as a streamed attempt
         # holds it, and freed by ``close``.

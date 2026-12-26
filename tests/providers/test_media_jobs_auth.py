@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import socket
 
 import httpx
 
@@ -32,6 +33,12 @@ from my_claude_code.providers.base import ProviderConfig
 from my_claude_code.providers.media.jobs import PinnedMediaClient
 from my_claude_code.providers.media.leaf import MediaLeaf, surfaces_serve
 from my_claude_code.providers.rate_limit import ProviderRateLimiter
+
+
+def _public_dns(
+    _host: str, port: int
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
 
 
 def _config(api_key: str = "secret-key") -> ProviderConfig:
@@ -89,6 +96,7 @@ def test_pinned_client_sends_custom_auth_header_on_call_and_download() -> None:
         surfaces=surfaces,
         rate_limiter=_limiter(),
         transport=httpx.MockTransport(handler),
+        resolve_host=_public_dns,
     )
     client = PinnedMediaClient(
         leaf, key_index=0, state=None, health=RouteHealthRegistry()
@@ -175,6 +183,7 @@ def test_pinned_client_defaults_to_bearer_and_selects_job_dialect() -> None:
         surfaces=surfaces,
         rate_limiter=_limiter(),
         transport=httpx.MockTransport(handler),
+        resolve_host=_public_dns,
     )
     client = PinnedMediaClient(
         leaf, key_index=0, state=None, health=RouteHealthRegistry()
