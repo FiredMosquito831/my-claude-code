@@ -9,6 +9,7 @@ create, ``processing``, the file at a ``url``), OpenRouter (JSON-only create,
 import asyncio
 import hashlib
 import json
+import socket
 import sqlite3
 from collections.abc import Callable, Mapping
 from email.parser import BytesParser
@@ -101,8 +102,16 @@ def _settings(monkeypatch, tmp_path: Path, **values: str) -> Settings:
     return Settings.model_validate(base)
 
 
+def _public_dns(
+    _host: str, port: int
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
+
+
 def _client(settings: Settings, upstream: Upstream) -> tuple[TestClient, MediaRegistry]:
-    registry = MediaRegistry(transport=httpx.MockTransport(upstream.handler))
+    registry = MediaRegistry(
+        transport=httpx.MockTransport(upstream.handler), resolve_host=_public_dns
+    )
     return TestClient(create_test_app(settings, media=registry)), registry
 
 
@@ -836,7 +845,9 @@ def test_openai_sdk_videos_round_trip(monkeypatch, tmp_path) -> None:
         },
         script=script,
     )
-    registry = MediaRegistry(transport=httpx.MockTransport(upstream.handler))
+    registry = MediaRegistry(
+        transport=httpx.MockTransport(upstream.handler), resolve_host=_public_dns
+    )
     app = create_test_app(settings, media=registry)
 
     async def run() -> tuple[Any, Any, bytes]:

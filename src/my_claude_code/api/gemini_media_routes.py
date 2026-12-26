@@ -100,7 +100,7 @@ from .media_video_routes import (
 )
 from .ports import ApiServices
 from .request_ids import get_request_id
-from .response_streams import bind_response_lifetime
+from .response_streams import ManagedStreamingResponse, bind_response_lifetime
 from .wire_surfaces import (
     GEMINI_ENDPOINT_PREFIX,
     GEMINI_FILES_PREFIX,
@@ -548,13 +548,17 @@ async def download_file(
     if media is None:
         return _no_media(GEMINI_WIRE)
     lease = await services.requests.acquire()
+    response: Response | None = None
     try:
         response = await _content(
             lease, media, job_id, {}, get_request_id(request), GEMINI_WIRE
         )
+        bound = await bind_response_lifetime(response, lease.release)
     except BaseException:
         await lease.release()
+        if isinstance(response, ManagedStreamingResponse):
+            with contextlib.suppress(Exception):
+                await response.aclose()
         raise
-    bound = await bind_response_lifetime(response, lease.release)
     assert isinstance(bound, Response)
     return bound

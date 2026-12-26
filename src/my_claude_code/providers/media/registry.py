@@ -66,6 +66,7 @@ from my_claude_code.providers.runtime.exit_rotation import credential_identity
 from my_claude_code.providers.runtime.proxy_leg import ProxiedLegRateLimiter
 
 from .chatgpt_oauth import ChatGPTOAuthMediaNode, normalize_chatgpt_oauth_base_url
+from .download import ResolveHost
 from .jobs import PinnedMediaClient
 from .key_pool import MediaKeyPool
 from .leaf import MediaLeaf, MediaNode
@@ -142,8 +143,14 @@ def _uses_chatgpt_oauth_media(descriptor: ProviderDescriptor) -> bool:
 class MediaRegistry:
     """The process-wide owner of every provider's media stack."""
 
-    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        resolve_host: ResolveHost | None = None,
+    ) -> None:
         self._transport = transport
+        self._resolve_host = resolve_host
         self._entries: dict[str, tuple[ProviderConfig, MediaNode]] = {}
         # What each held stack was built to serve. Part of "has this provider
         # changed" beside its config, because a custom provider's declared
@@ -393,6 +400,7 @@ class MediaRegistry:
             proxy_label=proxy_label,
             endpoint_ladder=self._resolve_endpoint_ladder,
             settings_getter=self._current_settings,
+            resolve_host=self._resolve_host,
         )
 
     def _single(

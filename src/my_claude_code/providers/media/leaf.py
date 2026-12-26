@@ -126,6 +126,14 @@ from my_claude_code.providers.recovery import learned_fact_store
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .adapters import _NIM_RIVA_USED, WireBody, _audio_upload, build_wire_body
+from .download import (
+    MAX_MEDIA_REDIRECTS,
+    MediaDownloadBlockedError,
+    ResolveHost,
+    is_same_origin,
+    send_media_get,
+    validate_media_download_url_async,
+)
 from .leases import MediaLeases, leased_stream
 from .param_refusal import note_param_refusal
 from .recovery import (
@@ -226,6 +234,7 @@ class MediaLeaf:
         param_recovery_mode: str = MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
         approximate_param_mapping: bool = MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
         settings_getter: Callable[[], Settings] | None = None,
+        resolve_host: ResolveHost | None = None,
     ) -> None:
         self._provider_id = provider_id
         self._config = config
@@ -240,6 +249,7 @@ class MediaLeaf:
         self._param_recovery_mode = param_recovery_mode
         self._approximate_param_mapping = approximate_param_mapping
         self._settings_getter = settings_getter
+        self._resolve_host = resolve_host
         timeout = httpx.Timeout(
             config.http_read_timeout,
             connect=config.http_connect_timeout,
@@ -283,6 +293,10 @@ class MediaLeaf:
     @property
     def rate_limiter(self) -> ProviderRateLimiter:
         return self._rate_limiter
+
+    @property
+    def resolve_host(self) -> ResolveHost | None:
+        return self._resolve_host
 
     def leaf_for(self, key_index: int, proxy_label: str | None) -> MediaLeaf | None:
         """One key, one address: itself, for the only key it has."""
@@ -378,26 +392,52 @@ class MediaLeaf:
     ) -> httpx.Response:
         """A body-less call (GET, DELETE) on a job; refusals read like ``_send``'s.
 
-        ``auth`` is decided by the caller: a key is only ever sent to the
-        provider's own host. ``auth_header`` selects the header carrying the
+        ``auth`` is decided by the caller and re-checked against
+        ``is_same_origin(url, base_url)`` so a key is only ever sent to the
+        provider's own origin. ``auth_header`` selects the header carrying the
         bare key (e.g. ``x-goog-api-key``); ``None`` sends
-        ``Authorization: Bearer``. A GET follows redirects (a finished video's
-        address commonly redirects to storage); httpx drops the
-        ``Authorization`` header when a redirect leaves the origin, so the key
-        still never reaches another host.
+        ``Authorization: Bearer``. A GET follows at most
+        ``MAX_MEDIA_REDIRECTS`` redirects manually (``follow_redirects=False``),
+        validating every hop against SSRF rules and stripping all credential
+        headers (including custom ``auth_header``) when crossing origin.
         """
         headers: dict[str, str] = {}
-        if auth and self._config.api_key:
+        attach_auth = (
+            auth
+            and bool(self._config.api_key)
+            and is_same_origin(url, self._config.base_url)
+        )
+        if attach_auth:
             if auth_header is None:
                 headers["Authorization"] = f"Bearer {self._config.api_key}"
             else:
                 headers[auth_header] = self._config.api_key
+        if method.upper() == "GET":
+            extra_auth = (auth_header,) if auth_header else ()
+            try:
+                final_request, response = await send_media_get(
+                    self._client,
+                    url,
+                    headers=headers,
+                    params=params,
+                    stream=stream,
+                    trusted_origin=self._config.base_url,
+                    extra_auth_headers=extra_auth,
+                    resolve_host=self._resolve_host,
+                    max_redirects=MAX_MEDIA_REDIRECTS,
+                )
+            except MediaDownloadBlockedError as error:
+                raise ExecutionFailure(
+                    kind=FailureKind.UPSTREAM,
+                    status_code=502,
+                    message=f"{self._provider_id} media download blocked: {error}",
+                    retryable=False,
+                ) from error
+            return await self._finish_response(final_request, response, stream)
         request = self._client.build_request(
             method, url, headers=headers, params=dict(params) if params else None
         )
-        return await self._checked(
-            request, stream, follow_redirects=method.upper() == "GET"
-        )
+        return await self._checked(request, stream, follow_redirects=False)
 
     async def _checked(
         self, request: httpx.Request, stream: bool, *, follow_redirects: bool = False
@@ -406,6 +446,11 @@ class MediaLeaf:
         response = await self._client.send(
             request, stream=stream, follow_redirects=follow_redirects
         )
+        return await self._finish_response(request, response, stream)
+
+    async def _finish_response(
+        self, request: httpx.Request, response: httpx.Response, stream: bool
+    ) -> httpx.Response:
         if response.status_code >= 400:
             error = await read_error_body(response)
             await response.aclose()
@@ -1093,13 +1138,22 @@ class MediaLeaf:
         if urlsplit(url).scheme not in {"https", "http"}:
             raise self._undownloadable("the answer gave no http(s) address")
         try:
+            await validate_media_download_url_async(
+                url,
+                trusted_origin=self._config.base_url,
+                resolve_host=self._resolve_host,
+            )
             response = await self._rate_limiter.execute_with_retry(
                 self.request,
                 "GET",
                 url,
-                auth=same_host(url, self._config.base_url),
+                auth=is_same_origin(url, self._config.base_url),
                 stream=False,
             )
+        except MediaDownloadBlockedError as error:
+            raise self._undownloadable(str(error)) from error
+        except ExecutionFailure:
+            raise
         except httpx.HTTPStatusError as error:
             raise self._undownloadable(f"HTTP {error.response.status_code}") from error
         except Exception as error:

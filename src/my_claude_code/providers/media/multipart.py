@@ -29,7 +29,16 @@ def _quote(value: str) -> str:
         .replace('"', "%22")
         .replace("\r", "%0D")
         .replace("\n", "%0A")
+        .replace("\x00", "")
     )
+
+
+def _validate_content_type(value: str | None) -> str:
+    """Reject control characters in a multipart part's Content-Type header."""
+    content_type = value or "application/octet-stream"
+    if any(ch in content_type for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid multipart content_type: contains control characters")
+    return content_type
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,11 +64,12 @@ class MultipartBody:
         ).encode()
 
     def _file_head(self, upload: MediaUpload) -> bytes:
+        content_type = _validate_content_type(upload.content_type)
         return (
             f"--{self.boundary}\r\n"
             f'Content-Disposition: form-data; name="{_quote(upload.field)}"; '
             f'filename="{_quote(upload.filename)}"\r\n'
-            f"Content-Type: {upload.content_type or 'application/octet-stream'}\r\n\r\n"
+            f"Content-Type: {content_type}\r\n\r\n"
         ).encode()
 
     def _tail(self) -> bytes:

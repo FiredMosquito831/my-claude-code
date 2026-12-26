@@ -12,6 +12,7 @@ Fake upstreams only (``httpx.MockTransport``): no test here reaches a real host.
 
 import base64
 import re
+import socket
 import sqlite3
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -172,10 +173,18 @@ def _image_request() -> dict[str, Any]:
     }
 
 
+def _public_dns(
+    _host: str, port: int
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
+
+
 def _post(
     settings: Settings, upstream: Upstream, path: str = IMAGE_PATH
 ) -> httpx.Response:
-    registry = MediaRegistry(transport=httpx.MockTransport(upstream.handler))
+    registry = MediaRegistry(
+        transport=httpx.MockTransport(upstream.handler), resolve_host=_public_dns
+    )
     with TestClient(create_test_app(settings, media=registry)) as client:
         return client.post(path, json=_image_request())
 
@@ -381,7 +390,9 @@ def test_on_leaves_the_openai_images_route_alone(monkeypatch, tmp_path) -> None:
     """Scope: only the Gemini IMAGE branch downloads; an OpenAI client gets its URL."""
     settings = _settings(monkeypatch, tmp_path, MEDIA_FALLBACK_ON_UNDOWNLOADABLE="true")
     upstream = Upstream(CDN_URL, _gone)
-    registry = MediaRegistry(transport=httpx.MockTransport(upstream.handler))
+    registry = MediaRegistry(
+        transport=httpx.MockTransport(upstream.handler), resolve_host=_public_dns
+    )
     with TestClient(create_test_app(settings, media=registry)) as client:
         response = client.post(GENERATIONS, json={"prompt": "a red kite"})
     assert response.status_code == 200

@@ -11,13 +11,14 @@ import asyncio
 import base64
 import io
 import json
+import socket
 import sqlite3
 import wave
 from collections.abc import Callable
 from email.parser import BytesParser
 from email.policy import HTTP
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -25,6 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from my_claude_code.api import gemini_media_routes, gemini_routes, media_routes
+from my_claude_code.api.response_streams import ManagedStreamingResponse
 from my_claude_code.api.wire_surfaces import wire_api_for_path
 from my_claude_code.config.settings import Settings
 from my_claude_code.core import request_log
@@ -135,8 +137,16 @@ def _settings(monkeypatch, tmp_path: Path, **values: str) -> Settings:
     return Settings.model_validate(base)
 
 
+def _public_dns(
+    _host: str, port: int
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
+
+
 def _client(settings: Settings, upstream: Upstream) -> TestClient:
-    registry = MediaRegistry(transport=httpx.MockTransport(upstream.handler))
+    registry = MediaRegistry(
+        transport=httpx.MockTransport(upstream.handler), resolve_host=_public_dns
+    )
     return TestClient(create_test_app(settings, media=registry))
 
 
@@ -888,7 +898,9 @@ def test_genai_sdk_generate_videos_round_trip(monkeypatch, tmp_path, base) -> No
         },
         script=script,
     )
-    registry = MediaRegistry(transport=httpx.MockTransport(upstream.handler))
+    registry = MediaRegistry(
+        transport=httpx.MockTransport(upstream.handler), resolve_host=_public_dns
+    )
     app = create_test_app(settings, media=registry)
 
     async def run() -> tuple[Any, bytes]:
@@ -999,3 +1011,67 @@ def test_a_url_model_off_the_rail_is_refused_in_googles_envelope(
     assert "'together/flux' is not on the Image rail" in error["message"]
     assert on_rail.status_code == 200, on_rail.text
     assert [call[1] for call in upstream.calls()] == [XAI]
+
+
+@pytest.mark.parametrize(
+    "error_factory", [lambda: RuntimeError("bind boom"), asyncio.CancelledError]
+)
+def test_download_file_releases_lease_and_closes_stream_when_bind_fails(
+    monkeypatch, error_factory
+) -> None:
+    """M-05 (R15 companion): failed/cancelled bind releases lease and closes stream."""
+    released = 0
+    closed = 0
+
+    class _FakeLease:
+        async def release(self) -> None:
+            nonlocal released
+            released += 1
+
+    class _FakeStreamResponse(ManagedStreamingResponse):
+        def __init__(self) -> None:
+            async def body():
+                yield b"chunk"
+
+            super().__init__(body())
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    class _FakeRequests:
+        async def acquire(self) -> _FakeLease:
+            return _FakeLease()
+
+    class _FakeServices:
+        media = object()
+        requests = _FakeRequests()
+
+    class _FakeRequest:
+        state = type("State", (), {"request_id": "req_m05"})()
+
+    async def _fake_content(*_args: Any, **_kwargs: Any) -> _FakeStreamResponse:
+        return _FakeStreamResponse()
+
+    async def _failing_bind(*_args: Any, **_kwargs: Any) -> Any:
+        raise error_factory()
+
+    monkeypatch.setattr(
+        gemini_media_routes, "job_id_for_file", lambda _ref: "video_m05"
+    )
+    monkeypatch.setattr(gemini_media_routes, "_content", _fake_content)
+    monkeypatch.setattr(gemini_media_routes, "bind_response_lifetime", _failing_bind)
+
+    async def _run() -> None:
+        await gemini_media_routes.download_file(
+            "video_m05:download",
+            cast(Any, _FakeRequest()),
+            services=cast(Any, _FakeServices()),
+            _auth=None,
+        )
+
+    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+        asyncio.run(_run())
+
+    assert released == 1
+    assert closed == 1
