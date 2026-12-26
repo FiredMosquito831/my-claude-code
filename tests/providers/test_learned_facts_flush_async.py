@@ -508,6 +508,8 @@ def _bare_runtime(store: _RecordingFactStore) -> ApplicationRuntime:
     runtime.__dict__["provider_manager"] = SimpleNamespace(
         current_settings=lambda: SimpleNamespace(model_probe_new_models=False),
         cached_prefixed_model_infos=lambda: (),
+        openrouter_live_catalogue=lambda: None,
+        litellm_model_catalogue=lambda: None,
     )
     runtime.__dict__["_probe_target"] = lambda provider_id: (
         "https://fake.invalid",
