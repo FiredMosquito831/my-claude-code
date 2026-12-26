@@ -22,8 +22,10 @@ Two things this is NOT, both measured and rejected:
   still answered, and that is most of the index.
 """
 
+import asyncio
+import itertools
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.providers.runtime import models_dev
@@ -58,8 +60,6 @@ def test_a_disagreement_is_withheld_under_every_order() -> None:
 
 def test_the_property_holds_over_every_permutation() -> None:
     """Not just the reversed order: every order gives the same answer."""
-
-    import itertools
 
     names = list(DISAGREEING_INDEX)
     answers = set()
@@ -100,24 +100,87 @@ def test_one_silent_carrier_does_not_withhold() -> None:
         assert _answer(order, "shared-name") is True
 
 
-def test_the_other_fields_keep_the_first_writer_rule() -> None:
-    """Only vision is order-independent in this release, deliberately.
+def test_all_four_fields_are_order_independent() -> None:
+    """PR-D1 (v8.96.23) extends order-independent withholding to all four fields.
 
-    A number that two strangers report differently is a different question with
-    its own proof to make, so the three numeric fields keep exactly the rule
-    they have always had and this release does not move them.
+    Two carriers that agree keep the value; one silent carrier plus one stating
+    carrier keeps the stated value; two carriers that disagree withhold ``None``
+    regardless of bucket order, and a third carrier never resurrects it.
     """
 
-    index = {
-        "alpha": {"models": {"shared-name": {"limit": {"context": 8_000}}}},
-        "beta": {"models": {"shared-name": {"limit": {"context": 128_000}}}},
+    disagreeing = {
+        "alpha": {
+            "models": {
+                "shared-name": {
+                    "modalities": {"input": ["text", "image"]},
+                    "limit": {"context": 8_000},
+                    "cost": {"input": 1.0, "output": 2.0},
+                }
+            }
+        },
+        "beta": {
+            "models": {
+                "shared-name": {
+                    "modalities": {"input": ["text"]},
+                    "limit": {"context": 128_000},
+                    "cost": {"input": 1.5, "output": 3.0},
+                }
+            }
+        },
+        "gamma": {
+            "models": {
+                "shared-name": {
+                    "modalities": {"input": ["text", "image"]},
+                    "limit": {"context": 8_000},
+                    "cost": {"input": 1.0, "output": 2.0},
+                }
+            }
+        },
     }
-    forward = models_dev._match_metadata(_flatten_index_uncached(index), "shared-name")
+    forward = models_dev._match_metadata(
+        _flatten_index_uncached(disagreeing), "shared-name"
+    )
     backward = models_dev._match_metadata(
-        _flatten_index_uncached(_reversed(index)), "shared-name"
+        _flatten_index_uncached(_reversed(disagreeing)), "shared-name"
     )
     assert forward is not None and backward is not None
-    assert (forward.context_length, backward.context_length) == (8_000, 128_000)
+    assert forward == backward
+    assert forward.supports_vision is None
+    assert forward.context_length is None
+    assert forward.input_price is None
+    assert forward.output_price is None
+
+    agreeing = {
+        "alpha": {
+            "models": {
+                "shared-name": {
+                    "modalities": {"input": ["text", "image"]},
+                    "limit": {"context": 128_000},
+                    "cost": {"input": 1.0, "output": 2.0},
+                }
+            }
+        },
+        "beta": {
+            "models": {
+                "shared-name": {
+                    "limit": {"context": 128_000},
+                    "cost": {"input": 1.0},
+                }
+            }
+        },
+    }
+    fwd_ok = models_dev._match_metadata(
+        _flatten_index_uncached(agreeing), "shared-name"
+    )
+    rev_ok = models_dev._match_metadata(
+        _flatten_index_uncached(_reversed(agreeing)), "shared-name"
+    )
+    assert fwd_ok == rev_ok
+    assert fwd_ok is not None
+    assert fwd_ok.supports_vision is True
+    assert fwd_ok.context_length == 128_000
+    assert fwd_ok.input_price == 1.0
+    assert fwd_ok.output_price == 2.0
 
 
 def test_a_record_still_reads_the_withheld_answer_as_unknown() -> None:
@@ -129,3 +192,92 @@ def test_a_record_still_reads_the_withheld_answer_as_unknown() -> None:
         "some-gateway",
     )
     assert info.supports_vision is None
+
+
+def test_models_dev_fetch_hardening_ua_shrink_guard_and_socks_wrapper(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """PR-D1: explicit UA, bound_socks_handshake, and 0.5 shrink guard."""
+
+    seen_headers: list[dict[str, str]] = []
+    socks_called: list[bool] = []
+
+    class _FakeResponse:
+        status_code = 200
+        headers: ClassVar[dict[str, str]] = {"etag": '"v2"'}
+
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._payload
+
+    class _FakeClient:
+        payload: ClassVar[Any] = {}
+
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> Any:
+            seen_headers.append(dict(headers or {}))
+            return _FakeResponse(self.payload)
+
+    def _spy_socks(client: Any) -> Any:
+        socks_called.append(True)
+        return client
+
+    monkeypatch.setattr(models_dev.httpx, "AsyncClient", _FakeClient)
+    monkeypatch.setattr(models_dev, "bound_socks_handshake", _spy_socks)
+
+    cache_path = tmp_path / "models-dev.json"
+    healthy = {
+        f"bucket-{i}": {"models": {f"m-{i}-{j}": {} for j in range(3)}}
+        for i in range(4)
+    }
+    models_dev.write_models_dev_cache(healthy, cache_path, etag='"v1"')
+    before_bytes = cache_path.read_bytes()
+
+    # Truncated bucket count (<50%) must be rejected without overwriting cache.
+    _FakeClient.payload = {"bucket-0": {"models": {"m-0-0": {}}}}
+    assert (
+        asyncio.run(models_dev.refresh_models_dev_cache(cache_path, force=True))
+        is False
+    )
+    assert cache_path.read_bytes() == before_bytes
+    assert socks_called == [True]
+    assert seen_headers[0]["User-Agent"].startswith("MyClaudeCode-Catalogue/")
+    assert seen_headers[0]["Accept"] == "application/json"
+
+    # Same bucket count but truncated model count (<50%) must also be rejected.
+    sparse = {
+        f"bucket-{i}": {"models": {"m-0": {}} if i == 0 else {}} for i in range(4)
+    }
+    _FakeClient.payload = sparse
+    assert (
+        asyncio.run(models_dev.refresh_models_dev_cache(cache_path, force=True))
+        is False
+    )
+    assert cache_path.read_bytes() == before_bytes
+
+    # Empty dict must be rejected.
+    assert not models_dev.models_dev_payload_passes_integrity({}, healthy)
+
+    # Healthy >=50% payload is accepted.
+    updated = {
+        f"bucket-{i}": {"models": {f"m-{i}-{j}": {} for j in range(3)}}
+        for i in range(3)
+    }
+    _FakeClient.payload = updated
+    assert (
+        asyncio.run(models_dev.refresh_models_dev_cache(cache_path, force=True)) is True
+    )
+    assert cache_path.read_bytes() != before_bytes

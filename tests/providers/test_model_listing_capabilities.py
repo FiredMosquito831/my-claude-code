@@ -12,6 +12,7 @@ from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.core.reasoning import ReasoningEffort
 from my_claude_code.providers.commandcode import extract_commandcode_model_infos
 from my_claude_code.providers.model_listing import (
+    declared_from_row,
     extract_openrouter_tool_model_infos,
     extract_tool_capable_model_infos,
 )
@@ -380,3 +381,20 @@ def test_a_gateway_silent_about_reasoning_stays_unknown() -> None:
     )
 
     assert info.reasoning_capability is None
+
+
+def test_mistral_capabilities_embedding_flag_sets_embedding_endpoint_word() -> None:
+    """PR-D1: ``capabilities.embedding: true`` maps to the ``embedding`` word."""
+
+    embed = declared_from_row(
+        {"id": "mistral-embed", "capabilities": {"embedding": True}}
+    )
+    assert embed is not None
+    assert embed.endpoints == ("embedding",)
+
+    # Unrelated rows without capabilities.embedding stay unchanged.
+    plain = declared_from_row(
+        {"id": "mistral-small", "capabilities": {"completion_chat": True}}
+    )
+    assert plain is not None
+    assert plain.endpoints == ("chat",)

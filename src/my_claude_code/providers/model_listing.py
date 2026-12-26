@@ -973,6 +973,7 @@ _CAPABILITY_ENDPOINT_FLAGS: tuple[tuple[str, str], ...] = (
     ("ocr", "ocr"),
     ("moderation", "moderation"),
     ("classification", "classification"),
+    ("embedding", "embedding"),
 )
 
 # -- 7.83.0: the row's own numbers and flags, for fields the record carries --

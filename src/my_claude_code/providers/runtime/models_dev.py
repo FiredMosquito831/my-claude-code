@@ -47,10 +47,16 @@ from my_claude_code.core.model_ids import (
     strip_model_id_tag,
 )
 from my_claude_code.core.reasoning import EFFORT_BY_VALUE, ReasoningEffort
+from my_claude_code.core.version import package_version
+from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .catalogue_refresh import CatalogueRefreshCoordinator
 
 MODELS_DEV_URL = "https://models.dev/api.json"
+#: A refresh may not shrink the cached index past this fraction of its bucket
+#: or model count (matches ``LITELLM_MAX_SHRINK_RATIO`` and
+#: ``OPENROUTER_LIVE_MAX_SHRINK_RATIO``).
+MODELS_DEV_MAX_SHRINK_RATIO = 0.5
 #: The shipped defaults, and nothing more. Since 7.32.0 both numbers are
 #: settings -- ``MODELS_DEV_CACHE_TTL_SECONDS`` and
 #: ``MODELS_DEV_FETCH_TIMEOUT_SECONDS`` -- read through the two accessors
@@ -659,6 +665,38 @@ class ModelsDevFetch:
     not_modified: bool = False
 
 
+def _models_dev_user_agent() -> str:
+    return f"MyClaudeCode-Catalogue/{package_version()}"
+
+
+def _models_dev_model_count(index: Mapping[str, Any]) -> int:
+    total = 0
+    for bucket in index.values():
+        if isinstance(bucket, Mapping):
+            models = bucket.get("models")
+            if isinstance(models, Mapping):
+                total += len(models)
+    return total
+
+
+def models_dev_payload_passes_integrity(
+    payload: Any, previous: Mapping[str, Any] | None = None
+) -> bool:
+    """Reject a non-dict, empty payload, or one shrinking past half the cache."""
+    if not isinstance(payload, Mapping) or not payload:
+        return False
+    if previous is None:
+        return True
+    if previous and len(payload) < len(previous) * MODELS_DEV_MAX_SHRINK_RATIO:
+        return False
+    previous_models = _models_dev_model_count(previous)
+    return not (
+        previous_models > 0
+        and _models_dev_model_count(payload)
+        < previous_models * MODELS_DEV_MAX_SHRINK_RATIO
+    )
+
+
 async def fetch_models_dev_index(etag: str | None = None) -> ModelsDevFetch | None:
     """Conditionally fetch the models.dev index; None silently on any failure.
 
@@ -666,10 +704,15 @@ async def fetch_models_dev_index(etag: str | None = None) -> ModelsDevFetch | No
     ``Cache-Control: max-age=0, must-revalidate`` and no ``Last-Modified``, so
     ``If-None-Match`` is the only conditional request it honours.
     """
-    headers = {"If-None-Match": etag} if etag else {}
+    headers = {
+        "User-Agent": _models_dev_user_agent(),
+        "Accept": "application/json",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
     try:
-        async with httpx.AsyncClient(
-            timeout=models_dev_fetch_timeout_seconds()
+        async with bound_socks_handshake(
+            httpx.AsyncClient(timeout=models_dev_fetch_timeout_seconds())
         ) as client:
             response = await client.get(MODELS_DEV_URL, headers=headers)
             if response.status_code == 304:
@@ -704,6 +747,14 @@ async def _refresh_models_dev_cache_once(cache_path: Path) -> bool:
         return touched
     if fetched.index is None:
         _refresh_coordinator.record_failure(cache_path, "empty_index")
+        return False
+    if not models_dev_payload_passes_integrity(
+        fetched.index, cached.index if cached is not None else None
+    ):
+        logger.debug(
+            "models.dev payload rejected by the shrink guard; keeping the cache"
+        )
+        _refresh_coordinator.record_failure(cache_path, "integrity_rejected")
         return False
     try:
         write_models_dev_cache(fetched.index, cache_path, fetched.etag)
@@ -848,28 +899,20 @@ def _flatten_index_uncached(
     cannot remove anything and does not depend on that order for whether a
     field is populated at all.
 
-    8.18.0 (Q4) closes the other half of that: accumulating decided *which*
-    value won by that same serialisation order, because
-    :func:`_merge_metadata` keeps the first writer's answer. Measured on the
-    operator's catalogue: 168 of 4,931 flat-index keys have carriers that
-    disagree about vision, and **34** of their records flip their answer when
-    the bucket list is reversed -- 31 of them live, because the record's own
-    value *is* this index's answer. So vision is accumulated
-    **order-independently** here: a key whose carriers state two different
-    answers is **withheld** (``None``), and a withheld key is never resurrected
-    by a later carrier. A withheld answer is honest; a coin-flip is not
-    (IV.16), and the alternative -- a True-favouring OR -- was measured and
-    rejected: it moves 24 records ``False -> True``, including
-    ``gpt-3.5-turbo``, ``o3-mini`` and ``gpt-3.5-turbo-instruct``, which are
-    certainly text-only. A stranger's ``True`` is not evidence.
-
-    The other three fields keep the first-writer rule they have always had:
-    this release changes vision and nothing else, because vision is the field
-    the disagreement was measured on and a number that two strangers report
-    differently is a different question with its own proof to make.
+    8.18.0 (Q4) stabilized ``supports_vision`` by withholding disputed values
+    instead of letting JSON serialization order pick the first writer.
+    PR-D1 (v8.96.23) extends that exact order-independent withhold rule to all
+    four flattened fields (``supports_vision``, ``context_length``,
+    ``input_price``, ``output_price``): two carriers that agree keep the value,
+    one silent carrier and one stating carrier keep the stated value, and two
+    carriers that state different values withhold ``None`` for that field,
+    never resurrected by a later carrier.
     """
     flattened: dict[str, _ModelsDevModelMetadata] = {}
     disputed_vision: set[str] = set()
+    disputed_context: set[str] = set()
+    disputed_input_price: set[str] = set()
+    disputed_output_price: set[str] = set()
     for provider_bucket in index.values():
         if not isinstance(provider_bucket, Mapping):
             continue
@@ -885,32 +928,85 @@ def _flatten_index_uncached(
                 if existing is None:
                     flattened[candidate] = parsed
                     continue
-                merged, vision_disputed = _merge_accumulated(existing, parsed)
-                if candidate in disputed_vision or vision_disputed:
+                merged, fields_disputed = _merge_accumulated(existing, parsed)
+                if "supports_vision" in fields_disputed:
                     disputed_vision.add(candidate)
-                    merged = replace(merged, supports_vision=None)
+                if "context_length" in fields_disputed:
+                    disputed_context.add(candidate)
+                if "input_price" in fields_disputed:
+                    disputed_input_price.add(candidate)
+                if "output_price" in fields_disputed:
+                    disputed_output_price.add(candidate)
+                if (
+                    candidate in disputed_vision
+                    or candidate in disputed_context
+                    or candidate in disputed_input_price
+                    or candidate in disputed_output_price
+                ):
+                    merged = _ModelsDevModelMetadata(
+                        context_length=(
+                            None
+                            if candidate in disputed_context
+                            else merged.context_length
+                        ),
+                        input_price=(
+                            None
+                            if candidate in disputed_input_price
+                            else merged.input_price
+                        ),
+                        output_price=(
+                            None
+                            if candidate in disputed_output_price
+                            else merged.output_price
+                        ),
+                        supports_vision=(
+                            None
+                            if candidate in disputed_vision
+                            else merged.supports_vision
+                        ),
+                    )
                 flattened[candidate] = merged
     return flattened
 
 
 def _merge_accumulated(
     existing: _ModelsDevModelMetadata, parsed: _ModelsDevModelMetadata
-) -> tuple[_ModelsDevModelMetadata, bool]:
-    """Accumulate one more carrier's row, and say whether vision is disputed.
+) -> tuple[_ModelsDevModelMetadata, frozenset[str]]:
+    """Accumulate one more carrier's row, reporting every disputed field.
 
     ``existing`` and ``parsed`` are two rows for the same normalized id from
-    two different models.dev buckets. The three numbers keep the first writer's
-    value, as they always have; vision is the caller's to withhold, and this
-    reports the one case that needs it -- both carriers state an answer and the
-    answers differ. Two carriers that agree, or one that is silent, are not a
-    disagreement.
+    two different models.dev buckets. Any field where both carriers state a
+    non-``None`` value and the values differ is reported so the caller
+    withholds it (``None``) order-independently.
     """
 
     merged = _merge_metadata(existing, parsed)
-    left, right = existing.supports_vision, parsed.supports_vision
-    if left is not None and right is not None and left != right:
-        return merged, True
-    return merged, False
+    disputed: set[str] = set()
+    if (
+        existing.supports_vision is not None
+        and parsed.supports_vision is not None
+        and existing.supports_vision != parsed.supports_vision
+    ):
+        disputed.add("supports_vision")
+    if (
+        existing.context_length is not None
+        and parsed.context_length is not None
+        and existing.context_length != parsed.context_length
+    ):
+        disputed.add("context_length")
+    if (
+        existing.input_price is not None
+        and parsed.input_price is not None
+        and existing.input_price != parsed.input_price
+    ):
+        disputed.add("input_price")
+    if (
+        existing.output_price is not None
+        and parsed.output_price is not None
+        and existing.output_price != parsed.output_price
+    ):
+        disputed.add("output_price")
+    return merged, frozenset(disputed)
 
 
 def _parse_models_dev_metadata(
