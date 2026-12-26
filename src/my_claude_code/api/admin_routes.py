@@ -55,6 +55,7 @@ from my_claude_code.api.model_admin import (
     migrate_exact_patterns_to_globs,
     model_knowledge_payload,
     model_refs_by_provider,
+    models_dev_entry_lookup,
     override_update_problem,
     prompt_cache_gateway_models,
     prompt_cache_lifetimes_payload,
@@ -2758,6 +2759,9 @@ def _model_knowledge(services: ApiServices, model_ref: str) -> dict[str, Any] | 
                 catalogue,
                 operator=load_media_request_fields(),
                 refreshed_at=refresh.get("last_refreshed_at"),
+                live=live,
+                litellm=litellm,
+                models_dev_lookup=models_dev_entry_lookup(),
             ),
         )
     return model_knowledge_payload(

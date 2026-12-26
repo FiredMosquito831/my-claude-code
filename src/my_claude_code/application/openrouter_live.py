@@ -105,6 +105,11 @@ class LiveModel:
     #: Gateway-published ``supported_parameters`` (e.g., ``seed``, ``aspect_ratio``),
     #: read only by media capability discovery; chat never reads this field.
     supported_parameters: frozenset[str] | None = None
+    #: Gateway-published ``supported_voices`` (speech models only). Scoped
+    #: strictly to ``own_list`` / exact OpenRouter slug (``Q8=(a)``) -- voice
+    #: IDs are provider-specific and must never match across providers.
+    #: ``None`` = absent/null; ``()`` = explicitly empty list (``IV.16``).
+    supported_voices: tuple[str, ...] | None = None
 
     @property
     def feeds_ladder(self) -> bool:

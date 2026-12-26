@@ -34,6 +34,7 @@ from my_claude_code.config.settings import Settings
 
 from .admin_media_routes import media_request_catalogue, request_schema_inputs
 from .dependencies import get_services, get_settings, require_proxy_auth
+from .model_admin import models_dev_entry_lookup
 from .ports import ApiServices
 from .wire_surfaces import (
     AUDIO_SPEECH_ENDPOINT,
@@ -79,11 +80,20 @@ async def list_media_models(
     # The learned facts belong to the event loop (their store is written on
     # it); they are copied here and only the copy goes to the worker.
     learned = services.admin.learned_facts_by_model()
+    live = services.requests.openrouter_live_catalogue()
+    litellm = services.requests.litellm_model_catalogue()
+    models_dev = models_dev_entry_lookup()
 
     def build() -> dict[str, Any]:
         return media_request_catalogue(
             settings,
-            request_schema_inputs(services, learned),
+            request_schema_inputs(
+                services,
+                learned,
+                live=live,
+                litellm=litellm,
+                models_dev_lookup=models_dev,
+            ),
             OPERATION_ENDPOINTS,
         )
 

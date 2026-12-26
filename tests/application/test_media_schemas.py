@@ -345,7 +345,8 @@ def test_openrouter_and_litellm_rungs_are_declared_and_inert() -> None:
         "openrouter_live",
         "litellm",
     ]
-    assert by_source["openrouter_live"]["read"] is False
+    assert by_source["openrouter_live"]["read"] is True
+    assert "supported_voices" in by_source["openrouter_live"]["why"]
     assert by_source["litellm"]["read"] is False
     assert "models_dev" not in by_source
 

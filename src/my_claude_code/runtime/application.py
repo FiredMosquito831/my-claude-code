@@ -148,6 +148,7 @@ from my_claude_code.providers.runtime.identity_probe import (
     probe_client_identity,
 )
 from my_claude_code.providers.runtime.marketplace_account import read_marketplace
+from my_claude_code.providers.runtime.models_dev import models_dev_entry_lookup
 from my_claude_code.providers.runtime.opencode_credentials import (
     probe_credential,
     probe_fallback_credential,
@@ -1233,12 +1234,24 @@ class ApplicationRuntime:
         learned_rows = tuple(learned_by_model.get(cleaned_ref, ())) + tuple(
             learned_by_model.get(f"{provider_id}/*", ())
         )
+        live = self.provider_manager.openrouter_live_catalogue()
+        litellm = self.provider_manager.litellm_model_catalogue()
+        live_entry = None if live is None else live(provider_id, model_id)
+        litellm_entry = None if litellm is None else litellm(provider_id, model_id)
+        models_dev_entry, models_dev_as_of = models_dev_entry_lookup()(
+            provider_id, model_id
+        )
         cap_profile = resolve_media_capability_profile(
             cleaned_ref,
             MediaCapabilityInputs(
                 provider_info=records.get(cleaned_ref),
                 surfaces=surfaces,
+                openrouter_live=live_entry,
+                models_dev_entry=models_dev_entry,
+                litellm_entry=litellm_entry,
                 learned_facts=learned_rows,
+                openrouter_live_as_of=(None if live is None else live.fetched_at),
+                models_dev_as_of=models_dev_as_of,
             ),
         )
         overrides = current_media_overrides()

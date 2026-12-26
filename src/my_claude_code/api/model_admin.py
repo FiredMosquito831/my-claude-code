@@ -199,6 +199,9 @@ from my_claude_code.providers.runtime.models_dev import (
     models_dev_knowledge,
     models_dev_type_lookup,
 )
+from my_claude_code.providers.runtime.models_dev import (
+    models_dev_entry_lookup as models_dev_entry_lookup,
+)
 
 #: The ``model_id`` a fact about the whole provider is stored under.
 #:
