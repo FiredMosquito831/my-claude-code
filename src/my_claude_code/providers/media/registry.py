@@ -19,6 +19,7 @@ job's calls go out through that key's own leaf.
 """
 
 import dataclasses
+import functools
 
 import httpx
 from loguru import logger
@@ -63,6 +64,11 @@ from my_claude_code.providers.rate_limit import ProviderRateLimiter
 from my_claude_code.providers.recovery import learned_fact_store
 from my_claude_code.providers.runtime.config import build_provider_config
 from my_claude_code.providers.runtime.exit_rotation import credential_identity
+from my_claude_code.providers.runtime.litellm_prices import litellm_model_catalogue
+from my_claude_code.providers.runtime.models_dev import models_dev_entry_lookup
+from my_claude_code.providers.runtime.openrouter_catalogue import (
+    openrouter_live_catalogue,
+)
 from my_claude_code.providers.runtime.proxy_leg import ProxiedLegRateLimiter
 
 from .chatgpt_oauth import ChatGPTOAuthMediaNode, normalize_chatgpt_oauth_base_url
@@ -333,17 +339,39 @@ class MediaRegistry:
         target_ref: str,
         operation: str,
         surfaces: tuple[MediaSurface, ...],
+        *,
+        settings: Settings | None = None,
     ) -> ResolvedMediaEndpointLadder:
         provider_id, sep, item_key = target_ref.strip().partition("/")
         capability_profile = None
         if sep and provider_id and item_key:
             info = cached_provider_model_info(provider_id, item_key)
-            if info is not None:
+            active_settings = settings if settings is not None else get_settings()
+            live = openrouter_live_catalogue(active_settings)
+            litellm = litellm_model_catalogue(active_settings)
+            live_entry = None if live is None else live(provider_id, item_key)
+            litellm_entry = None if litellm is None else litellm(provider_id, item_key)
+            models_dev_entry, models_dev_as_of = models_dev_entry_lookup()(
+                provider_id, item_key
+            )
+            if (
+                info is not None
+                or live_entry is not None
+                or litellm_entry is not None
+                or models_dev_entry is not None
+            ):
                 capability_profile = resolve_media_capability_profile(
                     target_ref,
                     MediaCapabilityInputs(
                         provider_info=info,
                         surfaces=surfaces,
+                        openrouter_live=live_entry,
+                        models_dev_entry=models_dev_entry,
+                        litellm_entry=litellm_entry,
+                        openrouter_live_as_of=(
+                            None if live is None else live.fetched_at
+                        ),
+                        models_dev_as_of=models_dev_as_of,
                     ),
                 )
         return resolve_media_endpoint_ladder(
@@ -365,10 +393,11 @@ class MediaRegistry:
         settings: Settings | None = None,
         account_ids: tuple[str, ...] = (),
     ) -> MediaNode:
+        active_settings = settings if settings is not None else self._current_settings()
+        bound_ladder = functools.partial(
+            self._resolve_endpoint_ladder, settings=active_settings
+        )
         if _uses_chatgpt_oauth_media(descriptor):
-            active_settings = (
-                settings if settings is not None else self._current_settings()
-            )
             normalized_base = normalize_chatgpt_oauth_base_url(config.base_url)
             if normalized_base != config.base_url:
                 config = dataclasses.replace(config, base_url=normalized_base)
@@ -388,7 +417,7 @@ class MediaRegistry:
                 proxy_label=proxy_label,
                 account_id=header_account_id,
                 pinned_account_id=pinned,
-                endpoint_ladder=self._resolve_endpoint_ladder,
+                endpoint_ladder=bound_ladder,
                 settings_getter=self._current_settings,
             )
         return MediaLeaf(
@@ -398,7 +427,7 @@ class MediaRegistry:
             rate_limiter=_leaf_limiter(config, proxied_leg=proxied_leg),
             transport=self._transport,
             proxy_label=proxy_label,
-            endpoint_ladder=self._resolve_endpoint_ladder,
+            endpoint_ladder=bound_ladder,
             settings_getter=self._current_settings,
             resolve_host=self._resolve_host,
         )

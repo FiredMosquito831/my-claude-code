@@ -262,6 +262,18 @@ def _text(value: Any) -> str | None:
     return text or None
 
 
+def _voices_from_row(row: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """Parse ``supported_voices`` preserving ``None`` (absent) vs ``()`` (empty)."""
+
+    if "supported_voices" not in row:
+        return None
+    raw = row.get("supported_voices")
+    if not isinstance(raw, list | tuple):
+        return None
+    cleaned = [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    return tuple(dict.fromkeys(cleaned))
+
+
 def live_model_from_row(row: Any) -> LiveModel | None:
     """What one OpenRouter row states, as the rung reads it. Never raises."""
 
@@ -316,6 +328,7 @@ def _facts(row: Mapping[str, Any], slug: str, info: ProviderModelInfo) -> LiveMo
         cache_write_price=listed_price_per_million(rates.get("input_cache_write")),
         reasoning_price=listed_price_per_million(rates.get("internal_reasoning")),
         supported_parameters=published,
+        supported_voices=_voices_from_row(row),
     )
 
 

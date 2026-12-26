@@ -42,6 +42,7 @@ from starlette.datastructures import FormData, UploadFile
 
 from my_claude_code.application.errors import ApplicationError
 from my_claude_code.application.execution import route_execution_policy
+from my_claude_code.application.litellm_model_map import LiteLLMCatalogue
 from my_claude_code.application.media.capabilities import (
     MediaCapabilityInputs,
     resolve_media_capability_profile,
@@ -68,10 +69,10 @@ from my_claude_code.application.media.request import (
     MediaUpload,
 )
 from my_claude_code.application.model_metadata import ProviderModelInfo
+from my_claude_code.application.openrouter_live import LiveCatalogue
 from my_claude_code.application.ports import RequestRuntimeLease
 from my_claude_code.config.mcp_media import MCP_MEDIA_INLINE_IMAGES_HEADER
 from my_claude_code.config.media_surfaces import (
-    GEMINI_TTS_VOICES,
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
@@ -79,7 +80,6 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
-    OPENAI_TTS_VOICES,
     effective_surfaces_for,
 )
 from my_claude_code.config.model_refs import parse_model_name, parse_provider_type
@@ -126,6 +126,7 @@ from .media_capture import (
     MediaCapture,
     openai_media_protocol,
 )
+from .model_admin import models_dev_entry_lookup
 from .ports import ApiServices
 from .request_ids import get_request_id
 from .response_streams import ManagedStreamingResponse, bind_response_lifetime
@@ -826,6 +827,11 @@ def _collect_audio_voices(
     *,
     provider_filter: str | None = None,
     model_filter: str | None = None,
+    live: LiveCatalogue | None = None,
+    litellm: LiteLLMCatalogue | None = None,
+    models_dev_lookup: (
+        Callable[[str, str], tuple[Mapping[str, Any] | None, str | None]] | None
+    ) = None,
 ) -> dict[str, Any]:
     descriptors = get_provider_registry().all_descriptors()
     refs = list(dict.fromkeys(rail_refs(settings, MediaRail.TTS)))
@@ -845,12 +851,24 @@ def _collect_audio_voices(
 
         descriptor = descriptors.get(provider_id)
         surfaces = () if descriptor is None else descriptor.media_surfaces
+        live_entry = None if live is None else live(provider_id, model_id)
+        litellm_entry = None if litellm is None else litellm(provider_id, model_id)
+        models_dev_entry, models_dev_as_of = (
+            (None, None)
+            if models_dev_lookup is None
+            else models_dev_lookup(provider_id, model_id)
+        )
         profile = resolve_media_capability_profile(
             ref,
             MediaCapabilityInputs(
                 provider_info=cached_infos.get(ref),
                 surfaces=surfaces,
+                openrouter_live=live_entry,
+                models_dev_entry=models_dev_entry,
+                litellm_entry=litellm_entry,
                 learned_facts=learned_by_model.get(ref, ()),
+                openrouter_live_as_of=(None if live is None else live.fetched_at),
+                models_dev_as_of=models_dev_as_of,
             ),
         )
         voice_names: tuple[str, ...] = ()
@@ -870,12 +888,6 @@ def _collect_audio_voices(
             if surface_voices:
                 voice_names = tuple(dict.fromkeys(surface_voices))
                 source = "provider_declared"
-            elif provider_id == "gemini":
-                voice_names = GEMINI_TTS_VOICES
-                source = "catalog"
-            elif provider_id == "openai":
-                voice_names = OPENAI_TTS_VOICES
-                source = "catalog"
 
         model_entries: list[dict[str, Any]] = []
         for voice_id in voice_names:
@@ -907,6 +919,9 @@ async def list_audio_voices(
     cached_infos = {
         info.model_id: info for info in services.requests.cached_prefixed_model_infos()
     }
+    live = services.requests.openrouter_live_catalogue()
+    litellm = services.requests.litellm_model_catalogue()
+    models_dev = models_dev_entry_lookup()
     return await asyncio.to_thread(
         _collect_audio_voices,
         settings,
@@ -914,6 +929,9 @@ async def list_audio_voices(
         learned,
         provider_filter=provider,
         model_filter=model,
+        live=live,
+        litellm=litellm,
+        models_dev_lookup=models_dev,
     )
 
 

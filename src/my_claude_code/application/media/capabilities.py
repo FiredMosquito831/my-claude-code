@@ -28,7 +28,7 @@ from my_claude_code.application.model_metadata import (
     DeclaredModalities,
     ProviderModelInfo,
 )
-from my_claude_code.application.openrouter_live import LiveModel
+from my_claude_code.application.openrouter_live import LIVE_MATCH_EXACT, LiveModel
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_OPERATION_IMAGE_EDIT,
@@ -201,6 +201,61 @@ _MULTIPART_OPERATIONS: frozenset[str] = frozenset(
         MEDIA_OPERATION_OCR,
     }
 )
+_TEMPERATURE_MEDIA_OPERATIONS: frozenset[str] = frozenset(
+    {
+        MEDIA_OPERATION_TRANSCRIBE,
+        MEDIA_OPERATION_TRANSLATE,
+    }
+)
+
+#: OpenRouter ``supported_parameters`` names that are chat/reasoning/tool-only
+#: and must not leak onto media capability profiles or media request schemas
+#: (``D5``, ``IV.16``). ``temperature`` is handled separately: valid on
+#: transcription/translation doors, excluded on other media-only models.
+CHAT_ONLY_OPENROUTER_PARAMETERS: frozenset[str] = frozenset(
+    {
+        "frequency_penalty",
+        "function_call",
+        "functions",
+        "include_reasoning",
+        "logit_bias",
+        "logprobs",
+        "max_completion_tokens",
+        "max_tokens",
+        "min_p",
+        "parallel_tool_calls",
+        "prediction",
+        "presence_penalty",
+        "reasoning",
+        "reasoning_effort",
+        "repetition_penalty",
+        "stop",
+        "strict_tool_schemas",
+        "structured_outputs",
+        "tool_choice",
+        "tools",
+        "top_a",
+        "top_k",
+        "top_logprobs",
+        "top_p",
+        "verbosity",
+        "web_search_options",
+    }
+)
+
+
+def _filter_openrouter_media_parameters(
+    params: frozenset[str], operations: frozenset[str]
+) -> frozenset[str]:
+    """Strip chat-only OpenRouter parameter names from a media profile."""
+
+    keep_temperature = bool(operations & _TEMPERATURE_MEDIA_OPERATIONS)
+    return frozenset(
+        name
+        for name in params
+        if name not in CHAT_ONLY_OPENROUTER_PARAMETERS
+        and (name != "temperature" or keep_temperature)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -523,32 +578,6 @@ def resolve_media_capability_profile(
             inputs.provider_list_as_of,
         )
 
-    # -- supported_parameters -------------------------------------------------
-    supported_params: frozenset[str] = frozenset()
-    if info is not None and info.supported_parameters is not None:
-        supported_params = info.supported_parameters
-        provenance["supported_parameters"] = (
-            SOURCE_PROVIDER_LIST,
-            inputs.provider_list_as_of,
-        )
-    else:
-        row_params = _string_tuple(row.get("supported_parameters"))
-        if row_params is not None:
-            supported_params = frozenset(row_params)
-            provenance["supported_parameters"] = (
-                SOURCE_PROVIDER_LIST,
-                inputs.provider_list_as_of,
-            )
-        elif (
-            inputs.openrouter_live is not None
-            and inputs.openrouter_live.supported_parameters is not None
-        ):
-            supported_params = inputs.openrouter_live.supported_parameters
-            provenance["supported_parameters"] = (
-                SOURCE_OPENROUTER_LIVE,
-                inputs.openrouter_live_as_of,
-            )
-
     # -- operations ladder (operator -> provider -> openrouter -> models.dev -> litellm -> surfaces)
     operations: frozenset[str] = frozenset()
     override_ops = _string_tuple(overrides.get("operations"))
@@ -598,6 +627,36 @@ def resolve_media_capability_profile(
         if surface_ops:
             operations = surface_ops
             provenance["operations"] = (SOURCE_PROVIDER_DEFAULT, None)
+
+    # -- supported_parameters -------------------------------------------------
+    supported_params: frozenset[str] = frozenset()
+    if info is not None and info.supported_parameters is not None:
+        supported_params = info.supported_parameters
+        provenance["supported_parameters"] = (
+            SOURCE_PROVIDER_LIST,
+            inputs.provider_list_as_of,
+        )
+    else:
+        row_params = _string_tuple(row.get("supported_parameters"))
+        if row_params is not None:
+            supported_params = frozenset(row_params)
+            provenance["supported_parameters"] = (
+                SOURCE_PROVIDER_LIST,
+                inputs.provider_list_as_of,
+            )
+        elif (
+            inputs.openrouter_live is not None
+            and inputs.openrouter_live.supported_parameters is not None
+        ):
+            filtered = _filter_openrouter_media_parameters(
+                inputs.openrouter_live.supported_parameters, operations
+            )
+            if filtered:
+                supported_params = filtered
+                provenance["supported_parameters"] = (
+                    SOURCE_OPENROUTER_LIVE,
+                    inputs.openrouter_live_as_of,
+                )
 
     # -- sync_mode ------------------------------------------------------------
     sync_mode = "unknown"
@@ -684,6 +743,19 @@ def resolve_media_capability_profile(
         provenance["accepted_voices"] = (
             SOURCE_PROVIDER_LIST,
             inputs.provider_list_as_of,
+        )
+    elif (
+        inputs.openrouter_live is not None
+        and inputs.openrouter_live.own_list
+        and inputs.openrouter_live.match == LIVE_MATCH_EXACT
+        and inputs.openrouter_live.supported_voices
+    ):
+        # Q8=(a): OpenRouter voice IDs apply ONLY to open_router's own exact
+        # slug -- never matched onto sibling providers sharing a bare model id.
+        accepted_voices = inputs.openrouter_live.supported_voices
+        provenance["accepted_voices"] = (
+            SOURCE_OPENROUTER_LIVE,
+            inputs.openrouter_live_as_of,
         )
     else:
         surface_voices = [
@@ -827,6 +899,7 @@ def _resolve_string_list_field(
 
 
 __all__ = [
+    "CHAT_ONLY_OPENROUTER_PARAMETERS",
     "FACT_MEDIA_ENCODING_REFUSED",
     "FACT_MEDIA_PARAM_ENUM",
     "MEDIA_OPERATION_OCR",

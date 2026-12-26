@@ -83,6 +83,7 @@ from .admin_media_routes import media_request_catalogue, request_schema_inputs
 from .admin_routes import require_loopback_admin
 from .dependencies import get_services
 from .media_catalog_routes import OPERATION_ENDPOINTS
+from .model_admin import models_dev_entry_lookup
 from .ports import ApiServices
 
 router = APIRouter()
@@ -129,12 +130,26 @@ _MCC_MCP_MISSING = (
 
 
 def _tools_summary(
-    services: ApiServices, settings: Settings, learned: Any
+    services: ApiServices,
+    settings: Settings,
+    learned: Any,
+    *,
+    live: Any = None,
+    litellm: Any = None,
+    models_dev_lookup: Any = None,
 ) -> dict[str, Any]:
     """The tool list ``mcc-mcp`` would build from the rails as they are now."""
 
     catalogue = media_request_catalogue(
-        settings, request_schema_inputs(services, learned), OPERATION_ENDPOINTS
+        settings,
+        request_schema_inputs(
+            services,
+            learned,
+            live=live,
+            litellm=litellm,
+            models_dev_lookup=models_dev_lookup,
+        ),
+        OPERATION_ENDPOINTS,
     )
     tools = derive_tools(catalogue)
     rails = [
@@ -314,7 +329,15 @@ def _app_row(
     }
 
 
-def _payload(services: ApiServices, settings: Settings, learned: Any) -> dict[str, Any]:
+def _payload(
+    services: ApiServices,
+    settings: Settings,
+    learned: Any,
+    *,
+    live: Any = None,
+    litellm: Any = None,
+    models_dev_lookup: Any = None,
+) -> dict[str, Any]:
     command = mcp_media_command()
     on = set(parse_mcp_media_apps(settings.mcp_media_apps))
     desktop_state = _desktop_state(services, settings)
@@ -335,7 +358,14 @@ def _payload(services: ApiServices, settings: Settings, learned: Any) -> dict[st
         for app in MCP_MEDIA_APP_TABLE
     ]
     try:
-        tools: dict[str, Any] = _tools_summary(services, settings, learned)
+        tools: dict[str, Any] = _tools_summary(
+            services,
+            settings,
+            learned,
+            live=live,
+            litellm=litellm,
+            models_dev_lookup=models_dev_lookup,
+        )
     except Exception as exc:
         tools = {
             "tools": [],
@@ -383,7 +413,18 @@ async def mcp_media_status(
     # The learned facts belong to the event loop; the copy goes to the worker.
     learned = services.admin.learned_facts_by_model()
     settings = services.requests.current_settings()
-    return await asyncio.to_thread(_payload, services, settings, learned)
+    live = services.requests.openrouter_live_catalogue()
+    litellm = services.requests.litellm_model_catalogue()
+    models_dev = models_dev_entry_lookup()
+    return await asyncio.to_thread(
+        _payload,
+        services,
+        settings,
+        learned,
+        live=live,
+        litellm=litellm,
+        models_dev_lookup=models_dev,
+    )
 
 
 def _forget_claude_config() -> bool:
@@ -474,7 +515,18 @@ async def set_mcp_media_app(
                 "Desktop apps, then relaunch Claude Desktop."
             )
     learned = services.admin.learned_facts_by_model()
-    body = await asyncio.to_thread(_payload, services, settings, learned)
+    live = services.requests.openrouter_live_catalogue()
+    litellm = services.requests.litellm_model_catalogue()
+    models_dev = models_dev_entry_lookup()
+    body = await asyncio.to_thread(
+        _payload,
+        services,
+        settings,
+        learned,
+        live=live,
+        litellm=litellm,
+        models_dev_lookup=models_dev,
+    )
     body["message"] = message
     return body
 
@@ -615,7 +667,18 @@ async def apply_permanent_mcp_route(
 
     settings = services.requests.current_settings()
     learned = services.admin.learned_facts_by_model()
-    body = await asyncio.to_thread(_payload, services, settings, learned)
+    live = services.requests.openrouter_live_catalogue()
+    litellm = services.requests.litellm_model_catalogue()
+    models_dev = models_dev_entry_lookup()
+    body = await asyncio.to_thread(
+        _payload,
+        services,
+        settings,
+        learned,
+        live=live,
+        litellm=litellm,
+        models_dev_lookup=models_dev,
+    )
     if result.changed:
         verb = (
             f"Added permanent MCP entry to {result.document_path}."
@@ -833,7 +896,18 @@ async def set_mcp_media_mode(
 
     settings = services.requests.current_settings()
     learned = services.admin.learned_facts_by_model()
-    body = await asyncio.to_thread(_payload, services, settings, learned)
+    live = services.requests.openrouter_live_catalogue()
+    litellm = services.requests.litellm_model_catalogue()
+    models_dev = models_dev_entry_lookup()
+    body = await asyncio.to_thread(
+        _payload,
+        services,
+        settings,
+        learned,
+        live=live,
+        litellm=litellm,
+        models_dev_lookup=models_dev,
+    )
     body.update(
         {
             "app": app_id,

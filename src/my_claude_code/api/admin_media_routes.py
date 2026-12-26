@@ -25,7 +25,7 @@ models.dev is read from its disk cache through ``api.model_admin``.
 
 import asyncio
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -40,6 +40,7 @@ from my_claude_code.api.model_admin import (
     declared_model_kind,
     media_output_modalities,
     model_kind_payload,
+    models_dev_entry_lookup,
 )
 from my_claude_code.application.litellm_model_map import LiteLLMCatalogue
 from my_claude_code.application.media.capabilities import (
@@ -291,6 +292,9 @@ def request_schema_inputs(
     *,
     live: LiveCatalogue | None = None,
     litellm: LiteLLMCatalogue | None = None,
+    models_dev_lookup: (
+        Callable[[str, str], tuple[Mapping[str, Any] | None, str | None]] | None
+    ) = None,
 ) -> MediaSchemaInputs:
     """Bind a rail model's schema inputs from the runtime (7.98.0).
 
@@ -306,6 +310,7 @@ def request_schema_inputs(
         refreshed_at=services.admin.catalogue_refresh_status().get("last_refreshed_at"),
         live=live,
         litellm=litellm,
+        models_dev_lookup=models_dev_lookup,
     )
 
 
@@ -325,6 +330,12 @@ def ref_capability_profile(
     litellm_entry = (
         None if inputs.litellm is None else inputs.litellm(provider_id, model_id)
     )
+    if models_dev_entry is None and inputs.models_dev_lookup is not None:
+        models_dev_entry, resolved_as_of = inputs.models_dev_lookup(
+            provider_id, model_id
+        )
+        if models_dev_as_of is None:
+            models_dev_as_of = resolved_as_of
     return resolve_media_capability_profile(
         model_ref,
         MediaCapabilityInputs(
@@ -642,6 +653,8 @@ def ref_request_schemas(
     descriptor: ProviderDescriptor | None,
     rails: Iterable[MediaRail],
     inputs: MediaSchemaInputs,
+    *,
+    capability_profile: MediaCapabilityProfile | None = None,
 ) -> dict[str, dict[str, Any]]:
     """One rail model's request schemas, for the operations its rails route.
 
@@ -654,6 +667,7 @@ def ref_request_schemas(
         None if descriptor is None else descriptor.media_surfaces,
         rails,
         inputs,
+        capability_profile=capability_profile,
     )
 
 
@@ -669,11 +683,15 @@ def _row_inspector_bundle(
 ) -> dict[str, Any]:
     """Compute request schema, capability, ladders, learned facts, and overrides."""
 
+    cap_profile = ref_capability_profile(model_ref, descriptor, schema_inputs_val)
     request_schema = ref_request_schemas(
-        model_ref, descriptor, placed_rails, schema_inputs_val
+        model_ref,
+        descriptor,
+        placed_rails,
+        schema_inputs_val,
+        capability_profile=cap_profile,
     )
     surfaces = () if descriptor is None else descriptor.media_surfaces
-    cap_profile = ref_capability_profile(model_ref, descriptor, schema_inputs_val)
     serialized_facts, raw_facts = _media_learned_facts_for_row(
         schema_inputs_val, provider_id, model_ref
     )
@@ -965,13 +983,14 @@ def media_request_catalogue(
     schemas: dict[str, dict[str, dict[str, Any]]] = {}
     for ref, entry in entries.items():
         descriptor = descriptors.get(entry["provider"])
+        cap_profile = ref_capability_profile(ref, descriptor, schema)
         schemas[ref] = ref_request_schemas(
             ref,
             descriptor,
             rails_placed[ref],
             schema,
+            capability_profile=cap_profile,
         )
-        cap_profile = ref_capability_profile(ref, descriptor, schema)
         entry["operations"] = {
             operation: {
                 "endpoint": endpoints.get(operation),
@@ -1036,6 +1055,7 @@ async def media_models(
     kind_words = services.requests.model_kind_words_lookup()
     live = services.requests.openrouter_live_catalogue()
     litellm = services.requests.litellm_model_catalogue()
+    models_dev = models_dev_entry_lookup()
 
     def build() -> dict[str, Any]:
         return media_models_payload(
@@ -1045,7 +1065,13 @@ async def media_models(
             kind_words=kind_words,
             live=live,
             litellm=litellm,
-            schema=request_schema_inputs(services, learned),
+            schema=request_schema_inputs(
+                services,
+                learned,
+                live=live,
+                litellm=litellm,
+                models_dev_lookup=models_dev,
+            ),
         )
 
     return await asyncio.to_thread(build)
@@ -1424,10 +1450,15 @@ async def probe_media_model(
     learned = services.admin.learned_facts_by_model()
     live = services.requests.openrouter_live_catalogue()
     litellm = services.requests.litellm_model_catalogue()
+    models_dev = models_dev_entry_lookup()
 
     def build_bundle() -> dict[str, Any]:
         schema_inputs_val = request_schema_inputs(
-            services, learned, live=live, litellm=litellm
+            services,
+            learned,
+            live=live,
+            litellm=litellm,
+            models_dev_lookup=models_dev,
         )
         overrides_doc = current_media_overrides()
         placed = [rail for rail in MediaRail if model_ref in rail_refs(settings, rail)]

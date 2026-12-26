@@ -61,7 +61,7 @@ one of its fields starts ``forwarded, not known``.
 Pure: no I/O, no clock unless asked, imports ``config`` and ``core`` only.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -166,9 +166,9 @@ LADDER: tuple[tuple[str, bool, str | None], ...] = (
     (SOURCE_PROVIDER_LIST, True, None),
     (
         SOURCE_OPENROUTER_LIVE,
-        False,
-        "inert: the recorded OpenRouter list gives its media models only chat "
-        "sampling names, no media request field",
+        True,
+        "supplies supported_voices (open_router exact slug only) and "
+        "modality-filtered media parameters; chat-only parameters are excluded",
     ),
     (
         SOURCE_LITELLM,
@@ -847,6 +847,10 @@ class MediaSchemaInputs:
     live: LiveCatalogue | None = None
     #: Optional LiteLLM catalogue bound for capability enrichment.
     litellm: LiteLLMCatalogue | None = None
+    #: Optional models.dev raw-entry lookup returning ``(entry, as_of_iso)``.
+    models_dev_lookup: (
+        Callable[[str, str], tuple[Mapping[str, Any] | None, str | None]] | None
+    ) = None
 
 
 def schema_inputs(
@@ -857,6 +861,9 @@ def schema_inputs(
     refreshed_at: object = None,
     live: LiveCatalogue | None = None,
     litellm: LiteLLMCatalogue | None = None,
+    models_dev_lookup: (
+        Callable[[str, str], tuple[Mapping[str, Any] | None, str | None]] | None
+    ) = None,
 ) -> MediaSchemaInputs:
     """Bind the inputs; ``refreshed_at`` is the catalogue's epoch, if known."""
 
@@ -872,6 +879,7 @@ def schema_inputs(
         records_as_of=as_of,
         live=live,
         litellm=litellm,
+        models_dev_lookup=models_dev_lookup,
     )
 
 

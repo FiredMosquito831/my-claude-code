@@ -3215,6 +3215,58 @@ def models_dev_type_lookup(
     return lookup
 
 
+type ModelsDevEntryLookup = Callable[
+    [str, str], tuple[Mapping[str, Any] | None, str | None]
+]
+
+
+def models_dev_entry_lookup(path: Path | None = None) -> ModelsDevEntryLookup:
+    """Bind a read-only ``models.dev`` raw-entry lookup to the current cache file.
+
+    Uses the existing generation-cached :func:`_cached_rows_index`, honoring
+    ``V.11``: a provider with a bucket reads ONLY its own bucket (tiers 3-4);
+    a bucket-less provider falls back to the OpenRouter reference bucket
+    (tiers 5-6). Returns ``(entry, fetched_at_iso)``, or ``(None, None)`` when
+    the cache is absent or has no match.
+
+    Binding only stats the cache mtime; the payload is read lazily from the
+    shared generation cache (:func:`_read_models_dev_payload`).
+    """
+
+    cache_path = path if path is not None else models_dev_cache_path()
+    _cache_mtime(cache_path)
+
+    def lookup(
+        provider_id: str, model_id: str
+    ) -> tuple[Mapping[str, Any] | None, str | None]:
+        payload = _read_models_dev_payload(cache_path)
+        if payload is None:
+            return None, None
+        fetched_raw = payload.get("fetched_at")
+        as_of = fetched_raw if isinstance(fetched_raw, str) and fetched_raw else None
+        has_bucket = _has_models_dev_bucket(_cached_raw_index(cache_path), provider_id)
+        by_bucket, _across = _cached_rows_index(cache_path)
+        if has_bucket:
+            own = _own_bucket(by_bucket, provider_id)
+            if own is None:
+                return None, as_of
+            hit = _lookup_in_bucket_tiered(own[1], model_id)
+            if hit is None:
+                return None, as_of
+            metadata = hit[0][1]
+            return (metadata if isinstance(metadata, Mapping) else None), as_of
+        reference = _reference_bucket(by_bucket, provider_id)
+        if reference is None:
+            return None, as_of
+        hit_ref = _lookup_in_reference_bucket(reference, model_id)
+        if hit_ref is None:
+            return None, as_of
+        metadata_ref = hit_ref[0][1]
+        return (metadata_ref if isinstance(metadata_ref, Mapping) else None), as_of
+
+    return lookup
+
+
 def declared_modalities_tiered(
     provider_id: str, model_id: str, path: Path | None = None
 ) -> tuple[DeclaredModalities | None, ResolutionTier | None]:
