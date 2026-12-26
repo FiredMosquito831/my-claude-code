@@ -24,12 +24,10 @@ class ProviderModelCache:
         self._available_provider_ids = frozenset(available_provider_ids)
         self._model_infos_by_provider: dict[str, dict[str, ProviderModelInfo]] = {}
         #: Monotonic count of the writes that change what this cache answers
-        #: (8.21.0). The resolved-catalogue snapshot keys on it, so a sweep that
-        #: lands between two publishes invalidates the snapshot instead of
-        #: leaving it describing a catalogue that no longer exists. Only the
-        #: writes that can change the *listing* bump it: adding or removing one
-        #: provider is published by its own caller, and bumping here too would
-        #: only cost a redundant rebuild.
+        #: (8.21.0). The resolved-catalogue snapshot keys on it, so a sweep or
+        #: dynamic provider connect/disconnect that lands without replacing
+        #: ``generation_id`` invalidates the snapshot instead of leaving it
+        #: describing a catalogue that no longer exists.
         self._revision = 0
 
     @property
@@ -68,12 +66,14 @@ class ProviderModelCache:
         """Make one dynamically authenticated provider cacheable."""
 
         self._available_provider_ids = self._available_provider_ids | {provider_id}
+        self._revision += 1
 
     def remove_provider(self, provider_id: str) -> None:
         """Evict one provider and stop accepting its discovered metadata."""
 
         self._available_provider_ids = self._available_provider_ids - {provider_id}
         self._model_infos_by_provider.pop(provider_id, None)
+        self._revision += 1
 
     def cached_model_ids(self) -> dict[str, frozenset[str]]:
         """Return cached raw provider model ids by provider."""

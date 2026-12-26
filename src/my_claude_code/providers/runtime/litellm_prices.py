@@ -114,10 +114,6 @@ _RATE_FIELDS: tuple[tuple[str, str], ...] = (
     ("output_cost_per_reasoning_token", "reasoning_price"),
 )
 
-#: The shortest provider name that may be matched by prefix. Below this,
-#: "ai" would agree with half the catalogue.
-_MIN_PROVIDER_PREFIX = 4
-
 
 def litellm_cache_ttl_seconds() -> float:
     """How long the price table on disk counts as fresh, per the operator.
@@ -442,26 +438,71 @@ def _normalize_provider(name: str) -> str:
     return "".join(character for character in name.lower() if character.isalnum())
 
 
+#: Explicit MCC provider id -> allowed LiteLLM ``litellm_provider`` names
+#: (compared normalized against the head before the first ``-``, so
+#: ``vertex_ai-language-models`` normalizes to ``vertexai`` and matches
+#: ``vertex_ai``). Replaces bidirectional prefix matching so sibling accounts
+#: sharing a prefix never cross-read each other (IV.24): ``opencode`` vs
+#: ``opencode_go``, ``anthropic`` vs ``anthropic_google_cloud``, ``mistral`` vs
+#: ``mistral_vibe``/``mistral_codestral``, ``ollama`` vs
+#: ``ollama_chat``/``ollama_cloud``, and ``qwencloud`` vs ``qwencloud_coding``.
+#: Audited against the live 2026-12-26 ``litellm-prices.json`` map.
+LITELLM_PROVIDER_ALIASES: Mapping[str, frozenset[str]] = {
+    # LiteLLM publishes a single DashScope catalogue (no separate CN bucket);
+    # this is pricing/metadata only and never shares credentials or routing.
+    "alibaba": frozenset({"dashscope"}),
+    "alibaba_cn": frozenset({"dashscope"}),
+    "alibaba_coding": frozenset(),
+    "alibaba_coding_cn": frozenset(),
+    "anthropic": frozenset({"anthropic"}),
+    "anthropic_oauth": frozenset({"anthropic"}),
+    "azure_openai": frozenset({"azure", "azure_text"}),
+    "bedrock": frozenset({"bedrock", "bedrock_converse", "bedrock_mantle"}),
+    "chatgpt_oauth": frozenset({"chatgpt"}),
+    "cohere": frozenset({"cohere", "cohere_chat"}),
+    "featherless": frozenset({"featherless_ai"}),
+    "fireworks": frozenset({"fireworks_ai"}),
+    "kimi": frozenset({"moonshot"}),
+    "kimi_coding": frozenset(),
+    "mistral_codestral": frozenset(),
+    "mistral_vibe": frozenset(),
+    "ollama": frozenset({"ollama"}),
+    "ollama_cloud": frozenset(),
+    "opencode": frozenset({"opencode"}),
+    "opencode_go": frozenset({"opencode_go"}),
+    "qwencloud_coding": frozenset(),
+    "together": frozenset({"together_ai"}),
+    "vercel": frozenset({"vercel_ai_gateway"}),
+    "vertex": frozenset({"vertex_ai"}),
+}
+
+_LITELLM_PROVIDER_ALIASES_NORMALIZED: Mapping[str, frozenset[str]] = {
+    provider_id: frozenset(_normalize_provider(name) for name in aliases)
+    for provider_id, aliases in LITELLM_PROVIDER_ALIASES.items()
+}
+
+
 def _provider_agrees(routed_provider: str, entry_provider: Any) -> bool:
     """Whether a bare key's own provider is the provider we routed to.
 
     LiteLLM qualifies some provider names with a catalogue suffix
     (``vertex_ai-language-models``), so the head before the first hyphen is
-    what is compared, and a prefix match is accepted in either direction --
-    ``vertex`` against ``vertexai``. Below four characters nothing matches by
-    prefix, because at three "ai" would agree with most of the catalogue.
+    normalized and compared strictly -- exact self-match or an explicit entry
+    in :data:`LITELLM_PROVIDER_ALIASES`. No prefix heuristic is used, so
+    sibling accounts such as ``opencode`` and ``opencode_go`` never cross-read
+    each other (IV.24).
     """
     if not isinstance(entry_provider, str) or not entry_provider:
         return False
-    routed = _normalize_provider(routed_provider)
+    routed_raw = routed_provider.strip().lower()
+    routed = _normalize_provider(routed_raw)
     entry = _normalize_provider(entry_provider.split("-", 1)[0])
     if not routed or not entry:
         return False
     if routed == entry:
         return True
-    if min(len(routed), len(entry)) < _MIN_PROVIDER_PREFIX:
-        return False
-    return routed.startswith(entry) or entry.startswith(routed)
+    allowed = _LITELLM_PROVIDER_ALIASES_NORMALIZED.get(routed_raw)
+    return allowed is not None and entry in allowed
 
 
 def _rate_card(key: str, entry: Mapping[str, Any], label: str) -> RateCard | None:
@@ -516,8 +557,9 @@ def _candidate_entries(
     routed = provider_id.strip().lower()
     bare = bare_model_id(model_id)
     normalized = _normalize_provider(routed)
+    aliases = sorted(LITELLM_PROVIDER_ALIASES.get(routed, ()))
 
-    for prefix in dict.fromkeys((routed, normalized)):
+    for prefix in dict.fromkeys((routed, normalized, *aliases)):
         if not prefix:
             continue
         for name in dict.fromkeys((model_id.strip().lower(), bare)):
@@ -827,6 +869,7 @@ __all__ = [
     "LITELLM_PINNED_COMMIT",
     "LITELLM_PINNED_URL",
     "LITELLM_PRICES_URL",
+    "LITELLM_PROVIDER_ALIASES",
     "LiteLLMPriceCache",
     "litellm_cache_path",
     "litellm_media_card",

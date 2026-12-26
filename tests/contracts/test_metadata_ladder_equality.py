@@ -1003,6 +1003,16 @@ def _is_ocgo2_entry(value: Any) -> bool:
     return isinstance(value, dict) and {BEFORE_OCGO2, AFTER_OCGO2} <= set(value)
 
 
+BEFORE_8_96_23 = "v8.96.22"
+AFTER_8_96_23 = "v8.96.23"
+
+
+def _is_pr_d1_entry(value: Any) -> bool:
+    """An entry moved by PR-D1 (8.96.23) order-independent flat-index withholding."""
+
+    return isinstance(value, dict) and {BEFORE_8_96_23, AFTER_8_96_23} <= set(value)
+
+
 def _is_ocgo3_entry(value: Any) -> bool:
     """An entry 7.115.0 would have to write -- and never does (OCGO-3)."""
 
@@ -1044,6 +1054,10 @@ def _current_answer(group: str, key: str, value: Any) -> Any:
     correction's ``before`` be the 7.113.5 answer.
     """
 
+    if _is_pr_d1_entry(value):
+        # 8.96.23 (PR-D1) answers are recorded past all prior corrections
+        # (including 8.47.0's Command Code surface adjustment), so return directly.
+        return value[AFTER_8_96_23]
     if _is_messages_gateway_dialect_entry(value):
         answer = value[AFTER_8_41]
     elif _is_discovery_categorization_entry(value):
@@ -2195,3 +2209,52 @@ def test_8_47_0_moves_only_commandcode_response_surface_cells() -> None:
             ]
         # Claude models on CommandCode remain delegated via _anthropic and never move.
         assert "capabilities/commandcode/claude-sonnet-5-5" not in cases
+
+
+def test_8_96_23_withholds_disputed_flat_index_prices_and_moves_no_values_or_routing() -> (
+    None
+):
+    """PR-D1 (8.96.23) stops JSON serialization order from shadowing tiers 5 and 7."""
+
+    baseline: dict[str, Any] = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    moved = {key: value for key, value in baseline.items() if _is_pr_d1_entry(value)}
+    assert set(moved) == {
+        "admin/catalogue-models?provenance=1",
+        "capabilities/commandcode/claude-sonnet-5-5",
+        "capabilities/commandcode/gpt-6-astra",
+        "kor-live/admin/catalogue-models?provenance=1",
+        "kor-live/capabilities/commandcode/claude-sonnet-5-5",
+        "kor-live/capabilities/commandcode/gpt-6-astra",
+        "kor-live/page",
+        "page",
+        "records/commandcode/enriched",
+    }
+    assert not [
+        key
+        for key in moved
+        if key.startswith(
+            ("prices/", "routing/", "canonical/", "v1/", "v1beta/", "serialiser/")
+        )
+    ]
+    # Enriched records withhold the disputed prices instead of keeping a coin flip.
+    before_recs = moved["records/commandcode/enriched"][BEFORE_8_96_23]
+    after_recs = moved["records/commandcode/enriched"][AFTER_8_96_23]
+    by_id_before = {row["model_id"]: row for row in before_recs}
+    by_id_after = {row["model_id"]: row for row in after_recs}
+    for model_id in ("claude-sonnet-5-5", "gpt-6-astra"):
+        assert by_id_before[model_id]["input_price"] is not None
+        assert by_id_before[model_id]["output_price"] is not None
+        assert by_id_after[model_id]["input_price"] is None
+        assert by_id_after[model_id]["output_price"] is None
+    # Capability panels keep the exact same numeric prices, now with honest provenance.
+    for model_id, expected_source, expected_tier in (
+        ("claude-sonnet-5-5", "approximate", 7),
+        ("gpt-6-astra", "models_dev", 5),
+    ):
+        before_cap = moved[f"capabilities/commandcode/{model_id}"][BEFORE_8_96_23]
+        after_cap = moved[f"capabilities/commandcode/{model_id}"][AFTER_8_96_23]
+        for field in ("input_price", "output_price"):
+            assert after_cap[field]["value"] == before_cap[field]["value"]
+            assert before_cap[field]["source"] == "provider_or_models_dev"
+            assert after_cap[field]["source"] == expected_source
+            assert after_cap[field]["tier"] == expected_tier

@@ -41,6 +41,14 @@
   "v8.39.0": {
    "bytes": 364239,
    "sha256": "47f37a2902e3bf2bad5e24d378398f435d216bcce2400dc81a6e3178c0800abd"
+  },
+  "v8.96.22": {
+   "bytes": 364983,
+   "sha256": "f7ef43fd7702460e5c71e1b7664a0cbb2f4fff727429cf5c962aa4c2e43fd139"
+  },
+  "v8.96.23": {
+   "bytes": 364967,
+   "sha256": "b76c24688cabf40407e153ed76703bc23ef882b73c106e311f5ff37c4bf8e2a6"
   }
  },
  "admin/models": {
@@ -896,6 +904,380 @@
     "source_label": "provider /models or models.dev",
     "tier": null,
     "tier_label": null,
+    "value": 10.0
+   },
+   "reasoning": {
+    "can_reason": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": true
+    },
+    "default_enabled": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "mandatory": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "supported_efforts": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": [
+      "high",
+      "low",
+      "max",
+      "medium",
+      "xhigh"
+     ]
+    },
+    "supports_budget_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": false
+    },
+    "supports_effort_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": true
+    },
+    "supports_toggle_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": false
+    }
+   },
+   "reasoning_dialect": {
+    "known": false,
+    "source": "unknown",
+    "source_label": "unknown"
+   },
+   "reasoning_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "response_surface": null,
+   "supported_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "supports_tool_calls": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": true
+   },
+   "supports_vision": {
+    "approximate": false,
+    "reference": false,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": true
+   }
+  },
+  "v8.96.22": {
+   "cache_read_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 0.2
+   },
+   "cache_write_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 2.5
+   },
+   "context_length": {
+    "approximate": false,
+    "note": "The routed deployment's own /models payload wins outright. Where it published nothing, the value comes off the same ten-rung ladder the output limit walks, and the tier beside it names the rung.",
+    "reference": false,
+    "source": "provider",
+    "source_label": "provider /models",
+    "tier": 1,
+    "tier_label": "provider /models, exact id",
+    "value": 1000000
+   },
+   "default_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "input_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "provider_or_models_dev",
+    "source_label": "provider /models or models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": 2.0
+   },
+   "max_output_tokens": {
+    "agreement": 1.0,
+    "approximate": true,
+    "match_count": 15,
+    "reference": false,
+    "reporters": 15,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 128000
+   },
+   "output_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "provider_or_models_dev",
+    "source_label": "provider /models or models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": 10.0
+   },
+   "reasoning": {
+    "can_reason": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": true
+    },
+    "default_enabled": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "mandatory": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "supported_efforts": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": [
+      "high",
+      "low",
+      "max",
+      "medium",
+      "xhigh"
+     ]
+    },
+    "supports_budget_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": false
+    },
+    "supports_effort_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": true
+    },
+    "supports_toggle_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": false
+    }
+   },
+   "reasoning_dialect": {
+    "known": false,
+    "source": "unknown",
+    "source_label": "unknown"
+   },
+   "reasoning_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "response_surface": null,
+   "supported_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "supports_tool_calls": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": true
+   },
+   "supports_vision": {
+    "approximate": false,
+    "reference": false,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": true
+   }
+  },
+  "v8.96.23": {
+   "cache_read_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 0.2
+   },
+   "cache_write_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 2.5
+   },
+   "context_length": {
+    "approximate": false,
+    "note": "The routed deployment's own /models payload wins outright. Where it published nothing, the value comes off the same ten-rung ladder the output limit walks, and the tier beside it names the rung.",
+    "reference": false,
+    "source": "provider",
+    "source_label": "provider /models",
+    "tier": 1,
+    "tier_label": "provider /models, exact id",
+    "value": 1000000
+   },
+   "default_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "input_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 2.0
+   },
+   "max_output_tokens": {
+    "agreement": 1.0,
+    "approximate": true,
+    "match_count": 15,
+    "reference": false,
+    "reporters": 15,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 128000
+   },
+   "output_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
     "value": 10.0
    },
    "reasoning": {
@@ -1876,6 +2258,414 @@
     "value": null
    },
    "response_surface": null,
+   "supported_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "supports_tool_calls": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": true
+   },
+   "supports_vision": {
+    "approximate": false,
+    "reference": false,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": true
+   }
+  },
+  "v8.96.22": {
+   "cache_read_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 1.0
+   },
+   "cache_write_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 12.5
+   },
+   "context_length": {
+    "approximate": false,
+    "note": "The routed deployment's own /models payload wins outright. Where it published nothing, the value comes off the same ten-rung ladder the output limit walks, and the tier beside it names the rung.",
+    "reference": false,
+    "source": "provider",
+    "source_label": "provider /models",
+    "tier": 1,
+    "tier_label": "provider /models, exact id",
+    "value": 1050000
+   },
+   "default_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "input_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "provider_or_models_dev",
+    "source_label": "provider /models or models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": 10.0
+   },
+   "max_output_tokens": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 128000
+   },
+   "output_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "provider_or_models_dev",
+    "source_label": "provider /models or models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": 50.0
+   },
+   "reasoning": {
+    "can_reason": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": true
+    },
+    "default_enabled": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "mandatory": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "supported_efforts": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": [
+      "high",
+      "low",
+      "max",
+      "medium",
+      "xhigh"
+     ]
+    },
+    "supports_budget_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": false
+    },
+    "supports_effort_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": true
+    },
+    "supports_toggle_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": false
+    }
+   },
+   "reasoning_dialect": {
+    "known": false,
+    "source": "unknown",
+    "source_label": "unknown"
+   },
+   "reasoning_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "response_surface": {
+    "approximate": false,
+    "label": "chat_completions (profile)",
+    "note": "",
+    "offered": [
+     {
+      "label": "Chat Completions (/chat/completions)",
+      "value": "chat_completions"
+     },
+     {
+      "label": "Responses (/responses)",
+      "value": "responses"
+     },
+     {
+      "label": "Messages (/messages)",
+      "value": "messages"
+     }
+    ],
+    "override": "",
+    "reference": false,
+    "source": "profile",
+    "source_label": "this provider's declared first door",
+    "tier": null,
+    "tier_label": null,
+    "value": "chat_completions"
+   },
+   "supported_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "supports_tool_calls": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": true
+   },
+   "supports_vision": {
+    "approximate": false,
+    "reference": false,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": true
+   }
+  },
+  "v8.96.23": {
+   "cache_read_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 1.0
+   },
+   "cache_write_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 12.5
+   },
+   "context_length": {
+    "approximate": false,
+    "note": "The routed deployment's own /models payload wins outright. Where it published nothing, the value comes off the same ten-rung ladder the output limit walks, and the tier beside it names the rung.",
+    "reference": false,
+    "source": "provider",
+    "source_label": "provider /models",
+    "tier": 1,
+    "tier_label": "provider /models, exact id",
+    "value": 1050000
+   },
+   "default_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "input_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 10.0
+   },
+   "max_output_tokens": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 128000
+   },
+   "output_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 50.0
+   },
+   "reasoning": {
+    "can_reason": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": true
+    },
+    "default_enabled": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "mandatory": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "supported_efforts": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": [
+      "high",
+      "low",
+      "max",
+      "medium",
+      "xhigh"
+     ]
+    },
+    "supports_budget_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": false
+    },
+    "supports_effort_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": true
+    },
+    "supports_toggle_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": false
+    }
+   },
+   "reasoning_dialect": {
+    "known": false,
+    "source": "unknown",
+    "source_label": "unknown"
+   },
+   "reasoning_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "response_surface": {
+    "approximate": false,
+    "label": "chat_completions (profile)",
+    "note": "",
+    "offered": [
+     {
+      "label": "Chat Completions (/chat/completions)",
+      "value": "chat_completions"
+     },
+     {
+      "label": "Responses (/responses)",
+      "value": "responses"
+     },
+     {
+      "label": "Messages (/messages)",
+      "value": "messages"
+     }
+    ],
+    "override": "",
+    "reference": false,
+    "source": "profile",
+    "source_label": "this provider's declared first door",
+    "tier": null,
+    "tier_label": null,
+    "value": "chat_completions"
+   },
    "supported_parameters": {
     "approximate": false,
     "reference": false,
@@ -24962,6 +25752,14 @@
   "v8.39.0": {
    "bytes": 384343,
    "sha256": "ec7add16f2cadf86e99bc6d6f5e8e8b5bfed486368d9f368f01a1d3458f2dcca"
+  },
+  "v8.96.22": {
+   "bytes": 385087,
+   "sha256": "e3d8cf9930cecfc8aebd0b7894959b90e636849c532944e60d41614b90158670"
+  },
+  "v8.96.23": {
+   "bytes": 385071,
+   "sha256": "04777133672bbb5a26fe45d1ecdeb9bd0ea117e1831b9093d43e281941cfc5f9"
   }
  },
  "kor-live/capabilities/cline/cline-pass/deepseek-v4.1-flash": {
@@ -25818,6 +26616,434 @@
     "tier_label": null,
     "value": true
    }
+  },
+  "v8.96.22": {
+   "cache_read_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 0.2
+   },
+   "cache_write_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 2.5
+   },
+   "context_length": {
+    "approximate": false,
+    "note": "The routed deployment's own /models payload wins outright. Where it published nothing, the value comes off the same ten-rung ladder the output limit walks, and the tier beside it names the rung.",
+    "reference": false,
+    "source": "provider",
+    "source_label": "provider /models",
+    "tier": 1,
+    "tier_label": "provider /models, exact id",
+    "value": 1000000
+   },
+   "default_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "description": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "input_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "provider_or_models_dev",
+    "source_label": "provider /models or models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": 2.0
+   },
+   "knowledge_cutoff": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "listed_on_openrouter": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "max_output_tokens": {
+    "agreement": 1.0,
+    "approximate": true,
+    "match_count": 15,
+    "reference": false,
+    "reporters": 15,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 128000
+   },
+   "output_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "provider_or_models_dev",
+    "source_label": "provider /models or models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": 10.0
+   },
+   "reasoning": {
+    "can_reason": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": true
+    },
+    "default_enabled": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "mandatory": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "supported_efforts": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": [
+      "high",
+      "low",
+      "max",
+      "medium",
+      "xhigh"
+     ]
+    },
+    "supports_budget_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": false
+    },
+    "supports_effort_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": true
+    },
+    "supports_toggle_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": false
+    }
+   },
+   "reasoning_dialect": {
+    "known": false,
+    "source": "unknown",
+    "source_label": "unknown"
+   },
+   "reasoning_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "response_surface": null,
+   "supported_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "supports_tool_calls": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": true
+   },
+   "supports_vision": {
+    "approximate": false,
+    "reference": false,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": true
+   }
+  },
+  "v8.96.23": {
+   "cache_read_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 0.2
+   },
+   "cache_write_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 2.5
+   },
+   "context_length": {
+    "approximate": false,
+    "note": "The routed deployment's own /models payload wins outright. Where it published nothing, the value comes off the same ten-rung ladder the output limit walks, and the tier beside it names the rung.",
+    "reference": false,
+    "source": "provider",
+    "source_label": "provider /models",
+    "tier": 1,
+    "tier_label": "provider /models, exact id",
+    "value": 1000000
+   },
+   "default_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "description": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "input_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 2.0
+   },
+   "knowledge_cutoff": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "listed_on_openrouter": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "max_output_tokens": {
+    "agreement": 1.0,
+    "approximate": true,
+    "match_count": 15,
+    "reference": false,
+    "reporters": 15,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 128000
+   },
+   "output_price": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": 10.0
+   },
+   "reasoning": {
+    "can_reason": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": true
+    },
+    "default_enabled": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "mandatory": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "supported_efforts": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": [
+      "high",
+      "low",
+      "max",
+      "medium",
+      "xhigh"
+     ]
+    },
+    "supports_budget_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": false
+    },
+    "supports_effort_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": true
+    },
+    "supports_toggle_control": {
+     "approximate": true,
+     "match_count": 15,
+     "reference": false,
+     "source": "approximate",
+     "source_label": "approximate cross-provider",
+     "tier": 7,
+     "tier_label": "cross-provider, exact id",
+     "value": false
+    }
+   },
+   "reasoning_dialect": {
+    "known": false,
+    "source": "unknown",
+    "source_label": "unknown"
+   },
+   "reasoning_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "response_surface": null,
+   "supported_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "supports_tool_calls": {
+    "approximate": true,
+    "reference": false,
+    "source": "approximate",
+    "source_label": "approximate cross-provider",
+    "tier": 7,
+    "tier_label": "cross-provider, exact id",
+    "value": true
+   },
+   "supports_vision": {
+    "approximate": false,
+    "reference": false,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": true
+   }
   }
  },
  "kor-live/capabilities/commandcode/deepseek/deepseek-v4-flash-fast": {
@@ -26436,6 +27662,504 @@
     "value": null
    },
    "response_surface": null,
+   "supported_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "supports_tool_calls": {
+    "approximate": false,
+    "ladder_value": true,
+    "note": "OpenRouter live, exact id (openai/gpt-6-astra). From OpenRouter's own live model list. Shown here and in agent catalogues only: routing, output caps and reasoning never read it.",
+    "openrouter_ids": [
+     "openai/gpt-6-astra"
+    ],
+    "reference": false,
+    "source": "openrouter_live",
+    "source_label": "OpenRouter live",
+    "tier": null,
+    "tier_label": "OpenRouter live, exact id",
+    "value": true
+   },
+   "supports_vision": {
+    "approximate": false,
+    "reference": false,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": true
+   }
+  },
+  "v8.96.22": {
+   "cache_read_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 1.0
+   },
+   "cache_write_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 12.5
+   },
+   "context_length": {
+    "approximate": false,
+    "note": "The routed deployment's own /models payload wins outright. Where it published nothing, the value comes off the same ten-rung ladder the output limit walks, and the tier beside it names the rung.",
+    "reference": false,
+    "source": "provider",
+    "source_label": "provider /models",
+    "tier": 1,
+    "tier_label": "provider /models, exact id",
+    "value": 1050000
+   },
+   "default_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "description": {
+    "approximate": false,
+    "note": "OpenRouter live, exact id (openai/gpt-6-astra). Shown only; nothing reads it.",
+    "openrouter_ids": [
+     "openai/gpt-6-astra"
+    ],
+    "reference": false,
+    "source": "openrouter_live",
+    "source_label": "OpenRouter live",
+    "tier": null,
+    "tier_label": "OpenRouter live, exact id",
+    "value": "GPT-6 Astra is OpenAI's flagship model for demanding end-to-end work. It is suited for advanced analysis, software engineering, deep research, scientific work, and document creation, with particular strengths in long-horizon..."
+   },
+   "input_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "provider_or_models_dev",
+    "source_label": "provider /models or models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": 10.0
+   },
+   "knowledge_cutoff": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "listed_on_openrouter": {
+    "approximate": false,
+    "note": "OpenRouter live, exact id (openai/gpt-6-astra). The day OpenRouter added it to its list -- not the model's release date.",
+    "openrouter_ids": [
+     "openai/gpt-6-astra"
+    ],
+    "reference": false,
+    "source": "openrouter_live",
+    "source_label": "OpenRouter live",
+    "tier": null,
+    "tier_label": "OpenRouter live, exact id",
+    "value": "2026-09-04"
+   },
+   "max_output_tokens": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 128000
+   },
+   "output_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "provider_or_models_dev",
+    "source_label": "provider /models or models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": 50.0
+   },
+   "reasoning": {
+    "can_reason": {
+     "approximate": false,
+     "ladder_value": true,
+     "note": "OpenRouter live, exact id (openai/gpt-6-astra). From OpenRouter's own live model list. Shown here and in agent catalogues only: routing, output caps and reasoning never read it.",
+     "openrouter_ids": [
+      "openai/gpt-6-astra"
+     ],
+     "reference": false,
+     "source": "openrouter_live",
+     "source_label": "OpenRouter live",
+     "tier": null,
+     "tier_label": "OpenRouter live, exact id",
+     "value": true
+    },
+    "default_enabled": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "mandatory": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "supported_efforts": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": [
+      "high",
+      "low",
+      "max",
+      "medium",
+      "xhigh"
+     ]
+    },
+    "supports_budget_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": false
+    },
+    "supports_effort_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": true
+    },
+    "supports_toggle_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": false
+    }
+   },
+   "reasoning_dialect": {
+    "known": false,
+    "source": "unknown",
+    "source_label": "unknown"
+   },
+   "reasoning_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "response_surface": {
+    "approximate": false,
+    "label": "chat_completions (profile)",
+    "note": "",
+    "offered": [
+     {
+      "label": "Chat Completions (/chat/completions)",
+      "value": "chat_completions"
+     },
+     {
+      "label": "Responses (/responses)",
+      "value": "responses"
+     },
+     {
+      "label": "Messages (/messages)",
+      "value": "messages"
+     }
+    ],
+    "override": "",
+    "reference": false,
+    "source": "profile",
+    "source_label": "this provider's declared first door",
+    "tier": null,
+    "tier_label": null,
+    "value": "chat_completions"
+   },
+   "supported_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "supports_tool_calls": {
+    "approximate": false,
+    "ladder_value": true,
+    "note": "OpenRouter live, exact id (openai/gpt-6-astra). From OpenRouter's own live model list. Shown here and in agent catalogues only: routing, output caps and reasoning never read it.",
+    "openrouter_ids": [
+     "openai/gpt-6-astra"
+    ],
+    "reference": false,
+    "source": "openrouter_live",
+    "source_label": "OpenRouter live",
+    "tier": null,
+    "tier_label": "OpenRouter live, exact id",
+    "value": true
+   },
+   "supports_vision": {
+    "approximate": false,
+    "reference": false,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": null,
+    "tier_label": null,
+    "value": true
+   }
+  },
+  "v8.96.23": {
+   "cache_read_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 1.0
+   },
+   "cache_write_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 12.5
+   },
+   "context_length": {
+    "approximate": false,
+    "note": "The routed deployment's own /models payload wins outright. Where it published nothing, the value comes off the same ten-rung ladder the output limit walks, and the tier beside it names the rung.",
+    "reference": false,
+    "source": "provider",
+    "source_label": "provider /models",
+    "tier": 1,
+    "tier_label": "provider /models, exact id",
+    "value": 1050000
+   },
+   "default_parameters": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "description": {
+    "approximate": false,
+    "note": "OpenRouter live, exact id (openai/gpt-6-astra). Shown only; nothing reads it.",
+    "openrouter_ids": [
+     "openai/gpt-6-astra"
+    ],
+    "reference": false,
+    "source": "openrouter_live",
+    "source_label": "OpenRouter live",
+    "tier": null,
+    "tier_label": "OpenRouter live, exact id",
+    "value": "GPT-6 Astra is OpenAI's flagship model for demanding end-to-end work. It is suited for advanced analysis, software engineering, deep research, scientific work, and document creation, with particular strengths in long-horizon..."
+   },
+   "input_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 10.0
+   },
+   "knowledge_cutoff": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "listed_on_openrouter": {
+    "approximate": false,
+    "note": "OpenRouter live, exact id (openai/gpt-6-astra). The day OpenRouter added it to its list -- not the model's release date.",
+    "openrouter_ids": [
+     "openai/gpt-6-astra"
+    ],
+    "reference": false,
+    "source": "openrouter_live",
+    "source_label": "OpenRouter live",
+    "tier": null,
+    "tier_label": "OpenRouter live, exact id",
+    "value": "2026-09-04"
+   },
+   "max_output_tokens": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 128000
+   },
+   "output_price": {
+    "approximate": false,
+    "reference": true,
+    "source": "models_dev",
+    "source_label": "models.dev",
+    "tier": 5,
+    "tier_label": "OpenRouter catalogue, exact id",
+    "value": 50.0
+   },
+   "reasoning": {
+    "can_reason": {
+     "approximate": false,
+     "ladder_value": true,
+     "note": "OpenRouter live, exact id (openai/gpt-6-astra). From OpenRouter's own live model list. Shown here and in agent catalogues only: routing, output caps and reasoning never read it.",
+     "openrouter_ids": [
+      "openai/gpt-6-astra"
+     ],
+     "reference": false,
+     "source": "openrouter_live",
+     "source_label": "OpenRouter live",
+     "tier": null,
+     "tier_label": "OpenRouter live, exact id",
+     "value": true
+    },
+    "default_enabled": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "mandatory": {
+     "approximate": false,
+     "reference": false,
+     "source": "unknown",
+     "source_label": "unknown",
+     "tier": null,
+     "tier_label": null,
+     "value": null
+    },
+    "supported_efforts": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": [
+      "high",
+      "low",
+      "max",
+      "medium",
+      "xhigh"
+     ]
+    },
+    "supports_budget_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": false
+    },
+    "supports_effort_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": true
+    },
+    "supports_toggle_control": {
+     "approximate": false,
+     "reference": true,
+     "source": "models_dev",
+     "source_label": "models.dev",
+     "tier": 5,
+     "tier_label": "OpenRouter catalogue, exact id",
+     "value": false
+    }
+   },
+   "reasoning_dialect": {
+    "known": false,
+    "source": "unknown",
+    "source_label": "unknown"
+   },
+   "reasoning_price": {
+    "approximate": false,
+    "reference": false,
+    "source": "unknown",
+    "source_label": "unknown",
+    "tier": null,
+    "tier_label": null,
+    "value": null
+   },
+   "response_surface": {
+    "approximate": false,
+    "label": "chat_completions (profile)",
+    "note": "",
+    "offered": [
+     {
+      "label": "Chat Completions (/chat/completions)",
+      "value": "chat_completions"
+     },
+     {
+      "label": "Responses (/responses)",
+      "value": "responses"
+     },
+     {
+      "label": "Messages (/messages)",
+      "value": "messages"
+     }
+    ],
+    "override": "",
+    "reference": false,
+    "source": "profile",
+    "source_label": "this provider's declared first door",
+    "tier": null,
+    "tier_label": null,
+    "value": "chat_completions"
+   },
    "supported_parameters": {
     "approximate": false,
     "reference": false,
@@ -33633,6 +35357,14 @@
   "v8.41.0": {
    "bytes": 226954,
    "sha256": "a1c63755d31fb05b5a2cd0cf6566c5ff03c2d54c25b02e06bcfa90ff46fd4ee3"
+  },
+  "v8.96.22": {
+   "bytes": 228364,
+   "sha256": "10aa741c8c7b32b31c8028a6bf8d5a59f6847e7a93884398dc6e9c9a909f17c4"
+  },
+  "v8.96.23": {
+   "bytes": 228354,
+   "sha256": "a4b46066eeea0dcf883fb8f9bcfd070de87282c6790b772cc18d31ebaad0fb2b"
   }
  },
  "kor-live/page-diff": {
@@ -38366,6 +40098,14 @@
   "v8.41.0": {
    "bytes": 201887,
    "sha256": "4b0977bb2e2008361f7249d2049b6b73158f1d64e639638fda82d83e37c0d27c"
+  },
+  "v8.96.22": {
+   "bytes": 203297,
+   "sha256": "1c3041f714ce390c0ef19b8063e10060a23833626ca3cc1141c1272c52fa755e"
+  },
+  "v8.96.23": {
+   "bytes": 203287,
+   "sha256": "2fe2207df068eb27f36e47903e0085b2b06a7b32feccb6027719fc39523ee77d"
   }
  },
  "picker-kinds": {
@@ -38617,47 +40357,90 @@
    "supports_vision": null
   }
  ],
- "records/commandcode/enriched": [
-  {
-   "context_length": 1000000,
-   "default_parameters": null,
-   "input_price": 2.0,
-   "listing": null,
-   "max_output_tokens": null,
-   "model_id": "claude-sonnet-5-5",
-   "output_price": 10.0,
-   "reasoning_capability": null,
-   "supported_parameters": null,
-   "supports_thinking": null,
-   "supports_vision": true
-  },
-  {
-   "context_length": 1000000,
-   "default_parameters": null,
-   "input_price": null,
-   "listing": null,
-   "max_output_tokens": null,
-   "model_id": "deepseek/deepseek-v4-flash-fast",
-   "output_price": null,
-   "reasoning_capability": null,
-   "supported_parameters": null,
-   "supports_thinking": null,
-   "supports_vision": null
-  },
-  {
-   "context_length": 1050000,
-   "default_parameters": null,
-   "input_price": 10.0,
-   "listing": null,
-   "max_output_tokens": null,
-   "model_id": "gpt-6-astra",
-   "output_price": 50.0,
-   "reasoning_capability": null,
-   "supported_parameters": null,
-   "supports_thinking": null,
-   "supports_vision": true
-  }
- ],
+ "records/commandcode/enriched": {
+  "v8.96.22": [
+   {
+    "context_length": 1000000,
+    "default_parameters": null,
+    "input_price": 2.0,
+    "listing": null,
+    "max_output_tokens": null,
+    "model_id": "claude-sonnet-5-5",
+    "output_price": 10.0,
+    "reasoning_capability": null,
+    "supported_parameters": null,
+    "supports_thinking": null,
+    "supports_vision": true
+   },
+   {
+    "context_length": 1000000,
+    "default_parameters": null,
+    "input_price": null,
+    "listing": null,
+    "max_output_tokens": null,
+    "model_id": "deepseek/deepseek-v4-flash-fast",
+    "output_price": null,
+    "reasoning_capability": null,
+    "supported_parameters": null,
+    "supports_thinking": null,
+    "supports_vision": null
+   },
+   {
+    "context_length": 1050000,
+    "default_parameters": null,
+    "input_price": 10.0,
+    "listing": null,
+    "max_output_tokens": null,
+    "model_id": "gpt-6-astra",
+    "output_price": 50.0,
+    "reasoning_capability": null,
+    "supported_parameters": null,
+    "supports_thinking": null,
+    "supports_vision": true
+   }
+  ],
+  "v8.96.23": [
+   {
+    "context_length": 1000000,
+    "default_parameters": null,
+    "input_price": null,
+    "listing": null,
+    "max_output_tokens": null,
+    "model_id": "claude-sonnet-5-5",
+    "output_price": null,
+    "reasoning_capability": null,
+    "supported_parameters": null,
+    "supports_thinking": null,
+    "supports_vision": true
+   },
+   {
+    "context_length": 1000000,
+    "default_parameters": null,
+    "input_price": null,
+    "listing": null,
+    "max_output_tokens": null,
+    "model_id": "deepseek/deepseek-v4-flash-fast",
+    "output_price": null,
+    "reasoning_capability": null,
+    "supported_parameters": null,
+    "supports_thinking": null,
+    "supports_vision": null
+   },
+   {
+    "context_length": 1050000,
+    "default_parameters": null,
+    "input_price": null,
+    "listing": null,
+    "max_output_tokens": null,
+    "model_id": "gpt-6-astra",
+    "output_price": null,
+    "reasoning_capability": null,
+    "supported_parameters": null,
+    "supports_thinking": null,
+    "supports_vision": true
+   }
+  ]
+ },
  "records/commandcode/parsed": [
   {
    "context_length": 1000000,

@@ -993,20 +993,17 @@ def test_a_provider_models_dev_does_not_know_still_gets_the_flat_index():
     Most gateways resell models they do not publish metadata for, so falling
     back to the cross-provider index is what keeps them described at all.
 
-    8.18.0 (Q4) qualifies the vision half of that, and this test is the one
-    that had to change rather than be deleted: the flat index answers only
-    where its carriers **agree**. Two namesakes that state opposite answers are
-    not evidence, so the field is withheld -- before this release the answer
-    was decided by whichever bucket models.dev happened to serialise first, and
-    reversing the bucket order flipped it. The numbers are unaffected: they
-    keep the first writer's value, which is the rule they have always had.
+    8.18.0 (Q4) stabilized vision, and PR-D1 (v8.96.23) extends that exact
+    order-independent withhold rule to all four flattened fields: the flat
+    index answers only where its carriers agree. Two namesakes that state
+    different values are not evidence, so the field is withheld (``None``).
     """
     index = _two_providers_claiming_one_name()
     (info,) = enrich_model_infos(
         (ProviderModelInfo(model_id="shared-name"),), index, "some-gateway"
     )
     assert info.supports_vision is None, "two carriers disagree; the answer is withheld"
-    assert info.context_length in {8_000, 128_000}
+    assert info.context_length is None, "two carriers disagree; the answer is withheld"
 
     # And where the carriers agree, the flat index still answers: withholding
     # is for a disagreement, never for a namesake.
@@ -1470,8 +1467,15 @@ async def test_refresh_sends_if_none_match_and_304_keeps_the_payload(
 
     assert await refresh_models_dev_cache(path) is True
 
-    assert _ConditionalClient.requests[0] == {}
-    assert _ConditionalClient.requests[1] == {"If-None-Match": 'W/"v1"'}
+    assert _ConditionalClient.requests[0]["User-Agent"].startswith(
+        "MyClaudeCode-Catalogue/"
+    )
+    assert _ConditionalClient.requests[0]["Accept"] == "application/json"
+    assert "If-None-Match" not in _ConditionalClient.requests[0]
+    assert _ConditionalClient.requests[1]["If-None-Match"] == 'W/"v1"'
+    assert _ConditionalClient.requests[1]["User-Agent"].startswith(
+        "MyClaudeCode-Catalogue/"
+    )
     # The 4.4MB body is not rewritten; only the revalidation stamp moves.
     assert path.read_bytes() == first_bytes
     revalidated = read_models_dev_cache(path)

@@ -278,7 +278,15 @@ def test_the_model_cache_revision_moves_on_every_write() -> None:
     assert after_scope > after_infos
 
     cache.clear()
-    assert cache.revision > after_scope
+    after_clear = cache.revision
+    assert after_clear > after_scope
+
+    cache.add_provider("dynamic_provider")
+    after_add = cache.revision
+    assert after_add > after_clear
+
+    cache.remove_provider("dynamic_provider")
+    assert cache.revision > after_add
 
 
 def test_reset_forgets_the_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
