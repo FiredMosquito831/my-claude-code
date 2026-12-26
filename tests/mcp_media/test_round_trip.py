@@ -10,6 +10,7 @@ fetched by MCC through the provider's client and never by ``mcc-mcp``
 """
 
 import base64
+import socket
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -117,11 +118,19 @@ def _settings(monkeypatch, tmp_path: Path, **values: str) -> Settings:
     return Settings.model_validate(base)
 
 
+def _public_dns(
+    _host: str, port: int
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
+
+
 class Rig:
     """One MCC app, one fake provider, one ``mcc-mcp`` state talking to them."""
 
     def __init__(self, settings: Settings, upstream: Upstream, out: Path) -> None:
-        registry = MediaRegistry(transport=httpx.MockTransport(upstream.handler))
+        registry = MediaRegistry(
+            transport=httpx.MockTransport(upstream.handler), resolve_host=_public_dns
+        )
         self.client = TestClient(create_test_app(settings, media=registry))
         self.upstream = upstream
         self.transport = _ViaTestClient(self.client)
