@@ -23,7 +23,7 @@ import binascii
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from my_claude_code.core.media_outputs import GeneratedMedia
@@ -112,6 +112,9 @@ class GeminiMediaAsk:
     images: tuple[InlineMedia, ...] = ()
     #: Every field the client sent that is not carried upstream.
     not_forwarded: tuple[str, ...] = ()
+    #: Protocol-specific fields preserved for native shapes without mutating
+    #: OpenAI pass-through ``body`` (e.g. ``{"image_config": {...}}``).
+    extras: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,11 +322,30 @@ def image_ask(request: GeminiGenerateContentRequest) -> GeminiMediaAsk:
     if config is not None and config.candidate_count is not None:
         body["n"] = config.candidate_count
     body["response_format"] = "b64_json"
+    extras: dict[str, Any] = {}
+    if config is not None:
+        raw_img_cfg = _pick(config.model_extra or {}, "imageConfig", "image_config")
+        img_cfg_map = _mapping(raw_img_cfg)
+        if img_cfg_map is not None:
+            preserved: dict[str, str] = {}
+            aspect = _pick(img_cfg_map, "aspectRatio", "aspect_ratio")
+            if isinstance(aspect, str) and aspect.strip():
+                preserved["aspect_ratio"] = aspect.strip()
+            img_size = _pick(img_cfg_map, "imageSize", "image_size")
+            if isinstance(img_size, str) and img_size.strip():
+                preserved["image_size"] = img_size.strip()
+            if preserved:
+                extras["image_config"] = preserved
     notes.extend(
         _config_notes(config, frozenset({"responseModalities", "candidateCount"}))
     )
     notes.extend(_request_notes(request, system_used=True))
-    return GeminiMediaAsk(body=body, images=tuple(images), not_forwarded=_unique(notes))
+    return GeminiMediaAsk(
+        body=body,
+        images=tuple(images),
+        not_forwarded=_unique(notes),
+        extras=extras,
+    )
 
 
 def _voice(config: GeminiGenerationConfig | None) -> tuple[str | None, list[str]]:

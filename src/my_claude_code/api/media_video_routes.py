@@ -97,6 +97,7 @@ from .media_routes import (
     _invalid,
     _nothing_to_clean,
     _read_json_object,
+    _read_multipart_form,
     _serve,
     _uploads_from_form,
 )
@@ -349,11 +350,13 @@ async def _submit_video(
     cleanup = _nothing_to_clean
     uploads: tuple[MediaUpload, ...] = ()
     fields: dict[str, Any]
-    multipart = request.headers.get("content-type", "").startswith(
-        "multipart/form-data"
+    multipart = (
+        request.headers.get("content-type", "")
+        .lower()
+        .startswith("multipart/form-data")
     )
     if multipart:
-        form = await request.form()
+        form = await _read_multipart_form(request)
 
         async def close_form() -> None:
             await form.close()
@@ -493,6 +496,16 @@ def _job_usage(job: Mapping[str, Any]) -> dict[str, Any] | None:
     return usage if isinstance(usage, dict) else None
 
 
+def _usage_count(usage: Mapping[str, Any] | None, *keys: str) -> int | None:
+    if usage is None:
+        return None
+    for key in keys:
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
 async def _video_cost(
     pricing: MediaPricing | None, job: Mapping[str, Any], seconds: float
 ) -> tuple[float, str] | None:
@@ -505,15 +518,20 @@ async def _video_cost(
     """
     if pricing is None:
         return None
+    usage = _job_usage(job)
+    operation = str(job.get("operation") or MEDIA_OPERATION_VIDEO_CREATE)
     cost_usd, cost_source = await asyncio.to_thread(
         price_media_row,
         pricing,
         str(job["provider"]),
         str(job["model"]),
         MediaUsage(
-            operation=MEDIA_OPERATION_VIDEO_CREATE, output_video_seconds=seconds
+            operation=operation,
+            tokens_in=_usage_count(usage, "input_tokens", "prompt_tokens"),
+            tokens_out=_usage_count(usage, "output_tokens", "completion_tokens"),
+            output_video_seconds=seconds,
         ),
-        reported_usd(_job_usage(job)),
+        reported_usd(usage),
     )
     if cost_usd is None or cost_source is None:
         return None

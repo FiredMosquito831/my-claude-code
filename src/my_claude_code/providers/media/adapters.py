@@ -20,7 +20,9 @@ not sent, and is named in ``WireBody.not_forwarded`` for the request log.
 """
 
 import asyncio
+import contextlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -167,6 +169,14 @@ class WireBody:
     not_forwarded: tuple[str, ...] = ()
     #: Lossless or opt-in adaptations applied while building this body.
     adaptations: tuple[str, ...] = ()
+    #: Spooled uploads created while building this body (must be closed after send).
+    owned_uploads: tuple[MediaUpload, ...] = ()
+
+    def close(self) -> None:
+        """Close any temporary uploads allocated specifically for this body."""
+        for upload in self.owned_uploads:
+            with contextlib.suppress(OSError, ValueError):
+                upload.file.close()
 
 
 def _openai_images_body(
@@ -235,8 +245,11 @@ def _openai_multipart(
 _TEXT_FIELDS = frozenset({"prompt", "model"})
 
 
+_DECIMAL_RE = re.compile(r"^-?\d+\.\d+$")
+
+
 def _from_form(value: Any) -> Any:
-    """A form's string as the JSON value it stands for: digits, true/false."""
+    """A form's string as the JSON value it stands for: numbers, true/false."""
 
     if isinstance(value, list):
         return [_from_form(item) for item in value]
@@ -244,6 +257,8 @@ def _from_form(value: Any) -> Any:
         return value
     if value.isascii() and value.isdigit():
         return int(value)
+    if value.isascii() and _DECIMAL_RE.fullmatch(value):
+        return float(value)
     if value.lower() in {"true", "false"}:
         return value.lower() == "true"
     return value
@@ -543,10 +558,40 @@ def _image_config_fields(body: dict[str, Any]) -> tuple[str | None, str | None]:
     )
 
 
+def _apply_extra_image_config(
+    raw_body: dict[str, Any],
+    extras: Any,
+    *,
+    allow_image_size: bool = True,
+) -> list[str]:
+    """Merge Gemini ``imageConfig`` sidecar values for native shapes that accept them."""
+    if not isinstance(extras, dict):
+        return []
+    img_cfg = extras.get("image_config")
+    if not isinstance(img_cfg, dict):
+        return []
+    forwarded: list[str] = []
+    aspect = img_cfg.get("aspect_ratio")
+    if isinstance(aspect, str) and aspect.strip() and "aspect_ratio" not in raw_body:
+        raw_body["aspect_ratio"] = aspect.strip()
+        forwarded.append("forwarded:generationConfig.imageConfig.aspectRatio")
+    if allow_image_size:
+        img_size = img_cfg.get("image_size")
+        if (
+            isinstance(img_size, str)
+            and img_size.strip()
+            and "image_size" not in raw_body
+        ):
+            raw_body["image_size"] = img_size.strip()
+            forwarded.append("forwarded:generationConfig.imageConfig.imageSize")
+    return forwarded
+
+
 def _openrouter_chat_image_body(
     attempt: MediaAttempt, *, approximate_mapping: bool = False
 ) -> WireBody:
     raw_body = dict(attempt.request.body)
+    forwarded = _apply_extra_image_config(raw_body, attempt.request.extras)
     cfg_aspect, image_size = _image_config_fields(raw_body)
     if cfg_aspect and "aspect_ratio" not in raw_body:
         raw_body["aspect_ratio"] = cfg_aspect
@@ -590,7 +635,7 @@ def _openrouter_chat_image_body(
         json=payload,
         encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         not_forwarded=tuple(notes),
-        adaptations=adaptations,
+        adaptations=(*adaptations, *forwarded),
     )
 
 
@@ -598,6 +643,7 @@ def _gemini_generate_content_image_body(
     attempt: MediaAttempt, *, approximate_mapping: bool = False
 ) -> WireBody:
     raw_body = dict(attempt.request.body)
+    forwarded = _apply_extra_image_config(raw_body, attempt.request.extras)
     cfg_aspect, image_size = _image_config_fields(raw_body)
     if cfg_aspect and "aspect_ratio" not in raw_body:
         raw_body["aspect_ratio"] = cfg_aspect
@@ -627,7 +673,7 @@ def _gemini_generate_content_image_body(
         json=payload,
         encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         not_forwarded=tuple(notes),
-        adaptations=adaptations,
+        adaptations=(*adaptations, *forwarded),
     )
 
 
@@ -635,6 +681,9 @@ def _gemini_predict_image_body(
     attempt: MediaAttempt, *, approximate_mapping: bool = False
 ) -> WireBody:
     raw_body = dict(attempt.request.body)
+    forwarded = _apply_extra_image_config(
+        raw_body, attempt.request.extras, allow_image_size=False
+    )
     cfg_aspect, _image_size = _image_config_fields(raw_body)
     if cfg_aspect and "aspect_ratio" not in raw_body:
         raw_body["aspect_ratio"] = cfg_aspect
@@ -663,7 +712,7 @@ def _gemini_predict_image_body(
         json=payload,
         encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         not_forwarded=tuple(notes),
-        adaptations=adaptations,
+        adaptations=(*adaptations, *forwarded),
     )
 
 
@@ -915,8 +964,20 @@ def build_request_body(
                     surface=surface,
                     approximate_mapping=approximate_mapping,
                 )
-                if "images" not in body:
-                    body["images"] = uploads_to_data_uris(attempt.request.uploads)
+                image_uploads = tuple(
+                    upload
+                    for upload in attempt.request.uploads
+                    if upload.field != "mask"
+                )
+                mask_uploads = tuple(
+                    upload
+                    for upload in attempt.request.uploads
+                    if upload.field == "mask"
+                )
+                if "images" not in body and image_uploads:
+                    body["images"] = uploads_to_data_uris(image_uploads)
+                if "mask" not in body and mask_uploads:
+                    body["mask"] = {"image_url": upload_to_data_uri(mask_uploads[0])}
                 return WireBody(
                     json=body,
                     encoded=json.dumps(body).encode("utf-8"),
@@ -938,6 +999,7 @@ def build_request_body(
                             skip_fields=frozenset({"images"}),
                         ),
                         adaptations=("encoding:json->multipart",),
+                        owned_uploads=decoded,
                     )
             adaptations_mp = (
                 ("encoding:json->multipart",) if not attempt.request.multipart else ()
@@ -972,8 +1034,11 @@ def build_request_body(
     if surface.shape == MEDIA_SHAPE_OPENAI_TRANSCRIPTIONS:
         renames = dict(surface.renames)
         if effective_encoding == MEDIA_ENCODING_JSON:
+            form = bool(attempt.request.uploads) or attempt.request.multipart
             body = {
-                renames.get(name, name): value
+                renames.get(name, name): (
+                    _from_form(value) if form and name not in _TEXT_FIELDS else value
+                )
                 for name, value in attempt.request.body.items()
                 if name not in {"model", "stream"}
             }

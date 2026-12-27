@@ -229,7 +229,7 @@ def _nearest_enum_value(current: Any, allowed: Sequence[str]) -> str | None:
                 continue
         if numeric:
             return min(numeric, key=lambda pair: abs(pair[0] - current_num))[1]
-    return allowed[0]
+    return None
 
 
 def apply_media_preflight(

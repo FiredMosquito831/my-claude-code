@@ -164,9 +164,11 @@ def translate_size_and_aspect(
         norm_size = cleaned_size.lower()
         if norm_size in EXACT_SIZE_TO_ASPECT:
             aspect = EXACT_SIZE_TO_ASPECT[norm_size]
+            used_size = False
             if "aspect_ratio" not in out:
                 out["aspect_ratio"] = aspect
                 adaptations.append(f"size({cleaned_size})->aspect_ratio({aspect})")
+                used_size = True
             resolution = EXACT_SIZE_TO_RESOLUTION.get(norm_size)
             if (
                 resolution is not None
@@ -175,6 +177,9 @@ def translate_size_and_aspect(
             ):
                 out["resolution"] = resolution
                 adaptations.append(f"size({cleaned_size})->resolution({resolution})")
+                used_size = True
+            if not used_size:
+                not_forwarded.append("size")
         elif approximate:
             nearest = _nearest_aspect_for_size(cleaned_size)
             if nearest is not None:
@@ -183,10 +188,20 @@ def translate_size_and_aspect(
                     adaptations.append(
                         f"approx:size({cleaned_size})->aspect_ratio({nearest})"
                     )
+                else:
+                    not_forwarded.append("size")
             else:
                 not_forwarded.append("size")
         else:
             not_forwarded.append("size")
+        if (
+            "resolution" not in targets
+            and "resolution" in out
+            and out["resolution"] is not None
+        ):
+            out.pop("resolution", None)
+            if "resolution" not in not_forwarded:
+                not_forwarded.append("resolution")
 
     raw_aspect = out.get("aspect_ratio")
     if (
@@ -202,17 +217,26 @@ def translate_size_and_aspect(
             if isinstance(raw_res, str) and raw_res.strip()
             else ""
         )
-        mapped_size = (
+        exact_res_size = (
             _EXACT_ASPECT_RESOLUTION_TO_SIZE.get((cleaned_aspect, res_norm))
             if res_norm
             else None
-        ) or ASPECT_TO_DEFAULT_SIZE.get(cleaned_aspect)
+        )
+        mapped_size = exact_res_size or ASPECT_TO_DEFAULT_SIZE.get(cleaned_aspect)
         if mapped_size is not None:
             if "size" not in out:
                 out["size"] = mapped_size
                 adaptations.append(
                     f"aspect_ratio({cleaned_aspect})->size({mapped_size})"
                 )
+            else:
+                not_forwarded.append("aspect_ratio")
+            if (
+                res_norm
+                and exact_res_size is None
+                and "resolution" not in not_forwarded
+            ):
+                not_forwarded.append("resolution")
         elif approximate:
             nearest = _nearest_aspect_from_ratio(cleaned_aspect)
             if nearest is not None and nearest in ASPECT_TO_DEFAULT_SIZE:
@@ -222,13 +246,17 @@ def translate_size_and_aspect(
                     adaptations.append(
                         f"approx:aspect_ratio({cleaned_aspect})->size({mapped})"
                     )
+                else:
+                    not_forwarded.append("aspect_ratio")
+                if raw_res is not None and "resolution" not in not_forwarded:
+                    not_forwarded.append("resolution")
             else:
                 not_forwarded.append("aspect_ratio")
-                if raw_res is not None:
+                if raw_res is not None and "resolution" not in not_forwarded:
                     not_forwarded.append("resolution")
         else:
             not_forwarded.append("aspect_ratio")
-            if raw_res is not None:
+            if raw_res is not None and "resolution" not in not_forwarded:
                 not_forwarded.append("resolution")
 
     return out, tuple(adaptations), tuple(not_forwarded)
@@ -250,15 +278,9 @@ def upload_to_data_uri(upload: MediaUpload) -> str:
 
 
 def uploads_to_data_uris(uploads: Sequence[MediaUpload]) -> list[dict[str, Any]]:
-    """Encode spooled uploads into OpenAI JSON ``images`` entries off-loop."""
+    """Encode spooled uploads into OpenAI Images Edits JSON ``images`` entries."""
 
-    return [
-        {
-            "type": "image_url",
-            "image_url": {"url": upload_to_data_uri(upload)},
-        }
-        for upload in uploads
-    ]
+    return [{"image_url": upload_to_data_uri(upload)} for upload in uploads]
 
 
 def extract_image_url(entry: Any) -> str | None:
@@ -293,7 +315,9 @@ def has_decodable_data_uris(body: Mapping[str, Any]) -> bool:
     return False
 
 
-def data_uris_to_uploads(images_list: Sequence[Any]) -> tuple[MediaUpload, ...]:
+def data_uris_to_uploads(
+    images_list: Sequence[Any], *, field: str = "image"
+) -> tuple[MediaUpload, ...]:
     """Decode JSON ``images`` ``data:`` URIs into spooled ``MediaUpload`` objects.
 
     Synchronous and may spill large images to disk; always call via
@@ -313,7 +337,7 @@ def data_uris_to_uploads(images_list: Sequence[Any]) -> tuple[MediaUpload, ...]:
         try:
             raw = base64.b64decode(payload, validate=True)
         except ValueError:
-            raw = base64.b64decode(payload)
+            continue
         digest = hashlib.sha256(raw).hexdigest()
         # Returned open inside MediaUpload.file for downstream multipart streaming.
         spooled = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)  # noqa: SIM115
@@ -322,8 +346,8 @@ def data_uris_to_uploads(images_list: Sequence[Any]) -> tuple[MediaUpload, ...]:
         ext = _MIME_EXTENSIONS.get(mime, "bin")
         uploads.append(
             MediaUpload(
-                field="image",
-                filename=f"image_{index}.{ext}",
+                field=field,
+                filename=f"{field}_{index}.{ext}",
                 content_type=mime,
                 size=len(raw),
                 sha256=digest,

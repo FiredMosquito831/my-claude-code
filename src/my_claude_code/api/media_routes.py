@@ -31,6 +31,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import IO, Any
@@ -463,6 +464,7 @@ async def _serve(
             capture,
             cleanup,
             _stream_parser_for(media_request, content_type=first_content_type),
+            content_type=stream_media_type,
         ),
         media_type=stream_media_type,
     )
@@ -501,6 +503,26 @@ async def create_image(
     )
 
 
+async def _read_multipart_form(request: Request) -> FormData:
+    """Parse multipart form data, normalizing mixed-case RFC 2045 media types.
+
+    Starlette matches ``multipart/form-data`` case-sensitively inside
+    ``Request.form()``; lowercasing only the type/subtype leaves the boundary
+    case intact while preserving Starlette's parser limits and cleanup.
+    """
+    content_type = request.headers.get("content-type", "")
+    if content_type.startswith("multipart/form-data"):
+        return await request.form()
+    head, sep, rest = content_type.partition(";")
+    normalized = f"{head.lower()}{sep}{rest}".encode("latin-1")
+    new_headers = [
+        (key, normalized if key.lower() == b"content-type" else value)
+        for key, value in request.scope["headers"]
+    ]
+    patched = Request({**request.scope, "headers": new_headers}, request.receive)
+    return await patched.form()
+
+
 @router.post(IMAGES_EDITS_ENDPOINT)
 async def edit_image(
     request: Request,
@@ -509,8 +531,8 @@ async def edit_image(
 ):
     """Edit images through the Image rail (OpenAI ``images.edit``)."""
     content_type = request.headers.get("content-type", "")
-    if content_type.startswith("multipart/form-data"):
-        form = await request.form()
+    if content_type.lower().startswith("multipart/form-data"):
+        form = await _read_multipart_form(request)
 
         async def close_form() -> None:
             await form.close()
@@ -581,11 +603,11 @@ async def create_image_variation(
 ):
     """Create image variations through the Image rail (OpenAI ``images.create_variation``)."""
     content_type = request.headers.get("content-type", "")
-    if not content_type.startswith("multipart/form-data"):
+    if not content_type.lower().startswith("multipart/form-data"):
         return _invalid(
             "The request body must be multipart/form-data with an 'image' file."
         )
-    form = await request.form()
+    form = await _read_multipart_form(request)
 
     async def close_form() -> None:
         await form.close()
@@ -972,13 +994,15 @@ def _audio_route(operation: str, endpoint: str):
         services: ApiServices = Depends(get_services),
         _auth=Depends(require_proxy_auth),
     ):
-        if not request.headers.get("content-type", "").startswith(
-            "multipart/form-data"
+        if (
+            not request.headers.get("content-type", "")
+            .lower()
+            .startswith("multipart/form-data")
         ):
             return _invalid(
                 "The request body must be multipart/form-data with a 'file'."
             )
-        form = await request.form()
+        form = await _read_multipart_form(request)
 
         async def close_form() -> None:
             await form.close()
@@ -1051,8 +1075,8 @@ async def ocr_document(
 ):
     """Extract text and markdown from documents or images through the OCR rail."""
     content_type = request.headers.get("content-type", "")
-    if content_type.startswith("multipart/form-data"):
-        form = await request.form()
+    if content_type.lower().startswith("multipart/form-data"):
+        form = await _read_multipart_form(request)
 
         async def close_form() -> None:
             await form.close()
@@ -1279,12 +1303,90 @@ def _check_upload_sizes(settings: Settings, uploads: tuple[MediaUpload, ...]) ->
             )
 
 
+_BINARY_STREAM_HEAD_BYTES = 4096
+_SSE_ERROR_LINE_RE = re.compile(rb"^event:[ \t]*error[ \t]*$")
+_SSE_LINE_BUF_MAX = 1024
+
+
+class _StreamObserver:
+    """Bounded stream observer for SSE error detection and post-stream metering."""
+
+    def __init__(self, *, is_sse: bool, speech_sse: bool = False) -> None:
+        self._is_sse = is_sse
+        self._speech_sse = speech_sse
+        self._seen = bytearray()
+        self._line_buf = bytearray()
+        self._ignoring_line = False
+        self.saw_error_event = False
+
+    def feed(self, data: bytes) -> None:
+        if not self._is_sse:
+            remaining = _BINARY_STREAM_HEAD_BYTES - len(self._seen)
+            if remaining > 0:
+                self._seen.extend(data[:remaining])
+            return
+        if not self._speech_sse:
+            self._seen.extend(data)
+        self._scan_sse_lines(data)
+
+    def _handle_line(self, line: bytes) -> None:
+        stripped = line.rstrip(b"\r")
+        if _SSE_ERROR_LINE_RE.fullmatch(stripped):
+            self.saw_error_event = True
+        if self._speech_sse and (
+            b"speech.audio.done" in stripped or b".done" in stripped
+        ):
+            self._seen.extend(stripped)
+            self._seen.extend(b"\n")
+
+    def _scan_sse_lines(self, data: bytes) -> None:
+        pos = 0
+        total = len(data)
+        while pos < total:
+            nl = data.find(b"\n", pos)
+            if nl == -1:
+                fragment = data[pos:]
+                if not self._ignoring_line:
+                    if len(self._line_buf) + len(fragment) <= _SSE_LINE_BUF_MAX:
+                        self._line_buf.extend(fragment)
+                    elif self._speech_sse:
+                        # An oversized speech line (audio delta) is never needed
+                        # for metering or ``event: error`` matching.
+                        self._line_buf.clear()
+                        self._ignoring_line = True
+                    else:
+                        self._line_buf.extend(
+                            fragment[: _SSE_LINE_BUF_MAX - len(self._line_buf)]
+                        )
+                        self._ignoring_line = True
+                break
+            fragment = data[pos:nl]
+            if not self._ignoring_line:
+                if self._line_buf:
+                    if len(self._line_buf) + len(fragment) <= _SSE_LINE_BUF_MAX:
+                        self._line_buf.extend(fragment)
+                        self._handle_line(bytes(self._line_buf))
+                else:
+                    self._handle_line(fragment)
+            self._line_buf.clear()
+            self._ignoring_line = False
+            pos = nl + 1
+
+    def finish(self) -> bytes:
+        if self._is_sse and self._line_buf and not self._ignoring_line:
+            self._handle_line(bytes(self._line_buf))
+        self._line_buf.clear()
+        return bytes(self._seen)
+
+
 async def _stream_body(
     first: MediaChunk,
     stream: AsyncIterator[MediaChunk],
     capture: MediaCapture,
     cleanup: Cleanup,
     parse_stream: Callable[[bytes], MediaOutputs],
+    *,
+    content_type: str | None = None,
 ) -> AsyncIterator[bytes]:
     """Forward SSE frames; measure the completed images once the stream ends.
 
@@ -1300,17 +1402,27 @@ async def _stream_body(
     cancels it, and awaiting during that is unsafe: the task then runs on its
     own, and the hang-up leaves by the exception before the wait is reached.
     """
-    seen = bytearray()
+    first_response = first if isinstance(first, MediaResponse) else None
+    effective_ct = (
+        content_type
+        if content_type is not None
+        else (first_response.content_type if first_response is not None else "")
+    )
+    base_ct = effective_ct.split(";")[0].strip().lower()
+    is_sse = base_ct == "text/event-stream"
+    observer = _StreamObserver(
+        is_sse=is_sse,
+        speech_sse=is_sse and parse_stream is parse_speech_stream,
+    )
     status = "success"
     error: BaseException | None = None
-    first_response = first if isinstance(first, MediaResponse) else None
     try:
         data = first.body if isinstance(first, MediaResponse) else first
-        seen.extend(data)
+        observer.feed(data)
         yield data
         async for chunk in stream:
             data = chunk.body if isinstance(chunk, MediaResponse) else chunk
-            seen.extend(data)
+            observer.feed(data)
             yield data
     except Exception as exc:
         status, error = "error", exc
@@ -1319,14 +1431,15 @@ async def _stream_body(
         status = "cancelled"
         raise
     finally:
-        if status == "success" and b"event: error" in seen:
+        seen_bytes = observer.finish()
+        if status == "success" and observer.saw_error_event:
             status = "error"
         finishing = asyncio.ensure_future(
             _finish_stream(
                 capture,
                 status,
                 error,
-                bytes(seen),
+                seen_bytes,
                 cleanup,
                 parse_stream,
                 first_response=first_response,

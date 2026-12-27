@@ -178,6 +178,10 @@ class MediaRequest:
     #: ``MEDIA_FALLBACK_ON_UNDOWNLOADABLE`` is on: a picture that cannot be
     #: downloaded then fails the attempt, and the next model is tried.
     inline_urls: bool = False
+    #: Protocol-specific metadata preserved across translation (for example,
+    #: Gemini ``imageConfig`` values forwarded only to native shapes that
+    #: support them, without altering OpenAI pass-through JSON bodies).
+    extras: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def prompt(self) -> str | None:

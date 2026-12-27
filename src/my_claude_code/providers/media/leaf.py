@@ -591,48 +591,48 @@ class MediaLeaf:
         pending_facts: list[tuple[str, object, str, str]] = []
         stream = bool(current_attempt.request.stream)
 
-        if active_surface.shape == MEDIA_SHAPE_NIM_RIVA_GRPC:
-            async with self._rate_limiter.concurrency_slot():
-                try:
-                    (
-                        riva_bytes,
-                        riva_content_type,
-                        riva_not_forwarded,
-                    ) = await self._rate_limiter.execute_with_retry(
-                        self._run_riva_asr, current_attempt
-                    )
-                except Exception as error:
-                    raise classify_provider_failure(
-                        error,
-                        provider_name=self._provider_id.upper(),
-                        read_timeout_s=self._config.http_read_timeout,
-                        request_id=request_id,
-                        mark_rate_limited=self._rate_limiter.extend_reactive_block,
-                        cooldown=self._config.rate_limit_cooldown(),
-                        mark_rate_limited_enabled=not self._config.routes_around_model,
-                    ) from error
-            answer = MediaResponse(
-                status_code=200,
-                content_type=riva_content_type,
-                body=riva_bytes,
-                headers={"content-type": riva_content_type},
-                not_forwarded=riva_not_forwarded,
-                adaptations=tuple(dict.fromkeys(adaptations)),
-                media_surface=surface_key(active_surface),
-                media_surface_source=surface_source,
-            )
-            if capture_enabled():
-                for line in media_line(
-                    DOOR_MEDIA,
-                    status=answer.status_code,
-                    content_type=answer.content_type,
-                    nbytes=len(answer.body),
-                ):
-                    emit(line)
-            yield answer
-            return
-
         while True:
+            if active_surface.shape == MEDIA_SHAPE_NIM_RIVA_GRPC:
+                async with self._rate_limiter.concurrency_slot():
+                    try:
+                        (
+                            riva_bytes,
+                            riva_content_type,
+                            riva_not_forwarded,
+                        ) = await self._rate_limiter.execute_with_retry(
+                            self._run_riva_asr, current_attempt
+                        )
+                    except Exception as error:
+                        raise classify_provider_failure(
+                            error,
+                            provider_name=self._provider_id.upper(),
+                            read_timeout_s=self._config.http_read_timeout,
+                            request_id=request_id,
+                            mark_rate_limited=self._rate_limiter.extend_reactive_block,
+                            cooldown=self._config.rate_limit_cooldown(),
+                            mark_rate_limited_enabled=not self._config.routes_around_model,
+                        ) from error
+                answer = MediaResponse(
+                    status_code=200,
+                    content_type=riva_content_type,
+                    body=riva_bytes,
+                    headers={"content-type": riva_content_type},
+                    not_forwarded=riva_not_forwarded,
+                    adaptations=tuple(dict.fromkeys(adaptations)),
+                    media_surface=surface_key(active_surface),
+                    media_surface_source=surface_source,
+                )
+                if capture_enabled():
+                    for line in media_line(
+                        DOOR_MEDIA,
+                        status=answer.status_code,
+                        content_type=answer.content_type,
+                        nbytes=len(answer.body),
+                    ):
+                        emit(line)
+                yield answer
+                return
+
             url = media_url(
                 self._config.base_url,
                 model_path(
@@ -649,72 +649,74 @@ class MediaLeaf:
                 MEDIA_ENCODING_JSON if body.multipart is None else "multipart"
             )
             tried_encodings.add(sent_encoding)
-            async with self._rate_limiter.concurrency_slot():
-                try:
+            try:
+                async with self._rate_limiter.concurrency_slot():
                     response = await self._rate_limiter.execute_with_retry(
                         self._send, url, body, stream, active_surface.auth_header
                     )
-                except Exception as error:
-                    step = retry_plan_on_media_failure(
-                        error,
-                        surface=active_surface,
-                        is_pinned=is_pinned,
-                        candidate_ladder=ladder,
-                        tried_shapes=tried_shapes,
-                        mode=mode,
-                        approximate_mapping=approximate_mapping,
-                        current_body=current_attempt.request.body,
-                        attempt=current_attempt,
-                        tried_encodings=tried_encodings,
-                        tried_param_retry=tried_param_retry,
-                        sent_encoding=sent_encoding,
-                    )
-                    if step is not None:
-                        if step.kind == "endpoint":
-                            switched_endpoint = True
-                            active_surface = step.surface
-                            surface_source = "recovery"
-                            tried_shapes.add(
-                                (
-                                    surface_key(active_surface),
-                                    active_surface.shape,
-                                    active_surface.path,
-                                )
+            except Exception as error:
+                step = retry_plan_on_media_failure(
+                    error,
+                    surface=active_surface,
+                    is_pinned=is_pinned,
+                    candidate_ladder=ladder,
+                    tried_shapes=tried_shapes,
+                    mode=mode,
+                    approximate_mapping=approximate_mapping,
+                    current_body=current_attempt.request.body,
+                    attempt=current_attempt,
+                    tried_encodings=tried_encodings,
+                    tried_param_retry=tried_param_retry,
+                    sent_encoding=sent_encoding,
+                )
+                if step is not None:
+                    if step.kind == "endpoint":
+                        switched_endpoint = True
+                        active_surface = step.surface
+                        surface_source = "recovery"
+                        tried_shapes.add(
+                            (
+                                surface_key(active_surface),
+                                active_surface.shape,
+                                active_surface.path,
                             )
-                            encoding_override = None
-                        elif step.kind == "encoding":
-                            encoding_override = step.encoding_override
-                        elif step.kind == "param":
-                            tried_param_retry = True
-                        current_attempt = dataclasses.replace(
-                            current_attempt,
-                            request=dataclasses.replace(
-                                current_attempt.request, body=step.body
-                            ),
                         )
-                        adaptations.extend(step.adaptations)
-                        pending_facts.extend(step.learned_facts)
-                        continue
-                    # 7.98.0: a refusal that names a request field is written
-                    # down for the model's published request schema -- recorded
-                    # only, and total, so this failure is classified, charged and
-                    # routed exactly as it was (user decision 6 of 2026-10-16).
-                    note_param_refusal(
-                        error,
-                        provider_id=self._provider_id,
-                        model_id=current_attempt.resolved.provider_model,
-                        surface=active_surface,
-                        request=current_attempt.request,
+                        encoding_override = None
+                    elif step.kind == "encoding":
+                        encoding_override = step.encoding_override
+                    elif step.kind == "param":
+                        tried_param_retry = True
+                    current_attempt = dataclasses.replace(
+                        current_attempt,
+                        request=dataclasses.replace(
+                            current_attempt.request, body=step.body
+                        ),
                     )
-                    raise classify_provider_failure(
-                        error,
-                        provider_name=self._provider_id.upper(),
-                        read_timeout_s=self._config.http_read_timeout,
-                        request_id=request_id,
-                        mark_rate_limited=self._rate_limiter.extend_reactive_block,
-                        cooldown=self._config.rate_limit_cooldown(),
-                        mark_rate_limited_enabled=not self._config.routes_around_model,
-                    ) from error
+                    adaptations.extend(step.adaptations)
+                    pending_facts.extend(step.learned_facts)
+                    continue
+                # 7.98.0: a refusal that names a request field is written
+                # down for the model's published request schema -- recorded
+                # only, and total, so this failure is classified, charged and
+                # routed exactly as it was (user decision 6 of 2026-10-16).
+                note_param_refusal(
+                    error,
+                    provider_id=self._provider_id,
+                    model_id=current_attempt.resolved.provider_model,
+                    surface=active_surface,
+                    request=current_attempt.request,
+                )
+                raise classify_provider_failure(
+                    error,
+                    provider_name=self._provider_id.upper(),
+                    read_timeout_s=self._config.http_read_timeout,
+                    request_id=request_id,
+                    mark_rate_limited=self._rate_limiter.extend_reactive_block,
+                    cooldown=self._config.rate_limit_cooldown(),
+                    mark_rate_limited_enabled=not self._config.routes_around_model,
+                ) from error
+            finally:
+                body.close()
 
             if current_attempt.request.operation in (
                 MEDIA_OPERATION_VIDEO_CREATE,
@@ -890,71 +892,6 @@ class MediaLeaf:
             media_surface=answer.media_surface,
             media_surface_source=answer.media_surface_source,
         )
-
-    async def _gemini_image_answer(
-        self,
-        surface: MediaSurface,
-        answer: MediaResponse,
-        body: WireBody,
-    ) -> MediaResponse:
-        """A Gemini native ``:generateContent`` or ``:predict`` image answer as OpenAI JSON."""
-        try:
-            translated = await asyncio.to_thread(
-                parse_gemini_image_answer, answer.body, shape=surface.shape
-            )
-        except GeminiAnswerError as error:
-            raise ExecutionFailure(
-                kind=FailureKind.UPSTREAM,
-                status_code=502,
-                message=f"{self._provider_id} answered {error}",
-                retryable=False,
-            ) from error
-        return MediaResponse(
-            status_code=answer.status_code,
-            content_type=translated.content_type,
-            body=translated.body,
-            headers={**answer.headers, "content-type": translated.content_type},
-            usage=translated.usage,
-            text=translated.text,
-            not_forwarded=body.not_forwarded,
-            adaptations=answer.adaptations,
-            media_surface=answer.media_surface,
-            media_surface_source=answer.media_surface_source,
-        )
-
-    async def _openrouter_image_answer(
-        self,
-        attempt: MediaAttempt,
-        answer: MediaResponse,
-        body: WireBody,
-    ) -> MediaResponse:
-        """An OpenRouter Chat Completions image answer translated to OpenAI Images JSON."""
-        try:
-            translated = await asyncio.to_thread(
-                parse_openrouter_image_answer, answer.body
-            )
-        except OpenRouterAnswerError as error:
-            raise ExecutionFailure(
-                kind=FailureKind.UPSTREAM,
-                status_code=502,
-                message=f"{self._provider_id} answered {error}",
-                retryable=False,
-            ) from error
-        result = MediaResponse(
-            status_code=answer.status_code,
-            content_type=translated.content_type,
-            body=translated.body,
-            headers={**answer.headers, "content-type": translated.content_type},
-            usage=translated.usage,
-            text=translated.text,
-            not_forwarded=body.not_forwarded,
-            adaptations=answer.adaptations,
-            media_surface=answer.media_surface,
-            media_surface_source=answer.media_surface_source,
-        )
-        if attempt.request.inline_urls:
-            result = await self._inlined(result)
-        return result
 
     async def _mistral_image_answer(
         self,

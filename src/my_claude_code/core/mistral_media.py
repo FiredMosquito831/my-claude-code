@@ -39,12 +39,13 @@ from typing import Any
 #: is deliberately loose (any run of URL-safe characters) and only ever read
 #: from a place the answer has already marked as a file reference.
 _FILE_ID = re.compile(r"[A-Za-z0-9_-]{6,}")
+_FILE_ID_PREFIXED = re.compile(r"file[_-][A-Za-z0-9_-]{6,}")
 
 #: A ``/files/<id>`` path in prose or in an argument string.
 _FILE_PATH = re.compile(r"/files/([A-Za-z0-9_-]{6,})(?:/content)?(?:[?#]|$|\s|\"|')")
 
 #: Keys an answer may name the file under, in the order they are tried.
-_FILE_KEYS = ("file_id", "fileId", "file", "id")
+_FILE_KEYS = ("file_id", "fileId", "file")
 
 #: Keys an answer may carry already-encoded bytes under.
 _INLINE_KEYS = ("b64_json", "b64", "image_base64", "base64")
@@ -193,6 +194,14 @@ def _file_id_in(value: Any) -> str | None:
         named = found.get(key)
         if isinstance(named, str) and named.strip():
             return _file_path_in(named) or _bare_id(named)
+    named_id = found.get("id")
+    if isinstance(named_id, str) and named_id.strip():
+        candidate = _file_path_in(named_id)
+        if candidate is not None:
+            return candidate
+        stripped_id = named_id.strip().strip("\"'")
+        if _FILE_ID_PREFIXED.fullmatch(stripped_id):
+            return stripped_id
     for item in found.values():
         if isinstance(item, dict):
             nested = _file_id_in(item)
@@ -217,15 +226,51 @@ def _bare_id(text: str) -> str | None:
     return stripped if _FILE_ID.fullmatch(stripped) else None
 
 
+def _decode_data_uri(value: Any) -> bytes:
+    """Decode a ``data:...;base64,...`` URI's payload; ``b""`` otherwise."""
+
+    if not isinstance(value, str):
+        return b""
+    stripped = value.strip()
+    if not stripped.lower().startswith("data:"):
+        return b""
+    head, sep, payload = stripped.partition(",")
+    if not sep or ";base64" not in head.lower():
+        return b""
+    return _decode(payload)
+
+
+def _inline_in_mapping(found: Mapping[str, Any]) -> bytes:
+    for key in _INLINE_KEYS:
+        data = _decode(found.get(key))
+        if data:
+            return data
+    image_url = found.get("image_url")
+    if isinstance(image_url, str):
+        data = _decode_data_uri(image_url)
+        if data:
+            return data
+    elif isinstance(image_url, dict):
+        data = _decode_data_uri(image_url.get("url"))
+        if data:
+            return data
+    return b""
+
+
 def _first_inline(*candidates: Any) -> bytes:
     for candidate in candidates:
+        if isinstance(candidate, list):
+            for item in candidate:
+                data = _first_inline(item)
+                if data:
+                    return data
+            continue
         found = _mapping(candidate)
         if found is None:
             continue
-        for key in _INLINE_KEYS:
-            data = _decode(found.get(key))
-            if data:
-                return data
+        data = _inline_in_mapping(found)
+        if data:
+            return data
     return b""
 
 
@@ -327,6 +372,16 @@ def parse_image_tool_answer(raw: bytes) -> MistralImageAnswer:
                 file_id = _file_path_in(named) or _bare_id(named)
                 if file_id is not None:
                     break
+    if file_id is None:
+        named_id = message.get("id")
+        if isinstance(named_id, str) and named_id.strip():
+            candidate = _file_path_in(named_id)
+            if candidate is not None:
+                file_id = candidate
+            else:
+                stripped_id = named_id.strip().strip("\"'")
+                if _FILE_ID_PREFIXED.fullmatch(stripped_id):
+                    file_id = stripped_id
     if file_id is None and isinstance(content, str):
         file_id = _file_path_in(content)
 
