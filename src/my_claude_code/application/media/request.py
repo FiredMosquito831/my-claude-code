@@ -263,6 +263,8 @@ class MediaResponse:
     #: Server-side SSRF-validated async job URLs (never returned to clients).
     poll_url: str | None = None
     content_url: str | None = None
+    #: Structured adaptation report (8.101.0, additive alongside ``adaptations``).
+    adaptation: Mapping[str, Any] | None = None
 
 
 #: What a media provider yields: one buffered response, or raw stream frames.

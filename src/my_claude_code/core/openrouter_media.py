@@ -78,6 +78,41 @@ def openrouter_chat_image_request(
     return payload
 
 
+def openrouter_images_request(
+    prompt: str,
+    model: str,
+    *,
+    input_references: Sequence[Any] = (),
+    aspect_ratio: str | None = None,
+    resolution: str | None = None,
+    n: int | None = None,
+    response_format: str | None = None,
+    seed: int | None = None,
+    provider: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a dedicated OpenRouter ``POST /api/v1/images`` JSON request body."""
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "prompt": prompt,
+    }
+    if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+        payload["n"] = n
+    if isinstance(response_format, str) and response_format.strip():
+        payload["response_format"] = response_format.strip()
+    if isinstance(resolution, str) and resolution.strip():
+        payload["resolution"] = resolution.strip()
+    if isinstance(aspect_ratio, str) and aspect_ratio.strip():
+        payload["aspect_ratio"] = aspect_ratio.strip()
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        payload["seed"] = seed
+    if input_references:
+        payload["input_references"] = list(input_references)
+    if isinstance(provider, Mapping) and provider:
+        payload["provider"] = dict(provider)
+    return payload
+
+
 def _mapping(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
@@ -231,4 +266,49 @@ def parse_openrouter_image_answer(
         body=json.dumps(out, separators=(",", ":")).encode("utf-8"),
         usage=usage,
         text=text,
+    )
+
+
+def parse_openrouter_images_answer(
+    raw: bytes, *, created: int | None = None
+) -> OpenRouterImageAnswer:
+    """Validate/normalize an OpenRouter ``POST /api/v1/images`` answer as OpenAI Images JSON."""
+
+    try:
+        payload = _mapping(json.loads(raw))
+    except ValueError, UnicodeDecodeError:
+        payload = None
+    if payload is None:
+        raise OpenRouterAnswerError("with a body that is not a JSON object")
+
+    raw_data = payload.get("data")
+    if not isinstance(raw_data, list) or not raw_data:
+        raise OpenRouterAnswerError("without an image")
+
+    items: list[dict[str, Any]] = []
+    for entry in raw_data:
+        item = _item_from_ref(entry)
+        if item is not None:
+            items.append(item)
+    if not items:
+        raise OpenRouterAnswerError("without an image")
+
+    usage = _usage(payload)
+    payload_created = payload.get("created")
+    effective_created = (
+        created
+        if created is not None
+        else (
+            payload_created
+            if isinstance(payload_created, int)
+            and not isinstance(payload_created, bool)
+            else int(time.time())
+        )
+    )
+    out: dict[str, Any] = {"created": effective_created, "data": items}
+    if usage is not None:
+        out["usage"] = usage
+    return OpenRouterImageAnswer(
+        body=json.dumps(out, separators=(",", ":")).encode("utf-8"),
+        usage=usage,
     )

@@ -70,6 +70,8 @@ MEDIA_SHAPE_GEMINI_TRANSLATE = "gemini_translate"
 MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE = "chatgpt_oauth_responses_image"
 #: 8.97.0: Agnes AI async video (``POST /v1/videos`` + ``GET /agnesapi?video_id=``).
 MEDIA_SHAPE_AGNES_ASYNC = "agnes_async"
+#: 8.101.0: OpenRouter dedicated Images API (``POST /api/v1/images``).
+MEDIA_SHAPE_OPENROUTER_IMAGES = "openrouter_images"
 
 #: A surface whose host documents a JSON body only (``MediaSurface.encoding``).
 MEDIA_ENCODING_JSON = "json"
@@ -109,6 +111,7 @@ MEDIA_SHAPES: tuple[str, ...] = (
     MEDIA_SHAPE_GEMINI_TRANSLATE,
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
     MEDIA_SHAPE_AGNES_ASYNC,
+    MEDIA_SHAPE_OPENROUTER_IMAGES,
 )
 
 #: The header Gemini's native API reads the key from (instead of Bearer).
@@ -344,6 +347,30 @@ def openrouter_image_edit_surface() -> MediaSurface:
         shape=MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
         path="chat/completions",
         encoding=MEDIA_ENCODING_JSON,
+    )
+
+
+def openrouter_images_surface() -> MediaSurface:
+    """OpenRouter's dedicated ``POST /api/v1/images`` image generation surface."""
+
+    return MediaSurface(
+        operation=MEDIA_OPERATION_IMAGE_GENERATE,
+        shape=MEDIA_SHAPE_OPENROUTER_IMAGES,
+        path="images",
+        encoding=MEDIA_ENCODING_JSON,
+        surface_id="openrouter_images",
+    )
+
+
+def openrouter_images_edit_surface() -> MediaSurface:
+    """OpenRouter's dedicated ``POST /api/v1/images`` image editing surface."""
+
+    return MediaSurface(
+        operation=MEDIA_OPERATION_IMAGE_EDIT,
+        shape=MEDIA_SHAPE_OPENROUTER_IMAGES,
+        path="images",
+        encoding=MEDIA_ENCODING_JSON,
+        surface_id="openrouter_images",
     )
 
 

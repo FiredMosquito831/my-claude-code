@@ -32,6 +32,8 @@ from my_claude_code.config.media_overrides import (
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_ENCODING_MULTIPART,
+    MEDIA_OPERATION_VIDEO_CREATE,
+    MEDIA_OPERATION_VIDEO_EDIT,
     MEDIA_SHAPE_GEMINI_PREDICT_IMAGE,
     MediaSurface,
     fallback_operation_for,
@@ -292,6 +294,16 @@ def apply_media_preflight(
                 ):
                     body[policy_key] = policy_val
                     adaptations.append(f"policy:default:{policy_key}")
+            if (
+                policy.ref_frame_mode is not None
+                and attempt.request.operation
+                in (MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT)
+                and not (
+                    isinstance(body.get("mode"), str) and str(body["mode"]).strip()
+                )
+            ):
+                body["mode"] = policy.ref_frame_mode
+                adaptations.append("policy:default:mode")
         for force_key, force_val in resolved_override.force_params.items():
             if force_key not in CORE_PROTECTED_PARAMS:
                 body[force_key] = force_val

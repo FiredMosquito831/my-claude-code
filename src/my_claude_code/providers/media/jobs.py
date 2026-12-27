@@ -26,6 +26,11 @@ import httpx
 
 from my_claude_code.application.media.request import MediaDownload, MediaResponse
 from my_claude_code.application.route_health import RouteHealthRegistry
+from my_claude_code.config.media_drivers import (
+    MediaDriverSpec,
+    driver_spec_for_shape,
+    poll_host_allowed,
+)
 from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_VIDEO_CONTENT,
     MEDIA_OPERATION_VIDEO_DELETE,
@@ -157,6 +162,21 @@ class PinnedMediaClient:
         }
         return url, params
 
+    def _driver_spec_for_job(
+        self, *, job_dialect: str | None = None
+    ) -> MediaDriverSpec | None:
+        if job_dialect:
+            direct = driver_spec_for_shape(job_dialect)
+            if direct is not None:
+                return direct
+            for candidate in surfaces_for(
+                self._leaf.surfaces, MEDIA_OPERATION_VIDEO_RETRIEVE
+            ):
+                if candidate.surface_id == job_dialect:
+                    return driver_spec_for_shape(candidate.shape)
+        surface = surface_for(self._leaf.surfaces, MEDIA_OPERATION_VIDEO_RETRIEVE)
+        return None if surface is None else driver_spec_for_shape(surface.shape)
+
     async def call(
         self,
         operation: str,
@@ -168,7 +188,24 @@ class PinnedMediaClient:
         job_dialect: str | None = None,
         poll_url: str | None = None,
     ) -> MediaResponse:
+        driver_spec = self._driver_spec_for_job(job_dialect=job_dialect)
         if operation == MEDIA_OPERATION_VIDEO_RETRIEVE and poll_url:
+            if (
+                driver_spec is not None
+                and driver_spec.allowed_poll_host_suffixes
+                and not poll_host_allowed(
+                    poll_url, driver_spec, self._leaf.config.base_url
+                )
+            ):
+                raise ExecutionFailure(
+                    kind=FailureKind.UPSTREAM,
+                    status_code=502,
+                    message=(
+                        f"{self._leaf.provider_id} media download blocked: "
+                        "poll_url host not allowed by driver"
+                    ),
+                    retryable=False,
+                )
             try:
                 await validate_media_download_url_async(
                     poll_url,
@@ -217,6 +254,7 @@ class PinnedMediaClient:
                     resolve_host=self._leaf.resolve_host,
                     provider_id=self._leaf.provider_id,
                     field="poll_url",
+                    driver_spec=driver_spec,
                 )
                 validated_content_url = await validate_optional_job_url(
                     parsed.content_url,
@@ -224,6 +262,7 @@ class PinnedMediaClient:
                     resolve_host=self._leaf.resolve_host,
                     provider_id=self._leaf.provider_id,
                     field="content_url",
+                    driver_spec=driver_spec,
                 )
         return MediaResponse(
             status_code=response.status_code,
