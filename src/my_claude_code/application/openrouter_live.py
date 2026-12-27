@@ -110,6 +110,24 @@ class LiveModel:
     #: IDs are provider-specific and must never match across providers.
     #: ``None`` = absent/null; ``()`` = explicitly empty list (``IV.16``).
     supported_voices: tuple[str, ...] | None = None
+    #: Verified OpenRouter media pricing keys, stored verbatim as USD per
+    #: single unit (token or request) -- NEVER multiplied by ``1e6``.
+    #: ``pricing.image`` is deliberately omitted because cached rows mix
+    #: per-token and per-image units under the same key.
+    input_audio_price: float | None = None  # pricing.audio (USD / input audio token)
+    output_audio_price: float | None = (
+        None  # pricing.audio_output (USD / output audio token)
+    )
+    input_audio_cache_price: float | None = (
+        None  # pricing.input_audio_cache (USD / cached audio token, metadata only)
+    )
+    image_output_token_price: float | None = (
+        None  # pricing.image_output (USD / output image token)
+    )
+    image_token_price: float | None = (
+        None  # pricing.image_token (USD / image token, direction varies by model)
+    )
+    request_price: float | None = None  # pricing.request (USD / request)
 
     @property
     def feeds_ladder(self) -> bool:

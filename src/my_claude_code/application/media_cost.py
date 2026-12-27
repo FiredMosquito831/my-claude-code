@@ -28,6 +28,8 @@ The rules are chat's, unchanged (7.69.0):
   card's rate.
 """
 
+import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -46,20 +48,34 @@ from my_claude_code.application.cost import (
 from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
+    MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_OCR,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
     MEDIA_OPERATION_VIDEO_CREATE,
+    MEDIA_OPERATION_VIDEO_EDIT,
 )
 
 _IMAGE_OPERATIONS = frozenset(
-    {MEDIA_OPERATION_IMAGE_GENERATE, MEDIA_OPERATION_IMAGE_EDIT}
+    {
+        MEDIA_OPERATION_IMAGE_GENERATE,
+        MEDIA_OPERATION_IMAGE_EDIT,
+        MEDIA_OPERATION_IMAGE_VARIATION,
+    }
 )
 _TRANSCRIPT_OPERATIONS = frozenset(
     {MEDIA_OPERATION_TRANSCRIBE, MEDIA_OPERATION_TRANSLATE}
 )
+_VIDEO_OPERATIONS = frozenset(
+    {MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT}
+)
 
-#: Where a host's usage block itemises audio tokens, in the spellings the
+#: Strict canonical tier matchers -- never guess, interpolate or convert tiers.
+_VIDEO_TIER_RE = re.compile(r"^(\d+(?:p|k))$", re.IGNORECASE)
+_IMAGE_TIER_RE = re.compile(r"^(\d+(?:\.\d+)?k|\d+)$", re.IGNORECASE)
+
+#: Where a host's usage block itemises audio/image tokens, in the spellings the
 #: OpenAI answers use (a transcription says ``input_token_details``, an image
 #: answer ``input_tokens_details``, a chat-shaped one ``prompt_tokens_details``).
 _INPUT_DETAIL_KEYS = (
@@ -73,6 +89,55 @@ _OUTPUT_DETAIL_KEYS = (
     "completion_tokens_details",
 )
 _AUDIO_TOKENS_KEY = "audio_tokens"
+_IMAGE_TOKENS_KEY = "image_tokens"
+
+
+def normalize_video_resolution_tier(value: Any) -> str | None:
+    """Normalize an exact video resolution tier (e.g. ``'720P'`` -> ``'720p'``).
+
+    Returns ``None`` for anything that is not an explicit ``<N>p`` or ``<N>k``
+    token -- never guesses or converts dimensions like ``'1280x720'``.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    return cleaned if _VIDEO_TIER_RE.match(cleaned) else None
+
+
+def normalize_image_tier(value: Any) -> str | None:
+    """Normalize an exact image tier (e.g. ``'2k'`` -> ``'2K'``, ``'1024'`` -> ``'1024'``).
+
+    Returns ``None`` for anything that is not an explicit ``<N>K`` or pixel
+    tier token -- never guesses or converts dimensions like ``'1024x1024'``.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not _IMAGE_TIER_RE.match(cleaned):
+        return None
+    return cleaned[:-1] + "K" if cleaned[-1] in {"k", "K"} else cleaned
+
+
+def _positive(value: Any) -> float | None:
+    """Finite strictly-positive float (never bool, 0, negative, NaN or inf)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _has_positive_rate(mapping: Mapping[str, float] | None) -> bool:
+    return bool(mapping) and any(_positive(v) is not None for v in mapping.values())
+
+
+def _has_positive_nested_rate(
+    mapping: Mapping[str, Mapping[str, float]] | None,
+) -> bool:
+    return bool(mapping) and any(
+        _has_positive_rate(inner) for inner in mapping.values()
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,8 +145,9 @@ class MediaUsage:
     """What one media request measured, in every unit a source may price.
 
     Each field is ``None`` when nothing measured it. The token counters are
-    the host's own; ``input_audio_tokens`` / ``output_audio_tokens`` are the
-    part of them the host itemised as audio, never an estimate.
+    the host's own; ``input_audio_tokens`` / ``output_audio_tokens`` and
+    ``input_image_tokens`` / ``output_image_tokens`` are the parts of them the
+    host itemised as audio/image, never estimates.
     """
 
     operation: str
@@ -95,6 +161,14 @@ class MediaUsage:
     output_audio_seconds: float | None = None
     output_video_seconds: float | None = None
     pages: int | None = None
+    images_in: int | None = None
+    pixels_out: int | None = None
+    resolution_tier: str | None = None
+    video_clips_out: int | None = None
+    output_chars: int | None = None
+    requests: float | None = None
+    input_image_tokens: int | None = None
+    output_image_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,11 +176,13 @@ class MediaRateCard:
     """One source's rates for one media model.
 
     ``tokens`` is the chat rate card (USD per single token, normalised by its
-    fetcher). The audio-token rates are USD per single audio token and refine
-    only the audio part a host itemised: a card without one prices those
-    tokens at its own input/output rate, exactly as a card without a reasoning
-    rate prices reasoning as output. The unit rates are USD per image, per
-    character, and per second -- as the source publishes them.
+    fetcher). The audio/image-token rates are USD per single token and refine
+    only the part a host itemised: a card without one prices those tokens at
+    its own input/output rate, exactly as a card without a reasoning rate
+    prices reasoning as output. The unit rates are USD per image, per input
+    image, per pixel, per character, per page, per video/clip, per request, and
+    per second -- as the source publishes them. Tiered mappings require an
+    exact tier match and never fall back across tiers.
     """
 
     source: str
@@ -118,20 +194,56 @@ class MediaRateCard:
     per_input_second: float | None = None
     per_output_second: float | None = None
     tier_label: str | None = None
+    per_page: float | None = None
+    per_annotation_page: float | None = None
+    per_input_image: float | None = None
+    per_pixel: float | None = None
+    per_output_character: float | None = None
+    per_video: float | None = None
+    per_video_clip: float | None = None
+    per_input_video_second: float | None = None
+    per_output_video_second: float | None = None
+    per_input_audio_second: float | None = None
+    per_request: float | None = None
+    input_image_token_price: float | None = None
+    output_image_token_price: float | None = None
+    per_second_by_tier: Mapping[str, float] | None = None
+    per_image_by_tier: Mapping[str, float] | None = None
+    per_video_clip_by_tier: Mapping[str, Mapping[str, float]] | None = None
 
     @property
     def is_empty(self) -> bool:
         """Whether the card could price nothing at all."""
         if self.tokens is not None and not self.tokens.is_empty:
             return False
-        return all(
-            rate is None
+        if any(
+            _positive(rate) is not None
             for rate in (
+                self.input_audio_price,
+                self.output_audio_price,
+                self.input_image_token_price,
+                self.output_image_token_price,
                 self.per_image,
                 self.per_character,
                 self.per_input_second,
                 self.per_output_second,
+                self.per_page,
+                self.per_input_image,
+                self.per_pixel,
+                self.per_output_character,
+                self.per_video,
+                self.per_video_clip,
+                self.per_input_video_second,
+                self.per_output_video_second,
+                self.per_input_audio_second,
+                self.per_request,
             )
+        ):
+            return False
+        return not (
+            _has_positive_rate(self.per_second_by_tier)
+            or _has_positive_rate(self.per_image_by_tier)
+            or _has_positive_nested_rate(self.per_video_clip_by_tier)
         )
 
 
@@ -141,11 +253,13 @@ def _count(value: Any) -> int | None:
     return value
 
 
-def _detail_count(usage: Mapping[str, Any], keys: Sequence[str]) -> int | None:
+def _detail_count(
+    usage: Mapping[str, Any], keys: Sequence[str], token_key: str
+) -> int | None:
     for key in keys:
         details = usage.get(key)
         if isinstance(details, Mapping):
-            found = _count(details.get(_AUDIO_TOKENS_KEY))
+            found = _count(details.get(token_key))
             if found is not None:
                 return found
     return None
@@ -158,68 +272,177 @@ def reported_audio_tokens(
     if usage is None:
         return None, None
     return (
-        _detail_count(usage, _INPUT_DETAIL_KEYS),
-        _detail_count(usage, _OUTPUT_DETAIL_KEYS),
+        _detail_count(usage, _INPUT_DETAIL_KEYS, _AUDIO_TOKENS_KEY),
+        _detail_count(usage, _OUTPUT_DETAIL_KEYS, _AUDIO_TOKENS_KEY),
+    )
+
+
+def reported_image_tokens(
+    usage: Mapping[str, Any] | None,
+) -> tuple[int | None, int | None]:
+    """``(image tokens in, image tokens out)`` a usage block itemised, or None each."""
+    if usage is None:
+        return None, None
+    return (
+        _detail_count(usage, _INPUT_DETAIL_KEYS, _IMAGE_TOKENS_KEY),
+        _detail_count(usage, _OUTPUT_DETAIL_KEYS, _IMAGE_TOKENS_KEY),
     )
 
 
 def _times(quantity: float | None, rate: float | None) -> float | None:
-    """``quantity`` units at ``rate`` per unit; None unless both are known."""
-    if quantity is None or rate is None or not quantity > 0:
+    """``quantity`` units at ``rate`` per unit; None unless both are strictly positive."""
+    q = _positive(quantity)
+    r = _positive(rate)
+    if q is None or r is None:
         return None
-    return quantity * rate
+    return q * r
+
+
+def _video_clip_tier_cost(usage: MediaUsage, card: MediaRateCard) -> float | None:
+    """Exact ``(duration_s, resolution_tier)`` clip price, never guessing a tier."""
+    tiers = card.per_video_clip_by_tier
+    if not tiers:
+        return None
+    seconds = _positive(usage.output_video_seconds)
+    tier = normalize_video_resolution_tier(usage.resolution_tier)
+    if seconds is None or tier is None or not seconds.is_integer():
+        return None
+    duration_key = f"{int(seconds)}s"
+    by_res = tiers.get(duration_key)
+    if not by_res:
+        return None
+    clips = usage.video_clips_out if usage.video_clips_out is not None else 1
+    return _times(clips, by_res.get(tier))
 
 
 def unit_cost(usage: MediaUsage, card: MediaRateCard) -> float | None:
     """The operation's own unit at the card's rate for that unit, or None."""
     operation = usage.operation
-    if operation in _IMAGE_OPERATIONS:
-        return _times(usage.images_out, card.per_image)
-    if operation == MEDIA_OPERATION_SPEECH:
-        by_character = _times(usage.input_chars, card.per_character)
-        if by_character is not None:
-            return by_character
-        return _times(usage.output_audio_seconds, card.per_output_second)
-    if operation in _TRANSCRIPT_OPERATIONS:
-        return _times(usage.input_audio_seconds, card.per_input_second)
-    if operation == MEDIA_OPERATION_VIDEO_CREATE:
-        return _times(usage.output_video_seconds, card.per_output_second)
-    return None
+    cost: float | None = None
+    if operation == MEDIA_OPERATION_OCR:
+        cost = _times(usage.pages, card.per_page)
+    elif operation in _IMAGE_OPERATIONS:
+        out_cost: float | None = None
+        image_tier = normalize_image_tier(usage.resolution_tier)
+        if image_tier is not None and card.per_image_by_tier:
+            out_cost = _times(usage.images_out, card.per_image_by_tier.get(image_tier))
+        if out_cost is None:
+            out_cost = _times(usage.images_out, card.per_image)
+        if out_cost is None:
+            out_cost = _times(usage.pixels_out, card.per_pixel)
+        in_cost = _times(usage.images_in, card.per_input_image)
+        if out_cost is not None:
+            cost = out_cost + (in_cost or 0.0)
+        elif in_cost is not None:
+            cost = in_cost
+    elif operation == MEDIA_OPERATION_SPEECH:
+        cost = _times(usage.input_chars, card.per_character)
+        if cost is None:
+            cost = _times(usage.output_audio_seconds, card.per_output_second)
+        if cost is None:
+            cost = _times(usage.output_chars, card.per_output_character)
+    elif operation in _TRANSCRIPT_OPERATIONS:
+        cost = _times(usage.input_audio_seconds, card.per_input_second)
+        if cost is None:
+            cost = _times(usage.input_audio_seconds, card.per_input_audio_second)
+    elif operation in _VIDEO_OPERATIONS:
+        video_tier = normalize_video_resolution_tier(usage.resolution_tier)
+        if video_tier is not None and card.per_second_by_tier:
+            cost = _times(
+                usage.output_video_seconds, card.per_second_by_tier.get(video_tier)
+            )
+        if cost is None:
+            cost = _times(usage.output_video_seconds, card.per_output_video_second)
+        if cost is None:
+            cost = _times(usage.output_video_seconds, card.per_output_second)
+        if cost is None:
+            cost = _video_clip_tier_cost(usage, card)
+        if cost is None:
+            cost = _times(usage.video_clips_out, card.per_video_clip)
+        if cost is None:
+            clips = (
+                usage.video_clips_out
+                if usage.video_clips_out is not None
+                else (
+                    1.0 if _positive(usage.output_video_seconds) is not None else None
+                )
+            )
+            cost = _times(clips, card.per_video)
+    if cost is None:
+        cost = _times(usage.requests, card.per_request)
+    return cost
 
 
 def token_cost(usage: MediaUsage, card: MediaRateCard) -> float | None:
     """The host's token counts at the card's token rates, or None.
 
-    Audio tokens the host itemised are taken out of the totals and priced at
-    the card's audio rate for that direction, when it states one; otherwise
-    they stay in the totals and price at the card's own rate.
+    Audio and image tokens the host itemised are taken out of the totals and
+    priced at the card's own rate for that modality and direction, when it
+    states one; otherwise they stay in the totals and price at the card's text
+    rate. Standalone modality token rates (e.g. an image-output model with no
+    text token card) price only the itemised modality tokens.
     """
     rates = card.tokens
-    if rates is None:
-        return None
+    in_audio_rate = _positive(card.input_audio_price)
+    out_audio_rate = _positive(card.output_audio_price)
+    in_image_rate = _positive(card.input_image_token_price)
+    out_image_rate = _positive(card.output_image_token_price)
+    if rates is None or rates.is_empty:
+        total = 0.0
+        priced_any = False
+        for count, rate in (
+            (usage.input_audio_tokens, in_audio_rate),
+            (usage.output_audio_tokens, out_audio_rate),
+            (usage.input_image_tokens, in_image_rate),
+            (usage.output_image_tokens, out_image_rate),
+        ):
+            sub = _times(count, rate)
+            if sub is not None:
+                total += sub
+                priced_any = True
+        return total if priced_any else None
     tokens_in = usage.tokens_in or 0
     tokens_out = usage.tokens_out or 0
     if not tokens_in and not tokens_out:
         return None
-    in_rate = card.input_audio_price
-    out_rate = card.output_audio_price
     audio_in = (
-        min(usage.input_audio_tokens or 0, tokens_in) if in_rate is not None else 0
+        min(usage.input_audio_tokens or 0, tokens_in)
+        if in_audio_rate is not None
+        else 0
+    )
+    image_in = (
+        min(usage.input_image_tokens or 0, max(tokens_in - audio_in, 0))
+        if in_image_rate is not None
+        else 0
     )
     audio_out = (
-        min(usage.output_audio_tokens or 0, tokens_out) if out_rate is not None else 0
+        min(usage.output_audio_tokens or 0, tokens_out)
+        if out_audio_rate is not None
+        else 0
+    )
+    image_out = (
+        min(usage.output_image_tokens or 0, max(tokens_out - audio_out, 0))
+        if out_image_rate is not None
+        else 0
     )
     base = compute_from_rates(
-        TokenUsage(tokens_in=tokens_in - audio_in, tokens_out=tokens_out - audio_out),
+        TokenUsage(
+            tokens_in=tokens_in - audio_in - image_in,
+            tokens_out=tokens_out - audio_out - image_out,
+        ),
         rates,
     )
     if base is None:
         return None
     total = base
-    if in_rate is not None:
-        total += audio_in * in_rate
-    if out_rate is not None:
-        total += audio_out * out_rate
+    if in_audio_rate is not None:
+        total += audio_in * in_audio_rate
+    if image_in and in_image_rate is not None:
+        total += image_in * in_image_rate
+    if out_audio_rate is not None:
+        total += audio_out * out_audio_rate
+    if image_out and out_image_rate is not None:
+        total += image_out * out_image_rate
     return total
 
 
@@ -247,9 +470,10 @@ def resolve_media_cost(
     """Walk the ladder once: reported, then each card in order, then unpriced.
 
     ``cards`` are the computed rungs in ladder order -- models.dev, LiteLLM
-    (only when the operator turned it on), the cross-provider vote. The mode is
-    chat's: ``reported_only`` stops after the host, ``computed_only`` skips
-    it. What nothing prices comes back as ``unpriced`` with no amount.
+    (only when the operator turned it on), OpenRouter live (when on, exact
+    ``open_router`` slug only), the cross-provider vote. The mode is chat's:
+    ``reported_only`` stops after the host, ``computed_only`` skips it. What
+    nothing prices comes back as ``unpriced`` with no amount.
     """
     if mode != MODE_COMPUTED_ONLY and reported_usd is not None:
         return CostResult(cost_usd=reported_usd, cost_source=SOURCE_PROVIDER)
@@ -271,7 +495,10 @@ __all__ = [
     "MediaRateCard",
     "MediaUsage",
     "card_cost",
+    "normalize_image_tier",
+    "normalize_video_resolution_tier",
     "reported_audio_tokens",
+    "reported_image_tokens",
     "resolve_media_cost",
     "token_cost",
     "unit_cost",

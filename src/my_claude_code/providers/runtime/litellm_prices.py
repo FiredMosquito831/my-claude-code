@@ -62,7 +62,11 @@ from my_claude_code.application.litellm_model_map import (
     LiteLLMReasoning,
     LiteLLMStatement,
 )
-from my_claude_code.application.media_cost import MediaRateCard
+from my_claude_code.application.media_cost import (
+    MediaRateCard,
+    normalize_image_tier,
+    normalize_video_resolution_tier,
+)
 from my_claude_code.application.model_metadata import DeclaredModalities
 from my_claude_code.config.paths import config_dir_path
 from my_claude_code.config.settings import Settings, get_settings
@@ -646,6 +650,96 @@ _MEDIA_RATE_FIELDS: tuple[tuple[str, str], ...] = (
     ("output_cost_per_audio_token", "output_audio_price"),
 )
 
+#: MM-3 (D7b): additional exact-unit LiteLLM media cost keys confirmed in the
+#: live ``litellm-prices.json`` map. All values are USD per single published
+#: unit (never converted, never scaled by ``1e6``). ``_CORE_PRICING_FIELDS``
+#: below stays untouched so ``PR-D4``'s ``pricing_extended`` sidecar remains
+#: byte-identical.
+_EXTENDED_MEDIA_RATE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("ocr_cost_per_page", "per_page"),
+    ("annotation_cost_per_page", "per_annotation_page"),
+    ("input_cost_per_image", "per_input_image"),
+    ("output_cost_per_pixel", "per_pixel"),
+    ("output_cost_per_character", "per_output_character"),
+    ("output_cost_per_video", "per_video"),
+    ("input_cost_per_video_per_second", "per_input_video_second"),
+    ("output_cost_per_video_per_second", "per_output_video_second"),
+    ("input_cost_per_audio_per_second", "per_input_audio_second"),
+    ("input_cost_per_request", "per_request"),
+    ("input_cost_per_image_token", "input_image_token_price"),
+    ("output_cost_per_image_token", "output_image_token_price"),
+)
+
+_VIDEO_SECOND_TIER_RE = re.compile(r"^output_cost_per_second_(\d+(?:p|k|K))$")
+_IMAGE_TIER_RE = re.compile(r"^output_cost_per_image_(\d+(?:\.\d+)?[kK]|\d+)$")
+_DURATION_KEY_RE = re.compile(r"^\d+s$", re.IGNORECASE)
+
+
+def _positive_media_rate(value: Any) -> float | None:
+    """Finite strictly-positive float (rejects bool, 0, negative, NaN, inf)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _media_tier_rates(
+    entry: Mapping[str, Any],
+) -> tuple[
+    dict[str, float] | None,
+    dict[str, float] | None,
+    float | None,
+    dict[str, dict[str, float]] | None,
+]:
+    """Extract exact-tier LiteLLM media pricing maps without inventing tiers."""
+    per_second_by_tier: dict[str, float] = {}
+    per_image_by_tier: dict[str, float] = {}
+    for field_name, raw in entry.items():
+        if not isinstance(field_name, str):
+            continue
+        sec_match = _VIDEO_SECOND_TIER_RE.match(field_name)
+        if sec_match is not None:
+            tier = normalize_video_resolution_tier(sec_match.group(1))
+            rate = _positive_media_rate(raw)
+            if tier is not None and rate is not None:
+                per_second_by_tier[tier] = rate
+            continue
+        img_match = _IMAGE_TIER_RE.match(field_name)
+        if img_match is not None:
+            tier = normalize_image_tier(img_match.group(1))
+            rate = _positive_media_rate(raw)
+            if tier is not None and rate is not None:
+                per_image_by_tier[tier] = rate
+
+    clip_raw = entry.get("output_cost_per_video_clip")
+    per_video_clip = _positive_media_rate(clip_raw)
+    per_video_clip_by_tier: dict[str, dict[str, float]] = {}
+    if isinstance(clip_raw, Mapping):
+        for dur_key, by_res in clip_raw.items():
+            if not isinstance(dur_key, str) or not _DURATION_KEY_RE.match(
+                dur_key.strip()
+            ):
+                continue
+            if not isinstance(by_res, Mapping):
+                continue
+            cleaned_res: dict[str, float] = {}
+            for res_key, res_val in by_res.items():
+                res_tier = normalize_video_resolution_tier(res_key)
+                res_rate = _positive_media_rate(res_val)
+                if res_tier is not None and res_rate is not None:
+                    cleaned_res[res_tier] = res_rate
+            if cleaned_res:
+                per_video_clip_by_tier[dur_key.strip().lower()] = cleaned_res
+
+    return (
+        per_second_by_tier or None,
+        per_image_by_tier or None,
+        per_video_clip,
+        per_video_clip_by_tier or None,
+    )
+
 
 def _media_card(key: str, entry: Mapping[str, Any], label: str) -> MediaRateCard | None:
     """A media rate card from one LiteLLM entry: its token card plus unit rates."""
@@ -656,10 +750,22 @@ def _media_card(key: str, entry: Mapping[str, Any], label: str) -> MediaRateCard
             rates[card_field] = None
             continue
         rates[card_field] = float(value)
+    for source_field, card_field in _EXTENDED_MEDIA_RATE_FIELDS:
+        rates[card_field] = _positive_media_rate(entry.get(source_field))
+    (
+        per_second_by_tier,
+        per_image_by_tier,
+        per_video_clip,
+        per_video_clip_by_tier,
+    ) = _media_tier_rates(entry)
     card = MediaRateCard(
         source=SOURCE_LITELLM,
         tokens=_rate_card(key, entry, label),
         tier_label=f"{label} ({key})",
+        per_second_by_tier=per_second_by_tier,
+        per_image_by_tier=per_image_by_tier,
+        per_video_clip=per_video_clip,
+        per_video_clip_by_tier=per_video_clip_by_tier,
         **rates,
     )
     return None if card.is_empty else card

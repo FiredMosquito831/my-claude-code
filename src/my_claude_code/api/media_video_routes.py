@@ -41,7 +41,12 @@ from my_claude_code.application.media.request import (
     MediaResponse,
     MediaUpload,
 )
-from my_claude_code.application.media_cost import MediaUsage
+from my_claude_code.application.media_cost import (
+    MediaUsage,
+    normalize_video_resolution_tier,
+    reported_audio_tokens,
+    reported_image_tokens,
+)
 from my_claude_code.application.ports import RequestRuntimeLease
 from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_VIDEO_CONTENT,
@@ -531,7 +536,10 @@ async def _video_cost(
     if pricing is None:
         return None
     usage = _job_usage(job)
+    audio_in, audio_out = reported_audio_tokens(usage)
+    image_in, image_out = reported_image_tokens(usage)
     operation = str(job.get("operation") or MEDIA_OPERATION_VIDEO_CREATE)
+    resolution_tier = normalize_video_resolution_tier(job.get("size"))
     cost_usd, cost_source = await asyncio.to_thread(
         price_media_row,
         pricing,
@@ -541,7 +549,14 @@ async def _video_cost(
             operation=operation,
             tokens_in=_usage_count(usage, "input_tokens", "prompt_tokens"),
             tokens_out=_usage_count(usage, "output_tokens", "completion_tokens"),
+            input_audio_tokens=audio_in,
+            output_audio_tokens=audio_out,
+            input_image_tokens=image_in,
+            output_image_tokens=image_out,
             output_video_seconds=seconds,
+            resolution_tier=resolution_tier,
+            video_clips_out=1,
+            requests=1.0,
         ),
         reported_usd(usage),
     )

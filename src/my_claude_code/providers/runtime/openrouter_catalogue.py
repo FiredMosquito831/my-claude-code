@@ -46,23 +46,27 @@ reasons, never stored as another host's parameter list.
 
 import asyncio
 import json
+import math
 import threading
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 import httpx
 from loguru import logger
 
+from my_claude_code.application.media_cost import MediaRateCard
 from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.application.openrouter_live import (
     LIVE_MATCH_BARE,
     LIVE_MATCH_BARE_TAGGED,
     LIVE_MATCH_EXACT,
     LIVE_MATCH_TAG_STRIPPED,
+    LIVE_SOURCE,
     LiveCatalogue,
     LiveModel,
 )
@@ -289,6 +293,34 @@ def live_model_from_row(row: Any) -> LiveModel | None:
         return None
 
 
+def _positive_unit_price(value: Any) -> float | None:
+    """One OpenRouter media price as strictly positive USD per single unit.
+
+    OpenRouter publishes ``pricing.audio``, ``pricing.audio_output``,
+    ``pricing.input_audio_cache``, ``pricing.image_output``,
+    ``pricing.image_token``, and ``pricing.request`` as decimal strings already
+    in USD per single unit (token or request) -- NEVER multiplied by ``1e6``.
+    ``0``, negative, ``bool``, NaN, inf, and unreadable values return ``None``
+    (IV.16: unknown != 0).
+    """
+
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            amount = Decimal(value.strip())
+        except InvalidOperation:
+            return None
+    elif isinstance(value, int | float):
+        amount = Decimal(str(value))
+    else:
+        return None
+    if not amount.is_finite() or amount <= 0:
+        return None
+    number = float(amount)
+    return number if math.isfinite(number) and number > 0 else None
+
+
 def _facts(row: Mapping[str, Any], slug: str, info: ProviderModelInfo) -> LiveModel:
     published = published_parameters_from_row(row)
     declared = info.declared
@@ -329,6 +361,12 @@ def _facts(row: Mapping[str, Any], slug: str, info: ProviderModelInfo) -> LiveMo
         reasoning_price=listed_price_per_million(rates.get("internal_reasoning")),
         supported_parameters=published,
         supported_voices=_voices_from_row(row),
+        input_audio_price=_positive_unit_price(rates.get("audio")),
+        output_audio_price=_positive_unit_price(rates.get("audio_output")),
+        input_audio_cache_price=_positive_unit_price(rates.get("input_audio_cache")),
+        image_output_token_price=_positive_unit_price(rates.get("image_output")),
+        image_token_price=_positive_unit_price(rates.get("image_token")),
+        request_price=_positive_unit_price(rates.get("request")),
     )
 
 
@@ -538,6 +576,50 @@ def openrouter_live_write_1h_price(
     )
 
 
+def openrouter_live_media_card(
+    provider_id: str, model_id: str, path: Path | None = None
+) -> MediaRateCard | None:
+    """OpenRouter's verified media rate card, strictly for ``open_router`` exact slug.
+
+    Per ``Q8``/``MM-3`` discipline, returns ``None`` for every provider other
+    than ``open_router`` and for non-exact or ambiguous slug matches. Only
+    unambiguous single-unit keys are mapped:
+
+    * ``pricing.audio`` -> ``input_audio_price`` (USD / input audio token)
+    * ``pricing.audio_output`` -> ``output_audio_price`` (USD / output audio token)
+    * ``pricing.image_output`` -> ``output_image_token_price`` (USD / output image token)
+    * ``pricing.request`` -> ``per_request`` (USD / request)
+
+    ``pricing.image`` (mixed per-token vs per-image across cached rows) and
+    ``pricing.image_token`` (mixed input vs output direction) are never billed.
+    """
+
+    if provider_id != OPENROUTER_PROVIDER_ID:
+        return None
+    cache_path = path if path is not None else openrouter_live_cache_path()
+    stored = _stored_generation(cache_path)
+    if stored is None or not stored.index:
+        return None
+    found = match_live_model(stored.index, provider_id, model_id)
+    if (
+        found is None
+        or not found.own_list
+        or found.match != LIVE_MATCH_EXACT
+        or len(found.slugs) != 1
+        or found.slugs[0].strip().lower() != model_id.strip().lower()
+    ):
+        return None
+    card = MediaRateCard(
+        source=LIVE_SOURCE,
+        tier_label=f"{LIVE_MATCH_EXACT} ({found.slugs[0]})",
+        input_audio_price=found.input_audio_price,
+        output_audio_price=found.output_audio_price,
+        output_image_token_price=found.image_output_token_price,
+        per_request=found.request_price,
+    )
+    return None if card.is_empty else card
+
+
 def openrouter_live_is_due(settings: Settings, path: Path) -> bool:
     """Whether the sweep should fetch: on, and the file absent or past its TTL."""
 
@@ -744,6 +826,7 @@ __all__ = [
     "openrouter_live_catalogue",
     "openrouter_live_enabled",
     "openrouter_live_is_due",
+    "openrouter_live_media_card",
     "openrouter_live_refresh_status",
     "openrouter_live_rows",
     "openrouter_live_write_1h_price",
