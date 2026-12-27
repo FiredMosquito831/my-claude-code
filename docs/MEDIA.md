@@ -427,6 +427,12 @@ operation = client.operations.get(operation)  # ask again until operation.done
   rail moves on to the next model (the first image may still be billed). It applies to
   Gemini-shaped image requests, the only answers MCC must download itself; OpenAI clients get
   the URL as the provider sent it, and an accepted video job is never resubmitted.
+- **`MEDIA_RETRY_AMBIGUOUS_POST`** (8.97.0, default off; Limits & Resilience). Off (default):
+  MCC does not auto-retry ambiguous post-send `5xx` (`500`, `502`, `503`, `504`) or
+  read/write/protocol failures on paid media generation `POST` requests, avoiding double-billing
+  while still retrying pre-connect errors (`ConnectError`, `ConnectTimeout`, `PoolTimeout`),
+  `429` rate limits, and idempotent `GET`/`DELETE` polls. On: restore retrying all transient
+  failures.
 
 **Gemini on the Speech and Transcription rails (7.66.0).** Gemini's OpenAI-compatible layer has no
 speech or transcription endpoint, so a Gemini model on these rails is called through Gemini's own

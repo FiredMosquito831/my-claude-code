@@ -2679,6 +2679,22 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         ),
     ),
     ConfigFieldSpec(
+        "MEDIA_RETRY_AMBIGUOUS_POST",
+        "Retry ambiguous media generation POSTs",
+        "deadlines",
+        "boolean",
+        settings_attr="media_retry_ambiguous_post",
+        default="false",
+        affects_providers=False,
+        description=(
+            "Off (default): do not auto-retry ambiguous post-send 5xx (500, "
+            "502, 503, 504) or read/protocol timeout failures on paid media "
+            "generation POST requests, preventing double-billing while still "
+            "retrying pre-connect errors, 429 rate limits, and idempotent "
+            "GET/DELETE polls. On: restore retrying all transient errors."
+        ),
+    ),
+    ConfigFieldSpec(
         "FALLBACK_END_CLEANLY_AFTER_COMMIT",
         "End a dead stream as a message, not an error",
         "deadlines",

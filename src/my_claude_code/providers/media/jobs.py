@@ -42,6 +42,7 @@ from my_claude_code.core.failures import (
     failure_kind,
     find_execution_failure,
 )
+from my_claude_code.core.openai_videos import parse_job
 from my_claude_code.providers.credential_rotation import CredentialRotationState
 from my_claude_code.providers.failure_policy import classify_provider_failure
 from my_claude_code.providers.http import maybe_await_aclose
@@ -51,7 +52,7 @@ from .download import (
     is_same_origin,
     validate_media_download_url_async,
 )
-from .leaf import MediaLeaf
+from .leaf import MediaLeaf, validate_optional_job_url
 
 #: Upstream response headers carried onto a buffered answer (never auth).
 _KEPT_HEADERS = ("content-type", "x-request-id", "request-id")
@@ -165,21 +166,65 @@ class PinnedMediaClient:
         request_id: str,
         query: Mapping[str, str] | None = None,
         job_dialect: str | None = None,
+        poll_url: str | None = None,
     ) -> MediaResponse:
-        surface = self._surface(operation, job_dialect=job_dialect)
-        url, params = self._target(surface, upstream_id, query)
-        method = "DELETE" if operation == MEDIA_OPERATION_VIDEO_DELETE else "GET"
+        if operation == MEDIA_OPERATION_VIDEO_RETRIEVE and poll_url:
+            try:
+                await validate_media_download_url_async(
+                    poll_url,
+                    trusted_origin=self._leaf.config.base_url,
+                    resolve_host=self._leaf.resolve_host,
+                )
+            except MediaDownloadBlockedError as error:
+                raise ExecutionFailure(
+                    kind=FailureKind.UPSTREAM,
+                    status_code=502,
+                    message=f"{self._leaf.provider_id} media download blocked: {error}",
+                    retryable=False,
+                ) from error
+            url = poll_url
+            params: dict[str, str] = {}
+            auth = is_same_origin(poll_url, self._leaf.config.base_url)
+            auth_header = (
+                self._job_auth_header(job_dialect=job_dialect) if auth else None
+            )
+            method = "GET"
+        else:
+            surface = self._surface(operation, job_dialect=job_dialect)
+            url, params = self._target(surface, upstream_id, query)
+            auth = True
+            auth_header = surface.auth_header
+            method = "DELETE" if operation == MEDIA_OPERATION_VIDEO_DELETE else "GET"
         async with self._leaf.rate_limiter.concurrency_slot():
             response = await self._send(
                 method,
                 url,
-                auth=True,
+                auth=auth,
                 stream=False,
                 params=params,
                 model=model,
                 request_id=request_id,
-                auth_header=surface.auth_header,
+                auth_header=auth_header,
             )
+        validated_poll_url: str | None = None
+        validated_content_url: str | None = None
+        if operation == MEDIA_OPERATION_VIDEO_RETRIEVE:
+            parsed = parse_job(response.content)
+            if parsed is not None:
+                validated_poll_url = await validate_optional_job_url(
+                    parsed.poll_url,
+                    trusted_origin=self._leaf.config.base_url,
+                    resolve_host=self._leaf.resolve_host,
+                    provider_id=self._leaf.provider_id,
+                    field="poll_url",
+                )
+                validated_content_url = await validate_optional_job_url(
+                    parsed.content_url,
+                    trusted_origin=self._leaf.config.base_url,
+                    resolve_host=self._leaf.resolve_host,
+                    provider_id=self._leaf.provider_id,
+                    field="content_url",
+                )
         return MediaResponse(
             status_code=response.status_code,
             content_type=response.headers.get("content-type", "application/json"),
@@ -189,6 +234,8 @@ class PinnedMediaClient:
                 for name in _KEPT_HEADERS
                 if name in response.headers
             },
+            poll_url=validated_poll_url,
+            content_url=validated_content_url,
         )
 
     async def download(

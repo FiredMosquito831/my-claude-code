@@ -59,7 +59,8 @@ def test_provider_catalog_declares_expected_ocr_surfaces() -> None:
     assert mistral.path == "ocr"
     assert gemini is not None and gemini.shape == MEDIA_SHAPE_GEMINI_NATIVE_OCR
     assert gemini.auth_header == "x-goog-api-key"
-    assert openai is not None and openai.shape == MEDIA_SHAPE_VISION_OCR_CHAT
+    # 8.97.0 (Q2=(a)): Codex OAuth base does not serve /chat/completions OCR.
+    assert openai is None
     assert open_router is not None and open_router.shape == MEDIA_SHAPE_VISION_OCR_CHAT
     assert vibe is None
 

@@ -4,6 +4,7 @@ Rung 4 capability promotion, and ``/v1/images/variations`` + ``/v1/videos/edits`
 
 import asyncio
 import base64
+import dataclasses
 import json
 import sqlite3
 from pathlib import Path
@@ -40,8 +41,10 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_SHAPE_OPENAI_VIDEOS,
     MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
     effective_surfaces_for,
+    image_variation_surface,
     job_path,
 )
+from my_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from my_claude_code.config.provider_registry import get_provider_registry
 from my_claude_code.config.reasoning import ReasoningPreference
 from my_claude_code.config.settings import Settings
@@ -302,9 +305,11 @@ def test_job_path_slash_preservation_and_effective_surfaces_fallback() -> None:
     openai_desc = provider_reg.all_descriptors().get("openai")
     or_desc = provider_reg.all_descriptors().get("open_router")
     assert openai_desc is not None and or_desc is not None
+    # 8.97.0 (Q2=(a)): Codex OAuth base no longer declares /images/variations.
+    assert openai_desc.media_surfaces == ()
     assert (
         effective_surfaces_for(
-            openai_desc.media_surfaces, MEDIA_OPERATION_IMAGE_VARIATION
+            (image_variation_surface(),), MEDIA_OPERATION_IMAGE_VARIATION
         )[0].path
         == "images/variations"
     )
@@ -722,6 +727,17 @@ def test_gemini_native_image_imagen_and_veo_lro_e2e(
 def test_images_variations_and_videos_edits_endpoints_e2e(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    # 8.97.0 (Q2=(a)): mount image_variation_surface on a test descriptor since
+    # built-in openai (Codex OAuth base) declares no media surfaces.
+    assert PROVIDER_CATALOG["openai"].media_surfaces == ()
+    monkeypatch.setitem(
+        PROVIDER_CATALOG,
+        "openai",
+        dataclasses.replace(
+            PROVIDER_CATALOG["openai"],
+            media_surfaces=(image_variation_surface(),),
+        ),
+    )
     settings_openai = _make_settings(
         monkeypatch,
         tmp_path,

@@ -260,6 +260,9 @@ class MediaResponse:
     #: Wire surface key/shape and resolution source that served this response.
     media_surface: str | None = None
     media_surface_source: str | None = None
+    #: Server-side SSRF-validated async job URLs (never returned to clients).
+    poll_url: str | None = None
+    content_url: str | None = None
 
 
 #: What a media provider yields: one buffered response, or raw stream frames.

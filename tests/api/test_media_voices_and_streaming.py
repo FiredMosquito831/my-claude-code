@@ -1,5 +1,6 @@
 """Tests for PR-M6 (PR 30): ``GET /v1/audio/voices`` and chunked audio speech streaming."""
 
+import dataclasses
 import json
 import sqlite3
 from collections.abc import AsyncIterator
@@ -14,7 +15,9 @@ from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.config.media_surfaces import (
     GEMINI_TTS_VOICES,
     OPENAI_TTS_VOICES,
+    speech_surface,
 )
+from my_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from my_claude_code.config.settings import Settings
 from my_claude_code.core import request_log
 from my_claude_code.providers.media.registry import MediaRegistry
@@ -60,6 +63,17 @@ def _rows(tmp_path: Path) -> list[dict[str, Any]]:
 def test_audio_voices_endpoint_auth_probes_and_filters(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    # 8.97.0 (Q2=(a)): Codex OAuth base declares no built-in speech surface;
+    # mount a synthetic speech surface to verify /v1/audio/voices filtering.
+    assert PROVIDER_CATALOG["openai"].media_surfaces == ()
+    monkeypatch.setitem(
+        PROVIDER_CATALOG,
+        "openai",
+        dataclasses.replace(
+            PROVIDER_CATALOG["openai"],
+            media_surfaces=(speech_surface(stream=True, voices=OPENAI_TTS_VOICES),),
+        ),
+    )
     settings = _settings(monkeypatch, tmp_path)
     with TestClient(create_test_app(settings)) as client:
         assert client.get("/v1/audio/voices").status_code == 401
@@ -194,6 +208,17 @@ def test_speech_streaming_sse_and_raw_audio_chunked(
             headers={"content-type": "audio/mpeg"},
         )
 
+    # 8.97.0 (Q2=(a)): mount a synthetic streaming speech surface on the test
+    # descriptor because built-in openai (Codex OAuth) declares none.
+    assert PROVIDER_CATALOG["openai"].media_surfaces == ()
+    monkeypatch.setitem(
+        PROVIDER_CATALOG,
+        "openai",
+        dataclasses.replace(
+            PROVIDER_CATALOG["openai"],
+            media_surfaces=(speech_surface(stream=True, voices=OPENAI_TTS_VOICES),),
+        ),
+    )
     settings = _settings(
         monkeypatch,
         tmp_path,

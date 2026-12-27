@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import dataclasses
 import io
 import json
 import sqlite3
@@ -23,7 +24,10 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_TRANSLATE,
     MEDIA_SHAPE_GEMINI_TRANSLATE,
     MEDIA_SHAPE_NIM_RIVA_GRPC,
+    image_generation_surface,
+    speech_surface,
     surface_for,
+    transcription_surface,
 )
 from my_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from my_claude_code.config.settings import Settings
@@ -358,11 +362,29 @@ def test_gemini_translate_request_and_off_loop_e2e(
 def test_cloudflare_and_huggingface_surfaces_and_account_base_url(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    for provider_id in ("cloudflare", "huggingface"):
-        surfaces = PROVIDER_CATALOG[provider_id].media_surfaces
-        assert surface_for(surfaces, MEDIA_OPERATION_IMAGE_GENERATE) is not None
-        assert surface_for(surfaces, MEDIA_OPERATION_SPEECH) is not None
-        assert surface_for(surfaces, MEDIA_OPERATION_TRANSCRIBE) is not None
+    # 8.97.0 (Q2=(a)): Cloudflare Workers AI /ai/v1/ exposes no OpenAI media
+    # routes; Hugging Face keeps confirmed audio surfaces and drops unverified
+    # /v1/images/generations.
+    assert PROVIDER_CATALOG["cloudflare"].media_surfaces == ()
+    hf_surfaces = PROVIDER_CATALOG["huggingface"].media_surfaces
+    assert surface_for(hf_surfaces, MEDIA_OPERATION_IMAGE_GENERATE) is None
+    assert surface_for(hf_surfaces, MEDIA_OPERATION_SPEECH) is not None
+    assert surface_for(hf_surfaces, MEDIA_OPERATION_TRANSCRIBE) is not None
+
+    # Mount synthetic surfaces on Cloudflare for this test only to keep verifying
+    # MediaRegistry's account-scoped /accounts/{id}/ai/v1 URL composition.
+    monkeypatch.setitem(
+        PROVIDER_CATALOG,
+        "cloudflare",
+        dataclasses.replace(
+            PROVIDER_CATALOG["cloudflare"],
+            media_surfaces=(
+                image_generation_surface(),
+                speech_surface(),
+                transcription_surface(),
+            ),
+        ),
+    )
 
     # Cloudflare account-scoped URL resolution in MediaRegistry.resolve
     settings_cf = _settings(
@@ -409,7 +431,8 @@ def test_cloudflare_and_huggingface_surfaces_and_account_base_url(
         f"/client/v4/accounts/{CF_ACCOUNT}/ai/v1/audio/transcriptions",
     ]
 
-    # HuggingFace routing
+    # HuggingFace routing: unverified image route is skipped; confirmed audio
+    # speech and transcription routes stay active.
     seen.clear()
     settings_hf = _settings(
         monkeypatch,
@@ -422,7 +445,7 @@ def test_cloudflare_and_huggingface_surfaces_and_account_base_url(
     with TestClient(create_test_app(settings_hf, media=hf_registry)) as client:
         assert (
             client.post("/v1/images/generations", json={"prompt": "cat"}).status_code
-            == 200
+            != 200
         )
         assert client.post("/v1/audio/speech", json={"input": "hi"}).status_code == 200
         assert (
@@ -433,7 +456,6 @@ def test_cloudflare_and_huggingface_surfaces_and_account_base_url(
             == 200
         )
     assert [req.url.path for req in seen] == [
-        "/v1/images/generations",
         "/v1/audio/speech",
         "/v1/audio/transcriptions",
     ]
