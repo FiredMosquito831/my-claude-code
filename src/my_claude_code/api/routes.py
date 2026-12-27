@@ -21,6 +21,10 @@ from my_claude_code.core.openai_chat_completions import OpenAIChatCompletionRequ
 from my_claude_code.core.openai_responses import OpenAIResponsesRequest
 from my_claude_code.core.trace import trace_event
 
+from .chat_attachment_fallback import (
+    maybe_rewrite_chat_completion_attachments,
+    maybe_rewrite_messages_attachments,
+)
 from .dependencies import (
     get_services,
     get_settings,
@@ -84,6 +88,9 @@ async def _create_messages_response(
         # describe adapter and ``build_capture`` find the same singleton
         # without constructing anything.
         await try_store_from_settings_off_loop(lease.settings)
+        request_data = await maybe_rewrite_messages_attachments(
+            services, lease.settings, request_data, request_id=request_id
+        )
         handler = MessagesHandler(
             lease.settings,
             provider_resolver=_provider_resolver(lease),
@@ -161,6 +168,9 @@ async def _create_chat_completion_response(
         # Resolve the request log off the loop, as ``_create_messages_response``
         # does: the first request constructs the store and must not do it here.
         await try_store_from_settings_off_loop(lease.settings)
+        request_data = await maybe_rewrite_chat_completion_attachments(
+            services, lease.settings, request_data, request_id=request_id
+        )
         handler = ChatCompletionsHandler(
             lease.settings,
             provider_resolver=_provider_resolver(lease),

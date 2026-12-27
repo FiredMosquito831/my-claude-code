@@ -35,19 +35,25 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
     MEDIA_OPERATION_VIDEO_CREATE,
     MEDIA_OPERATION_VIDEO_EDIT,
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
+    MEDIA_SHAPE_ELEVENLABS_SFX,
     MEDIA_SHAPE_GEMINI_NATIVE_OCR,
     MEDIA_SHAPE_GEMINI_TRANSCRIBE,
     MEDIA_SHAPE_GEMINI_TRANSLATE,
     MEDIA_SHAPE_GEMINI_TTS,
+    MEDIA_SHAPE_MINIMAX_MUSIC,
     MEDIA_SHAPE_MISTRAL_IMAGE_TOOL,
     MEDIA_SHAPE_MISTRAL_OCR,
+    MEDIA_SHAPE_OPENAI_AUDIO_GEN,
+    MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
     MEDIA_SHAPE_VISION_OCR_CHAT,
     MediaSurface,
 )
@@ -91,6 +97,8 @@ _CAPABILITY_OPERATIONS: frozenset[str] = frozenset(
         MEDIA_OPERATION_TRANSCRIBE,
         MEDIA_OPERATION_TRANSLATE,
         MEDIA_OPERATION_OCR,
+        MEDIA_OPERATION_MUSIC_GENERATE,
+        MEDIA_OPERATION_SFX_GENERATE,
     }
 )
 
@@ -103,6 +111,8 @@ _SYNC_OPERATIONS: frozenset[str] = frozenset(
         MEDIA_OPERATION_TRANSCRIBE,
         MEDIA_OPERATION_TRANSLATE,
         MEDIA_OPERATION_OCR,
+        MEDIA_OPERATION_MUSIC_GENERATE,
+        MEDIA_OPERATION_SFX_GENERATE,
     }
 )
 
@@ -174,6 +184,30 @@ _WORD_TO_OPERATIONS: Mapping[str, frozenset[str]] = {
         frozenset({MEDIA_OPERATION_OCR}),
     ),
     **dict.fromkeys(
+        (
+            "music",
+            "music_generation",
+            "music-generation",
+            "audio_gen",
+            "audio-gen",
+            "audio/generations",
+            "text-to-music",
+            "text-to-audio",
+        ),
+        frozenset({MEDIA_OPERATION_MUSIC_GENERATE}),
+    ),
+    **dict.fromkeys(
+        (
+            "sfx",
+            "sound_effects",
+            "sound-effects",
+            "sound_generation",
+            "sound-generation",
+            "audio/sound-effects",
+        ),
+        frozenset({MEDIA_OPERATION_SFX_GENERATE}),
+    ),
+    **dict.fromkeys(
         ("audio",),
         frozenset({MEDIA_OPERATION_SPEECH, MEDIA_OPERATION_TRANSCRIBE}),
     ),
@@ -197,6 +231,10 @@ _JSON_ONLY_SHAPES: frozenset[str] = frozenset(
         MEDIA_SHAPE_MISTRAL_OCR,
         MEDIA_SHAPE_GEMINI_NATIVE_OCR,
         MEDIA_SHAPE_VISION_OCR_CHAT,
+        MEDIA_SHAPE_OPENAI_AUDIO_GEN,
+        MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
+        MEDIA_SHAPE_ELEVENLABS_SFX,
+        MEDIA_SHAPE_MINIMAX_MUSIC,
     }
 )
 _MULTIPART_OPERATIONS: frozenset[str] = frozenset(

@@ -4558,6 +4558,11 @@ Unlike everything else on this page, a pause is written the moment you click it:
 | `MODEL_OCR` | the OCR rail's model: `POST /v1/ocr` routes here ([Media routing](MEDIA.md)) |
 | `MODEL_OCR_FALLBACKS` | the OCR rail's fallback chain |
 | `MODEL_OCR_PAUSED` | paused entries on the OCR rail |
+| `MODEL_AUDIO_GEN` | the Music / SFX rail's model: `POST /v1/audio/generations` and `/v1/audio/sound-effects` route here ([Media routing](MEDIA.md)) |
+| `MODEL_AUDIO_GEN_FALLBACKS` | the Music / SFX rail's fallback chain |
+| `MODEL_AUDIO_GEN_PAUSED` | paused entries on the Music / SFX rail |
+| `CHAT_AUDIO_FALLBACK_MODE` | opt-in chat inline audio fallback (`off` default, or `asr` to transcribe via `MODEL_ASR` on non-native models) |
+| `CHAT_PDF_FALLBACK_MODE` | opt-in chat inline PDF fallback (`off` default, or `ocr` to extract via `MODEL_OCR` on non-native models) |
 | `MEDIA_FALLBACK_ON_UNDOWNLOADABLE` | off by default; on, a generated image MCC cannot download (Gemini-shaped requests) is retried on the next model on the Image rail ([Media routing](MEDIA.md)) |
 | `MEDIA_RETRY_AMBIGUOUS_POST` | off by default (8.97.0); off stops auto-retrying ambiguous post-send `5xx` (`500`, `502`, `503`, `504`) or read/write/protocol failures on paid media generation `POST` requests while keeping pre-connect, `429`, and idempotent `GET`/`DELETE` retries ([Media routing](MEDIA.md)) |
 | `MEDIA_UPLOAD_MAX_MB` | the largest file a media request may upload, in MB (7.95.0; *Media uploads* card under the rails). `0` (default) sets no limit of MCC's own; above `0` a larger file is refused with `413` before any provider is asked ([Media routing](MEDIA.md#which-providers-can-serve-it)) |

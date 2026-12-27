@@ -35,7 +35,9 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
@@ -127,6 +129,8 @@ _OPERATION_PROBE_FIELDS: dict[str, tuple[str, ...]] = {
     MEDIA_OPERATION_VIDEO_CREATE: ("size", "aspect_ratio", "seconds"),
     MEDIA_OPERATION_VIDEO_EDIT: ("size", "aspect_ratio"),
     MEDIA_OPERATION_OCR: ("output_format",),
+    MEDIA_OPERATION_MUSIC_GENERATE: ("duration_seconds", "output_format"),
+    MEDIA_OPERATION_SFX_GENERATE: ("duration_seconds", "output_format"),
 }
 
 _SENSITIVE_TOKEN_RE = re.compile(

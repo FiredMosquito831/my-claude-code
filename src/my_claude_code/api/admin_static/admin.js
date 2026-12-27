@@ -12010,6 +12010,7 @@ const GS_FALLBACK_KEYS = [
   "MODEL_ASR_FALLBACKS",
   "MODEL_VIDEO_FALLBACKS",
   "MODEL_OCR_FALLBACKS",
+  "MODEL_AUDIO_GEN_FALLBACKS",
 ];
 
 const GS_REASONING_KEYS = [
@@ -12112,13 +12113,13 @@ const GET_STARTED_STATUS = {
     };
   },
   mediaTools(snap) {
-    const rails = ["MODEL_IMAGE", "MODEL_TTS", "MODEL_ASR", "MODEL_VIDEO", "MODEL_OCR"].filter(
+    const rails = ["MODEL_IMAGE", "MODEL_TTS", "MODEL_ASR", "MODEL_VIDEO", "MODEL_OCR", "MODEL_AUDIO_GEN"].filter(
       (key) => gsValue(snap, key).trim() !== "",
     );
     const agents = gsChainIds(gsValue(snap, "MCP_MEDIA_APPS")).length;
     return {
       state: rails.length ? "in_use" : "not_set_up",
-      text: `${rails.length} of 5 rails`,
+      text: `${rails.length} of 6 rails`,
       detail: agents
         ? `Tools in ${agents} ${agents === 1 ? "agent" : "agents"}`
         : "No agent has the media server yet",
@@ -12921,6 +12922,7 @@ const ROUTE_PAUSE_KEY = new Map([
   ["MODEL_ASR", "MODEL_ASR_PAUSED"],
   ["MODEL_VIDEO", "MODEL_VIDEO_PAUSED"],
   ["MODEL_OCR", "MODEL_OCR_PAUSED"],
+  ["MODEL_AUDIO_GEN", "MODEL_AUDIO_GEN_PAUSED"],
 ]);
 
 /* The media rails (7.60.0+), drawn after the vision adapter: one entry per
@@ -12984,6 +12986,17 @@ const MEDIA_RAILS = [
       "Serves POST /v1/ocr (unified document and image OCR). Dedicated OCR " +
       "endpoints (Mistral OCR, Gemini native OCR) answer directly, and OpenAI / " +
       "OpenRouter vision-chat fallbacks convert document or image inputs cleanly.",
+  },
+  {
+    modelKey: "MODEL_AUDIO_GEN",
+    chainKey: "MODEL_AUDIO_GEN_FALLBACKS",
+    tier: "audio_gen",
+    title: "Music / SFX rail",
+    mcpTools: [],
+    note:
+      "Serves POST /v1/audio/generations (music) and POST /v1/audio/sound-effects " +
+      "(SFX). Supports OpenAI-style, OpenRouter audio, ElevenLabs SFX and MiniMax " +
+      "music shapes, normalizing binary, JSON, and URL audio answers safely.",
   },
 ];
 
@@ -14356,7 +14369,9 @@ function renderModelRouting(fields, allFields) {
     media.appendChild(rail);
     // 7.99.0 (the user's 2026-10-18 12:53 amendment): below the rail, how a
     // coding agent reaches it. Shown only: nothing routed or sent changes.
-    media.appendChild(mcpMediaRailNote(spec));
+    if (Array.isArray(spec.mcpTools) && spec.mcpTools.length) {
+      media.appendChild(mcpMediaRailNote(spec));
+    }
     wrap.appendChild(media);
   });
 
@@ -43591,6 +43606,12 @@ function mediaTurnChip(row) {
   if (operation === "ocr") {
     return answered || row.output_chars ? "ocr" : "ocr request";
   }
+  if (operation === "music_generate") {
+    return answered ? `music${seconds(row.output_audio_seconds)}` : "music request";
+  }
+  if (operation === "sfx_generate") {
+    return answered ? `sfx${seconds(row.output_audio_seconds)}` : "sfx request";
+  }
   return "media request";
 }
 
@@ -52717,7 +52738,7 @@ function renderMediaModels(data) {
   if (!rows.length) {
     modelsHost.appendChild(
       mediaEmpty(
-        "No model is on a media rail. Set MODEL_IMAGE, MODEL_TTS, MODEL_ASR, MODEL_VIDEO or MODEL_OCR on Model Config.",
+        "No model is on a media rail. Set MODEL_IMAGE, MODEL_TTS, MODEL_ASR, MODEL_VIDEO, MODEL_OCR or MODEL_AUDIO_GEN on Model Config.",
       ),
     );
   } else {

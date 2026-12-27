@@ -287,6 +287,25 @@ KIND_WORDS: Mapping[str, frozenset[str]] = {
     ),
     **dict.fromkeys(
         (
+            "music",
+            "music_generation",
+            "music-generation",
+            "audio_gen",
+            "audio-gen",
+            "audio/generations",
+            "text-to-music",
+            "text-to-audio",
+            "sfx",
+            "sound_effects",
+            "sound-effects",
+            "sound_generation",
+            "sound-generation",
+            "audio/sound-effects",
+        ),
+        frozenset({MediaRail.AUDIO_GEN.value}),
+    ),
+    **dict.fromkeys(
+        (
             "moderation",
             "moderations",
             "classification",
@@ -302,7 +321,6 @@ KIND_WORDS: Mapping[str, frozenset[str]] = {
     **dict.fromkeys(
         (
             "extraction",
-            "music",
             "evaluation",
             "search",
             "guardrail",
@@ -440,6 +458,13 @@ def kinds_from_modalities(modalities: DeclaredModalities) -> frozenset[str]:
         kinds.add(MediaRail.VIDEO.value)
     if "ocr" in outputs:
         kinds.add(MediaRail.OCR.value)
+    if (
+        "music" in outputs
+        or "sfx" in outputs
+        or "sound_effects" in outputs
+        or "audio_gen" in outputs
+    ):
+        kinds.add(MediaRail.AUDIO_GEN.value)
     for non_rail in NON_RAIL_KIND_LABELS:
         if non_rail in outputs:
             kinds.add(non_rail)
@@ -671,6 +696,10 @@ LIVE_KIND_MODALITY_WORDS = frozenset(
         "reranking",
         "realtime",
         "ocr",
+        "music",
+        "sfx",
+        "sound_effects",
+        "audio_gen",
         "moderation",
         "moderations",
         "decision",
