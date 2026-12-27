@@ -541,11 +541,16 @@ def test_job_row_has_no_secret_or_url(monkeypatch, tmp_path) -> None:
         assert "or-job-u" not in text
         assert "https://" not in text
     (job,) = _jobs(tmp_path)
-    values = [str(value) for value in dict(job).values()]
-    for value in values:
-        assert OR_KEY not in value
-        assert "https://" not in value
-        assert "http://" not in value
+    for column, value in dict(job).items():
+        text = str(value)
+        assert OR_KEY not in text
+        assert url not in text
+        # 8.97.0 (M-25): validated server-side poll_url is persisted in its own
+        # column; signed result URLs and secrets still never touch the row.
+        if column != "poll_url":
+            assert "https://" not in text
+            assert "http://" not in text
+    assert job["poll_url"] == "https://openrouter.ai/api/v1/videos/or-job-u"
 
 
 # ---------------------------------------------------------------- content

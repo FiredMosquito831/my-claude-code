@@ -1,6 +1,7 @@
 """MM-1 tests: media metadata wiring parity, OpenRouter voices, chat-param filter."""
 
 import ast
+import dataclasses
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -470,6 +471,18 @@ def test_gemini_and_openai_voices_come_from_surface_voices_without_hardcoding(
             if "provider_id" in text and ('"gemini"' in text or '"openai"' in text):
                 offenders.append(text)
     assert offenders == []
+    # 8.97.0 (Q2=(a)): built-in openai (Codex OAuth base) declares no media
+    # surfaces; mount a synthetic speech surface here to verify surface-driven
+    # voice listing without hardcoding.
+    assert PROVIDER_CATALOG["openai"].media_surfaces == ()
+    monkeypatch.setitem(
+        PROVIDER_CATALOG,
+        "openai",
+        dataclasses.replace(
+            PROVIDER_CATALOG["openai"],
+            media_surfaces=(speech_surface(stream=True, voices=OPENAI_TTS_VOICES),),
+        ),
+    )
 
     settings = _base_settings(
         monkeypatch,

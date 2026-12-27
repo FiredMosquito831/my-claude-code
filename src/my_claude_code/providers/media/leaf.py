@@ -36,6 +36,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 import httpx
+from loguru import logger
 
 from my_claude_code.application.media.endpoint_ladder import (
     MediaEndpointCandidate,
@@ -51,6 +52,7 @@ from my_claude_code.application.media.request import (
 from my_claude_code.config.constants import (
     MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
     MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
+    MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
 )
 from my_claude_code.config.credentials import mask_key_label
 from my_claude_code.config.media_overrides import current_media_overrides
@@ -81,6 +83,7 @@ from my_claude_code.config.settings import (
     Settings,
     configured_media_approximate_param_mapping,
     configured_media_param_recovery_mode,
+    configured_media_retry_ambiguous_post,
 )
 from my_claude_code.config.system_proxy import system_proxy_for
 from my_claude_code.core.failures import ExecutionFailure, FailureKind
@@ -155,6 +158,90 @@ _KEPT_HEADERS = ("content-type", "x-request-id", "request-id")
 #: never written. Four kilobytes matches ``ERROR_BODY_RAW_MAX_BYTES`` above the
 #: transport and is what the spec named.
 _MEDIA_REFUSAL_HEAD_BYTES = 4096
+
+
+#: Post-send HTTP statuses where the upstream may already have accepted and
+#: billed a non-idempotent generation POST.
+_AMBIGUOUS_POST_STATUSES: frozenset[int] = frozenset({500, 502, 503, 504})
+
+
+def is_ambiguous_post_error(error: BaseException) -> bool:
+    """Whether ``error`` may arrive after the host already accepted a paid POST."""
+
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in _AMBIGUOUS_POST_STATUSES
+    return isinstance(
+        error,
+        (
+            httpx.ReadTimeout,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteTimeout,
+            httpx.WriteError,
+        ),
+    )
+
+
+def no_ambiguous_post_retry(error: Exception) -> ExecutionFailure | None:
+    """Override for ``execute_with_retry`` blocking retries on ambiguous POSTs.
+
+    Returns a non-retryable ``ExecutionFailure`` only for post-send 5xx
+    (500/502/503/504) or read/write/protocol failures after sending, so the
+    limiter records the try and re-raises the original error without issuing a
+    second billable POST. Pre-connect errors (``ConnectError``,
+    ``ConnectTimeout``, ``PoolTimeout``) and ``429`` return ``None`` and keep
+    existing retry behavior untouched.
+    """
+
+    if not is_ambiguous_post_error(error):
+        return None
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        return ExecutionFailure(
+            kind=FailureKind.UPSTREAM,
+            status_code=status,
+            message=f"Ambiguous media POST error {status}",
+            retryable=False,
+        )
+    return ExecutionFailure(
+        kind=(
+            FailureKind.TIMEOUT
+            if isinstance(error, httpx.TimeoutException)
+            else FailureKind.UPSTREAM
+        ),
+        status_code=502,
+        message=f"Ambiguous media POST transport error ({type(error).__name__})",
+        retryable=False,
+    )
+
+
+async def validate_optional_job_url(
+    url: str | None,
+    *,
+    trusted_origin: str,
+    resolve_host: ResolveHost | None = None,
+    provider_id: str,
+    field: str,
+) -> str | None:
+    """Validate an async job ``poll_url``/``content_url``; drop with warning if unsafe."""
+
+    if not url:
+        return None
+    try:
+        await validate_media_download_url_async(
+            url,
+            trusted_origin=trusted_origin,
+            resolve_host=resolve_host,
+        )
+    except MediaDownloadBlockedError as error:
+        logger.warning(
+            "MEDIA JOB: {} returned blocked {} ({}); ignoring",
+            provider_id,
+            field,
+            error,
+        )
+        return None
+    return url
 
 
 def _host(url: str) -> str:
@@ -256,6 +343,7 @@ class MediaLeaf:
         | None = None,
         param_recovery_mode: str = MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
         approximate_param_mapping: bool = MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
+        retry_ambiguous_post: bool = MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
         settings_getter: Callable[[], Settings] | None = None,
         resolve_host: ResolveHost | None = None,
     ) -> None:
@@ -271,6 +359,7 @@ class MediaLeaf:
         self._endpoint_ladder = endpoint_ladder
         self._param_recovery_mode = param_recovery_mode
         self._approximate_param_mapping = approximate_param_mapping
+        self._retry_ambiguous_post = retry_ambiguous_post
         self._settings_getter = settings_getter
         self._resolve_host = resolve_host
         timeout = httpx.Timeout(
@@ -511,14 +600,19 @@ class MediaLeaf:
             await response.aread()
         return response
 
-    def _recovery_settings(self) -> tuple[str, bool]:
+    def _recovery_settings(self) -> tuple[str, bool, bool]:
         if self._settings_getter is not None:
             settings = self._settings_getter()
             return (
                 configured_media_param_recovery_mode(settings),
                 configured_media_approximate_param_mapping(settings),
+                configured_media_retry_ambiguous_post(settings),
             )
-        return self._param_recovery_mode, self._approximate_param_mapping
+        return (
+            self._param_recovery_mode,
+            self._approximate_param_mapping,
+            self._retry_ambiguous_post,
+        )
 
     async def _execute(
         self, attempt: MediaAttempt, *, request_id: str | None
@@ -569,7 +663,8 @@ class MediaLeaf:
                 f"{self._provider_id} declares no {attempt.request.operation} surface"
             )
 
-        mode, approximate_mapping = self._recovery_settings()
+        mode, approximate_mapping, retry_ambiguous_post = self._recovery_settings()
+        post_retry_override = None if retry_ambiguous_post else no_ambiguous_post_retry
         learned_facts = learned_fact_store().all_facts()
         overrides = current_media_overrides()
         current_attempt, preflight_adaptations = apply_media_preflight(
@@ -652,7 +747,12 @@ class MediaLeaf:
             try:
                 async with self._rate_limiter.concurrency_slot():
                     response = await self._rate_limiter.execute_with_retry(
-                        self._send, url, body, stream, active_surface.auth_header
+                        self._send,
+                        url,
+                        body,
+                        stream,
+                        active_surface.auth_header,
+                        provider_failure_override=post_retry_override,
                     )
             except Exception as error:
                 step = retry_plan_on_media_failure(
@@ -718,11 +818,27 @@ class MediaLeaf:
             finally:
                 body.close()
 
+            validated_poll_url: str | None = None
+            validated_content_url: str | None = None
             if current_attempt.request.operation in (
                 MEDIA_OPERATION_VIDEO_CREATE,
                 MEDIA_OPERATION_VIDEO_EDIT,
             ):
-                self._require_job_id(response)
+                accepted_job = self._require_job_id(response)
+                validated_poll_url = await validate_optional_job_url(
+                    accepted_job.poll_url,
+                    trusted_origin=self._config.base_url,
+                    resolve_host=self._resolve_host,
+                    provider_id=self._provider_id,
+                    field="poll_url",
+                )
+                validated_content_url = await validate_optional_job_url(
+                    accepted_job.content_url,
+                    trusted_origin=self._config.base_url,
+                    resolve_host=self._resolve_host,
+                    provider_id=self._provider_id,
+                    field="content_url",
+                )
             persist_media_recovery_facts(
                 provider_id=self._provider_id,
                 model_id=current_attempt.resolved.provider_model,
@@ -749,6 +865,8 @@ class MediaLeaf:
                 adaptations=all_adaptations,
                 media_surface=used_surface_key,
                 media_surface_source=surface_source,
+                poll_url=validated_poll_url,
+                content_url=validated_content_url,
             )
             if active_surface.shape in (
                 MEDIA_SHAPE_GEMINI_TTS,
@@ -1154,7 +1272,7 @@ class MediaLeaf:
             retryable=False,
         )
 
-    def _require_job_id(self, response: httpx.Response) -> None:
+    def _require_job_id(self, response: httpx.Response):
         """A video create is accepted only when the answer names the job.
 
         A 2xx without a string ``id`` is no job anyone can poll: raised as an
@@ -1172,3 +1290,4 @@ class MediaLeaf:
                 ),
                 retryable=False,
             )
+        return job

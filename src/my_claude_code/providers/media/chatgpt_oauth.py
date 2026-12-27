@@ -36,6 +36,7 @@ from my_claude_code.config.constants import (
     HTTP_CONNECT_TIMEOUT_DEFAULT,
     MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
     MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
+    MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
 )
 from my_claude_code.config.credentials import mask_key_label
 from my_claude_code.config.media_overrides import current_media_overrides
@@ -50,6 +51,7 @@ from my_claude_code.config.settings import (
     Settings,
     configured_media_approximate_param_mapping,
     configured_media_param_recovery_mode,
+    configured_media_retry_ambiguous_post,
 )
 from my_claude_code.config.system_proxy import system_proxy_for
 from my_claude_code.core.chatgpt_oauth_media import (
@@ -99,7 +101,7 @@ from my_claude_code.providers.recovery import learned_fact_store
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .adapters import build_wire_body
-from .leaf import MediaLeaf, surfaces_serve
+from .leaf import MediaLeaf, no_ambiguous_post_retry, surfaces_serve
 from .leases import MediaLeases, leased_stream
 from .recovery import apply_media_preflight
 
@@ -136,6 +138,7 @@ class ChatGPTOAuthMediaNode:
         | None = None,
         param_recovery_mode: str = MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
         approximate_param_mapping: bool = MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
+        retry_ambiguous_post: bool = MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
         settings_getter: Callable[[], Settings] | None = None,
     ) -> None:
         self._provider_id = provider_id
@@ -155,6 +158,7 @@ class ChatGPTOAuthMediaNode:
         self._endpoint_ladder = endpoint_ladder
         self._param_recovery_mode = param_recovery_mode
         self._approximate_param_mapping = approximate_param_mapping
+        self._retry_ambiguous_post = retry_ambiguous_post
         self._settings_getter = settings_getter
         connect_timeout = config.http_connect_timeout or HTTP_CONNECT_TIMEOUT_DEFAULT
         timeout = httpx.Timeout(
@@ -231,14 +235,19 @@ class ChatGPTOAuthMediaNode:
         address = system_proxy_for(self._base_url)
         return system_proxy_label(address) if address else self._proxy_label
 
-    def _recovery_settings(self) -> tuple[str, bool]:
+    def _recovery_settings(self) -> tuple[str, bool, bool]:
         if self._settings_getter is not None:
             settings = self._settings_getter()
             return (
                 configured_media_param_recovery_mode(settings),
                 configured_media_approximate_param_mapping(settings),
+                configured_media_retry_ambiguous_post(settings),
             )
-        return self._param_recovery_mode, self._approximate_param_mapping
+        return (
+            self._param_recovery_mode,
+            self._approximate_param_mapping,
+            self._retry_ambiguous_post,
+        )
 
     async def _raise_http_error(
         self, response: httpx.Response, request: httpx.Request
@@ -321,7 +330,8 @@ class ChatGPTOAuthMediaNode:
                 f"{self._provider_id} declares no {attempt.request.operation} surface"
             )
 
-        mode, approximate_mapping = self._recovery_settings()
+        mode, approximate_mapping, retry_ambiguous_post = self._recovery_settings()
+        post_retry_override = None if retry_ambiguous_post else no_ambiguous_post_retry
         learned_facts = learned_fact_store().all_facts()
         overrides = current_media_overrides()
         current_attempt, preflight_adaptations = apply_media_preflight(
@@ -363,7 +373,11 @@ class ChatGPTOAuthMediaNode:
         async with self._rate_limiter.concurrency_slot():
             try:
                 response = await self._rate_limiter.execute_with_retry(
-                    self._send_post, url, active_headers, payload
+                    self._send_post,
+                    url,
+                    active_headers,
+                    payload,
+                    provider_failure_override=post_retry_override,
                 )
                 if (
                     response.status_code == 401
@@ -390,7 +404,11 @@ class ChatGPTOAuthMediaNode:
                         active_credentials, self._session_id
                     )
                     response = await self._rate_limiter.execute_with_retry(
-                        self._send_post, url, active_headers, payload
+                        self._send_post,
+                        url,
+                        active_headers,
+                        payload,
+                        provider_failure_override=post_retry_override,
                     )
                 if response.status_code == 401:
                     await self._raise_http_error(response, response.request)

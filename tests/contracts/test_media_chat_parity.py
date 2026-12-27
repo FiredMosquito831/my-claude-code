@@ -278,6 +278,11 @@ def _leaf(
         surfaces=(image_generation_surface(),),
         rate_limiter=limiter,
         transport=_transport(script, provider, key, leg),
+        # 8.97.0 (Q1=(a)): MEDIA_RETRY_AMBIGUOUS_POST defaults to False to stop
+        # double-billing on ambiguous post-send 5xx/read-timeouts; _ChatLeaf
+        # also wraps this helper, so pass True here to verify 100% parity when
+        # MEDIA_RETRY_AMBIGUOUS_POST=true (fallback order stays untouched either way).
+        retry_ambiguous_post=True,
     )
 
 

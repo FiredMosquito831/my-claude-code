@@ -32,6 +32,7 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_ENCODING_MULTIPART,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_SHAPE_AGNES_ASYNC,
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
     MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
     MEDIA_SHAPE_GEMINI_NATIVE_OCR,
@@ -143,6 +144,7 @@ _VISION_OCR_CHAT_USED = frozenset(
 )
 _OFF_LOOP_SHAPES = frozenset(
     {
+        MEDIA_SHAPE_AGNES_ASYNC,
         MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
         MEDIA_SHAPE_GEMINI_TRANSCRIBE,
         MEDIA_SHAPE_GEMINI_TRANSLATE,
@@ -262,6 +264,110 @@ def _from_form(value: Any) -> Any:
     if value.lower() in {"true", "false"}:
         return value.lower() == "true"
     return value
+
+
+_AGNES_VIDEO_USED = frozenset(
+    {
+        "model",
+        "prompt",
+        "mode",
+        "seconds",
+        "size",
+        "aspect_ratio",
+        "seed",
+        "first_frame",
+        "last_frame",
+        "start_frame",
+        "end_frame",
+        "image_url",
+        "input_reference",
+        "images",
+        "audios",
+    }
+)
+_AGNES_VIDEO_MODES = frozenset({"text", "keyframe", "reference"})
+_AGNES_MAX_REFERENCE_IMAGES = 5
+_AGNES_MAX_REFERENCE_AUDIOS = 3
+
+
+def _agnes_async_video_body(attempt: MediaAttempt) -> WireBody:
+    """Agnes AI ``POST /v1/videos`` JSON contract (Danube 031/032)."""
+
+    raw = attempt.request.body
+    body: dict[str, Any] = {"model": attempt.resolved.provider_model}
+    adaptations: list[str] = []
+    if "prompt" in raw:
+        body["prompt"] = raw["prompt"]
+    if "seconds" in raw and raw["seconds"] is not None:
+        seconds_val = raw["seconds"]
+        if isinstance(seconds_val, int | float) and not isinstance(seconds_val, bool):
+            body["seconds"] = (
+                str(int(seconds_val))
+                if float(seconds_val).is_integer()
+                else f"{seconds_val:g}"
+            )
+        else:
+            body["seconds"] = str(seconds_val).strip()
+    for field_name in ("size", "aspect_ratio", "seed"):
+        if field_name in raw and raw[field_name] is not None:
+            body[field_name] = raw[field_name]
+
+    first_frame = raw.get("first_frame") or raw.get("start_frame")
+    if first_frame is None and raw.get("image_url") is not None:
+        first_frame = raw["image_url"]
+        adaptations.append("agnes:image_url->first_frame")
+    last_frame = raw.get("last_frame") or raw.get("end_frame")
+    images_raw = raw.get("images")
+    images = list(images_raw) if isinstance(images_raw, list) else []
+    audios_raw = raw.get("audios")
+    audios = list(audios_raw) if isinstance(audios_raw, list) else []
+
+    for upload in attempt.request.uploads:
+        if upload.field in {"first_frame", "start_frame", "input_reference", "image"}:
+            if first_frame is None:
+                first_frame = upload_to_data_uri(upload)
+        elif upload.field in {"last_frame", "end_frame"}:
+            if last_frame is None:
+                last_frame = upload_to_data_uri(upload)
+        elif upload.field in {"images", "reference"}:
+            images.append(upload_to_data_uri(upload))
+        elif upload.field == "audios":
+            audios.append(upload_to_data_uri(upload))
+
+    if first_frame is not None:
+        body["first_frame"] = first_frame
+    if last_frame is not None:
+        body["last_frame"] = last_frame
+    if images:
+        if len(images) > _AGNES_MAX_REFERENCE_IMAGES:
+            images = images[:_AGNES_MAX_REFERENCE_IMAGES]
+            adaptations.append("agnes:images_capped_5")
+        body["images"] = images
+    if audios:
+        if len(audios) > _AGNES_MAX_REFERENCE_AUDIOS:
+            audios = audios[:_AGNES_MAX_REFERENCE_AUDIOS]
+            adaptations.append("agnes:audios_capped_3")
+        body["audios"] = audios
+
+    raw_mode = raw.get("mode")
+    if isinstance(raw_mode, str) and raw_mode.strip() in _AGNES_VIDEO_MODES:
+        body["mode"] = raw_mode.strip()
+    elif first_frame is not None or last_frame is not None:
+        body["mode"] = "keyframe"
+    elif images or audios:
+        body["mode"] = "reference"
+    else:
+        body["mode"] = "text"
+
+    notes = tuple(name for name in raw if name not in _AGNES_VIDEO_USED)
+    if attempt.request.uploads:
+        adaptations.append("encoding:multipart->json")
+    return WireBody(
+        json=body,
+        encoded=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+        adaptations=tuple(adaptations),
+    )
 
 
 def _openai_videos_body(
@@ -1063,6 +1169,8 @@ def build_request_body(
         return _openai_videos_body(
             surface, attempt, encoding_override=encoding_override
         )
+    if surface.shape == MEDIA_SHAPE_AGNES_ASYNC:
+        return _agnes_async_video_body(attempt)
     if surface.shape == MEDIA_SHAPE_GEMINI_TTS:
         return _gemini_speech_body(surface, attempt)
     if surface.shape == MEDIA_SHAPE_GEMINI_TRANSCRIBE:

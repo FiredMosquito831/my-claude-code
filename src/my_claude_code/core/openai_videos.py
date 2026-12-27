@@ -24,27 +24,42 @@ from typing import Any
 #: Documented status words, by what the OpenAI SDK understands them as.
 _STATUS: dict[str, str] = {
     # Accepted, not started. ``pending``: OpenRouter; ``queued``: OpenAI;
-    # ``submitted``: job hosts whose status is a free string (DeepInfra).
+    # ``submitted``: job hosts whose status is a free string (DeepInfra);
+    # ``in_queue``, ``waiting``, ``created``: async queue hosts.
     "pending": "queued",
     "queued": "queued",
     "submitted": "queued",
+    "in_queue": "queued",
+    "waiting": "queued",
+    "created": "queued",
     # Running. ``processing``: Gemini's OpenAI layer; ``running``: free-string
-    # job hosts; ``in_progress``: OpenAI and OpenRouter.
+    # job hosts; ``in_progress``: OpenAI and OpenRouter; ``generating``,
+    # ``rendering``, ``active``: async video hosts.
     "processing": "in_progress",
     "running": "in_progress",
     "in_progress": "in_progress",
+    "generating": "in_progress",
+    "rendering": "in_progress",
+    "active": "in_progress",
     # Done. ``completed``: OpenAI, Gemini, OpenRouter; ``succeeded`` and
-    # ``success``: free-string job hosts.
+    # ``success``: free-string job hosts; ``done``, ``finished``, ``complete``:
+    # async video hosts.
     "completed": "completed",
     "succeeded": "completed",
     "success": "completed",
+    "done": "completed",
+    "finished": "completed",
+    "complete": "completed",
     # Over without a video. ``failed``: every host; ``error``: free-string
-    # hosts; ``cancelled``/``canceled`` and ``expired``: OpenRouter.
+    # hosts; ``cancelled``/``canceled`` and ``expired``: OpenRouter;
+    # ``timeout``/``timed_out``: async video hosts.
     "failed": "failed",
     "error": "failed",
     "cancelled": "failed",
     "canceled": "failed",
     "expired": "failed",
+    "timeout": "failed",
+    "timed_out": "failed",
 }
 
 STATUS_QUEUED = "queued"
@@ -72,6 +87,10 @@ class UpstreamJob:
     error_message: str | None = None
     #: Where the host serves the finished file. Server-side only.
     result_url: str | None = None
+    #: Async status polling URL (e.g. ``polling_url``, ``status_url``). Server-side only.
+    poll_url: str | None = None
+    #: Async content URL (e.g. ``content_url``, ``response_url``). Server-side only.
+    content_url: str | None = None
     usage: dict[str, Any] | None = None
     created_at: int | None = None
     completed_at: int | None = None
@@ -178,6 +197,26 @@ def _result_url(data: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _poll_url(data: Mapping[str, Any]) -> str | None:
+    """Async polling URL returned by OpenRouter/fal/Agnes-style hosts."""
+
+    for name in ("polling_url", "poll_url", "status_url"):
+        value = _text(data.get(name))
+        if value is not None:
+            return value
+    return None
+
+
+def _content_url(data: Mapping[str, Any]) -> str | None:
+    """Async content URL returned by queue/video hosts."""
+
+    for name in ("content_url", "response_url", "video_url"):
+        value = _text(data.get(name))
+        if value is not None:
+            return value
+    return None
+
+
 def parse_job(body: bytes) -> UpstreamJob | None:
     """Read a create or retrieve answer; ``None`` when it is not a JSON object.
 
@@ -201,6 +240,8 @@ def parse_job(body: bytes) -> UpstreamJob | None:
     metadata = _object(data.get("metadata"))
     if progress_value is None and metadata is not None:
         progress_value = _number(metadata.get("progress"))
+        if progress_value is None:
+            progress_value = _number(metadata.get("progressPercent"))
     error_message = _error_message(data.get("error"))
     if status is None and isinstance(data.get("done"), bool):
         if data["done"] is True:
@@ -217,11 +258,13 @@ def parse_job(body: bytes) -> UpstreamJob | None:
     if status == STATUS_COMPLETED:
         progress = 100
     seconds: float | None = None
-    for name in ("seconds", "duration", "duration_seconds"):
+    for name in ("seconds", "duration", "duration_seconds", "durationSeconds"):
         seconds = _number(data.get(name))
         if seconds is not None:
             break
-    identifier = _text(data.get("id")) or _text(data.get("name"))
+    identifier = (
+        _text(data.get("id")) or _text(data.get("name")) or _text(data.get("video_id"))
+    )
     return UpstreamJob(
         id=None if identifier is None else identifier.strip(),
         status_raw=status_raw,
@@ -231,6 +274,8 @@ def parse_job(body: bytes) -> UpstreamJob | None:
         size=_text(data.get("size")),
         error_message=error_message,
         result_url=_result_url(data),
+        poll_url=_poll_url(data),
+        content_url=_content_url(data),
         usage=_object(data.get("usage")),
         created_at=_epoch(data.get("created_at")),
         completed_at=_epoch(data.get("completed_at")),

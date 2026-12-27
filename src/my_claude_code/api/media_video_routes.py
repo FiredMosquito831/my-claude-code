@@ -296,6 +296,8 @@ def _video_complete(
             updated_at=now,
             completed_at=now if upstream.status == STATUS_COMPLETED else None,
             job_dialect=first.media_surface,
+            poll_url=first.poll_url,
+            content_url=first.content_url,
             operation=media_request.operation,
         )
         try:
@@ -460,7 +462,13 @@ def _client_for(
     return gone if client is None else client
 
 
-def _changes(job: Mapping[str, Any], upstream: UpstreamJob) -> dict[str, Any]:
+def _changes(
+    job: Mapping[str, Any],
+    upstream: UpstreamJob,
+    *,
+    poll_url: str | None = None,
+    content_url: str | None = None,
+) -> dict[str, Any]:
     """What one retrieve answer changes on the stored job."""
     now = time.time()
     changes: dict[str, Any] = {"updated_at": now}
@@ -477,6 +485,10 @@ def _changes(job: Mapping[str, Any], upstream: UpstreamJob) -> dict[str, Any]:
         changes["error"] = upstream.error_message
     if upstream.usage is not None:
         changes["usage_json"] = json.dumps(upstream.usage)
+    if poll_url:
+        changes["poll_url"] = poll_url
+    if content_url:
+        changes["content_url"] = content_url
     if upstream.status == STATUS_COMPLETED and job.get("completed_at") is None:
         changes["completed_at"] = (
             float(upstream.completed_at) if upstream.completed_at else now
@@ -551,12 +563,14 @@ async def _poll(
     The poll that first reads a finished job's length writes it on the create
     row, and -- with ``pricing`` -- the video's price beside it.
     """
+    stored_poll = job.get("poll_url")
     answer = await client.call(
         MEDIA_OPERATION_VIDEO_RETRIEVE,
         str(job["upstream_id"]),
         model=str(job["model"]),
         request_id=request_id,
         job_dialect=_job_dialect(job),
+        poll_url=stored_poll if isinstance(stored_poll, str) and stored_poll else None,
     )
     upstream = await asyncio.to_thread(parse_job, answer.body)
     if upstream is None:
@@ -570,7 +584,12 @@ async def _poll(
             retryable=False,
         )
     job_id = str(job["job_id"])
-    changes = _changes(job, upstream)
+    changes = _changes(
+        job,
+        upstream,
+        poll_url=answer.poll_url,
+        content_url=answer.content_url,
+    )
     await asyncio.to_thread(store.update_media_job, job_id, **changes)
     updated = {**job, **changes}
     seconds = updated.get("seconds")
@@ -911,7 +930,12 @@ async def _open_download(
         return _conflict(
             f"Video {video_id} is not ready (status: {status or 'unknown'}).", wire
         )
-    url = None if upstream is None else upstream.result_url
+    stored_content_url = current.get("content_url")
+    url = (upstream.result_url if upstream is not None else None) or (
+        stored_content_url
+        if isinstance(stored_content_url, str) and stored_content_url
+        else None
+    )
     no_address = (
         f"Video {video_id} is not ready (status: {status}; {provider} gave "
         "no address for the file yet)."

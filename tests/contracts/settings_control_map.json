@@ -1132,6 +1132,10 @@
       "control": "field-MEDIA_PARAM_RECOVERY_MODE",
       "page": "limits"
     },
+    "MEDIA_RETRY_AMBIGUOUS_POST": {
+      "control": "field-MEDIA_RETRY_AMBIGUOUS_POST",
+      "page": "limits"
+    },
     "MEDIA_STORE_ENABLED": {
       "control": "field-MEDIA_STORE_ENABLED",
       "page": "requests"

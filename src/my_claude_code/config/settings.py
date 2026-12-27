@@ -111,6 +111,7 @@ from .constants import (
     MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
     MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
     MEDIA_PARAM_RECOVERY_MODES,
+    MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
     MEDIA_UPLOAD_MAX_MB_DEFAULT,
     MISTRAL_PROMPT_CACHE_AFFINITY_DEFAULT,
     MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT,
@@ -1491,6 +1492,16 @@ class Settings(BaseSettings):
         description=(
             "Allow approximate pixel-size to aspect-ratio rounding and "
             "nearest-enum clamping on media requests."
+        ),
+    )
+    media_retry_ambiguous_post: bool = Field(
+        default=MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
+        validation_alias="MEDIA_RETRY_AMBIGUOUS_POST",
+        description=(
+            "Retry ambiguous post-send 5xx or read-timeout failures on "
+            "non-idempotent paid media generation POST requests. Off "
+            "(default) prevents double-billing while keeping pre-connect, "
+            "429, and idempotent GET/DELETE retries."
         ),
     )
     fallback_end_cleanly_after_commit: bool = Field(
@@ -4407,5 +4418,20 @@ def configured_media_approximate_param_mapping(
             resolved,
             "media_approximate_param_mapping",
             MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
+        )
+    )
+
+
+def configured_media_retry_ambiguous_post(
+    settings: Settings | None = None,
+) -> bool:
+    """Whether ``MEDIA_RETRY_AMBIGUOUS_POST`` permits retrying ambiguous POSTs."""
+
+    resolved = settings if settings is not None else get_settings()
+    return bool(
+        getattr(
+            resolved,
+            "media_retry_ambiguous_post",
+            MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
         )
     )

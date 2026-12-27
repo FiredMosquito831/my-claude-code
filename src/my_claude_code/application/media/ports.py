@@ -86,6 +86,7 @@ class MediaJobClient(Protocol):
         request_id: str,
         query: Mapping[str, str] | None = None,
         job_dialect: str | None = None,
+        poll_url: str | None = None,
     ) -> MediaResponse:
         """A buffered call on the job (retrieve, delete)."""
         ...

@@ -8,8 +8,8 @@ from dataclasses import dataclass
 
 from .media_surfaces import (
     MEDIA_ENCODING_JSON,
-    OPENAI_TTS_VOICES,
     MediaSurface,
+    agnes_video_surfaces,
     chatgpt_oauth_image_edit_surface,
     chatgpt_oauth_image_generation_surface,
     gemini_generate_content_image_edit_surface,
@@ -22,7 +22,6 @@ from .media_surfaces import (
     gemini_veo_lro_surfaces,
     image_edit_surface,
     image_generation_surface,
-    image_variation_surface,
     mistral_image_tool_surface,
     nim_riva_asr_surface,
     ocr_surface,
@@ -389,11 +388,10 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
     "openai": ProviderDescriptor(
         image_token_family="openai_patch",
         provider_id="openai",
-        media_surfaces=(
-            image_variation_surface(),
-            vision_ocr_chat_surface(),
-            speech_surface(stream=True, voices=OPENAI_TTS_VOICES),
-        ),
+        # Codex OAuth base (chatgpt.com/backend-api/codex) does not expose
+        # OpenAI /images/variations, /audio/speech, or /chat/completions OCR;
+        # custom providers pointing at api.openai.com declare them explicitly.
+        media_surfaces=(),
         display_name="OpenAI / ChatGPT",
         credential_env="CHATGPT_OAUTH_ACCESS_TOKEN",
         credential_url="https://github.com/openai/codex",
@@ -611,8 +609,9 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
     ),
     "huggingface": ProviderDescriptor(
         provider_id="huggingface",
+        # Hugging Face Router confirms /v1/audio/speech and
+        # /v1/audio/transcriptions; /v1/images/generations is unverified.
         media_surfaces=(
-            image_generation_surface(),
             speech_surface(),
             transcription_surface(),
         ),
@@ -819,11 +818,9 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
     ),
     "cloudflare": ProviderDescriptor(
         provider_id="cloudflare",
-        media_surfaces=(
-            image_generation_surface(),
-            speech_surface(),
-            transcription_surface(),
-        ),
+        # Cloudflare Workers AI /ai/v1/ serves chat/embeddings/responses only;
+        # native /ai/run/@cf/... media drivers belong in a later PR.
+        media_surfaces=(),
         display_name="Cloudflare",
         credential_env="CLOUDFLARE_API_TOKEN",
         credential_url="https://dash.cloudflare.com/profile/api-tokens",
@@ -865,7 +862,7 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
     ),
     "agnes": ProviderDescriptor(
         provider_id="agnes",
-        media_surfaces=(image_generation_surface(),),
+        media_surfaces=(image_generation_surface(), *agnes_video_surfaces()),
         display_name="Agnes AI",
         credential_env="AGNES_API_KEY",
         credential_url="https://agnes-ai.com/",

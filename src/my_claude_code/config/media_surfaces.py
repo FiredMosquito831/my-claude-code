@@ -68,6 +68,8 @@ MEDIA_SHAPE_GEMINI_TRANSLATE = "gemini_translate"
 #: 8.69.0: ChatGPT OAuth serves image generation/editing via the built-in
 #: ``image_generation`` tool on Codex Responses (``POST /codex/responses``).
 MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE = "chatgpt_oauth_responses_image"
+#: 8.97.0: Agnes AI async video (``POST /v1/videos`` + ``GET /agnesapi?video_id=``).
+MEDIA_SHAPE_AGNES_ASYNC = "agnes_async"
 
 #: A surface whose host documents a JSON body only (``MediaSurface.encoding``).
 MEDIA_ENCODING_JSON = "json"
@@ -106,6 +108,7 @@ MEDIA_SHAPES: tuple[str, ...] = (
     MEDIA_SHAPE_NIM_RIVA_GRPC,
     MEDIA_SHAPE_GEMINI_TRANSLATE,
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
+    MEDIA_SHAPE_AGNES_ASYNC,
 )
 
 #: The header Gemini's native API reads the key from (instead of Bearer).
@@ -127,6 +130,11 @@ GEMINI_OPERATION_GET_PATH = "https://generativelanguage.googleapis.com/v1beta/{i
 GEMINI_FILE_DOWNLOAD_PATH = (
     "https://generativelanguage.googleapis.com/v1beta/files/{id}:download"
 )
+#: Agnes AI async video endpoints (Danube 017/031/032): create submits to
+#: ``/v1/videos`` under ``AGNES_DEFAULT_BASE``; polling lives outside ``/v1``
+#: at ``/agnesapi?video_id={id}``.
+AGNES_VIDEO_CREATE_PATH = "videos"
+AGNES_VIDEO_POLL_PATH = "https://apihub.agnes-ai.com/agnesapi?video_id={id}"
 
 #: Gemini's prebuilt TTS voices, exactly as the "Prebuilt voices" table of
 #: https://ai.google.dev/gemini-api/docs/speech-generation lists them (read
@@ -398,6 +406,25 @@ def gemini_veo_lro_surfaces() -> tuple[MediaSurface, ...]:
             path=GEMINI_FILE_DOWNLOAD_PATH,
             auth_header=GEMINI_API_KEY_HEADER,
             only_without_url=True,
+        ),
+    )
+
+
+def agnes_video_surfaces() -> tuple[MediaSurface, ...]:
+    """Agnes AI async video surfaces: ``POST /v1/videos`` + ``GET /agnesapi?video_id=``."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_AGNES_ASYNC,
+            path=AGNES_VIDEO_CREATE_PATH,
+            encoding=MEDIA_ENCODING_JSON,
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_AGNES_ASYNC,
+            path=AGNES_VIDEO_POLL_PATH,
+            query=("model_name",),
         ),
     )
 
