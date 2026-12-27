@@ -49,15 +49,25 @@ from my_claude_code.application.media.request import (
     MediaRequest,
     MediaResponse,
 )
+from my_claude_code.application.media_cost import MediaRateCard, MediaUsage, card_cost
 from my_claude_code.config.constants import (
     MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
     MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
     MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
 )
 from my_claude_code.config.credentials import mask_key_label
-from my_claude_code.config.media_overrides import current_media_overrides
+from my_claude_code.config.media_overrides import (
+    MediaOverridesDocument,
+    current_media_overrides,
+    effective_media_override,
+)
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
+    MEDIA_OPERATION_IMAGE_EDIT,
+    MEDIA_OPERATION_IMAGE_GENERATE,
+    MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_VIDEO_CREATE,
     MEDIA_OPERATION_VIDEO_EDIT,
     MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
@@ -129,6 +139,17 @@ from my_claude_code.providers.raw_upstream import (
     media_line,
 )
 from my_claude_code.providers.recovery import learned_fact_store
+from my_claude_code.providers.runtime.litellm_prices import litellm_media_card
+from my_claude_code.providers.runtime.models_dev import (
+    model_audio_prices_tiered,
+    model_prices_tiered,
+)
+from my_claude_code.providers.runtime.openrouter_catalogue import (
+    LIVE_MATCH_EXACT,
+    openrouter_live_catalogue,
+    openrouter_live_enabled,
+    openrouter_live_media_card,
+)
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .adapters import _NIM_RIVA_USED, WireBody, _audio_upload, build_wire_body
@@ -144,6 +165,7 @@ from .leases import MediaLeases, leased_stream
 from .param_refusal import note_param_refusal
 from .recovery import (
     apply_media_preflight,
+    check_media_policy,
     persist_media_recovery_facts,
     retry_plan_on_media_failure,
 )
@@ -163,6 +185,214 @@ _MEDIA_REFUSAL_HEAD_BYTES = 4096
 #: Post-send HTTP statuses where the upstream may already have accepted and
 #: billed a non-idempotent generation POST.
 _AMBIGUOUS_POST_STATUSES: frozenset[int] = frozenset({500, 502, 503, 504})
+
+
+def _precall_media_usage(request: MediaRequest) -> MediaUsage:
+    body = request.body
+    op = request.operation
+    images_out: int | None = None
+    input_chars: int | None = None
+    output_video_seconds: float | None = None
+    pages: int | None = None
+    resolution_tier: str | None = None
+    if op in {
+        MEDIA_OPERATION_IMAGE_GENERATE,
+        MEDIA_OPERATION_IMAGE_EDIT,
+        MEDIA_OPERATION_IMAGE_VARIATION,
+    }:
+        raw_n = body.get("n")
+        images_out = (
+            raw_n
+            if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0
+            else 1
+        )
+    elif op == MEDIA_OPERATION_SPEECH:
+        raw_input = body.get("input")
+        if isinstance(raw_input, str) and raw_input:
+            input_chars = len(raw_input)
+    elif op in {MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT}:
+        raw_seconds = body.get("seconds")
+        if (
+            not isinstance(raw_seconds, bool)
+            and isinstance(raw_seconds, int | float)
+            and raw_seconds > 0
+        ):
+            output_video_seconds = float(raw_seconds)
+        elif isinstance(raw_seconds, str):
+            try:
+                parsed_sec = float(raw_seconds.strip())
+                if parsed_sec > 0:
+                    output_video_seconds = parsed_sec
+            except ValueError:
+                pass
+    elif op == MEDIA_OPERATION_OCR:
+        pages = 1
+    raw_tier = body.get("resolution") or body.get("size")
+    if isinstance(raw_tier, str) and raw_tier.strip():
+        resolution_tier = raw_tier.strip()
+    return MediaUsage(
+        operation=op,
+        images_out=images_out,
+        input_chars=input_chars,
+        output_video_seconds=output_video_seconds,
+        pages=pages,
+        resolution_tier=resolution_tier,
+        requests=1.0,
+    )
+
+
+def _models_dev_policy_card(provider_id: str, model_id: str) -> MediaRateCard | None:
+    try:
+        prices = model_prices_tiered(provider_id, model_id)
+        audio = model_audio_prices_tiered(provider_id, model_id)
+    except Exception:
+        return None
+    in_audio_entry = audio.get("input_audio_price", (None, None))
+    out_audio_entry = audio.get("output_audio_price", (None, None))
+    in_audio = (
+        in_audio_entry[0] / 1_000_000
+        if in_audio_entry[0] is not None and in_audio_entry[1] is not None
+        else None
+    )
+    out_audio = (
+        out_audio_entry[0] / 1_000_000
+        if out_audio_entry[0] is not None and out_audio_entry[1] is not None
+        else None
+    )
+    card = MediaRateCard(
+        source="models_dev",
+        input_audio_price=in_audio,
+        output_audio_price=out_audio,
+    )
+    if not card.is_empty:
+        return card
+    in_price = prices.get("input_price", (None, None))[0]
+    out_price = prices.get("output_price", (None, None))[0]
+    if (in_price is not None and in_price > 0) or (
+        out_price is not None and out_price > 0
+    ):
+        from my_claude_code.application.cost import RateCard
+
+        return MediaRateCard(
+            source="models_dev",
+            tokens=RateCard(
+                source="models_dev",
+                input_price=(in_price / 1_000_000) if in_price else None,
+                output_price=(out_price / 1_000_000) if out_price else None,
+            ),
+        )
+    return None
+
+
+def _estimate_media_policy_cost(
+    provider_id: str,
+    model_id: str,
+    request: MediaRequest,
+    settings: Settings | None,
+) -> tuple[MediaRateCard | None, float | None]:
+    """Resolve ``(card, estimated_usd)`` for opt-in media policy checks.
+
+    Returns ``(card, 0.0)`` ONLY for a confirmed-free OpenRouter own-list exact
+    slug entry; returns ``(None, None)`` when no pricing source knows the model.
+    """
+
+    live_on = settings is not None and openrouter_live_enabled(settings)
+    litellm_on = settings is not None and bool(
+        getattr(settings, "cost_source_litellm_enabled", False)
+    )
+    usage = _precall_media_usage(request)
+    cards: list[MediaRateCard] = []
+
+    if live_on and provider_id == "open_router":
+        live = openrouter_live_catalogue(settings)
+        entry = None if live is None else live(provider_id, model_id)
+        if (
+            entry is not None
+            and entry.own_list
+            and entry.match == LIVE_MATCH_EXACT
+            and len(entry.slugs) == 1
+            and entry.slugs[0].strip().lower() == model_id.strip().lower()
+            and entry.input_price == 0.0
+            and entry.output_price == 0.0
+            and not any(
+                rate is not None and rate > 0
+                for rate in (
+                    entry.input_audio_price,
+                    entry.output_audio_price,
+                    entry.image_output_token_price,
+                    entry.request_price,
+                )
+            )
+        ):
+            return MediaRateCard(source="openrouter_live"), 0.0
+
+    md_card = _models_dev_policy_card(provider_id, model_id)
+    if md_card is not None:
+        cards.append(md_card)
+    if litellm_on:
+        try:
+            ll_card = litellm_media_card(provider_id, model_id)
+        except Exception:
+            ll_card = None
+        if ll_card is not None:
+            cards.append(ll_card)
+    if live_on:
+        try:
+            or_card = openrouter_live_media_card(provider_id, model_id)
+        except Exception:
+            or_card = None
+        if or_card is not None:
+            cards.append(or_card)
+
+    if not cards:
+        return None, None
+    for card in cards:
+        est = card_cost(usage, card)
+        if est is not None:
+            return card, est
+    return cards[0], None
+
+
+def enforce_media_policy(
+    overrides: MediaOverridesDocument | None,
+    attempt: MediaAttempt,
+    *,
+    settings: Settings | None,
+) -> None:
+    """Refuse before dialing when opt-in ``policy`` blocks this call.
+
+    No-op (zero catalogue lookups) when ``policy`` is ``None`` or neither
+    ``allow_paid=False`` nor ``max_cost_per_call_usd`` is configured.
+    """
+
+    if not isinstance(overrides, MediaOverridesDocument) or overrides.is_empty:
+        return
+    resolved_override = effective_media_override(
+        overrides,
+        attempt.resolved.provider_model_ref,
+        attempt.request.operation,
+    )
+    policy = resolved_override.policy
+    if policy is None or (
+        policy.allow_paid is not False and policy.max_cost_per_call_usd is None
+    ):
+        return
+    card, estimated_usd = _estimate_media_policy_cost(
+        attempt.resolved.provider_id,
+        attempt.resolved.provider_model,
+        attempt.request,
+        settings,
+    )
+    reason = check_media_policy(
+        resolved_override, card=card, estimated_usd=estimated_usd
+    )
+    if reason is not None:
+        raise ExecutionFailure(
+            kind=FailureKind.INVALID_REQUEST,
+            status_code=400,
+            message=reason,
+            retryable=False,
+        )
 
 
 def is_ambiguous_post_error(error: BaseException) -> bool:
@@ -674,6 +904,13 @@ class MediaLeaf:
             approximate_mapping=approximate_mapping,
             learned_facts=learned_facts,
             overrides=overrides,
+        )
+        enforce_media_policy(
+            overrides,
+            current_attempt,
+            settings=self._settings_getter()
+            if self._settings_getter is not None
+            else None,
         )
         adaptations: list[str] = list(preflight_adaptations)
         encoding_override: str | None = current_attempt.encoding_override

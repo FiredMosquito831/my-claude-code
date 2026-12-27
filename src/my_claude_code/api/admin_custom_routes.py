@@ -102,10 +102,13 @@ CUSTOM_CACHE_AFFINITY_LABELS: dict[str, str] = {
 CUSTOM_MEDIA_OPERATION_LABELS: dict[str, str] = {
     "image_generate": "Image generation (/images/generations)",
     "image_edit": "Image edits (/images/edits)",
+    "image_variation": "Image variations (/images/variations)",
     "speech": "Speech (/audio/speech)",
     "transcribe": "Transcription (/audio/transcriptions)",
     "translate": "Translation (/audio/translations)",
     "video": "Video jobs (/videos, /videos/{id})",
+    "video_edit": "Video edits (/videos/edits)",
+    "ocr": "OCR (/ocr)",
 }
 
 ROTATION_POLICIES = ("single", "round_robin", "least_used", "failover")

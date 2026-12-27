@@ -101,7 +101,12 @@ from my_claude_code.providers.recovery import learned_fact_store
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .adapters import build_wire_body
-from .leaf import MediaLeaf, no_ambiguous_post_retry, surfaces_serve
+from .leaf import (
+    MediaLeaf,
+    enforce_media_policy,
+    no_ambiguous_post_retry,
+    surfaces_serve,
+)
 from .leases import MediaLeases, leased_stream
 from .recovery import apply_media_preflight
 
@@ -341,6 +346,13 @@ class ChatGPTOAuthMediaNode:
             approximate_mapping=approximate_mapping,
             learned_facts=learned_facts,
             overrides=overrides,
+        )
+        enforce_media_policy(
+            overrides,
+            current_attempt,
+            settings=self._settings_getter()
+            if self._settings_getter is not None
+            else None,
         )
         body = await build_wire_body(
             active_surface,

@@ -73,6 +73,11 @@ from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.application.openrouter_live import LiveCatalogue
 from my_claude_code.application.ports import RequestRuntimeLease
 from my_claude_code.config.mcp_media import MCP_MEDIA_INLINE_IMAGES_HEADER
+from my_claude_code.config.media_overrides import (
+    MediaOverridesDocument,
+    current_media_overrides,
+    merged_capability_overrides,
+)
 from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
@@ -854,11 +859,15 @@ def _collect_audio_voices(
     models_dev_lookup: (
         Callable[[str, str], tuple[Mapping[str, Any] | None, str | None]] | None
     ) = None,
+    overrides_doc: MediaOverridesDocument | None = None,
 ) -> dict[str, Any]:
     descriptors = get_provider_registry().all_descriptors()
     refs = list(dict.fromkeys(rail_refs(settings, MediaRail.TTS)))
     wanted_provider = (provider_filter or "").strip().casefold()
     wanted_model = (model_filter or "").strip()
+    effective_overrides = (
+        overrides_doc if overrides_doc is not None else current_media_overrides()
+    )
 
     voices: list[dict[str, Any]] = []
     by_model: dict[str, list[dict[str, Any]]] = {}
@@ -880,6 +889,9 @@ def _collect_audio_voices(
             if models_dev_lookup is None
             else models_dev_lookup(provider_id, model_id)
         )
+        cap_overrides = merged_capability_overrides(
+            effective_overrides, ref, (MEDIA_OPERATION_SPEECH,)
+        )
         profile = resolve_media_capability_profile(
             ref,
             MediaCapabilityInputs(
@@ -889,6 +901,7 @@ def _collect_audio_voices(
                 models_dev_entry=models_dev_entry,
                 litellm_entry=litellm_entry,
                 learned_facts=learned_by_model.get(ref, ()),
+                operator_overrides=cap_overrides,
                 openrouter_live_as_of=(None if live is None else live.fetched_at),
                 models_dev_as_of=models_dev_as_of,
             ),

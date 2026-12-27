@@ -81,10 +81,13 @@ def test_declared_operations_round_trip_into_descriptor_surfaces(monkeypatch, tm
     assert [entry["value"] for entry in body["available_media_operations"]] == [
         "image_generate",
         "image_edit",
+        "image_variation",
         "speech",
         "transcribe",
         "translate",
         "video",
+        "video_edit",
+        "ocr",
     ]
     registry = get_provider_registry()
     assert _stored(registry)["media_operations"] == ["speech", "video"]
