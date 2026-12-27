@@ -233,6 +233,22 @@ def test_the_provenance_labels_cover_every_rung():
     assert set(payload["provenance_labels"]) == {
         str(member) for member in ModelListingProvenance
     }
+    assert "litellm" in payload["provenance_labels"]
+    litellm_row = listing_payload(
+        ModelListingEvidence(
+            provenance=ModelListingProvenance.LITELLM,
+            detail="litellm (fal_ai) — catalog-only (unverified on your key)",
+            offered_by_default=True,
+        )
+    )
+    assert litellm_row is not None
+    assert litellm_row["provenance"] == "litellm"
+    assert litellm_row["catalog_only"] is True
+    gateway_row = listing_payload(
+        ModelListingEvidence(provenance=ModelListingProvenance.GATEWAY)
+    )
+    assert gateway_row is not None
+    assert gateway_row["catalog_only"] is False
 
 
 def test_m6_card_reports_s1_live_s2a_cache_and_per_account_plans(monkeypatch, tmp_path):

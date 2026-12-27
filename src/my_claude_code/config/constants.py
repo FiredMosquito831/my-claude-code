@@ -534,6 +534,21 @@ RATE_LIMIT_COOLDOWN_MODE_NAMES: tuple[str, ...] = ("provider", "fixed", "off")
 MODEL_DISCOVERY_REFRESH_SECONDS_DEFAULT = 3600.0
 # The smallest interval the loop will honour once the sweep is on at all.
 MODEL_DISCOVERY_REFRESH_MINIMUM_SECONDS = 300.0
+# Whether catalog-only models from models.dev and LiteLLM are merged beside
+# live provider listings (PR-D5, Obj 1 Q1=(a)). Off by default so live
+# /models remains authoritative and /v1/models stays byte-identical (EC-2).
+# When on, missing catalog rows are appended tagged
+# "catalog-only (unverified on your key)" without overriding live S1 rows.
+MODEL_DISCOVERY_CATALOG_SUPPLEMENT_DEFAULT = False
+# Supported per-provider model discovery modes (PR-D5, Danube 032 parity).
+DISCOVERY_MODES: tuple[str, ...] = (
+    "live_listing",
+    "models_dev",
+    "litellm",
+    "manual_only",
+    "hybrid",
+)
+DEFAULT_DISCOVERY_MODE = "live_listing"
 # Whether a model that appears in a sweep is probed unattended. Off: a sweep
 # that found 40 new models overnight would otherwise be 40-120 upstream
 # requests against credentials nobody is watching, and some hosts bill or 403

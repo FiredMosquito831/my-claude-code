@@ -33,11 +33,20 @@ import httpx
 from loguru import logger
 
 from my_claude_code.application.model_metadata import (
+    CATALOG_ONLY_NOTE,
     DeclaredModalities,
+    ModelListingEvidence,
+    ModelListingProvenance,
     ModelReasoningCapability,
+    ProviderModelDeclaration,
     ProviderModelInfo,
 )
 from my_claude_code.config.paths import config_dir_path
+from my_claude_code.config.provider_registry import (
+    CUSTOM_PROVIDER_ID_PREFIX,
+    get_provider_registry,
+    normalize_catalog_identifier,
+)
 from my_claude_code.config.settings import get_settings
 from my_claude_code.core.model_ids import (
     STRIPPABLE_MODEL_ID_TAGS,
@@ -529,7 +538,256 @@ def models_dev_provider_model_ids(
     )
 
 
-def models_dev_bucket_id(index: Mapping[str, Any], provider_id: str) -> str | None:
+def _custom_models_dev_entry_hints(
+    provider_id: str,
+) -> tuple[str | None, str | None]:
+    """Return ``(base_url, explicit_models_dev_bucket)`` for ``custom_*`` entries.
+
+    Returns ``(None, None)`` immediately for every built-in provider id so
+    non-custom lookups never touch the registry and stay byte-identical (EC-2).
+    """
+
+    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        return (None, None)
+    entry = get_provider_registry().get(provider_id)
+    if entry is None:
+        return (None, None)
+    return (entry.base_url, entry.models_dev_bucket)
+
+
+def _unambiguous_bucket_for_host_in_index(
+    index: Mapping[str, Any], host: str
+) -> str | None:
+    """Return the sole bucket claiming ``host`` in ``index``, else ``None``."""
+
+    wanted = _normalise_api_host(host)
+    if wanted.startswith("www."):
+        wanted = wanted[len("www.") :]
+    if not wanted:
+        return None
+    claimants: list[str] = []
+    for bucket_id, bucket in index.items():
+        if not isinstance(bucket_id, str) or not isinstance(bucket, Mapping):
+            continue
+        api = bucket.get("api")
+        if not isinstance(api, str):
+            continue
+        if _normalise_api_host(api) == wanted:
+            claimants.append(bucket_id)
+            if len(claimants) > 1:
+                return None
+    return claimants[0] if len(claimants) == 1 else None
+
+
+def resolve_custom_catalog_bucket(
+    provider_id: str,
+    base_url: str | None = None,
+    *,
+    explicit_models_dev_bucket: str | None = None,
+    explicit_litellm_provider: str | None = None,
+    path: Path | None = None,
+) -> str | None:
+    """Resolve a custom provider's models.dev bucket strictly and unambiguously.
+
+    Feeds INTO the existing metadata extraction ladder as an additive own-bucket
+    resolution rung (Obj 1 Q3, overarching ladder rule) -- never bypassing live
+    ``/models`` (rung 1-2) or reordering rungs.
+
+    1. Explicit ``explicit_models_dev_bucket`` wins if set and valid.
+    2. Otherwise resolves ``base_url`` through
+       :func:`models_dev_provider_for_host` ONLY when exactly one models.dev
+       bucket claims that host (``len(claimants) == 1``). Ambiguous shared hosts
+       (e.g. ``opencode.ai``, ``api.mistral.ai``) return ``None`` (IV.24).
+    """
+
+    del provider_id, explicit_litellm_provider
+    if explicit_models_dev_bucket is not None:
+        try:
+            cleaned = normalize_catalog_identifier(
+                explicit_models_dev_bucket, field_name="models_dev_bucket"
+            )
+        except ValueError:
+            return None
+        if cleaned is not None:
+            return cleaned
+    if not isinstance(base_url, str) or not base_url.strip():
+        return None
+    matched = models_dev_provider_for_host(base_url, path=path)
+    return matched[0] if matched is not None else None
+
+
+def _provider_bucket_alias(provider_id: str, path: Path | None = None) -> str | None:
+    """Resolve the alias bucket id for ``provider_id``, incl. unambiguous customs."""
+
+    alias = PROVIDER_ID_ALIASES.get(provider_id)
+    if alias is not None:
+        return alias
+    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        return None
+    base_url, explicit_bucket = _custom_models_dev_entry_hints(provider_id)
+    return resolve_custom_catalog_bucket(
+        provider_id,
+        base_url,
+        explicit_models_dev_bucket=explicit_bucket,
+        path=path,
+    )
+
+
+def _memo_provider_key(provider_id: str, cache_path: Path | None) -> str:
+    """Include custom bucket hint in memo keys so edits never read stale entries."""
+
+    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        return provider_id
+    alias = _provider_bucket_alias(provider_id, cache_path)
+    return f"{provider_id}\x00{alias}" if alias else provider_id
+
+
+def models_dev_discovery_infos(
+    provider_id: str,
+    *,
+    bucket_override: str | None = None,
+    include_deprecated: bool = False,
+    path: Path | None = None,
+) -> tuple[ProviderModelInfo, ...]:
+    """Build offline S4 ``models.dev`` discovery infos for one provider.
+
+    Reuses :func:`models_dev_provider_model_ids` and ``PR-D3`` lifecycle status:
+    skips ``deprecated`` models by default (Obj 1 Q8=(a)) while keeping ``beta``
+    and ``alpha`` rows visible with lifecycle tags. Every row carries
+    :attr:`ModelListingProvenance.MODELS_DEV` and
+    :data:`CATALOG_ONLY_NOTE`. Zero outbound network calls.
+    """
+
+    cache = read_models_dev_cache(path)
+    if cache is None:
+        return ()
+    bucket_id = models_dev_bucket_id(
+        cache.index, provider_id, bucket_override=bucket_override
+    )
+    if bucket_id is None:
+        return ()
+    bucket = cache.index.get(bucket_id)
+    if not isinstance(bucket, Mapping):
+        return ()
+    models = bucket.get("models")
+    if not isinstance(models, Mapping):
+        return ()
+    model_ids = models_dev_provider_model_ids(bucket_id, path=path)
+    discovered: list[ProviderModelInfo] = []
+    for model_id in sorted(model_ids):
+        metadata = models.get(model_id)
+        if not isinstance(metadata, Mapping):
+            continue
+        lifecycle = _models_dev_lifecycle_status(metadata)
+        if not include_deprecated and lifecycle == "deprecated":
+            continue
+        parsed = _parse_models_dev_metadata(metadata)
+        detail = f"models.dev ({bucket_id}) — {CATALOG_ONLY_NOTE}"
+        if lifecycle in {"beta", "alpha", "deprecated"}:
+            detail = f"{detail} [{lifecycle}]"
+        inputs = _models_dev_input_modalities(metadata)
+        outputs = _models_dev_output_modalities(metadata)
+        modalities = (
+            DeclaredModalities(inputs=inputs, outputs=outputs)
+            if inputs is not None and outputs is not None
+            else None
+        )
+        declared_type = _models_dev_non_empty_str(metadata.get("type"))
+        declared = (
+            ProviderModelDeclaration(
+                modalities=modalities,
+                model_type=declared_type.lower() if declared_type else None,
+            )
+            if (modalities is not None or declared_type is not None)
+            else None
+        )
+        discovered.append(
+            ProviderModelInfo(
+                model_id=model_id,
+                supports_vision=parsed.supports_vision,
+                context_length=parsed.context_length,
+                input_price=parsed.input_price,
+                output_price=parsed.output_price,
+                listing=ModelListingEvidence(
+                    provenance=ModelListingProvenance.MODELS_DEV,
+                    detail=detail,
+                    offered_by_default=True,
+                ),
+                declared=declared,
+                published_row=json.dumps(
+                    dict(metadata),
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
+            )
+        )
+    return tuple(discovered)
+
+
+def list_models_dev_catalog_providers(path: Path | None = None) -> list[dict[str, Any]]:
+    """Return read-only offline directory summaries for all cached models.dev buckets."""
+
+    cache = read_models_dev_cache(path)
+    if cache is None:
+        return []
+    summaries: list[dict[str, Any]] = []
+    for bucket_id in sorted(cache.index):
+        bucket = cache.index.get(bucket_id)
+        if not isinstance(bucket_id, str) or not isinstance(bucket, Mapping):
+            continue
+        models = bucket.get("models")
+        if not isinstance(models, Mapping):
+            models = {}
+        active_count = 0
+        deprecated_count = 0
+        types_seen: set[str] = set()
+        output_modalities: set[str] = set()
+        for meta in models.values():
+            if not isinstance(meta, Mapping):
+                continue
+            lifecycle = _models_dev_lifecycle_status(meta)
+            if lifecycle == "deprecated":
+                deprecated_count += 1
+            else:
+                active_count += 1
+            mtype = _models_dev_non_empty_str(meta.get("type"))
+            if mtype is not None:
+                types_seen.add(mtype.lower())
+            out_mods = _models_dev_output_modalities(meta)
+            if out_mods:
+                output_modalities.update(out_mods)
+        env = bucket.get("env")
+        env_list = (
+            [item for item in env if isinstance(item, str) and item.strip()]
+            if isinstance(env, list)
+            else []
+        )
+        summaries.append(
+            {
+                "source": "models_dev",
+                "bucket_id": bucket_id,
+                "name": _models_dev_non_empty_str(bucket.get("name")) or bucket_id,
+                "api": _models_dev_non_empty_str(bucket.get("api")),
+                "npm": _models_dev_non_empty_str(bucket.get("npm")),
+                "doc": _models_dev_non_empty_str(bucket.get("doc")),
+                "env": env_list,
+                "model_count": active_count + deprecated_count,
+                "active_model_count": active_count,
+                "deprecated_count": deprecated_count,
+                "types": sorted(types_seen),
+                "output_modalities": sorted(output_modalities),
+            }
+        )
+    return summaries
+
+
+def models_dev_bucket_id(
+    index: Mapping[str, Any],
+    provider_id: str,
+    *,
+    bucket_override: str | None = None,
+) -> str | None:
     """The bucket this provider's id names, directly or through the alias map.
 
     A direct hit wins, so an alias entry is only needed where the two ids
@@ -546,6 +804,11 @@ def models_dev_bucket_id(index: Mapping[str, Any], provider_id: str) -> str | No
     the seventh agree with the six.
     """
 
+    if bucket_override is not None:
+        cleaned = bucket_override.strip()
+        if cleaned and isinstance(index.get(cleaned), Mapping):
+            return cleaned
+        return None
     if not provider_id:
         return None
     if isinstance(index.get(provider_id), Mapping):
@@ -553,6 +816,16 @@ def models_dev_bucket_id(index: Mapping[str, Any], provider_id: str) -> str | No
     alias = PROVIDER_ID_ALIASES.get(provider_id)
     if alias and isinstance(index.get(alias), Mapping):
         return alias
+    if provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        base_url, explicit_bucket = _custom_models_dev_entry_hints(provider_id)
+        if explicit_bucket is not None:
+            return (
+                explicit_bucket
+                if isinstance(index.get(explicit_bucket), Mapping)
+                else None
+            )
+        if base_url is not None:
+            return _unambiguous_bucket_for_host_in_index(index, base_url)
     return None
 
 
@@ -1620,13 +1893,14 @@ def model_reasoning_capability_tiered(
     field, when it does not.
     """
     reasoning_index = _cached_reasoning_index(path)
+    bucket_alias = _provider_bucket_alias(provider_id, path)
     bucket = reasoning_index.get(provider_id)
+    if bucket is None and bucket_alias is not None:
+        bucket = reasoning_index.get(bucket_alias)
     if bucket is None:
-        alias = PROVIDER_ID_ALIASES.get(provider_id)
-        if alias is not None:
-            bucket = reasoning_index.get(alias)
-    if bucket is None:
-        if _has_models_dev_bucket(_cached_raw_index(path), provider_id):
+        if _has_models_dev_bucket(
+            _cached_raw_index(path), provider_id, alias_override=bucket_alias
+        ):
             return None, {}
         return _reference_then_vote_capability(
             reasoning_index, provider_id, model_id, path
@@ -2296,11 +2570,20 @@ def _cached_raw_index(path: Path | None) -> frozenset[str]:
     return built
 
 
-def _has_models_dev_bucket(index: frozenset[str], provider_id: str) -> bool:
+def _has_models_dev_bucket(
+    index: frozenset[str],
+    provider_id: str,
+    *,
+    alias_override: str | None = None,
+) -> bool:
     """Whether models.dev describes this provider under its id or its alias."""
     if provider_id in index:
         return True
-    alias = PROVIDER_ID_ALIASES.get(provider_id)
+    alias = (
+        alias_override
+        if alias_override is not None
+        else PROVIDER_ID_ALIASES.get(provider_id)
+    )
     return alias is not None and alias in index
 
 
@@ -2315,7 +2598,10 @@ def models_dev_describes_provider(provider_id: str, path: Path | None = None) ->
     do it from the value alone.
     """
 
-    return _has_models_dev_bucket(_cached_raw_index(path), provider_id)
+    alias = _provider_bucket_alias(provider_id, path)
+    return _has_models_dev_bucket(
+        _cached_raw_index(path), provider_id, alias_override=alias
+    )
 
 
 # ────────────────────────────── 8.7.0 (USAGE-LAYOUTS): the `api` host index ─
@@ -2521,13 +2807,14 @@ def model_output_limit_tiered(
     limit is unknown and the caller must fall through to its own default.
     """
     limit_index = _cached_output_limit_index(path)
+    bucket_alias = _provider_bucket_alias(provider_id, path)
     bucket = limit_index.get(provider_id)
+    if bucket is None and bucket_alias is not None:
+        bucket = limit_index.get(bucket_alias)
     if bucket is None:
-        alias = PROVIDER_ID_ALIASES.get(provider_id)
-        if alias is not None:
-            bucket = limit_index.get(alias)
-    if bucket is None:
-        if _has_models_dev_bucket(_cached_raw_index(path), provider_id):
+        if _has_models_dev_bucket(
+            _cached_raw_index(path), provider_id, alias_override=bucket_alias
+        ):
             return None, None
         reference = _reference_bucket(limit_index, provider_id)
         found = (
@@ -3215,8 +3502,9 @@ def _model_field_tiered_at[T: Hashable](
     Same memo key, same ladder, same answer.
     """
 
+    memo_provider = _memo_provider_key(provider_id, cache_path)
     key = (
-        (cache_path, mtime, field.name, provider_id, model_id)
+        (cache_path, mtime, field.name, memo_provider, model_id)
         if mtime is not None
         else None
     )
@@ -3239,13 +3527,14 @@ def _resolve_model_field_tiered[T: Hashable](
     """The ladder itself. See :func:`_model_field_tiered` for the memo."""
 
     field_index = _cached_field_index(field, path)
+    bucket_alias = _provider_bucket_alias(provider_id, path)
     bucket = field_index.get(provider_id)
+    if bucket is None and bucket_alias is not None:
+        bucket = field_index.get(bucket_alias)
     if bucket is None:
-        alias = PROVIDER_ID_ALIASES.get(provider_id)
-        if alias is not None:
-            bucket = field_index.get(alias)
-    if bucket is None:
-        if _has_models_dev_bucket(_cached_raw_index(path), provider_id):
+        if _has_models_dev_bucket(
+            _cached_raw_index(path), provider_id, alias_override=bucket_alias
+        ):
             return None, None
         reference = _reference_bucket(field_index, provider_id)
         found = (
@@ -3365,10 +3654,13 @@ def models_dev_entry_lookup(path: Path | None = None) -> ModelsDevEntryLookup:
             return None, None
         fetched_raw = payload.get("fetched_at")
         as_of = fetched_raw if isinstance(fetched_raw, str) and fetched_raw else None
-        has_bucket = _has_models_dev_bucket(_cached_raw_index(cache_path), provider_id)
+        alias = _provider_bucket_alias(provider_id, cache_path)
+        has_bucket = _has_models_dev_bucket(
+            _cached_raw_index(cache_path), provider_id, alias_override=alias
+        )
         by_bucket, _across = _cached_rows_index(cache_path)
         if has_bucket:
-            own = _own_bucket(by_bucket, provider_id)
+            own = _own_bucket(by_bucket, provider_id, alias_override=alias)
             if own is None:
                 return None, as_of
             hit = _lookup_in_bucket_tiered(own[1], model_id)
@@ -3549,8 +3841,9 @@ def _display_fact_at[T: Hashable](
 ) -> tuple[T | None, ResolutionTier | None]:
     """One display fact down :func:`_resolve_model_field_tiered`, memoized apart."""
 
+    memo_provider = _memo_provider_key(provider_id, cache_path)
     key = (
-        (cache_path, mtime, field.name, provider_id, model_id)
+        (cache_path, mtime, field.name, memo_provider, model_id)
         if mtime is not None
         else None
     )
@@ -3782,7 +4075,10 @@ _KNOWLEDGE_REASONING_FIELDS: tuple[str, ...] = (
 
 
 def _own_bucket[T](
-    index: Mapping[str, Mapping[str, T]], provider_id: str
+    index: Mapping[str, Mapping[str, T]],
+    provider_id: str,
+    *,
+    alias_override: str | None = None,
 ) -> tuple[str, Mapping[str, T]] | None:
     """This provider's own bucket in one index, found exactly as the ladder does.
 
@@ -3793,7 +4089,11 @@ def _own_bucket[T](
     bucket = index.get(provider_id)
     if bucket is not None:
         return provider_id, bucket
-    alias = PROVIDER_ID_ALIASES.get(provider_id)
+    alias = (
+        alias_override
+        if alias_override is not None
+        else PROVIDER_ID_ALIASES.get(provider_id)
+    )
     if alias is not None:
         bucket = index.get(alias)
         if bucket is not None:
@@ -3806,11 +4106,17 @@ def _rung_statements[T](
     has_bucket: bool,
     provider_id: str,
     model_id: str,
+    *,
+    alias_override: str | None = None,
 ) -> list[ModelsDevStatement]:
     """The bucket and OpenRouter-copy statements off one per-bucket index."""
 
     found: list[ModelsDevStatement] = []
-    own = _own_bucket(index, provider_id) if has_bucket else None
+    own = (
+        _own_bucket(index, provider_id, alias_override=alias_override)
+        if has_bucket
+        else None
+    )
     hit = None if own is None else _lookup_in_bucket_tiered(own[1], model_id)
     if hit is not None:
         found.append(ModelsDevStatement(MODELS_DEV_RUNG_BUCKET, hit[1], hit[0]))
@@ -3855,6 +4161,8 @@ def _pair_statements(
     model_id: str,
     has_bucket: bool,
     path: Path | None,
+    *,
+    alias_override: str | None = None,
 ) -> list[ModelsDevStatement]:
     """What each rung states a model accepts and produces: both halves or none."""
 
@@ -3865,6 +4173,7 @@ def _pair_statements(
             has_bucket,
             provider_id,
             model_id,
+            alias_override=alias_override,
         )
     }
     found: list[ModelsDevStatement] = []
@@ -3873,6 +4182,7 @@ def _pair_statements(
         has_bucket,
         provider_id,
         model_id,
+        alias_override=alias_override,
     ):
         accepted = inputs.get(output.rung)
         if accepted is None:
@@ -3975,7 +4285,12 @@ def _cached_rows_index(
 
 
 def _knowledge_rows(
-    provider_id: str, model_id: str, has_bucket: bool, path: Path | None
+    provider_id: str,
+    model_id: str,
+    has_bucket: bool,
+    path: Path | None,
+    *,
+    alias_override: str | None = None,
 ) -> tuple[ModelsDevRow, ...]:
     by_bucket, across = _cached_rows_index(path)
     rows: list[ModelsDevRow] = []
@@ -3990,7 +4305,11 @@ def _knowledge_rows(
         seen.add((bucket, model_key))
         rows.append(ModelsDevRow(rung, tier, bucket, model_key, metadata, consulted))
 
-    own = _own_bucket(by_bucket, provider_id) if has_bucket else None
+    own = (
+        _own_bucket(by_bucket, provider_id, alias_override=alias_override)
+        if has_bucket
+        else None
+    )
     if own is not None:
         hit = _lookup_in_bucket_tiered(own[1], model_id)
         if hit is not None:
@@ -4033,12 +4352,19 @@ def models_dev_knowledge(
     """
 
     cache = read_models_dev_cache(path)
-    has_bucket = _has_models_dev_bucket(_cached_raw_index(path), provider_id)
+    alias = _provider_bucket_alias(provider_id, path)
+    has_bucket = _has_models_dev_bucket(
+        _cached_raw_index(path), provider_id, alias_override=alias
+    )
     consulted = not has_bucket
     statements: dict[str, tuple[ModelsDevStatement, ...]] = {}
     for name, field in _KNOWLEDGE_LADDER_FIELDS:
         found = _rung_statements(
-            _cached_field_index(field, path), has_bucket, provider_id, model_id
+            _cached_field_index(field, path),
+            has_bucket,
+            provider_id,
+            model_id,
+            alias_override=alias,
         )
         voted = _vote_statement(field, model_id, path, consulted)
         if voted is not None:
@@ -4046,7 +4372,11 @@ def models_dev_knowledge(
         if found:
             statements[name] = tuple(found)
     output = _rung_statements(
-        _cached_output_limit_index(path), has_bucket, provider_id, model_id
+        _cached_output_limit_index(path),
+        has_bucket,
+        provider_id,
+        model_id,
+        alias_override=alias,
     )
     rungs = _cross_rungs(model_id, path)
     voted_limit = _vote_across_rungs(
@@ -4070,7 +4400,11 @@ def models_dev_knowledge(
     if output:
         statements["max_output_tokens"] = tuple(output)
     capabilities = _rung_statements(
-        _cached_reasoning_index(path), has_bucket, provider_id, model_id
+        _cached_reasoning_index(path),
+        has_bucket,
+        provider_id,
+        model_id,
+        alias_override=alias,
     )
     if rungs:
         voted, voted_tiers, _efforts = _cross_provider_capability(rungs)
@@ -4095,14 +4429,18 @@ def models_dev_knowledge(
                 )
         if found:
             statements[f"reasoning.{name}"] = tuple(found)
-    pairs = _pair_statements(provider_id, model_id, has_bucket, path)
+    pairs = _pair_statements(
+        provider_id, model_id, has_bucket, path, alias_override=alias
+    )
     if pairs:
         statements["declared_modalities"] = tuple(pairs)
     return ModelsDevKnowledge(
         has_bucket=has_bucket,
         fetched_at=None if cache is None else cache.fetched_at.isoformat(),
         statements=statements,
-        rows=_knowledge_rows(provider_id, model_id, has_bucket, path),
+        rows=_knowledge_rows(
+            provider_id, model_id, has_bucket, path, alias_override=alias
+        ),
         discovery_fill=(
             {} if cache is None else _discovery_fill(cache.index, provider_id, model_id)
         ),

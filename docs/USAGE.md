@@ -5065,8 +5065,9 @@ Two things on the **Models** page answer "why does MCC think *that* about this m
 #### The catalogue re-reads itself
 
 ```bash
-MODEL_DISCOVERY_REFRESH_SECONDS=3600   # 0 turns the background sweep off
-MODEL_PROBE_NEW_MODELS=false           # probe models the sweep has just discovered
+MODEL_DISCOVERY_REFRESH_SECONDS=3600       # 0 turns the background sweep off
+MODEL_PROBE_NEW_MODELS=false               # probe models the sweep has just discovered
+MODEL_DISCOVERY_CATALOG_SUPPLEMENT=false   # append catalog-only models.dev/LiteLLM rows
 ```
 
 <div align="center">

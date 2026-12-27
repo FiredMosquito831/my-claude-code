@@ -21,7 +21,11 @@ from pathlib import Path
 
 from loguru import logger
 
-from my_claude_code.config.constants import TIER_NAMESPACE
+from my_claude_code.config.constants import (
+    DEFAULT_DISCOVERY_MODE,
+    DISCOVERY_MODES,
+    TIER_NAMESPACE,
+)
 from my_claude_code.config.media_surfaces import (
     CUSTOM_MEDIA_OPERATIONS,
     MEDIA_ENCODINGS,
@@ -137,6 +141,12 @@ class CustomProviderEntry:
     media_probe_status: str = ""
     media_probed_at: str = ""
     media_dialect_summary: str = ""
+    # PR-D5 (Obj 1 Q3, Danube 032 parity): optional explicit external catalogue
+    # identifiers and discovery mode. ``None`` preserves legacy behavior byte
+    # for byte (unambiguous host auto-match in ladder; ``live_listing`` mode).
+    models_dev_bucket: str | None = None
+    litellm_provider: str | None = None
+    discovery_mode: str | None = None
 
 
 def _slug(display_name: str) -> str:
@@ -356,6 +366,66 @@ def normalize_custom_cache_affinity(value: object) -> str:
     return normalized
 
 
+_CATALOG_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+
+def _catalog_identifier_from_payload(value: object) -> str | None:
+    """Read back a stored external catalog id; malformed values read as ``None``."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or not _CATALOG_IDENTIFIER_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def normalize_catalog_identifier(
+    value: object, *, field_name: str = "catalog identifier"
+) -> str | None:
+    """Validate an operator-supplied ``models_dev_bucket`` or ``litellm_provider``."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string or null")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _CATALOG_IDENTIFIER_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid {field_name}: {value!r}. Expected a clean identifier "
+            "(letters, digits, '.', '_', ':', '/', '-')."
+        )
+    return cleaned
+
+
+def _discovery_mode_from_payload(value: object) -> str | None:
+    """Read back a stored ``discovery_mode``; unknown values read as ``None``."""
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in DISCOVERY_MODES:
+            return normalized
+    return None
+
+
+def normalize_discovery_mode(value: object) -> str | None:
+    """Validate an operator-supplied ``discovery_mode`` against ``DISCOVERY_MODES``."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Custom provider discovery_mode must be a string; "
+            f"valid: {list(DISCOVERY_MODES)}"
+        )
+    normalized = value.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in DISCOVERY_MODES:
+        raise ValueError(
+            f"Unknown discovery_mode: {value!r}. Valid: {list(DISCOVERY_MODES)}"
+        )
+    return normalized
+
+
 def _paused_pair(item: object) -> tuple[str, str] | None:
     if not isinstance(item, list) or len(item) != 2:
         return None
@@ -479,6 +549,13 @@ class ProviderRegistry:
             media_probe_status=_text_or_empty(item.get("media_probe_status")),
             media_probed_at=_text_or_empty(item.get("media_probed_at")),
             media_dialect_summary=_text_or_empty(item.get("media_dialect_summary")),
+            models_dev_bucket=_catalog_identifier_from_payload(
+                item.get("models_dev_bucket")
+            ),
+            litellm_provider=_catalog_identifier_from_payload(
+                item.get("litellm_provider")
+            ),
+            discovery_mode=_discovery_mode_from_payload(item.get("discovery_mode")),
         )
 
     # ------------------------------------------------------------- persistence
@@ -543,6 +620,21 @@ class ProviderRegistry:
                     **(
                         {"media_dialect_summary": entry.media_dialect_summary}
                         if entry.media_dialect_summary
+                        else {}
+                    ),
+                    **(
+                        {"models_dev_bucket": entry.models_dev_bucket}
+                        if entry.models_dev_bucket
+                        else {}
+                    ),
+                    **(
+                        {"litellm_provider": entry.litellm_provider}
+                        if entry.litellm_provider
+                        else {}
+                    ),
+                    **(
+                        {"discovery_mode": entry.discovery_mode}
+                        if entry.discovery_mode
                         else {}
                     ),
                 }
@@ -620,6 +712,9 @@ class ProviderRegistry:
                 entry.media_operations, dict(entry.media_encodings)
             ),
             cache_affinity=entry.cache_affinity,
+            discovery_mode=entry.discovery_mode or DEFAULT_DISCOVERY_MODE,
+            models_dev_bucket=entry.models_dev_bucket,
+            litellm_provider=entry.litellm_provider,
         )
 
     # ---------------------------------------------------------------- mutations
@@ -636,6 +731,9 @@ class ProviderRegistry:
         media_operations: tuple[str, ...] | list[str] | None = None,
         media_encodings: Mapping[str, str] | None = None,
         cache_affinity: str | None = None,
+        models_dev_bucket: str | None = None,
+        litellm_provider: str | None = None,
+        discovery_mode: str | None = None,
     ) -> CustomProviderEntry:
         """Register a new custom provider; the id is slugged from the name."""
         name = display_name.strip()
@@ -664,6 +762,13 @@ class ProviderRegistry:
             media_encodings, operations=declared_media
         )
         declared_affinity = normalize_custom_cache_affinity(cache_affinity)
+        declared_models_dev_bucket = normalize_catalog_identifier(
+            models_dev_bucket, field_name="models_dev_bucket"
+        )
+        declared_litellm_provider = normalize_catalog_identifier(
+            litellm_provider, field_name="litellm_provider"
+        )
+        declared_discovery_mode = normalize_discovery_mode(discovery_mode)
         with self._lock:
             self._ensure_loaded()
             provider_id = self._unique_provider_id_locked(name)
@@ -682,6 +787,9 @@ class ProviderRegistry:
                 media_operations=declared_media,
                 media_encodings=declared_media_encodings,
                 cache_affinity=declared_affinity,
+                models_dev_bucket=declared_models_dev_bucket,
+                litellm_provider=declared_litellm_provider,
+                discovery_mode=declared_discovery_mode,
             )
             self._custom[provider_id] = entry
             self._persist_locked()
@@ -720,6 +828,9 @@ class ProviderRegistry:
         media_probe_status: str | None = None,
         media_probed_at: str | None = None,
         media_dialect_summary: str | None = None,
+        models_dev_bucket: str | None | object = _UNSET,
+        litellm_provider: str | None | object = _UNSET,
+        discovery_mode: str | None | object = _UNSET,
     ) -> CustomProviderEntry:
         """Update fields of one custom provider and return the new entry."""
         with self._lock:
@@ -835,6 +946,25 @@ class ProviderRegistry:
                     current.media_dialect_summary
                     if media_dialect_summary is None
                     else media_dialect_summary
+                ),
+                models_dev_bucket=(
+                    current.models_dev_bucket
+                    if models_dev_bucket is _UNSET
+                    else normalize_catalog_identifier(
+                        models_dev_bucket, field_name="models_dev_bucket"
+                    )
+                ),
+                litellm_provider=(
+                    current.litellm_provider
+                    if litellm_provider is _UNSET
+                    else normalize_catalog_identifier(
+                        litellm_provider, field_name="litellm_provider"
+                    )
+                ),
+                discovery_mode=(
+                    current.discovery_mode
+                    if discovery_mode is _UNSET
+                    else normalize_discovery_mode(discovery_mode)
                 ),
             )
             self._custom[provider_id] = updated

@@ -84,6 +84,7 @@ from my_claude_code.application.model_knowledge import (
     PublishedRow,
 )
 from my_claude_code.application.model_metadata import (
+    CATALOG_DISCOVERY_PROVENANCE,
     DeclaredModalities,
     ModelListingEvidence,
     ModelListingProvenance,
@@ -651,6 +652,7 @@ PROVENANCE_LABELS: dict[str, str] = {
     ModelListingProvenance.VENDOR_CLIENT: "the vendor's own client catalogue",
     ModelListingProvenance.OBSERVED: "served successfully for this credential",
     ModelListingProvenance.MODELS_DEV: "models.dev reference catalogue",
+    ModelListingProvenance.LITELLM: "LiteLLM reference catalogue",
     ModelListingProvenance.SEED: "offline seed list -- unconfirmed",
 }
 
@@ -3606,6 +3608,7 @@ def listing_payload(evidence: ModelListingEvidence | None) -> dict[str, Any] | N
         "retirement_at": evidence.retirement_at,
         "replacement_model_id": evidence.replacement_model_id,
         "offered_by_default": evidence.offered_by_default,
+        "catalog_only": evidence.provenance in CATALOG_DISCOVERY_PROVENANCE,
     }
 
 
