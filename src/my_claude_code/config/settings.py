@@ -44,6 +44,7 @@ from .constants import (
     CHATGPT_OAUTH_WEBSEARCH_ENABLED_DEFAULT,
     COMMANDCODE_SESSION_IDENTITY_DEFAULT,
     COST_ESTIMATION_MODE_DEFAULT,
+    COST_SOURCE_LITELLM_ENABLED_DEFAULT,
     CREDENTIAL_LOCKOUT_TIERS_DEFAULT,
     CREDENTIAL_MODEL_BENCH_ESCALATION_DEFAULT,
     DESCRIBE_CONCURRENCY_DEFAULT,
@@ -118,6 +119,7 @@ from .constants import (
     MISTRAL_VIBE_METADATA_POLICY_DEFAULT,
     MISTRAL_VIBE_REGION_DEFAULT,
     MODEL_DISCOVERY_REFRESH_SECONDS_DEFAULT,
+    MODEL_METADATA_LITELLM_ENABLED_DEFAULT,
     MODEL_METADATA_OPENROUTER_LIVE_DEFAULT,
     MODEL_PROBE_NEW_MODELS_DEFAULT,
     MODEL_VISIBILITY_ALLOW_DEFAULT,
@@ -2259,6 +2261,13 @@ class Settings(BaseSettings):
         default=MODEL_METADATA_OPENROUTER_LIVE_DEFAULT,
         validation_alias="MODEL_METADATA_OPENROUTER_LIVE",
     )
+    # LiteLLM's model map as a decoupled metadata rung (Obj 1 Q2): on by
+    # default, sharing the single litellm-prices.json download with billing.
+    # Turning billing off while this stays on NEVER alters request pricing.
+    model_metadata_litellm_enabled: bool = Field(
+        default=MODEL_METADATA_LITELLM_ENABLED_DEFAULT,
+        validation_alias="MODEL_METADATA_LITELLM_ENABLED",
+    )
     # How long each evidence class of a learned fact stays applicable. Read per
     # fact, so a change here applies without a restart.
     stated_fact_ttl_seconds: float = Field(
@@ -2652,12 +2661,13 @@ class Settings(BaseSettings):
         default=COST_ESTIMATION_MODE_DEFAULT,
         validation_alias="COST_ESTIMATION_MODE",
     )
-    # The second price source. Off by default because turning it on adds a
-    # 2.3 MB cached artefact and one more conditional GET a day, which is a
-    # real cost to impose on an installation whose models models.dev already
-    # prices. It buys the misses -- and the only published reasoning rate.
+    # The second price source (on by default per USER DECISIONS 2026-12-26,
+    # Obj 1 Q2; decoupled from MODEL_METADATA_LITELLM_ENABLED, sharing the
+    # single cached litellm-prices.json download). Adds the widest published
+    # table and the only published reasoning rate.
     cost_source_litellm_enabled: bool = Field(
-        default=False, validation_alias="COST_SOURCE_LITELLM_ENABLED"
+        default=COST_SOURCE_LITELLM_ENABLED_DEFAULT,
+        validation_alias="COST_SOURCE_LITELLM_ENABLED",
     )
 
     # ==================== Dashboard appearance ====================

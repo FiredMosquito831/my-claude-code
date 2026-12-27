@@ -1292,6 +1292,10 @@
       "control": null,
       "page": "model_config"
     },
+    "MODEL_METADATA_LITELLM_ENABLED": {
+      "control": "field-MODEL_METADATA_LITELLM_ENABLED",
+      "page": "model_config"
+    },
     "MODEL_METADATA_OPENROUTER_LIVE": {
       "control": "field-MODEL_METADATA_OPENROUTER_LIVE",
       "page": "model_config"

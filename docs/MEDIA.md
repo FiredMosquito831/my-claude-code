@@ -155,15 +155,16 @@ the catalogues, each rung filling only what the one above left unsaid (7.80.0):
    models.dev's OpenRouter reference and the vote; for one it describes, only where the bucket
    is silent -- it never overrides a bucket, and the Models page shows both where they differ.
    A pair with a word no kind rule reads (OpenRouter's `decisions`) states nothing.
-   **LiteLLM's model map** (7.85.0) answers here too, only while LiteLLM pricing is on
-   (`COST_SOURCE_LITELLM_ENABLED`): its `supported_modalities` / `supported_output_modalities`
+   **LiteLLM's model map** (7.85.0, decoupled behind `MODEL_METADATA_LITELLM_ENABLED`, on by default)
+   answers here too: its `supported_modalities` / `supported_output_modalities`
    pair, where nothing above the cross-provider vote stated one, ahead of the vote -- the slot it
    holds for prices. A pair with a word no rule reads (LiteLLM's `code`) states nothing;
 3. otherwise the **provider's model type or endpoint names** -- Novita's `model_type`, the
    endpoints Command Code or a new-api gateway says serve the model (`/chat/completions`,
    `/images/generations`, `openai-video`, ...). These are coarser than a modality list, so they
-   only fill a gap; a word MCC does not know (Anthropic's `model`) says nothing. With LiteLLM
-   pricing on, LiteLLM's `mode` and `supported_endpoints` follow the provider's own words;
+   only fill a gap; a word MCC does not know (Anthropic's `model`) says nothing. With
+   `MODEL_METADATA_LITELLM_ENABLED` on, LiteLLM's `mode` and `supported_endpoints` follow the
+   provider's own words;
 4. otherwise, the media rail you saved it on, when it is on no chat rail.
 
 A model whose kind is stated and is not chat is left out of `/v1/models`, `/v1beta/models`,
@@ -734,7 +735,7 @@ price typed into MCC -- in the same order:
 2. **models.dev token prices**, when the host reported token usage (the gpt-image family, token-billed
    speech and transcription, Gemini's `usageMetadata`), including models.dev's audio-token prices
    (`input_audio`, `output_audio`) for the audio tokens a host reports.
-3. **LiteLLM**, only if you turned it on (`COST_SOURCE_LITELLM_ENABLED`), in the unit it publishes for
+3. **LiteLLM** (`COST_SOURCE_LITELLM_ENABLED`, on by default), in the unit it publishes for
    that operation: `output_cost_per_image` x images, `input_cost_per_character` x characters spoken
    (else `output_cost_per_second` x seconds of speech), `input_cost_per_second` x seconds of audio
    transcribed, `output_cost_per_second` x seconds of video, plus the audio-token prices.

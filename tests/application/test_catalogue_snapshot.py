@@ -372,8 +372,9 @@ def test_litellm_file_change_invalidates_only_when_enabled(
     path = tmp_path / "litellm-prices.json"
     monkeypatch.setattr(catalogue_snapshot, "litellm_cache_path", lambda: path)
 
+    # Obj 1 Q2: snapshot metadata signature follows MODEL_METADATA_LITELLM_ENABLED.
     enabled = _manager(
-        monkeypatch, settings=_settings(COST_SOURCE_LITELLM_ENABLED=True)
+        monkeypatch, settings=_settings(MODEL_METADATA_LITELLM_ENABLED=True)
     )
     key = catalogue_snapshot_key(enabled, EMPTY_HARNESS_TIERS)
     assert store_catalogue_snapshot(enabled, EMPTY_HARNESS_TIERS, key, (_record(),))
@@ -383,7 +384,7 @@ def test_litellm_file_change_invalidates_only_when_enabled(
     assert read_catalogue_snapshot(enabled) is None
 
     disabled = _manager(
-        monkeypatch, settings=_settings(COST_SOURCE_LITELLM_ENABLED=False)
+        monkeypatch, settings=_settings(MODEL_METADATA_LITELLM_ENABLED=False)
     )
     disabled_key = catalogue_snapshot_key(disabled, EMPTY_HARNESS_TIERS)
     assert store_catalogue_snapshot(

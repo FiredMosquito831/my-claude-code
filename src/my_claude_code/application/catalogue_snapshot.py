@@ -340,9 +340,9 @@ def _openrouter_live_signature(settings: Settings) -> tuple[int, int] | None:
 
 
 def _litellm_signature(settings: Settings) -> tuple[int, int] | None:
-    """Return LiteLLM's ``(mtime_ns, size)`` only while LiteLLM pricing is on."""
+    """Return LiteLLM's ``(mtime_ns, size)`` only while LiteLLM metadata is on."""
 
-    if not settings.cost_source_litellm_enabled:
+    if not settings.model_metadata_litellm_enabled:
         return None
     return _stat_signature(litellm_cache_path())
 
