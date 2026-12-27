@@ -158,13 +158,22 @@ class SessionResult:
     after_app_stopped_waiting: bool = False
 
 
+#: Upper bounds on the in-memory session log so long-running stdio sessions
+#: cannot grow unbounded (F17, 8.103.0).
+MAX_SESSION_RESULTS = 200
+MAX_SESSION_VIDEO_JOBS = 200
+
+
 @dataclass(slots=True)
 class SessionLog:
-    """Every result of this ``mcc-mcp`` process, oldest first."""
+    """Bounded record of this ``mcc-mcp`` process's results, oldest first."""
 
     results: list[SessionResult] = field(default_factory=list)
     #: Video jobs this session started, by id, with the rail they went to.
     video_jobs: dict[str, str] = field(default_factory=dict)
+    max_results: int = MAX_SESSION_RESULTS
+    max_video_jobs: int = MAX_SESSION_VIDEO_JOBS
+    dropped_results: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def add(
@@ -186,7 +195,21 @@ class SessionLog:
         )
         with self._lock:
             self.results.append(result)
+            cap = max(1, self.max_results)
+            if len(self.results) > cap:
+                overflow = len(self.results) - cap
+                del self.results[:overflow]
+                self.dropped_results += overflow
         return result
+
+    def record_video_job(self, job_id: str, rail: str) -> None:
+        with self._lock:
+            self.video_jobs.pop(job_id, None)
+            self.video_jobs[job_id] = rail
+            cap = max(1, self.max_video_jobs)
+            while len(self.video_jobs) > cap:
+                oldest = next(iter(self.video_jobs))
+                del self.video_jobs[oldest]
 
     def snapshot(self) -> tuple[SessionResult, ...]:
         with self._lock:

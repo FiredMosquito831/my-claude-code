@@ -1333,6 +1333,40 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         # without rebuilding a single provider.
         affects_providers=False,
     ),
+    ConfigFieldSpec(
+        "MCC_MCP_ALLOWED_INPUT_DIRS",
+        "Extra allowed input folders (MCP)",
+        "mcp_media",
+        "text",
+        settings_attr="mcc_mcp_allowed_input_dirs",
+        default="",
+        description=(
+            "Optional comma- or semicolon-separated folders that mcc-mcp may "
+            "read local input files from. Empty allows normal project/user "
+            "paths while still blocking sensitive secret and config files "
+            "(MCC .env, custom_providers.json, OAuth stores, request/websearch "
+            "DBs, credential_names.json, proxy configs, ~/.ssh, ~/.aws, "
+            "~/.gnupg, ~/.netrc, ~/.kube, ~/.config/gcloud). When set, reads "
+            "are restricted to those folders and the secret denylist still applies."
+        ),
+        affects_providers=False,
+    ),
+    ConfigFieldSpec(
+        "MCC_MCP_ALLOWED_OUTPUT_DIRS",
+        "Extra allowed output folders (MCP)",
+        "mcp_media",
+        "text",
+        settings_attr="mcc_mcp_allowed_output_dirs",
+        default="",
+        description=(
+            "Optional comma- or semicolon-separated extra root folders that "
+            "mcc-mcp may write save_to outputs into, beyond the default "
+            "output directory, the working folder, and the OS temp directory. "
+            "Paths that escape allowed roots via .. or symlinks, and Windows "
+            "reserved device names, are refused."
+        ),
+        affects_providers=False,
+    ),
     # ---- Dashboard appearance (8.1.0; the first design added in 8.2.0) ----
     # The four machine defaults behind the Appearance card. Each is a plain
     # vocabulary value with no numeric bound to publish, so there is no

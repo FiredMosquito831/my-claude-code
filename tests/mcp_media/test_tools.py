@@ -315,9 +315,20 @@ def test_empty_rail_has_no_tool() -> None:
     assert [t.name for t in derive_tools(None)] == ["media_status"]
 
 
-#: The JSON Schema keywords a tool's input schema may use (risk R9).
+#: The JSON Schema keywords a tool's input schema may use (risk R9; 8.103.0 F9
+#: adds minimum, maximum, and default).
 PLAIN_KEYWORDS = frozenset(
-    {"type", "enum", "items", "properties", "required", "description"}
+    {
+        "type",
+        "enum",
+        "items",
+        "properties",
+        "required",
+        "description",
+        "minimum",
+        "maximum",
+        "default",
+    }
 )
 
 

@@ -869,6 +869,18 @@ restore:
   `mcc-apps skill-install` into `~/.agents/skills/` (folder **mcc-media**, and per-agent skill
   directories) so agents invoke `scripts/mcc_media.py` directly using
   `MCC_BASE_URL`, `MCC_MEDIA_OUTPUT_DIR`, and `MCC_MCP_INLINE_IMAGES` conventions.
+- **Stdio path safety & Music/SFX tools (`8.103.0`):** `mcc-mcp` blocks reads from
+  sensitive MCC config files (`.env*`, `custom_providers.json`, `*oauth*.json`,
+  `requests*.db*`, `websearch.db*`, `credential_names.json`, `proxy*.json`) and user
+  secret locations (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.kube`,
+  `~/.config/gcloud`). Optionally set `MCC_MCP_ALLOWED_INPUT_DIRS` (comma- or
+  semicolon-separated) to restrict reads further while keeping the denylist active.
+  `save_to` writes are confined to `out_dir`, `cwd`, the OS temp directory, or extra
+  roots listed in `MCC_MCP_ALLOWED_OUTPUT_DIRS` (symlinks and Windows reserved device
+  names are blocked). When `MODEL_AUDIO_GEN` (or its fallback chain) is configured,
+  `mcc-mcp` also exposes `generate_music` (`POST /v1/audio/generations`) and
+  `generate_sound_effect` (`POST /v1/audio/sound-effects`), omitting them when the
+  rail is empty.
 
 ## Codex
 

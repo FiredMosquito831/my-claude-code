@@ -6915,7 +6915,9 @@ def test_jsdom_the_media_block_and_the_mcp_notes_are_untouched(models_fields) ->
         models_fields["mediaSection"]["sha256"]
         == (MODELS_FIELDS_BEFORE["media_section_sha256"])
     )
-    assert models_fields["mcpNotes"]["count"] == 5
+    # 8.64.0 (PR-M5) added the 5th OCR rail note; 8.103.0 (PR-M1+M2) adds the
+    # 6th Music / SFX rail note (generate_music, generate_sound_effect).
+    assert models_fields["mcpNotes"]["count"] == 6
     assert (
         models_fields["mcpNotes"]["preOcrSha256"]
         == MODELS_FIELDS_BEFORE["mcp_notes"]["sha256"]
@@ -11326,13 +11328,14 @@ def test_mcc_media_server_card_shows_status_bytes_and_copy_line(rendered: dict) 
 def test_model_config_media_rails_say_how_an_agent_reaches_them(rendered: dict) -> None:
     rail = rendered["imageRail"]
     notes = {note["rail"]: note for note in rail["mcpNotes"]}
-    assert list(notes) == ["image", "tts", "asr", "video", "ocr"]
+    assert list(notes) == ["image", "tts", "asr", "video", "ocr", "audio_gen"]
     assert all(note["inMediaCard"] for note in notes.values())
     assert "as generate_image and edit_image" in notes["image"]["text"]
     assert "as speak" in notes["tts"]["text"]
     assert "as transcribe and translate_audio" in notes["asr"]["text"]
     assert "as create_video and get_video" in notes["video"]["text"]
     assert "as ocr_document" in notes["ocr"]["text"]
+    assert "as generate_music and generate_sound_effect" in notes["audio_gen"]["text"]
     # Counted from MCP_MEDIA_APPS (the fixture's two agents); display only.
     assert "2 agents have it." in notes["image"]["text"]
     assert notes["image"]["link"] == "Add or remove it on Coding agents"
@@ -12155,8 +12158,9 @@ def _capture(payload: dict) -> dict:
     out = {k: v for k, v in payload.items() if k not in _VOLATILE_CAPTURE_KEYS}
     mcp = out.get("mcpNotes")
     if isinstance(mcp, dict) and "preOcrSha256" in mcp:
-        # 8.64.0 (PR-M5) adds the 5th OCR rail; prove the 4 pre-OCR notes match 7.104.0.
-        assert mcp["count"] == 5
+        # 8.64.0 (PR-M5) adds the 5th OCR rail; 8.103.0 (PR-M1+M2) adds the 6th
+        # Music / SFX rail note. Prove the 4 pre-OCR notes match 7.104.0.
+        assert mcp["count"] == 6
         out["mcpNotes"] = {"count": 4, "sha256": mcp["preOcrSha256"]}
     return out
 
@@ -12219,7 +12223,7 @@ def test_jsdom_the_14th_key_moves_no_other_row_body_or_block(
     # the MCP notes.
     assert _without_the_lifetime(_capture(run)) == _capture(MODELS_FIELDS_7_104_0)
     assert run["mediaSection"] == MODELS_FIELDS_7_104_0["mediaSection"]
-    assert run["mcpNotes"]["count"] == 5
+    assert run["mcpNotes"]["count"] == 6
     assert (
         run["mcpNotes"]["preOcrSha256"] == MODELS_FIELDS_7_104_0["mcpNotes"]["sha256"]
     )

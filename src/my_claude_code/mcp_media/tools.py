@@ -38,6 +38,8 @@ from my_claude_code.config.mcp_media import (
     TOOL_EDIT_IMAGE,
     TOOL_EDIT_VIDEO,
     TOOL_GENERATE_IMAGE,
+    TOOL_GENERATE_MUSIC,
+    TOOL_GENERATE_SOUND_EFFECT,
     TOOL_GET_VIDEO,
     TOOL_LIST_VIDEOS,
     TOOL_LIST_VOICES,
@@ -51,7 +53,9 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
@@ -114,6 +118,16 @@ OPERATION_TOOLS: Mapping[str, tuple[str, str]] = {
         "through MCC's {rail} rail. The provider bills each call. Returns the "
         "extracted markdown (and saves extracted markdown/images when asked).",
     ),
+    MEDIA_OPERATION_MUSIC_GENERATE: (
+        TOOL_GENERATE_MUSIC,
+        "Generate music from a text prompt through MCC's {rail} rail. The "
+        "provider bills each call. Saves the audio as a file and returns its path.",
+    ),
+    MEDIA_OPERATION_SFX_GENERATE: (
+        TOOL_GENERATE_SOUND_EFFECT,
+        "Generate a sound effect from a text prompt through MCC's {rail} rail. "
+        "The provider bills each call. Saves the audio as a file and returns its path.",
+    ),
 }
 
 #: Door fields the media server itself decides, per operation: how the
@@ -133,6 +147,8 @@ SERVER_OWNED_FIELDS: Mapping[str, frozenset[str]] = {
     MEDIA_OPERATION_VIDEO_CREATE: frozenset(),
     MEDIA_OPERATION_VIDEO_EDIT: frozenset(),
     MEDIA_OPERATION_OCR: frozenset(),
+    MEDIA_OPERATION_MUSIC_GENERATE: frozenset({"stream"}),
+    MEDIA_OPERATION_SFX_GENERATE: frozenset({"stream"}),
 }
 
 
@@ -177,6 +193,32 @@ FILE_ARGUMENTS: Mapping[str, FileArgument] = {
         False,
         "A local image or video the video starts from, as a path.",
     ),
+    "first_frame": FileArgument(
+        "first_frame_path",
+        "first_frame",
+        False,
+        "A local image used as the opening frame of the video, as a path.",
+    ),
+    "last_frame": FileArgument(
+        "last_frame_path",
+        "last_frame",
+        False,
+        "A local image used as the closing frame of the video, as a path.",
+    ),
+    "reference_images": FileArgument(
+        "reference_image_paths",
+        "reference_images",
+        True,
+        "Local reference image file(s) for the video, as paths. Each file is "
+        "uploaded to MCC.",
+    ),
+    "audios": FileArgument(
+        "reference_audio_paths",
+        "audios",
+        True,
+        "Local reference audio file(s) for the video, as paths. Each file is "
+        "uploaded to MCC.",
+    ),
 }
 
 _OPERATION_FILE_ARGUMENTS: Mapping[tuple[str, str], FileArgument] = {
@@ -216,6 +258,8 @@ SAVES_FILES: frozenset[str] = frozenset(
         MEDIA_OPERATION_IMAGE_VARIATION,
         MEDIA_OPERATION_SPEECH,
         MEDIA_OPERATION_OCR,
+        MEDIA_OPERATION_MUSIC_GENERATE,
+        MEDIA_OPERATION_SFX_GENERATE,
     }
 )
 
@@ -413,8 +457,14 @@ def _plain_type(value: object) -> str | None:
 def _plain_items(value: object) -> dict[str, Any] | None:
     if not isinstance(value, Mapping):
         return None
+    item: dict[str, Any] = {}
     kind = _plain_type(value.get("type"))
-    return {"type": kind} if kind else None
+    if kind:
+        item["type"] = kind
+    raw_enum = value.get("enum")
+    if isinstance(raw_enum, list) and raw_enum:
+        item["enum"] = list(raw_enum)
+    return item or None
 
 
 def _model_properties(
@@ -437,6 +487,8 @@ def _field_property(
     serving_count: int,
 ) -> dict[str, Any]:
     prop: dict[str, Any] = {}
+    description = _bucket_text(entry)
+    extra_notes: list[str] = []
     kind = next(
         (k for k in (_plain_type(p.get("type")) for p in stated) if k is not None),
         None,
@@ -444,28 +496,109 @@ def _field_property(
     if kind:
         prop["type"] = kind
         if kind == "array":
-            items = next(
-                (i for i in (_plain_items(p.get("items")) for p in stated) if i),
-                None,
-            )
-            if items:
-                prop["items"] = items
+            item_candidates = [
+                i for i in (_plain_items(p.get("items")) for p in stated) if i
+            ]
+            if item_candidates:
+                item_enum_lists = [
+                    c["enum"]
+                    for c in item_candidates
+                    if isinstance(c.get("enum"), list) and c["enum"]
+                ]
+                item_enum_keys = [
+                    tuple(
+                        json.dumps(v, sort_keys=True, ensure_ascii=False)
+                        for v in values
+                    )
+                    for values in item_enum_lists
+                ]
+                all_items_agree = (
+                    len(item_enum_keys) == serving_count
+                    and len(item_enum_keys) > 0
+                    and len(set(item_enum_keys)) == 1
+                )
+                first_item = dict(item_candidates[0])
+                if all_items_agree:
+                    first_item["enum"] = list(item_enum_lists[0])
+                    prop["items"] = first_item
+                else:
+                    first_item.pop("enum", None)
+                    if first_item:
+                        prop["items"] = first_item
+                    if item_enum_lists:
+                        listed_items: list[Any] = []
+                        for vals in item_enum_lists:
+                            listed_items.extend(
+                                v for v in vals if v not in listed_items
+                            )
+                        extra_notes.append(
+                            "item values stated: "
+                            + ", ".join(
+                                json.dumps(v, ensure_ascii=False)
+                                if not isinstance(v, str)
+                                else v
+                                for v in listed_items
+                            )
+                        )
     values = [tuple(p["enum"]) for p in stated if isinstance(p.get("enum"), list)]
     every_model_states_the_same = (
         len(values) == serving_count and len(values) > 0 and len(set(values)) == 1
     )
-    description = _bucket_text(entry)
     if every_model_states_the_same:
         prop["enum"] = list(values[0])
     elif values:
         listed: list[Any] = []
         for stated_values in values:
             listed.extend(v for v in stated_values if v not in listed)
-        stated_text = "values stated: " + ", ".join(
-            json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v
-            for v in listed
+        extra_notes.append(
+            "values stated: "
+            + ", ".join(
+                json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v
+                for v in listed
+            )
         )
-        description = f"{description}; {stated_text}" if description else stated_text
+    for bound_key, note_label in (("minimum", "min"), ("maximum", "max")):
+        bounds = [
+            p[bound_key]
+            for p in stated
+            if isinstance(p.get(bound_key), int | float)
+            and not isinstance(p.get(bound_key), bool)
+        ]
+        if len(bounds) == serving_count and len(bounds) > 0 and len(set(bounds)) == 1:
+            prop[bound_key] = bounds[0]
+        elif bounds:
+            unique_bounds: list[int | float] = []
+            for bound in bounds:
+                if bound not in unique_bounds:
+                    unique_bounds.append(bound)
+            extra_notes.append(
+                f"{note_label}: {', '.join(str(b) for b in unique_bounds)}"
+            )
+    defaults = [
+        p["default"] for p in stated if "default" in p and p["default"] is not None
+    ]
+    if defaults:
+        default_keys = [
+            json.dumps(v, sort_keys=True, ensure_ascii=False) for v in defaults
+        ]
+        if (
+            len(defaults) == serving_count
+            and len(defaults) > 0
+            and len(set(default_keys)) == 1
+        ):
+            prop["default"] = defaults[0]
+        else:
+            unique_defaults: list[str] = []
+            for v in defaults:
+                rendered = (
+                    v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                )
+                if rendered not in unique_defaults:
+                    unique_defaults.append(rendered)
+            extra_notes.append(f"default: {', '.join(unique_defaults)}")
+    if extra_notes:
+        suffix = "; ".join(extra_notes)
+        description = f"{description}; {suffix}" if description else suffix
     if description:
         prop["description"] = description
     return prop

@@ -2989,7 +2989,13 @@ injection automatically while preserving Codex's `supports_search_tool: false` f
 The agent's next session lists `media_status` and one tool per job whose rail has a
 model. Each spending tool goes through the agent's own "allow this tool?" prompt; the
 tool list adds a few KB to each of that agent's requests and stays the same from turn
-to turn. Results are saved in the agent's working folder, never over an existing file.
+to turn. Results are saved in the agent's working folder, never over an existing file. Writes via
+`save_to` stay inside `out_dir`, `cwd`, the OS temp directory, or any extra roots listed
+in `MCC_MCP_ALLOWED_OUTPUT_DIRS`. Local input reads always block sensitive MCC config
+files and user secret directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.kube`,
+`~/.config/gcloud`), and can be restricted further with `MCC_MCP_ALLOWED_INPUT_DIRS`
+(comma- or semicolon-separated). When `MODEL_AUDIO_GEN` is configured, `mcc-mcp` also
+offers `generate_music` and `generate_sound_effect` (omitted when the rail is empty).
 Gemini CLI starts MCP servers only in a folder you trusted. With its button on, every
 Codex start waits up to about 3 seconds for the server, Codex also lists its own sub-agent
 tools, and a broken `mcc-mcp` stops Codex until you press **Remove MCP server**

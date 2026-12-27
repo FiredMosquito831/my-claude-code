@@ -6761,7 +6761,10 @@ TAVILY_CHUNKS_PER_SOURCE=3</code></pre>
                   <strong>Where results go, and environment variables.</strong> Files are saved in the folder the agent
                   is working in (or <code>MCC_MEDIA_OUTPUT_DIR</code>, and for Claude Desktop the
                   <code>mcp-media</code> folder of MCC's configuration folder), never over
-                  an existing file. Pictures are also shown to the model (controllable via <code>MCC_MCP_INLINE_IMAGES</code>); speech and video are given as paths. A video tool
+                  an existing file. Writes via <code>save_to</code> stay inside the output folder,
+                  working folder, OS temp dir, or <code>MCC_MCP_ALLOWED_OUTPUT_DIRS</code>. Local
+                  input reads block secret/config paths and can be restricted further with
+                  <code>MCC_MCP_ALLOWED_INPUT_DIRS</code>. Pictures are also shown to the model (controllable via <code>MCC_MCP_INLINE_IMAGES</code>); speech, music, sound effects, and video are given as paths. A video tool
                   returns a job id at once, and <code>get_video</code> saves it when it is
                   done. Both <code>mcc-mcp</code> and the skill read <code>MCC_BASE_URL</code> and your proxy token from MCC's own settings, so no app
                   file carries the token, and calls talk only to MCC.
