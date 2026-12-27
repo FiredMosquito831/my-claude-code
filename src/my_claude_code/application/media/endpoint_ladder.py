@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from my_claude_code.application.media.capabilities import is_fact_stale
 from my_claude_code.config.media_overrides import (
     MediaOverridesDocument,
     effective_media_override,
@@ -131,15 +132,7 @@ def _fact_attr_or_key(fact: object, name: str, default: Any = None) -> Any:
     return getattr(fact, name, default)
 
 
-def _is_fact_stale(fact: object, now: datetime) -> bool:
-    if isinstance(fact, Mapping):
-        return bool(fact.get("retired")) or bool(fact.get("stale"))
-    if bool(getattr(fact, "retired", False)):
-        return True
-    checker = getattr(fact, "is_stale", None)
-    if callable(checker):
-        return bool(checker(now))
-    return False
+_is_fact_stale = is_fact_stale
 
 
 def _string_list(value: object) -> tuple[str, ...]:
@@ -395,5 +388,6 @@ __all__ = [
     "MeasuredMediaEndpointSet",
     "MediaEndpointCandidate",
     "ResolvedMediaEndpointLadder",
+    "is_fact_stale",
     "resolve_media_endpoint_ladder",
 ]

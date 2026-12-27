@@ -43,14 +43,14 @@ branch -- every rung is declared data or something a host said:
    voices, stream, renames, JSON-only encoding) and MCC's own adapter (what a
    Gemini native body cannot carry);
 4. the provider's own ``/models`` row (``supported_parameters``);
-5. OpenRouter's live list, then LiteLLM's map -- **declared, inert**. The one
-   recorded copy of OpenRouter's list MCC holds
-   (``tests/contracts/metadata_ladder_openrouter_live.json``) gives its three
-   media-output models only chat sampling names or ``[]``, and no LiteLLM entry
-   MCC has recorded carries a media request field; each is wired only after a
-   measurement shows it carries one (spec §7, not approved);
-6. models.dev: measured empty (369 media models, 0 parameter fields) -- not a
-   rung.
+5. OpenRouter's live list supplies ``supported_voices`` (``open_router``
+   exact slug only) and modality-filtered media parameters when supplied via
+   :class:`MediaCapabilityProfile`; chat-only parameters are excluded.
+   LiteLLM's map is **declared, inert** until a measurement shows it carries a
+   media request field;
+6. models.dev: measured empty for parameter fields (369 media models, 0
+   parameter fields) -- consulted via :class:`MediaCapabilityProfile` for
+   operations/modalities only, not as a request-parameter rung.
 
 Below them all is the base field set: the client door's own published
 contract for the operation (openai-python 2.54.0's request types, pinned by a
@@ -58,7 +58,8 @@ drift test, plus the fields the Gemini-shaped door maps a Veo body onto).
 That is the endpoint the client speaks, not a claim about the model, so every
 one of its fields starts ``forwarded, not known``.
 
-Pure: no I/O, no clock unless asked, imports ``config`` and ``core`` only.
+Pure: no I/O, no clock unless asked; imports ``config`` and sibling
+``application`` metadata modules only.
 """
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -69,6 +70,7 @@ from typing import TYPE_CHECKING, Any
 from my_claude_code.application.litellm_model_map import LiteLLMCatalogue
 from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.application.openrouter_live import LiveCatalogue
+from my_claude_code.config.media_overrides import MediaOverridesDocument
 from my_claude_code.config.media_request_fields import (
     OPERATOR_ACCEPTED,
     OPERATOR_REFUSED,
@@ -100,6 +102,7 @@ from my_claude_code.config.media_surfaces import (
     effective_surfaces_for,
 )
 
+from .endpoint_ladder import resolve_media_endpoint_ladder
 from .request import RAIL_OPERATIONS, MediaRail
 
 if TYPE_CHECKING:
@@ -797,6 +800,7 @@ def request_schemas(
     supported_parameters: frozenset[str] | None = None,
     provider_list_as_of: str | None = None,
     capability_profile: MediaCapabilityProfile | None = None,
+    overrides: MediaOverridesDocument | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Every schema one rail model has, by operation, for the ones it serves.
 
@@ -806,13 +810,22 @@ def request_schemas(
     """
 
     schemas: dict[str, dict[str, Any]] = {}
+    surface_pool = tuple(surfaces)
     for operation in operations:
         if operation not in DOOR_FIELDS or operation in schemas:
             continue
-        effective = effective_surfaces_for(tuple(surfaces), operation)
+        effective = effective_surfaces_for(surface_pool, operation)
         if not effective:
             continue
-        surface = effective[0]
+        ladder = resolve_media_endpoint_ladder(
+            model_ref,
+            operation,
+            surfaces=surface_pool,
+            capability_profile=capability_profile,
+            overrides=overrides,
+            learned_facts=learned,
+        )
+        surface = ladder.winner.surface if ladder.winner is not None else effective[0]
         schemas[operation] = request_schema(
             model_ref=model_ref,
             operation=operation,
@@ -890,6 +903,7 @@ def rail_model_schemas(
     inputs: MediaSchemaInputs,
     *,
     capability_profile: MediaCapabilityProfile | None = None,
+    overrides: MediaOverridesDocument | None = None,
 ) -> dict[str, dict[str, Any]]:
     """One rail model's schemas, for the operations its rails route.
 
@@ -912,6 +926,7 @@ def rail_model_schemas(
         supported_parameters=None if info is None else info.supported_parameters,
         provider_list_as_of=inputs.records_as_of,
         capability_profile=capability_profile,
+        overrides=overrides,
     )
 
 

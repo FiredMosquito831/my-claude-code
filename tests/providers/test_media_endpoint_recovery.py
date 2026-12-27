@@ -46,6 +46,7 @@ from my_claude_code.providers.media.leaf import MediaLeaf
 from my_claude_code.providers.media.registry import MediaRegistry
 from my_claude_code.providers.rate_limit import ProviderRateLimiter
 from my_claude_code.providers.recovery import (
+    SOURCE_OBSERVATION,
     learned_fact_store,
     reset_learned_fact_store,
 )
@@ -362,3 +363,186 @@ def test_custom_provider_media_encodings_and_agnes_preflight_persistence(
         )
     assert resp.status_code == 200, resp.text
     assert seen == ["application/json"]
+
+
+def test_ladder_winner_filtered_by_surface_serves_for_stream_and_uploads() -> None:
+    """M-07: _execute skips unservable ladder.winner (e.g. non-streaming or :predict w/ upload)."""
+    from my_claude_code.application.media.request import MediaUpload
+    from my_claude_code.config.media_surfaces import (
+        MEDIA_OPERATION_SPEECH,
+        MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
+        MEDIA_SHAPE_GEMINI_PREDICT_IMAGE,
+        MEDIA_SHAPE_OPENAI_SPEECH,
+    )
+
+    reset_learned_fact_store()
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "image/png",
+                                        "data": "iVBORw0KGgo=",
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    predict_surface = MediaSurface(
+        operation=MEDIA_OPERATION_IMAGE_GENERATE,
+        shape=MEDIA_SHAPE_GEMINI_PREDICT_IMAGE,
+        path="models/{model}:predict",
+        surface_id="predict_first",
+    )
+    gen_surface = MediaSurface(
+        operation=MEDIA_OPERATION_IMAGE_GENERATE,
+        shape=MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
+        path="models/{model}:generateContent",
+        surface_id="gen_second",
+    )
+    leaf = MediaLeaf(
+        provider_id="prov",
+        config=ProviderConfig(api_key="k", base_url="https://api.example.invalid/v1"),
+        surfaces=(predict_surface, gen_surface),
+        rate_limiter=_limiter(),
+        transport=httpx.MockTransport(handler),
+        endpoint_ladder=lambda ref, op, pool: resolve_media_endpoint_ladder(
+            ref, op, surfaces=pool
+        ),
+    )
+    import io
+
+    upload = MediaUpload(
+        field="image",
+        filename="in.png",
+        content_type="image/png",
+        size=3,
+        sha256="a" * 64,
+        file=io.BytesIO(b"PNG"),
+    )
+    attempt = MediaAttempt(
+        request=MediaRequest(
+            operation=MEDIA_OPERATION_IMAGE_GENERATE,
+            rail=MediaRail.IMAGE,
+            model="prov/m1",
+            body={"prompt": "edit"},
+            uploads=(upload,),
+        ),
+        resolved=_attempt("m1").resolved,
+    )
+    chunk = asyncio.run(leaf.execute(attempt).__anext__())
+    assert isinstance(chunk, MediaResponse)
+    assert chunk.media_surface == "gen_second"
+    assert seen_paths == ["/v1/models/m1:generateContent"]
+
+    # Stream=True skips non-streaming winner and selects streaming candidate.
+    stream_paths: list[str] = []
+
+    def speech_handler(request: httpx.Request) -> httpx.Response:
+        stream_paths.append(request.url.path)
+        return httpx.Response(200, content=b"audio-bytes")
+
+    non_stream = MediaSurface(
+        operation=MEDIA_OPERATION_SPEECH,
+        shape=MEDIA_SHAPE_OPENAI_SPEECH,
+        path="audio/speech-sync",
+        stream=False,
+        surface_id="tts_sync",
+    )
+    yes_stream = MediaSurface(
+        operation=MEDIA_OPERATION_SPEECH,
+        shape=MEDIA_SHAPE_OPENAI_SPEECH,
+        path="audio/speech-stream",
+        stream=True,
+        surface_id="tts_stream",
+    )
+    speech_leaf = MediaLeaf(
+        provider_id="prov",
+        config=ProviderConfig(api_key="k", base_url="https://api.example.invalid/v1"),
+        surfaces=(non_stream, yes_stream),
+        rate_limiter=_limiter(),
+        transport=httpx.MockTransport(speech_handler),
+        endpoint_ladder=lambda ref, op, pool: resolve_media_endpoint_ladder(
+            ref, op, surfaces=pool
+        ),
+    )
+    tts_attempt = MediaAttempt(
+        request=MediaRequest(
+            operation=MEDIA_OPERATION_SPEECH,
+            rail=MediaRail.TTS,
+            model="prov/m1",
+            body={"input": "hello"},
+            stream=True,
+        ),
+        resolved=_attempt("m1").resolved,
+    )
+    tts_chunk = asyncio.run(speech_leaf.execute(tts_attempt).__anext__())
+    assert isinstance(tts_chunk, MediaResponse)
+    assert tts_chunk.media_surface == "tts_stream"
+    assert stream_paths == ["/v1/audio/speech-stream"]
+
+
+def test_persist_media_recovery_facts_merges_surface_list_and_uses_observation_source() -> (
+    None
+):
+    """M-22: second proven surface merges into existing list; source=SOURCE_OBSERVATION."""
+    from my_claude_code.providers.media.recovery import persist_media_recovery_facts
+
+    reset_learned_fact_store()
+    first_surface = MediaSurface(
+        operation=MEDIA_OPERATION_IMAGE_GENERATE,
+        shape=MEDIA_SHAPE_OPENAI_IMAGES,
+        path="s1",
+        surface_id="surface_a",
+    )
+    second_surface = MediaSurface(
+        operation=MEDIA_OPERATION_IMAGE_GENERATE,
+        shape=MEDIA_SHAPE_OPENAI_IMAGES,
+        path="s2",
+        surface_id="surface_b",
+    )
+    persist_media_recovery_facts(
+        provider_id="prov",
+        model_id="m1",
+        operation=MEDIA_OPERATION_IMAGE_GENERATE,
+        active_surface=first_surface,
+        switched_endpoint=True,
+        pending_facts=(),
+    )
+    persist_media_recovery_facts(
+        provider_id="prov",
+        model_id="m1",
+        operation=MEDIA_OPERATION_IMAGE_GENERATE,
+        active_surface=second_surface,
+        switched_endpoint=True,
+        pending_facts=(),
+    )
+    # Re-recording an existing surface must deduplicate without losing others.
+    persist_media_recovery_facts(
+        provider_id="prov",
+        model_id="m1",
+        operation=MEDIA_OPERATION_IMAGE_GENERATE,
+        active_surface=first_surface,
+        switched_endpoint=True,
+        pending_facts=(),
+    )
+    (fact,) = [
+        f
+        for f in learned_fact_store().all_facts()
+        if f.fact_kind == FACT_MEDIA_ENDPOINT_SURFACE
+        and f.detail == MEDIA_OPERATION_IMAGE_GENERATE
+    ]
+    assert fact.value == ["surface_a", "surface_b"]
+    assert fact.source == SOURCE_OBSERVATION

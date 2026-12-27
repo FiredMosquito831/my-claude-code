@@ -19,6 +19,7 @@ Strictly ``IV.6``-compliant: zero model-name comparisons or vendor literals.
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -267,7 +268,7 @@ class MediaCapabilityInputs:
     openrouter_live: LiveModel | None = None
     models_dev_entry: Mapping[str, Any] | None = None
     litellm_entry: LiteLLMModel | None = None
-    learned_facts: Sequence[Mapping[str, Any]] = ()
+    learned_facts: Sequence[Mapping[str, Any] | Any] = ()
     operator_overrides: Mapping[str, Any] = field(default_factory=dict)
     provider_list_as_of: str | None = None
     openrouter_live_as_of: str | None = None
@@ -511,41 +512,81 @@ def _surface_encodings(surface: MediaSurface) -> frozenset[str]:
     return frozenset({"json"})
 
 
+def is_fact_stale(fact: object, now: datetime) -> bool:
+    """Return whether a learned fact row or object is retired or stale."""
+
+    if isinstance(fact, Mapping):
+        return bool(fact.get("retired")) or bool(fact.get("stale"))
+    if bool(getattr(fact, "retired", False)):
+        return True
+    checker = getattr(fact, "is_stale", None)
+    if callable(checker):
+        return bool(checker(now))
+    return False
+
+
+def _fact_field(fact: object, name: str, default: Any = None) -> Any:
+    if isinstance(fact, Mapping):
+        return fact.get(name, default)
+    return getattr(fact, name, default)
+
+
 def _param_facts(
-    learned_facts: Sequence[Mapping[str, Any]],
+    learned_facts: Sequence[Mapping[str, Any] | Any],
+    *,
+    operations: frozenset[str] = frozenset(),
+    now: datetime | None = None,
 ) -> tuple[frozenset[str], frozenset[str], dict[str, tuple[str, ...]], frozenset[str]]:
-    """Extract non-stale learned param constraints and refused encodings."""
+    """Extract fresh, operation-scoped learned param constraints and refused encodings.
+
+    Facts whose ``detail`` carries an ``<operation>:<field>`` prefix only apply
+    when ``operations`` is empty or includes that operation. Legacy unprefixed
+    facts (no ``:``) remain applicable across operations. For contradicting
+    enum rows, the newest ``last_confirmed_at``/``learned_at`` timestamp wins.
+    """
+    effective_now = now if now is not None else datetime.now(UTC)
     latest: dict[str, tuple[str, str]] = {}
-    enums: dict[str, tuple[str, ...]] = {}
+    enum_latest: dict[str, tuple[tuple[str, ...], str]] = {}
     refused_encodings: set[str] = set()
     for row in learned_facts:
-        if row.get("stale"):
+        if is_fact_stale(row, effective_now):
             continue
-        fact_kind = str(row.get("fact_kind") or "")
-        detail = str(row.get("detail") or "")
-        confirmed = str(row.get("last_confirmed_at") or row.get("learned_at") or "")
-        _, sep, field_name = detail.partition(":")
-        if fact_kind in {FACT_MEDIA_PARAM_REQUIRED, FACT_MEDIA_PARAM_REFUSED}:
-            target = field_name if sep and field_name else detail
-            if not target:
+        fact_kind = str(_fact_field(row, "fact_kind") or "")
+        detail = str(_fact_field(row, "detail") or "")
+        confirmed = str(
+            _fact_field(row, "last_confirmed_at")
+            or _fact_field(row, "learned_at")
+            or ""
+        )
+        prefix, sep, field_name = detail.partition(":")
+        if sep:
+            op_name = prefix.strip()
+            if operations and op_name not in operations:
                 continue
+            target = field_name.strip()
+        else:
+            target = detail.strip()
+        if not target:
+            continue
+        if fact_kind in {FACT_MEDIA_PARAM_REQUIRED, FACT_MEDIA_PARAM_REFUSED}:
             prev = latest.get(target)
             if prev is None or confirmed > prev[1]:
                 latest[target] = (fact_kind, confirmed)
-        elif fact_kind == FACT_MEDIA_PARAM_ENUM and sep and field_name:
-            vals = _string_tuple(row.get("value"))
+        elif fact_kind == FACT_MEDIA_PARAM_ENUM:
+            vals = _string_tuple(_fact_field(row, "value"))
             if vals:
-                enums[field_name] = vals
+                prev_enum = enum_latest.get(target)
+                if prev_enum is None or confirmed >= prev_enum[1]:
+                    enum_latest[target] = (vals, confirmed)
         elif fact_kind == FACT_MEDIA_ENCODING_REFUSED:
-            encoding_name = field_name if sep and field_name else detail
-            if encoding_name:
-                refused_encodings.add(encoding_name.strip().lower())
+            refused_encodings.add(target.lower())
     required = frozenset(
         name for name, (kind, _) in latest.items() if kind == FACT_MEDIA_PARAM_REQUIRED
     )
     refused = frozenset(
         name for name, (kind, _) in latest.items() if kind == FACT_MEDIA_PARAM_REFUSED
     )
+    enums = {name: vals for name, (vals, _) in enum_latest.items()}
     return required, refused, enums, frozenset(refused_encodings)
 
 
@@ -563,6 +604,9 @@ def _matching_surfaces(
 def resolve_media_capability_profile(
     ref: str,
     inputs: MediaCapabilityInputs,
+    *,
+    operations: Iterable[str] | None = None,
+    now: datetime | None = None,
 ) -> MediaCapabilityProfile:
     """Resolve one ref's unified :class:`MediaCapabilityProfile` across all rungs."""
 
@@ -579,53 +623,53 @@ def resolve_media_capability_profile(
         )
 
     # -- operations ladder (operator -> provider -> openrouter -> models.dev -> litellm -> surfaces)
-    operations: frozenset[str] = frozenset()
+    profile_operations: frozenset[str] = frozenset()
     override_ops = _string_tuple(overrides.get("operations"))
     if override_ops is not None:
-        operations = frozenset(
+        profile_operations = frozenset(
             op for op in override_ops if op in _CAPABILITY_OPERATIONS
         )
-        if operations:
+        if profile_operations:
             provenance["operations"] = (SOURCE_OPERATOR, None)
 
-    if not operations:
+    if not profile_operations:
         provider_ops = _operations_from_provider_info(info, row, methods)
         if provider_ops:
-            operations = provider_ops
+            profile_operations = provider_ops
             provenance["operations"] = (
                 SOURCE_PROVIDER_LIST,
                 inputs.provider_list_as_of,
             )
 
-    if not operations and inputs.openrouter_live is not None:
+    if not profile_operations and inputs.openrouter_live is not None:
         live_ops = _operations_from_modalities(inputs.openrouter_live.modalities)
         if live_ops:
-            operations = live_ops
+            profile_operations = live_ops
             provenance["operations"] = (
                 SOURCE_OPENROUTER_LIVE,
                 inputs.openrouter_live_as_of,
             )
 
-    if not operations and inputs.models_dev_entry is not None:
+    if not profile_operations and inputs.models_dev_entry is not None:
         md_ops = _operations_from_models_dev(inputs.models_dev_entry)
         if md_ops:
-            operations = md_ops
+            profile_operations = md_ops
             provenance["operations"] = (SOURCE_MODELS_DEV, inputs.models_dev_as_of)
 
-    if not operations and inputs.litellm_entry is not None:
+    if not profile_operations and inputs.litellm_entry is not None:
         ll_ops = _operations_from_litellm(inputs.litellm_entry)
         if ll_ops:
-            operations = ll_ops
+            profile_operations = ll_ops
             provenance["operations"] = (SOURCE_LITELLM, inputs.litellm_as_of)
 
-    if not operations and inputs.surfaces:
+    if not profile_operations and inputs.surfaces:
         surface_ops = frozenset(
             s.operation
             for s in inputs.surfaces
             if s.operation in _CAPABILITY_OPERATIONS
         )
         if surface_ops:
-            operations = surface_ops
+            profile_operations = surface_ops
             provenance["operations"] = (SOURCE_PROVIDER_DEFAULT, None)
 
     # -- supported_parameters -------------------------------------------------
@@ -649,7 +693,7 @@ def resolve_media_capability_profile(
             and inputs.openrouter_live.supported_parameters is not None
         ):
             filtered = _filter_openrouter_media_parameters(
-                inputs.openrouter_live.supported_parameters, operations
+                inputs.openrouter_live.supported_parameters, profile_operations
             )
             if filtered:
                 supported_params = filtered
@@ -663,22 +707,31 @@ def resolve_media_capability_profile(
     if isinstance(overrides.get("sync_mode"), str) and overrides["sync_mode"].strip():
         sync_mode = overrides["sync_mode"].strip()
         provenance["sync_mode"] = (SOURCE_OPERATOR, None)
-    elif MEDIA_OPERATION_VIDEO_CREATE in operations or any(
+    elif MEDIA_OPERATION_VIDEO_CREATE in profile_operations or any(
         m.lower() == "predictlongrunning" for m in methods
     ):
         sync_mode = "async_job"
         provenance["sync_mode"] = provenance.get(
             "operations", (SOURCE_PROVIDER_DEFAULT, None)
         )
-    elif operations & _SYNC_OPERATIONS:
+    elif profile_operations & _SYNC_OPERATIONS:
         sync_mode = "sync"
         provenance["sync_mode"] = provenance.get(
             "operations", (SOURCE_PROVIDER_DEFAULT, None)
         )
 
-    matched_surfaces = _matching_surfaces(inputs.surfaces, operations)
+    matched_surfaces = _matching_surfaces(inputs.surfaces, profile_operations)
+    # Scope learned param facts to the caller's requested operations when
+    # supplied, otherwise to the profile's resolved operations.
+    fact_operations = (
+        frozenset(op.strip() for op in operations if isinstance(op, str) and op.strip())
+        if operations is not None
+        else profile_operations
+    )
     learned_required, learned_refused, learned_enums, refused_encodings = _param_facts(
-        inputs.learned_facts
+        inputs.learned_facts,
+        operations=fact_operations,
+        now=now,
     )
 
     # -- encodings ------------------------------------------------------------
@@ -854,7 +907,7 @@ def resolve_media_capability_profile(
         provenance["refused_params"] = (SOURCE_LEARNED, None)
 
     return MediaCapabilityProfile(
-        operations=operations,
+        operations=profile_operations,
         sync_mode=sync_mode,
         accepts_encodings=accepts_encodings,
         supports_mask=supports_mask,
@@ -914,5 +967,6 @@ __all__ = [
     "MediaCapabilityInputs",
     "MediaCapabilityProfile",
     "MediaEndpointSource",
+    "is_fact_stale",
     "resolve_media_capability_profile",
 ]

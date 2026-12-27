@@ -40,7 +40,9 @@ from my_claude_code.providers.media.adapters import build_request_body
 from my_claude_code.providers.media.leaf import MediaLeaf
 from my_claude_code.providers.media.param_refusal import (
     is_media_encoding_refusal,
+    is_media_surface_shaped_failure,
     note_param_refusal,
+    param_refusals,
     parse_param_enum_refusal,
 )
 from my_claude_code.providers.media.recovery import (
@@ -667,3 +669,114 @@ def test_json_to_multipart_recovery_and_adapter_for_text_and_url_only_requests()
         encoding_override=MEDIA_ENCODING_JSON,
     )
     assert json_wire.json is not None and json_wire.multipart is None
+
+
+def test_model_not_found_404_is_not_surface_shaped_and_ignored_by_param_refusal() -> (
+    None
+):
+    """M-08 & M-23: 404 model_not_found must not demote surfaces or poison params."""
+    reset_learned_fact_store()
+    model_missing = json.dumps(
+        {
+            "error": {
+                "message": "model 'typo' not found",
+                "code": "model_not_found",
+            }
+        }
+    ).encode()
+    assert is_media_surface_shaped_failure(404, model_missing) is False
+    assert (
+        is_media_surface_shaped_failure(
+            404,
+            json.dumps(
+                {"error": {"message": "The model `foo` does not exist"}}
+            ).encode(),
+        )
+        is False
+    )
+    # Route-level 404 / 405 / 501 must still return True.
+    assert (
+        is_media_surface_shaped_failure(404, b'{"error": {"message": "Not found"}}')
+        is True
+    )
+    assert (
+        is_media_surface_shaped_failure(
+            404, b'{"error": {"message": "Unknown endpoint /v1/videos"}}'
+        )
+        is True
+    )
+    assert is_media_surface_shaped_failure(404, b"Cannot POST /v1/videos") is True
+    assert is_media_surface_shaped_failure(404, b"") is True
+    assert is_media_surface_shaped_failure(405, b"") is True
+    assert is_media_surface_shaped_failure(501, b"") is True
+
+    # note_param_refusal and parsers ignore model_not_found (even on 400).
+    model_missing_400 = json.dumps(
+        {
+            "error": {
+                "code": "model_not_found",
+                "param": "size",
+                "message": "size is required for model_not_found",
+            }
+        }
+    ).encode()
+    assert param_refusals(400, model_missing_400, sent={"prompt"}) == ()
+    assert parse_param_enum_refusal(400, model_missing_400, sent={"size"}) == ()
+    req = httpx.Request("POST", "https://api.example/v1/images/generations")
+    resp = httpx.Response(400, content=model_missing_400, request=req)
+    note_param_refusal(
+        httpx.HTTPStatusError("400", request=req, response=resp),
+        provider_id="prov",
+        model_id="typo",
+        surface=image_generation_surface(),
+        request=MediaRequest(
+            operation=MEDIA_OPERATION_IMAGE_GENERATE,
+            rail=MediaRail.IMAGE,
+            model="prov/typo",
+            body={"prompt": "cat", "size": "1024x1024"},
+        ),
+    )
+    assert learned_fact_store().all_facts() == ()
+
+
+def test_float_enum_parsing_and_quota_phrase_guard() -> None:
+    """M-23: preserve decimals in enums; never poison required params from quota/credits."""
+    float_body = json.dumps(
+        {
+            "error": {
+                "param": "speed",
+                "message": "allowed: 0.25, 0.5, 1.0.",
+            }
+        }
+    ).encode()
+    (enum_hit,) = parse_param_enum_refusal(400, float_body, sent={"speed"})
+    assert enum_hit.field == "speed"
+    assert enum_hit.allowed == ("0.25", "0.5", "1.0")
+
+    dotted_body = json.dumps(
+        {
+            "error": {
+                "param": "version",
+                "message": "version must be one of v1.0, v2.0. Please retry.",
+            }
+        }
+    ).encode()
+    (dotted_hit,) = parse_param_enum_refusal(400, dotted_body, sent={"version"})
+    assert dotted_hit.allowed == ("v1.0", "v2.0")
+
+    for msg in (
+        "extra credits required",
+        "quota exceeded; upgrade required",
+        "insufficient credits for extra images",
+        "billing verification required",
+        "payment required",
+    ):
+        body = json.dumps({"error": {"param": "n", "message": msg}}).encode()
+        assert param_refusals(400, body, sent={"prompt"}) == (), msg
+
+    # Valid 'extra field ... required' must still classify as REQUIRED.
+    valid_req = json.dumps(
+        {"error": {"param": "mode", "message": "extra field mode is required"}}
+    ).encode()
+    (hit,) = param_refusals(400, valid_req, sent={"prompt"})
+    assert (hit.direction, hit.field) == ("required", "mode")
