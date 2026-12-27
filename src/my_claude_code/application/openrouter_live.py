@@ -43,8 +43,10 @@ kind lists (hide-only) and the agent catalogues, each at its own seam.
 of a :class:`LiveCatalogue` produces exactly what it produced before 7.84.0.
 """
 
-from collections.abc import Callable
+import copy
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from my_claude_code.application.model_metadata import DeclaredModalities
 from my_claude_code.core.model_ids import ResolutionTier
@@ -128,6 +130,30 @@ class LiveModel:
         None  # pricing.image_token (USD / image token, direction varies by model)
     )
     request_price: float | None = None  # pricing.request (USD / request)
+    #: Non-canonical extended OpenRouter display/sidecar fields (PR-D3, Q7=(a)).
+    #: All default to ``None`` so existing constructors remain valid; never
+    #: alter routing, billing, or canonical hashes.
+    display_name: str | None = None
+    canonical_slug: str | None = None
+    alias_target: Mapping[str, Any] | str | None = None
+    hugging_face_id: str | None = None
+    is_open_weight: bool | None = None
+    is_moderated: bool | None = None
+    per_request_limits: Mapping[str, Any] | None = None
+    tokenizer: str | None = None
+    instruct_type: str | None = None
+    default_effort: str | None = None
+    reasoning_persistent: bool | None = None
+    endpoints: tuple[str, ...] | None = None
+    #: Verbatim raw USD string from ``pricing.web_search`` (metadata-only,
+    #: NEVER multiplied by ``1e6`` and NEVER billed).
+    web_search_price: str | None = None
+    #: Verbatim non-empty ``pricing.overrides`` (metadata-only, NEVER billed).
+    pricing_overrides: list[Any] | dict[str, Any] | None = None
+    #: Verbatim raw USD string from ``pricing.image`` (metadata-only, explicitly
+    #: flagged ``ambiguous_unit=True`` in :func:`openrouter_metadata_sidecar`,
+    #: NEVER billed or fed into ``MediaRateCard``).
+    image_price_raw: str | None = None
 
     @property
     def feeds_ladder(self) -> bool:
@@ -193,6 +219,66 @@ def live_fills_gap(existing: object, live: object) -> bool:
     return existing is None and live is not None
 
 
+def openrouter_metadata_sidecar(model: LiveModel | None) -> dict[str, Any] | None:
+    """Build the compact non-canonical ``openrouter_metadata`` inspector sidecar.
+
+    Returns ``None`` when ``model`` is ``None`` or carries no extended metadata
+    beyond the pre-PR-D3 fields. Every price value stays verbatim as published
+    (never multiplied by ``1e6``), and ``image_price_raw`` is explicitly flagged
+    ``ambiguous_unit=True`` and never billed.
+    """
+
+    if model is None:
+        return None
+    out: dict[str, Any] = {}
+    if model.display_name is not None:
+        out["display_name"] = model.display_name
+    if model.canonical_slug is not None:
+        out["canonical_slug"] = model.canonical_slug
+    if model.alias_target is not None:
+        out["alias_target"] = (
+            copy.deepcopy(dict(model.alias_target))
+            if isinstance(model.alias_target, Mapping)
+            else model.alias_target
+        )
+    if model.hugging_face_id is not None:
+        out["hugging_face_id"] = model.hugging_face_id
+    if model.is_open_weight is not None:
+        out["is_open_weight"] = model.is_open_weight
+    if model.is_moderated is not None:
+        out["is_moderated"] = model.is_moderated
+    if model.per_request_limits is not None:
+        out["per_request_limits"] = copy.deepcopy(dict(model.per_request_limits))
+    if model.tokenizer is not None:
+        out["tokenizer"] = model.tokenizer
+    if model.instruct_type is not None:
+        out["instruct_type"] = model.instruct_type
+    if model.default_effort is not None:
+        out["default_effort"] = model.default_effort
+    if model.reasoning_persistent is not None:
+        out["reasoning_persistent"] = model.reasoning_persistent
+    if model.endpoints is not None:
+        out["endpoints"] = list(model.endpoints)
+    if model.web_search_price is not None:
+        out["web_search_price"] = model.web_search_price
+    if model.pricing_overrides is not None:
+        out["pricing_overrides"] = copy.deepcopy(model.pricing_overrides)
+    if model.image_price_raw is not None:
+        out["image_price_raw"] = {
+            "value": model.image_price_raw,
+            "ambiguous_unit": True,
+        }
+    if not out:
+        return None
+    return {
+        "canonical": False,
+        "source": LIVE_SOURCE,
+        "source_label": LIVE_SOURCE_LABEL,
+        "openrouter_ids": list(model.slugs),
+        **out,
+    }
+
+
 __all__ = [
     "LIVE_MATCH_BARE",
     "LIVE_MATCH_BARE_TAGGED",
@@ -206,4 +292,5 @@ __all__ = [
     "LiveModel",
     "live_fills_gap",
     "live_wins_intrinsic",
+    "openrouter_metadata_sidecar",
 ]

@@ -102,6 +102,7 @@ from my_claude_code.application.openrouter_live import (
     LiveModel,
     live_fills_gap,
     live_wins_intrinsic,
+    openrouter_metadata_sidecar,
 )
 from my_claude_code.config.constants import (
     PROMPT_CACHE_TTL_MAX_MINUTES,
@@ -200,6 +201,7 @@ from my_claude_code.providers.runtime.models_dev import (
     models_dev_cache_path,
     models_dev_describes_provider,
     models_dev_knowledge,
+    models_dev_metadata_sidecar,
     models_dev_type_lookup,
 )
 from my_claude_code.providers.runtime.models_dev import (
@@ -2221,6 +2223,9 @@ def with_display_facts(
     *,
     display_facts: ModelDisplayFactsLookup | None = None,
     litellm: LiteLLMModel | None = None,
+    models_dev_entry: Mapping[str, Any] | None = None,
+    models_dev_as_of: str | None = None,
+    openrouter_live: LiveModel | None = None,
 ) -> dict[str, Any]:
     """A capability record with the four 7.85.0 display rows placed.
 
@@ -2267,6 +2272,16 @@ def with_display_facts(
         sidecar = litellm_metadata_sidecar(litellm)
         if sidecar is not None:
             out["litellm_metadata"] = sidecar
+    if models_dev_entry is not None:
+        md_sidecar = models_dev_metadata_sidecar(
+            models_dev_entry, as_of=models_dev_as_of
+        )
+        if md_sidecar is not None:
+            out["models_dev_metadata"] = md_sidecar
+    if openrouter_live is not None:
+        or_sidecar = openrouter_metadata_sidecar(openrouter_live)
+        if or_sidecar is not None:
+            out["openrouter_metadata"] = or_sidecar
     return out
 
 

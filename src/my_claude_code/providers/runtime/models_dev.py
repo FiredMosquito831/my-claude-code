@@ -15,6 +15,7 @@ what freshness is measured from.
 
 import asyncio
 import contextlib
+import copy
 import json
 import os
 import sys
@@ -2771,6 +2772,126 @@ def _models_dev_deprecated(metadata: Mapping[str, Any]) -> bool | None:
     """
 
     return metadata.get("status") == "deprecated"
+
+
+MODELS_DEV_LIFECYCLE_STATUSES: frozenset[str] = frozenset(
+    {"current", "beta", "alpha", "deprecated"}
+)
+
+
+def _models_dev_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _models_dev_non_empty_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _models_dev_lifecycle_status(metadata: Mapping[str, Any]) -> str | None:
+    raw = _models_dev_non_empty_str(metadata.get("status"))
+    if raw is None:
+        return None
+    normalized = raw.lower()
+    return normalized if normalized in MODELS_DEV_LIFECYCLE_STATUSES else None
+
+
+def _models_dev_interleaved(value: Any) -> bool | dict[str, Any] | str | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Mapping):
+        if not value:
+            return None
+        return copy.deepcopy({str(k): v for k, v in value.items()})
+    return _models_dev_non_empty_str(value)
+
+
+def extract_models_dev_extended(
+    metadata: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Extract sparse non-canonical extended fields from one ``models.dev`` entry.
+
+    Keeps only non-``None`` keys so callers stay well under WP8 memory bounds
+    (PR-D3, ``Q7=(a)``). ``limit.input <= 0`` reads as absent per ``IV.16``.
+    Cost tiers, ``context_over_200k``, and ``provider.shape`` are preserved
+    verbatim for display/advisory use only -- never altering billing, learned
+    surfaces, ``DEPRECATED_FIELD``, or the 4-field flat index (``EC-4``).
+    """
+
+    if not isinstance(metadata, Mapping):
+        return None
+    out: dict[str, Any] = {}
+    limit = metadata.get("limit")
+    if isinstance(limit, Mapping):
+        max_input = _positive_int_or_none(limit.get("input"))
+        if max_input is not None:
+            out["max_input_tokens"] = max_input
+    for key in ("structured_output", "temperature", "open_weights"):
+        flag = _models_dev_bool(metadata.get(key))
+        if flag is not None:
+            out[key] = flag
+    for key in ("canonical_model_id", "family", "last_updated"):
+        text = _models_dev_non_empty_str(metadata.get(key))
+        if text is not None:
+            out[key] = text
+    interleaved = _models_dev_interleaved(metadata.get("interleaved"))
+    if interleaved is not None:
+        out["interleaved"] = interleaved
+    lifecycle = _models_dev_lifecycle_status(metadata)
+    if lifecycle is not None:
+        out["lifecycle_status"] = lifecycle
+    provider = metadata.get("provider")
+    if isinstance(provider, Mapping):
+        provider_api = _models_dev_non_empty_str(provider.get("api"))
+        if provider_api is not None:
+            out["provider_api"] = provider_api
+        provider_shape = _models_dev_non_empty_str(provider.get("shape"))
+        if provider_shape is not None:
+            out["provider_shape"] = provider_shape
+    cost = metadata.get("cost")
+    if isinstance(cost, Mapping):
+        tiers = cost.get("tiers")
+        if isinstance(tiers, list) and tiers:
+            out["cost_tiers"] = copy.deepcopy(tiers)
+        over_200k = cost.get("context_over_200k")
+        if isinstance(over_200k, Mapping) and over_200k:
+            out["context_over_200k"] = copy.deepcopy(
+                {str(k): v for k, v in over_200k.items()}
+            )
+    experimental = metadata.get("experimental")
+    if isinstance(experimental, Mapping):
+        modes = experimental.get("modes")
+        if isinstance(modes, Mapping) and modes:
+            out["experimental_modes"] = copy.deepcopy(
+                {str(k): v for k, v in modes.items()}
+            )
+        elif isinstance(modes, list) and modes:
+            out["experimental_modes"] = copy.deepcopy(modes)
+    return out or None
+
+
+def models_dev_metadata_sidecar(
+    metadata: Mapping[str, Any] | None, *, as_of: str | None = None
+) -> dict[str, Any] | None:
+    """Build the compact non-canonical ``models_dev_metadata`` inspector sidecar.
+
+    Returns ``None`` when ``metadata`` is absent or carries no extended fields.
+    """
+
+    extracted = extract_models_dev_extended(metadata)
+    if extracted is None:
+        return None
+    sidecar: dict[str, Any] = {
+        "canonical": False,
+        "source": "models_dev",
+        "source_label": "models.dev",
+    }
+    if as_of:
+        sidecar["as_of"] = as_of
+    sidecar.update(extracted)
+    return sidecar
 
 
 def _earliest_first(value: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
