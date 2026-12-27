@@ -26,6 +26,8 @@ _EXTENSIONS: dict[str, str] = {
     "image/jpeg": "jpg",
     "image/webp": "webp",
     "image/gif": "gif",
+    "image/avif": "avif",
+    "image/svg+xml": "svg",
     "audio/mpeg": "mp3",
     "audio/wav": "wav",
     "audio/x-wav": "wav",
@@ -36,8 +38,13 @@ _EXTENSIONS: dict[str, str] = {
     "audio/ogg": "ogg",
     "audio/flac": "flac",
     "audio/aac": "aac",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/webm": "webm",
     "video/mp4": "mp4",
     "video/webm": "webm",
+    "video/quicktime": "mov",
+    "application/pdf": "pdf",
 }
 
 

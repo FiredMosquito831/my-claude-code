@@ -64,6 +64,7 @@ def parse_transcription_stream(frames: bytes) -> MediaOutputs:
     """Measure a streamed answer: the ``*.done`` event carries text and usage."""
     text: str | None = None
     usage: dict[str, Any] | None = None
+    duration_payload: dict[str, Any] = {}
     deltas: list[str] = []
     for line in frames.splitlines():
         if not line.startswith(b"data:"):
@@ -81,13 +82,15 @@ def parse_transcription_stream(frames: bytes) -> MediaOutputs:
             if isinstance(event.get("text"), str):
                 text = event["text"]
             usage = _usage(event) or usage
+            if "duration" in event:
+                duration_payload = {"duration": event["duration"]}
     if text is None and deltas:
         text = "".join(deltas)
     return MediaOutputs(
         count=1 if text is not None else 0,
         usage=usage,
         text=text,
-        input_audio_seconds=_seconds({}, usage),
+        input_audio_seconds=_seconds(duration_payload, usage),
     )
 
 

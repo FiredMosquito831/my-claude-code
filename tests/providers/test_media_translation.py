@@ -234,12 +234,7 @@ def test_multipart_to_json_runs_off_loop_and_resets_seek(monkeypatch) -> None:
     assert wire.encoded is not None
     payload = json.loads(wire.encoded)
     assert payload["images"] == [
-        {
-            "type": "image_url",
-            "image_url": {
-                "url": f"data:image/png;base64,{base64.b64encode(PNG).decode()}"
-            },
-        }
+        {"image_url": f"data:image/png;base64,{base64.b64encode(PNG).decode()}"}
     ]
     assert "encoding:multipart->json" in wire.adaptations
     assert upload.file.tell() == 0
@@ -351,7 +346,7 @@ def test_encoding_415_recovery_switches_multipart_to_json_and_records_fact() -> 
     assert len(seen) == 2
     assert seen[0][0].startswith("multipart/form-data")
     assert seen[1][0] == "application/json"
-    assert json.loads(seen[1][1])["images"][0]["image_url"]["url"].startswith(
+    assert json.loads(seen[1][1])["images"][0]["image_url"].startswith(
         "data:image/png;base64,"
     )
     assert any(

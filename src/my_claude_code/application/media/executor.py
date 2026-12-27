@@ -478,6 +478,7 @@ class MediaExecutor:
                     )
                     if following is not None:
                         position, provider, pending_stream = following
+                        held_stream[0] = pending_stream
                         continue
                 self._trace_fallback(
                     attempt, uncommitted_failure, request_id=request_id, index=index
@@ -535,6 +536,7 @@ class MediaExecutor:
                     ledger.publish()
                     raise _all_quota_failure(failures) or uncommitted_failure
                 position, provider, pending_stream = following
+                held_stream[0] = pending_stream
 
         async def guarded_provider_body() -> AsyncGenerator[MediaChunk]:
             inner = provider_body()

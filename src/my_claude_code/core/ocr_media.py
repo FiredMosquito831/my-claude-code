@@ -341,7 +341,7 @@ def parse_gemini_ocr_answer(raw: bytes) -> OcrMediaAnswer:
         if isinstance(parts, list):
             for item in parts:
                 part = _mapping(item)
-                if part is None:
+                if part is None or part.get("thought"):
                     continue
                 text_val = part.get("text")
                 if isinstance(text_val, str) and text_val:

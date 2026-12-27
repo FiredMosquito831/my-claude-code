@@ -323,6 +323,21 @@ def transcribe_riva_bytes(
             ),
             retryable=False,
         )
+    normalized_format = (
+        response_format.strip().lower()
+        if isinstance(response_format, str) and response_format.strip()
+        else "json"
+    )
+    if normalized_format not in {"json", "text"}:
+        raise ExecutionFailure(
+            kind=FailureKind.INVALID_REQUEST,
+            status_code=400,
+            message=(
+                f"NVIDIA NIM Riva gRPC transcription does not support "
+                f"response_format={response_format!r} (supported: 'json', 'text')."
+            ),
+            retryable=False,
+        )
     function_id, default_lang = _resolve_riva_function_id(model)
     language_code = (
         language.strip()
@@ -349,7 +364,7 @@ def transcribe_riva_bytes(
         api_key=cleaned_key,
         riva_client=client_mod,
     )
-    if response_format == "text":
+    if normalized_format == "text":
         return transcript.encode("utf-8"), "text/plain; charset=utf-8"
     payload = json.dumps({"text": transcript}, ensure_ascii=False).encode("utf-8")
     return payload, "application/json"

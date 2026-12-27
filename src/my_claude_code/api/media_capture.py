@@ -95,7 +95,7 @@ _OPENAI_PROTOCOL_BY_OPERATION: dict[str, str] = {
     MEDIA_OPERATION_TRANSLATE: MEDIA_SHAPE_OPENAI_TRANSCRIPTIONS,
     MEDIA_OPERATION_VIDEO_CREATE: MEDIA_SHAPE_OPENAI_VIDEOS,
     MEDIA_OPERATION_VIDEO_EDIT: MEDIA_SHAPE_OPENAI_VIDEOS,
-    MEDIA_OPERATION_OCR: MEDIA_PROTOCOL_OPENAI,
+    MEDIA_OPERATION_OCR: MEDIA_OPERATION_OCR,
 }
 
 
@@ -321,6 +321,15 @@ class MediaCapture:
             not_forwarded.extend(
                 name for name in outputs.not_forwarded if name not in not_forwarded
             )
+            forwarded_notes = {
+                entry.removeprefix("forwarded:")
+                for entry in outputs.adaptations
+                if entry.startswith("forwarded:")
+            }
+            if forwarded_notes:
+                not_forwarded = [
+                    name for name in not_forwarded if name not in forwarded_notes
+                ]
         if not_forwarded:
             media["not_forwarded"] = not_forwarded
         if outputs is not None:

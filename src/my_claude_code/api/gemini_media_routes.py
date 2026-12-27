@@ -394,6 +394,7 @@ async def serve_media_generate(
         uploads=uploads,
         not_forwarded=ask.not_forwarded,
         inline_urls=inline_urls,
+        extras=ask.extras,
     )
     media = services.media
     return await _serve(
