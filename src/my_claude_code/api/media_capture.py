@@ -35,7 +35,13 @@ from my_claude_code.application.media.request import (
     MediaPlan,
     MediaRequest,
 )
-from my_claude_code.application.media_cost import MediaUsage, reported_audio_tokens
+from my_claude_code.application.media_cost import (
+    MediaUsage,
+    normalize_image_tier,
+    normalize_video_resolution_tier,
+    reported_audio_tokens,
+    reported_image_tokens,
+)
 from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
@@ -59,6 +65,7 @@ from my_claude_code.core.client_fingerprint import (
 from my_claude_code.core.credential_attribution import install_attribution
 from my_claude_code.core.diagnostics import safe_exception_message
 from my_claude_code.core.failures import failure_kind_name
+from my_claude_code.core.image_geometry import raw_dimensions
 from my_claude_code.core.media_outputs import MediaOutputs
 from my_claude_code.core.media_store import (
     MediaOutputRecord,
@@ -119,23 +126,27 @@ def _usage_int(usage: Mapping[str, Any] | None, key: str) -> int | None:
 
 @dataclass(frozen=True, slots=True)
 class MediaPricing:
-    """How a media row may be priced: chat's three cost settings, read once."""
+    """How a media row may be priced: chat's cost settings, read once."""
 
     enabled: bool
     mode: str
     litellm_enabled: bool
+    openrouter_live_enabled: bool = False
 
 
 def media_pricing(settings: Settings) -> MediaPricing:
-    """``COST_ESTIMATION_ENABLED`` / ``_MODE`` / ``COST_SOURCE_LITELLM_ENABLED``.
+    """``COST_ESTIMATION_ENABLED`` / ``_MODE`` / ``COST_SOURCE_LITELLM_ENABLED`` / ``MODEL_METADATA_OPENROUTER_LIVE``.
 
-    The same three settings, with the same defaults, a chat request is priced
-    under: a LiteLLM source switched off for chat is off for media too.
+    The same settings, with the same defaults, a chat request is priced under:
+    a LiteLLM source switched off for chat is off for media too.
     """
     return MediaPricing(
         enabled=bool(getattr(settings, "cost_estimation_enabled", True)),
         mode=str(getattr(settings, "cost_estimation_mode", MODE_AUTO)),
         litellm_enabled=bool(getattr(settings, "cost_source_litellm_enabled", False)),
+        openrouter_live_enabled=bool(
+            getattr(settings, "model_metadata_openrouter_live", False)
+        ),
     )
 
 
@@ -172,6 +183,7 @@ def price_media_row(
             reported_usd=reported,
             mode=pricing.mode,
             litellm_enabled=pricing.litellm_enabled,
+            openrouter_live_enabled=pricing.openrouter_live_enabled,
         )
     except Exception as exc:
         logger.debug("Media cost skipped: {}", exc)
@@ -353,20 +365,41 @@ class MediaCapture:
         ]
         return sum(stated) if stated else None
 
+    def _resolution_tier(self, usage: Mapping[str, Any] | None) -> str | None:
+        """Exact canonical tier stated by usage or request body, never guessed."""
+        operation = self._request.operation
+        if operation in (MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT):
+            normalizer = normalize_video_resolution_tier
+        elif operation.startswith("image"):
+            normalizer = normalize_image_tier
+        else:
+            return None
+        for source in (usage, self._request.body):
+            if not isinstance(source, Mapping):
+                continue
+            for key in ("resolution_tier", "resolution", "size"):
+                tier = normalizer(source.get(key))
+                if tier is not None:
+                    return tier
+        return None
+
     def _pricer(
         self,
         status: str,
         outputs: MediaOutputs | None,
         provider: str | None,
         model: str | None,
+        *,
+        pixels_out: int | None = None,
     ) -> RowPricer | None:
         """What prices this row on the request log's writer thread, or None.
 
         Everything the price depends on is measured here, on the loop, where
-        it is a few dictionary reads; the catalogue lookups run later on the
-        writer thread, so no request -- and no streamed answer's
-        finish -- waits for them. ``None`` when cost
-        estimation is off: nothing is attempted, as for chat.
+        it is a few dictionary reads (``pixels_out`` was measured off the loop
+        on the finalize pool); the catalogue lookups run later on the writer
+        thread, so no request -- and no streamed answer's finish -- waits for
+        them. ``None`` when cost estimation is off: nothing is attempted, as
+        for chat.
         """
         if not self._pricing.enabled:
             return None
@@ -375,17 +408,23 @@ class MediaCapture:
             self._pricing,
             provider,
             model,
-            self._media_usage(status, outputs),
+            self._media_usage(status, outputs, pixels_out=pixels_out),
             reported_usd(None if outputs is None else outputs.usage),
         )
 
-    def _media_usage(self, status: str, outputs: MediaOutputs | None) -> MediaUsage:
+    def _media_usage(
+        self,
+        status: str,
+        outputs: MediaOutputs | None,
+        *,
+        pixels_out: int | None = None,
+    ) -> MediaUsage:
         """What this request measured, in every unit a price may be stated in.
 
         The unit quantities are taken only from a request that succeeded: a
         failed speech request still knows how many characters it was asked to
         speak, and pricing those would bill a request nobody was charged for.
-        The token counters and the audio part of them are the host's own.
+        The token counters and the audio/image parts of them are the host's own.
 
         A buffered answer the provider finished counts as succeeded here even
         when the client had hung up before it was sent (7.95.0, user decision
@@ -393,23 +432,45 @@ class MediaCapture:
         """
         usage = None if outputs is None else outputs.usage
         audio_in, audio_out = reported_audio_tokens(usage)
+        image_tokens_in, image_tokens_out = reported_image_tokens(usage)
         operation = self._request.operation
         succeeded = (status == "success" or self._answered) and outputs is not None
         prompt = self._request.prompt
+        image_inputs = (
+            sum(
+                1
+                for upload in self._request.uploads
+                if (upload.content_type or "").startswith("image/")
+            )
+            if self._request.uploads
+            else None
+        )
         return MediaUsage(
             operation=operation,
             tokens_in=_usage_int(usage, "input_tokens"),
             tokens_out=_usage_int(usage, "output_tokens"),
             input_audio_tokens=audio_in,
             output_audio_tokens=audio_out,
+            input_image_tokens=image_tokens_in,
+            output_image_tokens=image_tokens_out,
             images_out=(
                 outputs.count
                 if succeeded and outputs is not None and operation.startswith("image")
                 else None
             ),
+            images_in=(image_inputs if succeeded and image_inputs else None),
+            pixels_out=(
+                pixels_out if succeeded and operation.startswith("image") else None
+            ),
+            resolution_tier=(self._resolution_tier(usage) if succeeded else None),
             input_chars=(
                 len(prompt)
                 if succeeded and operation == MEDIA_OPERATION_SPEECH and prompt
+                else None
+            ),
+            output_chars=(
+                len(outputs.text)
+                if succeeded and outputs is not None and outputs.text
                 else None
             ),
             input_audio_seconds=self._input_audio_seconds(outputs)
@@ -419,6 +480,7 @@ class MediaCapture:
                 outputs.audio_seconds if succeeded and outputs is not None else None
             ),
             pages=(outputs.pages if succeeded and outputs is not None else None),
+            requests=(1.0 if succeeded else None),
         )
 
     def _input_records(self) -> tuple[MediaOutputRecord, ...]:
@@ -451,11 +513,25 @@ class MediaCapture:
             )
         return tuple(captured)
 
-    def _write_files(self, outputs: MediaOutputs) -> tuple[MediaOutputRecord, ...]:
-        """Runs in a worker thread: store each image when the store is on."""
+    def _write_files(
+        self, outputs: MediaOutputs
+    ) -> tuple[tuple[MediaOutputRecord, ...], int | None]:
+        """Runs in a worker thread: store each image when the store is on and measure pixels."""
         root = None if self._store is None else media_root(self._store.db_path)
         records: list[MediaOutputRecord] = []
+        measure_pixels = (
+            self._request.operation.startswith("image")
+            and outputs.count > 0
+            and len(outputs.items) == outputs.count
+        )
+        total_pixels = 0
         for position, image in enumerate(outputs.items):
+            if measure_pixels:
+                dims = raw_dimensions(image.data)
+                if dims is None:
+                    measure_pixels = False
+                else:
+                    total_pixels += dims[0] * dims[1]
             stored = False
             if self._store_bytes and root is not None:
                 try:
@@ -475,7 +551,7 @@ class MediaCapture:
                     idx=position,
                 )
             )
-        return tuple(records)
+        return tuple(records), (total_pixels if measure_pixels else None)
 
     async def finish_answered(self, outputs: MediaOutputs) -> None:
         """Write the row of a buffered answer the provider finished (7.95.0).
@@ -511,10 +587,12 @@ class MediaCapture:
             return
         self._finished = True
         media_outputs: tuple[MediaOutputRecord, ...] = self._input_records()
+        pixels_out: int | None = None
         # The finalize pool, like a chat row's (7.90.1): the answer waits on
         # this, and the default executor is where dashboard scans queue.
         if outputs is not None and outputs.items:
-            media_outputs += await run_on_finalize_pool(self._write_files, outputs)
+            written, pixels_out = await run_on_finalize_pool(self._write_files, outputs)
+            media_outputs += written
         thumbnails: tuple[CapturedImage, ...] = ()
         if self._thumb_pixels > 0 and self._request.uploads:
             thumbnails = await run_on_finalize_pool(self._input_thumbnails)
@@ -578,6 +656,8 @@ class MediaCapture:
             # create is ``unpriced`` there -- its length is not known yet --
             # and priced again by the poll that reads the finished job's
             # seconds (``media_video_routes._poll``).
-            pricer=self._pricer(status, outputs, provider, resolved_model),
+            pricer=self._pricer(
+                status, outputs, provider, resolved_model, pixels_out=pixels_out
+            ),
         )
         self._store.enqueue(record)

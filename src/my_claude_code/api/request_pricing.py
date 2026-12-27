@@ -54,6 +54,7 @@ from my_claude_code.providers.runtime.models_dev import (
 )
 from my_claude_code.providers.runtime.openrouter_catalogue import (
     listed_write_1h_per_million,
+    openrouter_live_media_card,
     openrouter_live_write_1h_price,
 )
 
@@ -500,13 +501,15 @@ def media_rate_cards(
     model_id: str | None,
     *,
     litellm_enabled: bool,
+    openrouter_live_enabled: bool = False,
 ) -> tuple[MediaRateCard, ...]:
     """The computed rungs for one media route, in chat's order (7.69.0).
 
     models.dev's authoritative tiers (token rates, plus its audio-token rates),
     then LiteLLM only when the operator turned it on (its unit rates and token
-    rates), then models.dev's cross-provider vote. Empty when the route has no
-    provider or no model.
+    rates), then OpenRouter live only when turned on (and strictly scoped to
+    ``open_router`` exact slug), then models.dev's cross-provider vote. Empty
+    when the route has no provider or no model.
     """
     if not provider_id or not model_id:
         return ()
@@ -535,6 +538,13 @@ def media_rate_cards(
             litellm = None
         if litellm is not None:
             cards.append(litellm)
+    if openrouter_live_enabled:
+        try:
+            live = openrouter_live_media_card(provider_id, model_id)
+        except Exception:
+            live = None
+        if live is not None:
+            cards.append(live)
     if approximate is not None:
         cards.append(
             MediaRateCard(
@@ -556,6 +566,7 @@ def price_media(
     reported_usd: float | None,
     mode: str,
     litellm_enabled: bool,
+    openrouter_live_enabled: bool = False,
 ) -> tuple[float | None, str | None]:
     """``(cost_usd, cost_source)`` for one media row; ``(None, 'unpriced')`` if nothing priced it.
 
@@ -566,7 +577,12 @@ def price_media(
     result = resolve_media_cost(
         reported_usd=reported_usd,
         usage=usage,
-        cards=media_rate_cards(provider_id, model_id, litellm_enabled=litellm_enabled),
+        cards=media_rate_cards(
+            provider_id,
+            model_id,
+            litellm_enabled=litellm_enabled,
+            openrouter_live_enabled=openrouter_live_enabled,
+        ),
         mode=mode,
     )
     return result.cost_usd, result.cost_source
