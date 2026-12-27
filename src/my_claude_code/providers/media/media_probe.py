@@ -68,9 +68,11 @@ from my_claude_code.providers.recovery import (
     FACT_MEDIA_PARAM_ENUM,
     FACT_MEDIA_PARAM_REFUSED,
     FACT_MEDIA_PARAM_REQUIRED,
+    FACT_MEDIA_VOICE_CATALOG,
 )
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
+from .download import MediaDownloadBlockedError, ResolveHost, send_media_get
 from .multipart import MultipartBody
 from .param_refusal import (
     PASSTHROUGH_SHAPES,
@@ -85,10 +87,13 @@ from .param_refusal import (
 ProbeStatus = Literal[
     "learned", "confirmed", "ignored", "unprobeable", "not_sent", "unknown"
 ]
+VoiceProbeStatus = Literal["learned", "empty", "unavailable", "failed", "not_sent"]
 
 PROBE_TIMEOUT_SECONDS = 30.0
 PROBE_SENTINEL_PARAM = "__mcc_probe_invalid_param"
 PROBE_SENTINEL_ENUM_VALUE = "__mcc_invalid_enum__"
+MAX_VOICE_CATALOG_STORED = 500
+_MAX_VOICE_CATALOG_BYTES = 1024 * 1024
 
 UNPROBEABLE_STATUSES: frozenset[int] = frozenset({401, 402, 403})
 _VALIDATION_STATUSES: frozenset[int] = frozenset({400, 415, 422})
@@ -818,3 +823,217 @@ def summarize_media_outcomes(outcomes: Sequence[MediaProbeOutcome]) -> str:
         for outcome in outcomes
     ]
     return " | ".join(parts)[:240]
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceCatalogProbeOutcome:
+    """Result of an operator-triggered ``GET <base>/voices`` catalog probe."""
+
+    status: VoiceProbeStatus
+    voices: tuple[str, ...] = ()
+    voice_count: int = 0
+    truncated: bool = False
+    http_status: int | None = None
+    detail: str = ""
+    probed_at: str = ""
+    fact: MediaProbeFact | None = None
+
+    def as_payload(self) -> dict[str, Any]:
+        """Serialize for API responses without secrets or unbounded dumps."""
+
+        return {
+            "status": self.status,
+            "voice_count": self.voice_count,
+            "voices_sample": list(self.voices[:25]),
+            "truncated": self.truncated,
+            "http_status": self.http_status,
+            "detail": self.detail,
+            "probed_at": self.probed_at,
+            "fact": None if self.fact is None else self.fact.as_payload(),
+        }
+
+
+def _extract_voice_id(item: Any) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("voice_id", "id", "voice", "name"):
+            raw = item.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return ""
+
+
+def parse_voice_catalog_payload(
+    payload: Any, *, max_voices: int = MAX_VOICE_CATALOG_STORED
+) -> tuple[list[str], int] | None:
+    """Parse common ``GET /voices`` response shapes into deduplicated voice IDs.
+
+    Supported shapes:
+    - ``{"voices": [{"voice_id": "...", "name": "..."}, ...]}`` (or ``"data"``)
+    - ``[{"id": "..."}, ...]`` / ``[{"voice_id": "..."}, ...]`` / ``["alloy", ...]``
+
+    Returns ``(stored_voices, total_unique_count)``, or ``None`` if ``payload``
+    is not a recognized voice list container.
+    """
+
+    raw_items: Any = None
+    if isinstance(payload, dict):
+        if isinstance(payload.get("voices"), list):
+            raw_items = payload["voices"]
+        elif isinstance(payload.get("data"), list):
+            raw_items = payload["data"]
+    elif isinstance(payload, list):
+        raw_items = payload
+    if raw_items is None:
+        return None
+    seen: dict[str, None] = {}
+    for entry in raw_items:
+        vid = _extract_voice_id(entry)
+        if vid:
+            seen[vid] = None
+    unique = list(seen)
+    cap = max(1, max_voices)
+    return unique[:cap], len(unique)
+
+
+async def probe_voice_catalog(
+    base_url: str,
+    api_key: str,
+    *,
+    auth_header: str | None = None,
+    proxy: str | None = None,
+    client: httpx.AsyncClient | None = None,
+    resolve_host: ResolveHost | None = None,
+    max_voices: int = MAX_VOICE_CATALOG_STORED,
+) -> VoiceCatalogProbeOutcome:
+    """Safely probe ``GET <base>/voices`` (operator-triggered, read-only, SSRF-safe).
+
+    Never benches credentials and never raises on ``404``/``401``/``403``,
+    redirects blocked by SSRF checks, invalid JSON, or transport failures.
+    """
+
+    probed_at = _now()
+    if not (base_url and api_key):
+        return VoiceCatalogProbeOutcome(
+            status="unavailable",
+            detail="not configured",
+            probed_at=probed_at,
+        )
+
+    url = media_url(base_url, "/voices")
+    headers = _auth_headers(api_key, auth_header)
+    extra_auth = (auth_header,) if auth_header else ()
+    owned = client is None
+    http = client or bound_socks_handshake(
+        httpx.AsyncClient(proxy=proxy or None, timeout=PROBE_TIMEOUT_SECONDS)
+    )
+    response: httpx.Response | None = None
+    try:
+        try:
+            _req, response = await send_media_get(
+                http,
+                url,
+                headers=headers,
+                stream=True,
+                trusted_origin=base_url,
+                extra_auth_headers=extra_auth,
+                resolve_host=resolve_host,
+            )
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= _MAX_VOICE_CATALOG_BYTES:
+                    break
+            body = b"".join(chunks)[:_MAX_VOICE_CATALOG_BYTES]
+            status_code = response.status_code
+        except MediaDownloadBlockedError as exc:
+            return VoiceCatalogProbeOutcome(
+                status="failed",
+                detail=str(exc),
+                probed_at=probed_at,
+            )
+        except Exception as exc:
+            logger.debug("Voice catalog probe failed: {}", type(exc).__name__)
+            return VoiceCatalogProbeOutcome(
+                status="failed",
+                detail=type(exc).__name__,
+                probed_at=probed_at,
+            )
+    finally:
+        if response is not None:
+            await response.aclose()
+        if owned:
+            await http.aclose()
+
+    if status_code in UNPROBEABLE_STATUSES:
+        return VoiceCatalogProbeOutcome(
+            status="unavailable",
+            http_status=status_code,
+            detail=f"unprobeable ({status_code})",
+            probed_at=probed_at,
+        )
+    if status_code in {404, 405, 501}:
+        return VoiceCatalogProbeOutcome(
+            status="unavailable",
+            http_status=status_code,
+            detail=f"endpoint unavailable (HTTP {status_code})",
+            probed_at=probed_at,
+        )
+    if status_code >= 400:
+        return VoiceCatalogProbeOutcome(
+            status="failed",
+            http_status=status_code,
+            detail=_sanitize_evidence(body, f"HTTP {status_code}"),
+            probed_at=probed_at,
+        )
+
+    try:
+        parsed_json = json.loads(body.decode("utf-8", errors="ignore"))
+    except ValueError:
+        return VoiceCatalogProbeOutcome(
+            status="failed",
+            http_status=status_code,
+            detail="invalid json",
+            probed_at=probed_at,
+        )
+
+    parsed_voices = parse_voice_catalog_payload(parsed_json, max_voices=max_voices)
+    if parsed_voices is None:
+        return VoiceCatalogProbeOutcome(
+            status="failed",
+            http_status=status_code,
+            detail="unexpected payload shape",
+            probed_at=probed_at,
+        )
+    stored, total_count = parsed_voices
+    if total_count == 0:
+        return VoiceCatalogProbeOutcome(
+            status="empty",
+            voice_count=0,
+            http_status=status_code,
+            detail="no voices returned",
+            probed_at=probed_at,
+        )
+    truncated = total_count > len(stored)
+    evidence = f"{total_count} voice(s) from GET /voices" + (
+        " (truncated)" if truncated else ""
+    )
+    fact = MediaProbeFact(
+        fact_kind=FACT_MEDIA_VOICE_CATALOG,
+        value=stored,
+        detail="speech:voices",
+        evidence=evidence,
+    )
+    return VoiceCatalogProbeOutcome(
+        status="learned",
+        voices=tuple(stored),
+        voice_count=total_count,
+        truncated=truncated,
+        http_status=status_code,
+        detail=f"{total_count} voice(s) discovered",
+        probed_at=probed_at,
+        fact=fact,
+    )

@@ -296,6 +296,10 @@ FACT_KIND_LABELS: dict[str, str] = {
     "media_endpoint_refused": "media endpoint refused",
     "media_param_enum": "media field values",
     "media_encoding_refused": "media encoding refused",
+    # 8.106.0: media upload limit, input mode refusal, and /voices catalog probe facts.
+    "media_max_upload_bytes": "media max upload bytes",
+    "media_input_mode_refused": "media input mode refused",
+    "media_voice_catalog": "media voice catalog",
 }
 
 #: Kinds whose label the Models page payload's ``fact_labels`` table does not
@@ -311,6 +315,9 @@ PAGE_TABLE_UNLISTED_FACT_KINDS: frozenset[str] = frozenset(
         "media_endpoint_refused",
         "media_param_enum",
         "media_encoding_refused",
+        "media_max_upload_bytes",
+        "media_input_mode_refused",
+        "media_voice_catalog",
         "prompt_cache_lifetime_refused",
         "history_thinking_rejected",
         "responses_reasoning_item_rejected",

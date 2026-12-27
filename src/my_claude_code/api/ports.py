@@ -48,7 +48,11 @@ class AdminRuntimePort(Protocol):
     ) -> dict[str, Any]: ...
 
     async def probe_media_model_dialects(
-        self, model_ref: str, operations: tuple[str, ...] = ()
+        self,
+        model_ref: str,
+        operations: tuple[str, ...] = (),
+        *,
+        probe_voices: bool = False,
     ) -> dict[str, Any]: ...
 
     async def probe_provider_capabilities(

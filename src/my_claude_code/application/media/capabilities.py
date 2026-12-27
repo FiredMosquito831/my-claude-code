@@ -19,9 +19,9 @@ Strictly ``IV.6``-compliant: zero model-name comparisons or vendor literals.
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from my_claude_code.application.litellm_model_map import LiteLLMModel
 from my_claude_code.application.model_kinds import kind_word_key, modality_word
@@ -71,6 +71,164 @@ FACT_MEDIA_PARAM_REQUIRED = "media_param_required"
 FACT_MEDIA_PARAM_REFUSED = "media_param_refused"
 FACT_MEDIA_PARAM_ENUM = "media_param_enum"
 FACT_MEDIA_ENCODING_REFUSED = "media_encoding_refused"
+FACT_MEDIA_MAX_UPLOAD_BYTES = "media_max_upload_bytes"
+FACT_MEDIA_INPUT_MODE_REFUSED = "media_input_mode_refused"
+FACT_MEDIA_VOICE_CATALOG = "media_voice_catalog"
+_PROVIDER_WIDE_SUBJECT = "*"
+
+#: Mirrors ``providers/recovery/facts.py`` TTL classes without importing ``providers``.
+_STATED_FACT_TTL_SECONDS = 30 * 86_400.0
+_INFERRED_FACT_TTL_SECONDS = 7 * 86_400.0
+_MEDIA_FACT_TTL_SECONDS: Mapping[str, float] = {
+    FACT_MEDIA_PARAM_REQUIRED: _STATED_FACT_TTL_SECONDS,
+    FACT_MEDIA_PARAM_REFUSED: _STATED_FACT_TTL_SECONDS,
+    FACT_MEDIA_PARAM_ENUM: _STATED_FACT_TTL_SECONDS,
+    FACT_MEDIA_ENCODING_REFUSED: _STATED_FACT_TTL_SECONDS,
+    FACT_MEDIA_MAX_UPLOAD_BYTES: _STATED_FACT_TTL_SECONDS,
+    FACT_MEDIA_INPUT_MODE_REFUSED: _INFERRED_FACT_TTL_SECONDS,
+    FACT_MEDIA_VOICE_CATALOG: _INFERRED_FACT_TTL_SECONDS,
+}
+
+#: Cross-provider quorum voting policy (``MM-2``, ``Q7=(a)``).
+#: Only coarse modalities/operations and audio token prices may vote across
+#: providers; host-specific enums, voices, limits, and transport modes must
+#: never be inferred from sibling providers.
+MEDIA_QUORUM_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "operations",
+        "modalities",
+        "input_audio_price",
+        "output_audio_price",
+    }
+)
+MEDIA_QUORUM_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {
+        "accepted_voices",
+        "required_params",
+        "refused_params",
+        "mode",
+        "accepted_sizes",
+        "accepted_aspect_ratios",
+        "accepted_resolutions",
+        "accepted_durations",
+        "input_modes",
+        "preferred_input_mode",
+    }
+)
+assert MEDIA_QUORUM_ALLOWED_FIELDS.isdisjoint(MEDIA_QUORUM_FORBIDDEN_FIELDS)
+
+
+def media_field_may_quorum_vote(field_name: str) -> bool:
+    """Return ``True`` iff ``field_name`` may use cross-provider quorum voting."""
+
+    cleaned = field_name.strip()
+    if cleaned in MEDIA_QUORUM_FORBIDDEN_FIELDS:
+        return False
+    return cleaned in MEDIA_QUORUM_ALLOWED_FIELDS
+
+
+MediaFieldState = Literal["known", "unknown", "unsupported", "refused", "override"]
+MediaFieldConfidence = Literal[
+    "explicit", "probed", "declared", "inferred", "catalog", "none"
+]
+
+
+@dataclass(frozen=True, slots=True)
+class MediaFieldValue[T]:
+    """Immutable provenance envelope for one resolved media capability field."""
+
+    value: T | None = None
+    state: MediaFieldState = "unknown"
+    source: str = "none"
+    confidence: MediaFieldConfidence = "none"
+    observed_at: str | None = None
+    expires_at: str | None = None
+    raw_key: str | None = None
+    also: tuple[dict[str, Any], ...] = ()
+
+
+def _json_safe_value(value: Any) -> Any:
+    if isinstance(value, frozenset):
+        return sorted(_json_safe_value(item) for item in value)
+    if isinstance(value, set):
+        return sorted(_json_safe_value(item) for item in value)
+    if isinstance(value, tuple):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, list):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe_value(v) for k, v in value.items()}
+    return value
+
+
+def envelope_as_payload(
+    envelope: Mapping[str, MediaFieldValue[Any]],
+) -> dict[str, dict[str, Any]]:
+    """Serialize a field provenance envelope into JSON-safe plain dicts."""
+
+    return {
+        name: {
+            "value": _json_safe_value(entry.value),
+            "state": entry.state,
+            "source": entry.source,
+            "confidence": entry.confidence,
+            "observed_at": entry.observed_at,
+            "expires_at": entry.expires_at,
+            "raw_key": entry.raw_key,
+            "also": [_json_safe_value(item) for item in entry.also],
+        }
+        for name, entry in sorted(envelope.items())
+    }
+
+
+def _confidence_for_source(source: str) -> MediaFieldConfidence:
+    if source == SOURCE_OPERATOR:
+        return "explicit"
+    if source in {SOURCE_LEARNED, SOURCE_MEASURED}:
+        return "probed"
+    if source in {SOURCE_PROVIDER_LIST, SOURCE_PROVIDER_DEFAULT}:
+        return "declared"
+    if source in {SOURCE_OPENROUTER_LIVE, SOURCE_MODELS_DEV, SOURCE_LITELLM}:
+        return "catalog"
+    return "none"
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _format_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _fact_expires_at(
+    observed_at: str | None,
+    fact_kind: str,
+    explicit_ttl: Any = None,
+) -> str | None:
+    parsed = _parse_iso_utc(observed_at)
+    if parsed is None:
+        return None
+    if (
+        isinstance(explicit_ttl, int | float)
+        and not isinstance(explicit_ttl, bool)
+        and explicit_ttl > 0
+    ):
+        ttl = float(explicit_ttl)
+    else:
+        ttl = _MEDIA_FACT_TTL_SECONDS.get(fact_kind, _INFERRED_FACT_TTL_SECONDS)
+    return _format_iso_utc(parsed + timedelta(seconds=ttl))
 
 
 class MediaEndpointSource(StrEnum):
@@ -340,6 +498,9 @@ class MediaCapabilityProfile:
     required_params: frozenset[str] = frozenset()
     refused_params: frozenset[str] = frozenset()
     field_provenance: Mapping[str, tuple[str, str | None]] = field(default_factory=dict)
+    max_upload_bytes: int | None = None
+    refused_input_modes: frozenset[str] = frozenset()
+    envelope: Mapping[str, MediaFieldValue[Any]] = field(default_factory=dict)
 
 
 def _safe_published_row(info: ProviderModelInfo | None) -> Mapping[str, Any]:
@@ -555,11 +716,49 @@ def _surface_encodings(surface: MediaSurface) -> frozenset[str]:
     return frozenset({"json"})
 
 
+@dataclass(frozen=True, slots=True)
+class _LearnedParamFacts:
+    required: frozenset[str]
+    refused: frozenset[str]
+    enums: dict[str, tuple[str, ...]]
+    refused_encodings: frozenset[str]
+    refused_input_modes: frozenset[str]
+    max_upload_bytes: int | None
+    voice_catalog: tuple[str, ...] | None
+    required_meta: tuple[str | None, str | None] = (None, None)
+    refused_meta: tuple[str | None, str | None] = (None, None)
+    enum_meta: Mapping[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    encoding_refused_meta: tuple[str | None, str | None] = (None, None)
+    input_mode_refused_meta: tuple[str | None, str | None] = (None, None)
+    max_upload_meta: tuple[str | None, str | None] = (None, None)
+    voice_catalog_meta: tuple[str | None, str | None] = (None, None)
+
+
 def is_fact_stale(fact: object, now: datetime) -> bool:
     """Return whether a learned fact row or object is retired or stale."""
 
     if isinstance(fact, Mapping):
-        return bool(fact.get("retired")) or bool(fact.get("stale"))
+        if bool(fact.get("retired")):
+            return True
+        if "stale" in fact:
+            return bool(fact.get("stale"))
+        confirmed_raw = fact.get("last_confirmed_at") or fact.get("learned_at")
+        confirmed = _parse_iso_utc(
+            confirmed_raw if isinstance(confirmed_raw, str) else None
+        )
+        if confirmed is None:
+            return False
+        explicit_ttl = fact.get("ttl_seconds")
+        fact_kind = str(fact.get("fact_kind") or "")
+        if (
+            isinstance(explicit_ttl, int | float)
+            and not isinstance(explicit_ttl, bool)
+            and explicit_ttl > 0
+        ):
+            ttl = float(explicit_ttl)
+        else:
+            ttl = _MEDIA_FACT_TTL_SECONDS.get(fact_kind, _INFERRED_FACT_TTL_SECONDS)
+        return (now - confirmed).total_seconds() > ttl
     if bool(getattr(fact, "retired", False)):
         return True
     checker = getattr(fact, "is_stale", None)
@@ -574,13 +773,31 @@ def _fact_field(fact: object, name: str, default: Any = None) -> Any:
     return getattr(fact, name, default)
 
 
+def _newest_meta(
+    current: tuple[str | None, str | None],
+    observed: str | None,
+    expires: str | None,
+) -> tuple[str | None, str | None]:
+    if not observed:
+        return current
+    if not current[0] or observed >= current[0]:
+        return (observed, expires)
+    return current
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 def _param_facts(
     learned_facts: Sequence[Mapping[str, Any] | Any],
     *,
     operations: frozenset[str] = frozenset(),
     now: datetime | None = None,
-) -> tuple[frozenset[str], frozenset[str], dict[str, tuple[str, ...]], frozenset[str]]:
-    """Extract fresh, operation-scoped learned param constraints and refused encodings.
+) -> _LearnedParamFacts:
+    """Extract fresh, operation-scoped learned media facts and their clocks.
 
     Facts whose ``detail`` carries an ``<operation>:<field>`` prefix only apply
     when ``operations`` is empty or includes that operation. Legacy unprefixed
@@ -588,19 +805,33 @@ def _param_facts(
     enum rows, the newest ``last_confirmed_at``/``learned_at`` timestamp wins.
     """
     effective_now = now if now is not None else datetime.now(UTC)
-    latest: dict[str, tuple[str, str]] = {}
-    enum_latest: dict[str, tuple[tuple[str, ...], str]] = {}
+    latest: dict[str, tuple[str, str, str | None, str | None]] = {}
+    enum_latest: dict[str, tuple[tuple[str, ...], str, str | None, str | None]] = {}
     refused_encodings: set[str] = set()
+    refused_input_modes: set[str] = set()
+    encoding_meta: tuple[str | None, str | None] = (None, None)
+    input_mode_meta: tuple[str | None, str | None] = (None, None)
+    max_upload: tuple[int, str, str | None, str | None] | None = None
+    voice_catalog: tuple[tuple[str, ...], bool, str, str | None, str | None] | None = (
+        None
+    )
+
     for row in learned_facts:
         if is_fact_stale(row, effective_now):
             continue
         fact_kind = str(_fact_field(row, "fact_kind") or "")
         detail = str(_fact_field(row, "detail") or "")
-        confirmed = str(
+        raw_confirmed = (
             _fact_field(row, "last_confirmed_at")
             or _fact_field(row, "learned_at")
             or ""
         )
+        confirmed = str(raw_confirmed)
+        observed = confirmed.strip() or None
+        expires = _fact_expires_at(observed, fact_kind, _fact_field(row, "ttl_seconds"))
+        fact_subject = str(_fact_field(row, "model_id") or "").strip()
+        is_provider_wide = fact_subject == _PROVIDER_WIDE_SUBJECT
+
         prefix, sep, field_name = detail.partition(":")
         if sep:
             op_name = prefix.strip()
@@ -609,28 +840,94 @@ def _param_facts(
             target = field_name.strip()
         else:
             target = detail.strip()
+
+        if fact_kind == FACT_MEDIA_VOICE_CATALOG:
+            voices = _string_tuple(_fact_field(row, "value"))
+            if voices:
+                is_specific = not is_provider_wide
+                if voice_catalog is None:
+                    voice_catalog = (voices, is_specific, confirmed, observed, expires)
+                else:
+                    _, prev_specific, prev_confirmed, _, _ = voice_catalog
+                    if (is_specific and not prev_specific) or (
+                        is_specific == prev_specific and confirmed >= prev_confirmed
+                    ):
+                        voice_catalog = (
+                            voices,
+                            is_specific,
+                            confirmed,
+                            observed,
+                            expires,
+                        )
+            continue
+
+        if fact_kind == FACT_MEDIA_MAX_UPLOAD_BYTES:
+            limit = _positive_int(_fact_field(row, "value"))
+            if limit is not None and (max_upload is None or confirmed >= max_upload[1]):
+                max_upload = (limit, confirmed, observed, expires)
+            continue
+
         if not target:
             continue
         if fact_kind in {FACT_MEDIA_PARAM_REQUIRED, FACT_MEDIA_PARAM_REFUSED}:
             prev = latest.get(target)
             if prev is None or confirmed > prev[1]:
-                latest[target] = (fact_kind, confirmed)
+                latest[target] = (fact_kind, confirmed, observed, expires)
         elif fact_kind == FACT_MEDIA_PARAM_ENUM:
             vals = _string_tuple(_fact_field(row, "value"))
             if vals:
                 prev_enum = enum_latest.get(target)
                 if prev_enum is None or confirmed >= prev_enum[1]:
-                    enum_latest[target] = (vals, confirmed)
+                    enum_latest[target] = (vals, confirmed, observed, expires)
         elif fact_kind == FACT_MEDIA_ENCODING_REFUSED:
             refused_encodings.add(target.lower())
+            encoding_meta = _newest_meta(encoding_meta, observed, expires)
+        elif fact_kind == FACT_MEDIA_INPUT_MODE_REFUSED:
+            refused_input_modes.add(target.lower())
+            input_mode_meta = _newest_meta(input_mode_meta, observed, expires)
+
     required = frozenset(
-        name for name, (kind, _) in latest.items() if kind == FACT_MEDIA_PARAM_REQUIRED
+        name
+        for name, (kind, _, _, _) in latest.items()
+        if kind == FACT_MEDIA_PARAM_REQUIRED
     )
     refused = frozenset(
-        name for name, (kind, _) in latest.items() if kind == FACT_MEDIA_PARAM_REFUSED
+        name
+        for name, (kind, _, _, _) in latest.items()
+        if kind == FACT_MEDIA_PARAM_REFUSED
     )
-    enums = {name: vals for name, (vals, _) in enum_latest.items()}
-    return required, refused, enums, frozenset(refused_encodings)
+    req_meta: tuple[str | None, str | None] = (None, None)
+    ref_meta: tuple[str | None, str | None] = (None, None)
+    for kind, _, obs, exp in latest.values():
+        if kind == FACT_MEDIA_PARAM_REQUIRED:
+            req_meta = _newest_meta(req_meta, obs, exp)
+        elif kind == FACT_MEDIA_PARAM_REFUSED:
+            ref_meta = _newest_meta(ref_meta, obs, exp)
+    enums = {name: vals for name, (vals, _, _, _) in enum_latest.items()}
+    enum_meta = {name: (obs, exp) for name, (_, _, obs, exp) in enum_latest.items()}
+
+    return _LearnedParamFacts(
+        required=required,
+        refused=refused,
+        enums=enums,
+        refused_encodings=frozenset(refused_encodings),
+        refused_input_modes=frozenset(refused_input_modes),
+        max_upload_bytes=None if max_upload is None else max_upload[0],
+        voice_catalog=None if voice_catalog is None else voice_catalog[0],
+        required_meta=req_meta,
+        refused_meta=ref_meta,
+        enum_meta=enum_meta,
+        encoding_refused_meta=encoding_meta,
+        input_mode_refused_meta=input_mode_meta,
+        max_upload_meta=(
+            (None, None) if max_upload is None else (max_upload[2], max_upload[3])
+        ),
+        voice_catalog_meta=(
+            (None, None)
+            if voice_catalog is None
+            else (voice_catalog[3], voice_catalog[4])
+        ),
+    )
 
 
 def _matching_surfaces(
@@ -773,11 +1070,16 @@ def resolve_media_capability_profile(
         if operations is not None
         else profile_operations
     )
-    learned_required, learned_refused, learned_enums, refused_encodings = _param_facts(
+    facts = _param_facts(
         inputs.learned_facts,
         operations=fact_operations,
         now=now,
     )
+    learned_required = facts.required
+    learned_refused = facts.refused
+    learned_enums = facts.enums
+    refused_encodings = facts.refused_encodings
+    refused_input_modes = facts.refused_input_modes
 
     # -- encodings ------------------------------------------------------------
     accepts_encodings: frozenset[str] = frozenset()
@@ -831,17 +1133,37 @@ def resolve_media_capability_profile(
     accepted_voices: tuple[str, ...] | None = _string_tuple(
         overrides.get("accepted_voices")
     )
+    voice_raw_key: str | None = None
+    voice_meta: tuple[str | None, str | None] = (None, None)
+    voice_also: list[dict[str, Any]] = []
     if accepted_voices is not None:
         provenance["accepted_voices"] = (SOURCE_OPERATOR, None)
+        if facts.voice_catalog:
+            voice_also.append(
+                {
+                    "source": SOURCE_LEARNED,
+                    "raw_key": FACT_MEDIA_VOICE_CATALOG,
+                    "value": list(facts.voice_catalog),
+                    "observed_at": facts.voice_catalog_meta[0],
+                }
+            )
     elif "voice" in learned_enums:
         accepted_voices = learned_enums["voice"]
         provenance["accepted_voices"] = (SOURCE_LEARNED, None)
+        voice_raw_key = FACT_MEDIA_PARAM_ENUM
+        voice_meta = facts.enum_meta.get("voice", (None, None))
+    elif facts.voice_catalog is not None:
+        accepted_voices = facts.voice_catalog
+        provenance["accepted_voices"] = (SOURCE_LEARNED, facts.voice_catalog_meta[0])
+        voice_raw_key = FACT_MEDIA_VOICE_CATALOG
+        voice_meta = facts.voice_catalog_meta
     elif row_voices := _string_tuple(row.get("supported_voices") or row.get("voices")):
         accepted_voices = row_voices
         provenance["accepted_voices"] = (
             SOURCE_PROVIDER_LIST,
             inputs.provider_list_as_of,
         )
+        voice_raw_key = "supported_voices" if row.get("supported_voices") else "voices"
     elif (
         inputs.openrouter_live is not None
         and inputs.openrouter_live.own_list
@@ -855,6 +1177,7 @@ def resolve_media_capability_profile(
             SOURCE_OPENROUTER_LIVE,
             inputs.openrouter_live_as_of,
         )
+        voice_raw_key = "supported_voices"
     else:
         surface_voices = [
             voice for s in matched_surfaces if s.voices for voice in s.voices
@@ -862,6 +1185,7 @@ def resolve_media_capability_profile(
         if surface_voices:
             accepted_voices = tuple(dict.fromkeys(surface_voices))
             provenance["accepted_voices"] = (SOURCE_PROVIDER_DEFAULT, None)
+            voice_raw_key = "voices"
 
     # -- sizes, aspect_ratios, resolutions, durations, mask, max_input_images -
     accepted_sizes = _resolve_string_list_field(
@@ -937,6 +1261,22 @@ def resolve_media_capability_profile(
                 inputs.provider_list_as_of,
             )
 
+    # -- max_upload_bytes -----------------------------------------------------
+    max_upload_bytes: int | None = _positive_int(overrides.get("max_upload_bytes"))
+    if max_upload_bytes is not None:
+        provenance["max_upload_bytes"] = (SOURCE_OPERATOR, None)
+    elif facts.max_upload_bytes is not None:
+        max_upload_bytes = facts.max_upload_bytes
+        provenance["max_upload_bytes"] = (SOURCE_LEARNED, facts.max_upload_meta[0])
+    else:
+        row_max_upload = _positive_int(row.get("max_upload_bytes"))
+        if row_max_upload is not None:
+            max_upload_bytes = row_max_upload
+            provenance["max_upload_bytes"] = (
+                SOURCE_PROVIDER_LIST,
+                inputs.provider_list_as_of,
+            )
+
     # -- required_params / refused_params -------------------------------------
     op_req = frozenset(_string_tuple(overrides.get("required_params")) or ())
     op_ref = frozenset(_string_tuple(overrides.get("refused_params")) or ())
@@ -950,6 +1290,38 @@ def resolve_media_capability_profile(
         provenance["refused_params"] = (SOURCE_OPERATOR, None)
     elif learned_refused:
         provenance["refused_params"] = (SOURCE_LEARNED, None)
+    if refused_input_modes:
+        provenance["refused_input_modes"] = (
+            SOURCE_LEARNED,
+            facts.input_mode_refused_meta[0],
+        )
+
+    envelope = _build_field_envelope(
+        provenance=provenance,
+        operations=profile_operations,
+        sync_mode=sync_mode,
+        accepts_encodings=accepts_encodings,
+        supports_mask=supports_mask,
+        max_input_images=max_input_images,
+        max_upload_bytes=max_upload_bytes,
+        accepted_sizes=accepted_sizes,
+        accepted_aspect_ratios=accepted_aspect_ratios,
+        accepted_resolutions=accepted_resolutions,
+        accepted_durations=accepted_durations,
+        accepted_formats=accepted_formats,
+        accepted_voices=accepted_voices,
+        supports_streaming=supports_streaming,
+        supported_generation_methods=methods,
+        supported_parameters=supported_params,
+        required_params=required_params,
+        refused_params=refused_params,
+        refused_input_modes=refused_input_modes,
+        refused_encodings=refused_encodings,
+        learned_facts=facts,
+        voice_raw_key=voice_raw_key,
+        voice_meta=voice_meta,
+        voice_also=tuple(voice_also),
+    )
 
     return MediaCapabilityProfile(
         operations=profile_operations,
@@ -969,7 +1341,257 @@ def resolve_media_capability_profile(
         required_params=required_params,
         refused_params=refused_params,
         field_provenance=provenance,
+        max_upload_bytes=max_upload_bytes,
+        refused_input_modes=refused_input_modes,
+        envelope=envelope,
     )
+
+
+def _envelope_entry(
+    field_name: str,
+    value: Any,
+    provenance: Mapping[str, tuple[str, str | None]],
+    *,
+    is_empty: bool,
+    raw_key: str | None = None,
+    observed_at: str | None = None,
+    expires_at: str | None = None,
+    force_refused: bool = False,
+    bool_false_is_unsupported: bool = False,
+    also: tuple[dict[str, Any], ...] = (),
+) -> MediaFieldValue[Any]:
+    prov = provenance.get(field_name)
+    if is_empty or prov is None:
+        return MediaFieldValue()
+    source, prov_as_of = prov
+    obs = observed_at if observed_at is not None else prov_as_of
+    if source == SOURCE_OPERATOR:
+        state: MediaFieldState = "override"
+    elif force_refused:
+        state = "refused"
+    elif bool_false_is_unsupported and value is False:
+        state = "unsupported"
+    else:
+        state = "known"
+    return MediaFieldValue(
+        value=value,
+        state=state,
+        source=source,
+        confidence=_confidence_for_source(source),
+        observed_at=obs,
+        expires_at=expires_at,
+        raw_key=raw_key,
+        also=also,
+    )
+
+
+def _build_field_envelope(
+    *,
+    provenance: Mapping[str, tuple[str, str | None]],
+    operations: frozenset[str],
+    sync_mode: str,
+    accepts_encodings: frozenset[str],
+    supports_mask: bool | None,
+    max_input_images: int | None,
+    max_upload_bytes: int | None,
+    accepted_sizes: tuple[str, ...] | None,
+    accepted_aspect_ratios: tuple[str, ...] | None,
+    accepted_resolutions: tuple[str, ...] | None,
+    accepted_durations: tuple[int | float, ...] | None,
+    accepted_formats: tuple[str, ...] | None,
+    accepted_voices: tuple[str, ...] | None,
+    supports_streaming: bool | None,
+    supported_generation_methods: frozenset[str],
+    supported_parameters: frozenset[str],
+    required_params: frozenset[str],
+    refused_params: frozenset[str],
+    refused_input_modes: frozenset[str],
+    refused_encodings: frozenset[str],
+    learned_facts: _LearnedParamFacts,
+    voice_raw_key: str | None,
+    voice_meta: tuple[str | None, str | None],
+    voice_also: tuple[dict[str, Any], ...],
+) -> dict[str, MediaFieldValue[Any]]:
+    def _enum_meta(
+        enum_field: str, prov_key: str
+    ) -> tuple[str | None, str | None, str | None]:
+        prov = provenance.get(prov_key)
+        if prov is not None and prov[0] == SOURCE_LEARNED:
+            obs, exp = learned_facts.enum_meta.get(enum_field, (None, None))
+            return obs, exp, FACT_MEDIA_PARAM_ENUM
+        return None, None, None
+
+    fmt_obs, fmt_exp, fmt_key = _enum_meta("response_format", "accepted_formats")
+    size_obs, size_exp, size_key = _enum_meta("size", "accepted_sizes")
+    ar_obs, ar_exp, ar_key = _enum_meta("aspect_ratio", "accepted_aspect_ratios")
+    res_obs, res_exp, res_key = _enum_meta("resolution", "accepted_resolutions")
+
+    req_prov = provenance.get("required_params")
+    req_is_learned = req_prov is not None and req_prov[0] == SOURCE_LEARNED
+    ref_prov = provenance.get("refused_params")
+    ref_is_learned = ref_prov is not None and ref_prov[0] == SOURCE_LEARNED
+    upload_prov = provenance.get("max_upload_bytes")
+    upload_is_learned = upload_prov is not None and upload_prov[0] == SOURCE_LEARNED
+
+    env: dict[str, MediaFieldValue[Any]] = {
+        "operations": _envelope_entry(
+            "operations", operations, provenance, is_empty=not operations
+        ),
+        "sync_mode": _envelope_entry(
+            "sync_mode",
+            sync_mode,
+            provenance,
+            is_empty=(sync_mode == "unknown" or not sync_mode),
+        ),
+        "accepts_encodings": _envelope_entry(
+            "accepts_encodings",
+            accepts_encodings,
+            provenance,
+            is_empty=not accepts_encodings,
+        ),
+        "supports_mask": _envelope_entry(
+            "supports_mask",
+            supports_mask,
+            provenance,
+            is_empty=supports_mask is None,
+            bool_false_is_unsupported=True,
+        ),
+        "max_input_images": _envelope_entry(
+            "max_input_images",
+            max_input_images,
+            provenance,
+            is_empty=max_input_images is None,
+        ),
+        "max_upload_bytes": _envelope_entry(
+            "max_upload_bytes",
+            max_upload_bytes,
+            provenance,
+            is_empty=max_upload_bytes is None,
+            raw_key=(
+                FACT_MEDIA_MAX_UPLOAD_BYTES
+                if upload_is_learned
+                else ("max_upload_bytes" if max_upload_bytes is not None else None)
+            ),
+            observed_at=learned_facts.max_upload_meta[0] if upload_is_learned else None,
+            expires_at=learned_facts.max_upload_meta[1] if upload_is_learned else None,
+        ),
+        "accepted_sizes": _envelope_entry(
+            "accepted_sizes",
+            accepted_sizes,
+            provenance,
+            is_empty=accepted_sizes is None,
+            raw_key=size_key,
+            observed_at=size_obs,
+            expires_at=size_exp,
+        ),
+        "accepted_aspect_ratios": _envelope_entry(
+            "accepted_aspect_ratios",
+            accepted_aspect_ratios,
+            provenance,
+            is_empty=accepted_aspect_ratios is None,
+            raw_key=ar_key,
+            observed_at=ar_obs,
+            expires_at=ar_exp,
+        ),
+        "accepted_resolutions": _envelope_entry(
+            "accepted_resolutions",
+            accepted_resolutions,
+            provenance,
+            is_empty=accepted_resolutions is None,
+            raw_key=res_key,
+            observed_at=res_obs,
+            expires_at=res_exp,
+        ),
+        "accepted_durations": _envelope_entry(
+            "accepted_durations",
+            accepted_durations,
+            provenance,
+            is_empty=accepted_durations is None,
+        ),
+        "accepted_formats": _envelope_entry(
+            "accepted_formats",
+            accepted_formats,
+            provenance,
+            is_empty=accepted_formats is None,
+            raw_key=fmt_key,
+            observed_at=fmt_obs,
+            expires_at=fmt_exp,
+        ),
+        "accepted_voices": _envelope_entry(
+            "accepted_voices",
+            accepted_voices,
+            provenance,
+            is_empty=accepted_voices is None,
+            raw_key=voice_raw_key,
+            observed_at=voice_meta[0],
+            expires_at=voice_meta[1],
+            also=voice_also,
+        ),
+        "supports_streaming": _envelope_entry(
+            "supports_streaming",
+            supports_streaming,
+            provenance,
+            is_empty=supports_streaming is None,
+            bool_false_is_unsupported=True,
+        ),
+        "supported_generation_methods": _envelope_entry(
+            "supported_generation_methods",
+            supported_generation_methods,
+            provenance,
+            is_empty=not supported_generation_methods,
+            raw_key="supportedGenerationMethods",
+        ),
+        "supported_parameters": _envelope_entry(
+            "supported_parameters",
+            supported_parameters,
+            provenance,
+            is_empty=not supported_parameters,
+            raw_key="supported_parameters",
+        ),
+        "required_params": _envelope_entry(
+            "required_params",
+            required_params,
+            provenance,
+            is_empty=not required_params,
+            raw_key=FACT_MEDIA_PARAM_REQUIRED if req_is_learned else None,
+            observed_at=learned_facts.required_meta[0] if req_is_learned else None,
+            expires_at=learned_facts.required_meta[1] if req_is_learned else None,
+        ),
+        "refused_params": _envelope_entry(
+            "refused_params",
+            refused_params,
+            provenance,
+            is_empty=not refused_params,
+            raw_key=FACT_MEDIA_PARAM_REFUSED if ref_is_learned else None,
+            observed_at=learned_facts.refused_meta[0] if ref_is_learned else None,
+            expires_at=learned_facts.refused_meta[1] if ref_is_learned else None,
+            force_refused=ref_is_learned,
+        ),
+        "refused_input_modes": _envelope_entry(
+            "refused_input_modes",
+            refused_input_modes,
+            provenance,
+            is_empty=not refused_input_modes,
+            raw_key=FACT_MEDIA_INPUT_MODE_REFUSED if refused_input_modes else None,
+            observed_at=learned_facts.input_mode_refused_meta[0],
+            expires_at=learned_facts.input_mode_refused_meta[1],
+            force_refused=bool(refused_input_modes),
+        ),
+        "refused_encodings": (
+            MediaFieldValue(
+                value=refused_encodings,
+                state="refused",
+                source=SOURCE_LEARNED,
+                confidence="probed",
+                observed_at=learned_facts.encoding_refused_meta[0],
+                expires_at=learned_facts.encoding_refused_meta[1],
+                raw_key=FACT_MEDIA_ENCODING_REFUSED,
+            )
+            if refused_encodings
+            else MediaFieldValue()
+        ),
+    }
+    return env
 
 
 def _resolve_string_list_field(
@@ -999,8 +1621,13 @@ def _resolve_string_list_field(
 __all__ = [
     "CHAT_ONLY_OPENROUTER_PARAMETERS",
     "FACT_MEDIA_ENCODING_REFUSED",
+    "FACT_MEDIA_INPUT_MODE_REFUSED",
+    "FACT_MEDIA_MAX_UPLOAD_BYTES",
     "FACT_MEDIA_PARAM_ENUM",
+    "FACT_MEDIA_VOICE_CATALOG",
     "MEDIA_OPERATION_OCR",
+    "MEDIA_QUORUM_ALLOWED_FIELDS",
+    "MEDIA_QUORUM_FORBIDDEN_FIELDS",
     "SOURCE_LEARNED",
     "SOURCE_LITELLM",
     "SOURCE_MEASURED",
@@ -1012,6 +1639,11 @@ __all__ = [
     "MediaCapabilityInputs",
     "MediaCapabilityProfile",
     "MediaEndpointSource",
+    "MediaFieldConfidence",
+    "MediaFieldState",
+    "MediaFieldValue",
+    "envelope_as_payload",
     "is_fact_stale",
+    "media_field_may_quorum_vote",
     "resolve_media_capability_profile",
 ]

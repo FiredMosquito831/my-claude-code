@@ -171,6 +171,16 @@ FACT_MEDIA_PARAM_ENUM = "media_param_enum"
 #: A request body encoding (``"multipart"`` or ``"json"``) a media host refused.
 #: ``detail`` is ``"<operation>:<encoding>"``; value: ``True``.
 FACT_MEDIA_ENCODING_REFUSED = "media_encoding_refused"
+#: Maximum upload payload size in bytes stated for a media deployment.
+#: ``detail`` is ``"<operation>:max_upload_bytes"`` (or empty); value: ``int``.
+FACT_MEDIA_MAX_UPLOAD_BYTES = "media_max_upload_bytes"
+#: An input transport mode (e.g. ``"data_uri"``, ``"signed_url"``, ``"file_id"``,
+#: ``"raw_b64"``) a media host refused. ``detail`` is ``"<operation>:<mode>"``;
+#: value: ``True``.
+FACT_MEDIA_INPUT_MODE_REFUSED = "media_input_mode_refused"
+#: Voice identifiers discovered from an operator-triggered ``GET /voices`` probe.
+#: ``detail`` is ``"speech:voices"`` (or empty); value: ``list[str]``.
+FACT_MEDIA_VOICE_CATALOG = "media_voice_catalog"
 #: This model's host refused a replayed ``thinking`` block in the conversation
 #: history (8.12.3), in a 400 whose own words were located in that history
 #: (``messages.N.``) and named the block. Value: ``True``.
@@ -274,6 +284,9 @@ ALLOWED_FACT_KINDS: frozenset[str] = frozenset(
         FACT_MEDIA_ENDPOINT_REFUSED,
         FACT_MEDIA_PARAM_ENUM,
         FACT_MEDIA_ENCODING_REFUSED,
+        FACT_MEDIA_MAX_UPLOAD_BYTES,
+        FACT_MEDIA_INPUT_MODE_REFUSED,
+        FACT_MEDIA_VOICE_CATALOG,
         FACT_PROMPT_CACHE_LIFETIME_REFUSED,
         FACT_HISTORY_THINKING_REJECTED,
         FACT_RESPONSES_REASONING_ITEM_REJECTED,
@@ -331,9 +344,12 @@ FACT_TTL_SECONDS: Mapping[str, float] = {
     FACT_MEDIA_PARAM_REFUSED: STATED_FACT_TTL_SECONDS,
     FACT_MEDIA_PARAM_ENUM: STATED_FACT_TTL_SECONDS,
     FACT_MEDIA_ENCODING_REFUSED: STATED_FACT_TTL_SECONDS,
+    FACT_MEDIA_MAX_UPLOAD_BYTES: STATED_FACT_TTL_SECONDS,
     # Same inferred 7-day clock as FACT_RESPONSE_SURFACE / FACT_PREFERRED_SURFACE_REFUSED.
     FACT_MEDIA_ENDPOINT_SURFACE: INFERRED_FACT_TTL_SECONDS,
     FACT_MEDIA_ENDPOINT_REFUSED: INFERRED_FACT_TTL_SECONDS,
+    FACT_MEDIA_INPUT_MODE_REFUSED: INFERRED_FACT_TTL_SECONDS,
+    FACT_MEDIA_VOICE_CATALOG: INFERRED_FACT_TTL_SECONDS,
     # The host named the lifetime field of a marker MCC wrote, in its own
     # sentence about a request MCC actually sent: stated, like the media
     # refusals beside it. Forget on the Models page re-opens it at once.

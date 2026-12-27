@@ -70,6 +70,7 @@ from my_claude_code.config.media_overrides import (
 )
 from my_claude_code.config.media_surfaces import (
     CUSTOM_MEDIA_VIDEO,
+    MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_VIDEO_CONTENT,
     MEDIA_OPERATION_VIDEO_CREATE,
     MEDIA_OPERATION_VIDEO_DELETE,
@@ -121,12 +122,14 @@ from my_claude_code.providers.google_openai.signature_cache import (
 from my_claude_code.providers.media.media_probe import (
     MediaProbeOutcome,
     probe_media_operation_dialect,
+    probe_voice_catalog,
     summarize_media_outcomes,
 )
 from my_claude_code.providers.media.registry import MEDIA_REGISTRY
 from my_claude_code.providers.openai_sdk import ensure_openai_sdk
 from my_claude_code.providers.recovery import (
     FACT_MODEL_WITHHELD,
+    PROVIDER_WIDE_MODEL_ID,
     SOURCE_PROBE,
     LearnedFactStore,
     learned_fact_store,
@@ -1178,6 +1181,8 @@ class ApplicationRuntime:
         self,
         model_ref: str,
         operations: tuple[str, ...] = (),
+        *,
+        probe_voices: bool = False,
     ) -> dict[str, Any]:
         """Probe surface, encoding, and parameter dialects for one media model ref."""
 
@@ -1315,6 +1320,30 @@ class ApplicationRuntime:
         }
         if exit_.label is not None:
             payload["proxy_exit"] = exit_.label
+        if probe_voices:
+            speech_surfaces = effective_surfaces_for(surfaces, MEDIA_OPERATION_SPEECH)
+            voice_auth_header = (
+                speech_surfaces[0].auth_header if speech_surfaces else None
+            )
+            voice_outcome = await probe_voice_catalog(
+                base_url,
+                api_key,
+                auth_header=voice_auth_header,
+                proxy=exit_.proxy,
+            )
+            if voice_outcome.fact is not None:
+                self._learned_facts.record(
+                    provider_id,
+                    PROVIDER_WIDE_MODEL_ID,
+                    voice_outcome.fact.fact_kind,
+                    voice_outcome.fact.value,
+                    source=SOURCE_PROBE,
+                    detail=voice_outcome.fact.detail,
+                    evidence=voice_outcome.fact.evidence,
+                )
+                await self._learned_facts.flush_async()
+                payload["learned_count"] = learned_count + 1
+            payload["voice_catalog"] = voice_outcome.as_payload()
         return payload
 
     async def probe_custom_provider_media(
