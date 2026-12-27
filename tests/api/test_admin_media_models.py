@@ -135,6 +135,8 @@ def test_a_row_lists_the_operations_its_provider_declares(monkeypatch, tmp_path)
         "video_content",
         "image_generate",
         "image_edit",
+        "image_generate",
+        "image_edit",
         "ocr",
     ]
 
