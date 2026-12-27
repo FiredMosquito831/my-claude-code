@@ -543,6 +543,11 @@ MODEL_PROBE_NEW_MODELS_DEFAULT = False
 # (7.84.0). On: the user asked for the rung (2026-10-08 21:00). Display, kind
 # lists and agent catalogues only -- routing never reads it.
 MODEL_METADATA_OPENROUTER_LIVE_DEFAULT = True
+# LiteLLM's model map as a metadata rung (decoupled from billing, Obj 1 Q2).
+# On by default (USER DECISIONS 2026-12-26): shares the single cached
+# litellm-prices.json download with COST_SOURCE_LITELLM_ENABLED; metadata-only
+# never alters request billing.
+MODEL_METADATA_LITELLM_ENABLED_DEFAULT = True
 # InferHub's keyless public market pages as a source of its market snapshot
 # (7.109.0, the user's Q8): read hourly and on a models refresh, only while
 # InferHub has a key. Off: the snapshot uses the keyed list's levels alone.
@@ -1013,6 +1018,9 @@ DASHBOARD_RECONNECT_TIMEOUT_SECONDS = (
 # which cannot be imported here because ``config`` imports nothing.
 COST_ESTIMATION_MODE_DEFAULT = "auto"
 COST_ESTIMATION_MODES = ("auto", "reported_only", "computed_only")
+# LiteLLM's price table as a second billing source (USER DECISIONS 2026-12-26,
+# Obj 1 Q2): on by default, decoupled from MODEL_METADATA_LITELLM_ENABLED.
+COST_SOURCE_LITELLM_ENABLED_DEFAULT = True
 
 # The dashboard's appearance (8.1.0, specs/DESIGN-REVAMP-OPTIONS.md §13.2.3).
 #

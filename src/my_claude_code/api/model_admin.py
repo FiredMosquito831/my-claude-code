@@ -31,11 +31,14 @@ from typing import Any
 from my_claude_code.api.marketplace_admin import marketplace_profile_update_problem
 from my_claude_code.api.request_pricing import write_1h_price_statements
 from my_claude_code.application.litellm_model_map import (
+    LITELLM_NOTE,
     LITELLM_SOURCE,
     LITELLM_SOURCE_LABEL,
     LiteLLMCatalogue,
     LiteLLMModel,
     LiteLLMStatement,
+    litellm_metadata_sidecar,
+    litellm_wins_field,
 )
 from my_claude_code.application.media.schemas import (
     SOURCE_LEARNED as MEDIA_SOURCE_LEARNED,
@@ -1493,9 +1496,12 @@ def capability_payload(
     rows (``None`` binds one for this row alone).
     """
 
+    lite_model = None if litellm is None else litellm(provider_id, model_id)
     payload = _capability_payload(
         provider_id, model_id, info, provider_tier, dialect, modalities_lookup
     )
+    if lite_model is not None:
+        payload = with_litellm_metadata(payload, lite_model)
     if live is not None:
         payload = with_openrouter_live(payload, live(provider_id, model_id))
     return with_display_facts(
@@ -1505,7 +1511,7 @@ def capability_payload(
         info,
         provider_tier,
         display_facts=display_facts,
-        litellm=None if litellm is None else litellm(provider_id, model_id),
+        litellm=lite_model,
     )
 
 
@@ -1810,6 +1816,125 @@ def _live_intrinsic(
     return field
 
 
+def _litellm_place_field(
+    field: Mapping[str, Any], value: Any, statement: LiteLLMStatement[Any]
+) -> Mapping[str, Any]:
+    """Place a LiteLLM exact/alias answer between tiers 3-4 and tiers 5-10."""
+
+    existing = field.get("value")
+    if litellm_wins_field(existing, field.get("tier"), value):
+        placed = _litellm_field(value, statement, LITELLM_NOTE)
+        if existing is not None and existing != value:
+            placed["also_stated"] = _statement(field)
+        if "learned" in field:
+            placed["learned"] = field["learned"]
+        return placed
+    if (
+        value is not None
+        and existing is not None
+        and value != existing
+        and "also_stated" not in field
+    ):
+        beside = dict(field)
+        beside["also_stated"] = {
+            "value": value,
+            "source": LITELLM_SOURCE,
+            "source_label": LITELLM_SOURCE_LABEL,
+            "tier": None,
+            "tier_label": statement.tier_label,
+        }
+        return beside
+    return field
+
+
+def with_litellm_metadata(
+    payload: Mapping[str, Any], answer: LiteLLMModel | None
+) -> dict[str, Any]:
+    """Place LiteLLM's exact/alias metadata inside the ladder (Obj 1 Q1, IV.18).
+
+    Sits strictly **after** live provider ``/models`` (tiers 0-2) and the
+    provider's own ``models.dev`` bucket (tiers 3-4), and **before**
+    OpenRouter's reference list (tiers 5-6 / live) and cross-provider voting
+    (tiers 7-10). Never overwrites a provider or bucket value; records
+    disagreements beside it as ``also_stated``.
+    """
+
+    out = dict(payload)
+    if answer is None:
+        return out
+    if answer.max_output_tokens is not None and isinstance(
+        out.get("max_output_tokens"), Mapping
+    ):
+        out["max_output_tokens"] = _litellm_place_field(
+            out["max_output_tokens"],
+            answer.max_output_tokens.value,
+            answer.max_output_tokens,
+        )
+    if answer.max_input_tokens is not None and isinstance(
+        out.get("context_length"), Mapping
+    ):
+        out["context_length"] = _litellm_place_field(
+            out["context_length"],
+            answer.max_input_tokens.value,
+            answer.max_input_tokens,
+        )
+    if answer.capability_flags is not None:
+        flags_statement = answer.capability_flags
+        for field_name, flag_key in (
+            ("supports_vision", "supports_vision"),
+            ("supports_tool_calls", "supports_tool_calls"),
+        ):
+            flag_value = answer.capability_flag(flag_key)
+            existing_field = out.get(field_name)
+            if flag_value is not None and isinstance(existing_field, Mapping):
+                out[field_name] = _litellm_place_field(
+                    existing_field, flag_value, flags_statement
+                )
+    reasoning_out = out.get("reasoning")
+    if isinstance(reasoning_out, Mapping):
+        placed_reasoning = dict(reasoning_out)
+        can_reason = answer.capability_flag("supports_reasoning")
+        if (
+            can_reason is not None
+            and answer.capability_flags is not None
+            and isinstance(placed_reasoning.get("can_reason"), Mapping)
+        ):
+            placed_reasoning["can_reason"] = _litellm_place_field(
+                placed_reasoning["can_reason"],
+                can_reason,
+                answer.capability_flags,
+            )
+        if answer.reasoning is not None:
+            r_stmt = answer.reasoning
+            r_val = r_stmt.value
+            if r_val.effort_levels and isinstance(
+                placed_reasoning.get("supported_efforts"), Mapping
+            ):
+                placed_reasoning["supported_efforts"] = _litellm_place_field(
+                    placed_reasoning["supported_efforts"],
+                    list(r_val.effort_levels),
+                    r_stmt,
+                )
+            if r_val.mandatory is not None and isinstance(
+                placed_reasoning.get("mandatory"), Mapping
+            ):
+                placed_reasoning["mandatory"] = _litellm_place_field(
+                    placed_reasoning["mandatory"],
+                    r_val.mandatory,
+                    r_stmt,
+                )
+            if r_val.default_enabled is not None and isinstance(
+                placed_reasoning.get("default_enabled"), Mapping
+            ):
+                placed_reasoning["default_enabled"] = _litellm_place_field(
+                    placed_reasoning["default_enabled"],
+                    r_val.default_enabled,
+                    r_stmt,
+                )
+        out["reasoning"] = placed_reasoning
+    return out
+
+
 def with_openrouter_live(
     payload: Mapping[str, Any], answer: LiveModel | None
 ) -> dict[str, Any]:
@@ -1934,7 +2059,7 @@ RETIRES_BY_VENDOR_CLIENT_NOTE = (
 )
 RETIRES_BY_LITELLM_NOTE = (
     "LiteLLM's model map lists this deprecation day (read because LiteLLM "
-    "pricing is on). Shown only: the model stays listed and routable."
+    "metadata is on). Shown only: the model stays listed and routable."
 )
 DEPRECATED_BY_MODELS_DEV = "deprecated (no date published)"
 DEPRECATED_BY_MODELS_DEV_NOTE = (
@@ -1943,7 +2068,7 @@ DEPRECATED_BY_MODELS_DEV_NOTE = (
 )
 DISPLAY_ONLY_NOTE = "Shown only; nothing reads it."
 LITELLM_ENDPOINTS_NOTE = (
-    "LiteLLM's model map lists these endpoints (read because LiteLLM pricing "
+    "LiteLLM's model map lists these endpoints (read because LiteLLM metadata "
     "is on); the provider's own list names none. Shown only."
 )
 
@@ -2138,6 +2263,10 @@ def with_display_facts(
         out["declared_endpoints"] = _litellm_field(
             list(statement.value), statement, LITELLM_ENDPOINTS_NOTE
         )
+    if litellm is not None:
+        sidecar = litellm_metadata_sidecar(litellm)
+        if sidecar is not None:
+            out["litellm_metadata"] = sidecar
     return out
 
 

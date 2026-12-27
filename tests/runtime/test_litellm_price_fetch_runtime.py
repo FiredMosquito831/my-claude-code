@@ -73,9 +73,16 @@ def _settings(**update: Any) -> Settings:
 
 def test_nothing_is_due_while_the_source_is_off(tmp_path: Path) -> None:
     absent = tmp_path / "litellm-prices.json"
-    assert litellm_refresh_is_due(_settings(), absent) is False
+    # Obj 1 Q2: both LiteLLM toggles default to true; only when BOTH are off is nothing due.
+    assert litellm_refresh_is_due(_settings(), absent) is True
     assert (
-        litellm_refresh_is_due(_settings(COST_SOURCE_LITELLM_ENABLED="false"), absent)
+        litellm_refresh_is_due(
+            _settings(
+                MODEL_METADATA_LITELLM_ENABLED="false",
+                COST_SOURCE_LITELLM_ENABLED="false",
+            ),
+            absent,
+        )
         is False
     )
 
@@ -150,7 +157,12 @@ async def test_no_fetch_when_off_fresh_or_already_running(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = _recording_refresh(monkeypatch)
-    off = ProviderRuntimeManager(_settings())
+    off = ProviderRuntimeManager(
+        _settings(
+            MODEL_METADATA_LITELLM_ENABLED="false",
+            COST_SOURCE_LITELLM_ENABLED="false",
+        )
+    )
     try:
         await off.refresh_model_list_cache()
         await asyncio.sleep(0)
@@ -217,7 +229,10 @@ async def test_a_close_cancels_a_fetch_in_flight(
 async def test_switching_the_source_on_fetches_at_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    previous = _settings()
+    previous = _settings(
+        MODEL_METADATA_LITELLM_ENABLED="false",
+        COST_SOURCE_LITELLM_ENABLED="false",
+    )
     runtime = ApplicationRuntime(ProviderRuntimeManager(previous), transcriber=None)
     scheduled: list[Settings | None] = []
     monkeypatch.setattr(

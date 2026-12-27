@@ -725,6 +725,27 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         ),
     ),
     ConfigFieldSpec(
+        "MODEL_METADATA_LITELLM_ENABLED",
+        "Use LiteLLM's model map for metadata",
+        "catalogue",
+        "boolean",
+        settings_attr="model_metadata_litellm_enabled",
+        default="true",
+        restart_required=False,
+        affects_providers=False,
+        description=(
+            "Reads LiteLLM's model_prices_and_context_window.json as a "
+            "metadata rung sitting after your provider's own list and its "
+            "models.dev bucket, and before OpenRouter's reference list and "
+            "cross-provider voting. Decoupled from COST_SOURCE_LITELLM_ENABLED: "
+            "both share one cached download, and leaving billing off while "
+            "this is on never alters request pricing. Supplies capabilities, "
+            "token limits, lifecycle metadata, reasoning fields, dialect hints "
+            "and structured extended pricing sidecars for the Models page and "
+            "catalogues; routing never reads them. Applies without a restart."
+        ),
+    ),
+    ConfigFieldSpec(
         "STATED_FACT_TTL_SECONDS",
         "Stated fact lifetime (seconds)",
         "catalogue",
@@ -4262,19 +4283,18 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         "cost",
         "boolean",
         settings_attr="cost_source_litellm_enabled",
-        default="false",
+        default="true",
         affects_providers=False,
         description=(
             "Adds LiteLLM's model_prices_and_context_window.json below "
-            "models.dev: the widest published price table there is, and the "
-            "only one that names a separate reasoning rate. Costs one cached "
-            "2.3 MB file and one conditional fetch a day. Fetched live and "
-            "integrity-checked on every refresh, never shipped in the package. "
-            "While on, the map's own words are read too (7.85.0): a model's kind "
-            "where no source above the cross-provider vote stated one -- which "
-            "can take a model that is not chat out of the chat lists -- its "
-            "endpoints where the provider names none, and its deprecation day, "
-            "all shown on the Models page; routing never reads them."
+            "models.dev for request billing: the widest published price table "
+            "there is, and the only one that names a separate reasoning rate. "
+            "On by default. Decoupled from MODEL_METADATA_LITELLM_ENABLED: "
+            "enabling either downloads the single shared litellm-prices.json "
+            "cache file once a day (fetched live and integrity-checked on "
+            "every refresh, never shipped in the package). Turning this off "
+            "stops LiteLLM from pricing requests while metadata reading stays "
+            "independently controlled by MODEL_METADATA_LITELLM_ENABLED."
         ),
     ),
     ConfigFieldSpec(

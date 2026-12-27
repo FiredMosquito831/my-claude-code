@@ -14514,6 +14514,10 @@ _PR42_RETIRED_WEBSEARCH_FIELDS = (
     "WEB_SEARCH_PROVIDER",
 )
 
+#: 8.98.0 (PR-D4, USER DECISIONS 2026-12-26 Obj 1 Q2): ``COST_SOURCE_LITELLM_ENABLED``
+#: flips default from ``false`` to ``true`` (decoupled from ``MODEL_METADATA_LITELLM_ENABLED``).
+_PR_D4_MOVED_SELECTS = ("COST_SOURCE_LITELLM_ENABLED",)
+
 #: 7.122.3 (U27): the one field declared as a `select` whose options are
 #: exactly false/true. It now reads Off/On like every other switch; its value
 #: is untouched, so only the option text moves.
@@ -14800,6 +14804,7 @@ def test_jsdom_the_page_is_the_base_page_with_the_additions_taken_out(
             *_PR1C_MOVED_SELECTS,
             *_PR40_MOVED_SELECTS,
             *_PR42_RETIRED_WEBSEARCH_FIELDS,
+            *_PR_D4_MOVED_SELECTS,
         ]
     )
     for key in base_rotations:
@@ -15124,16 +15129,18 @@ def test_jsdom_7_121_2_adds_the_rotation_fields_and_moves_nothing_else(
             *_PR1C_MOVED_SELECTS,
             *_PR40_MOVED_SELECTS,
             *_PR42_RETIRED_WEBSEARCH_FIELDS,
+            *_PR_D4_MOVED_SELECTS,
         ]
     )
     assert record["controls"] == base_rotations
     for key in base_rotations:
         assert base["controls_sha256"][key] is None, key
     # 7.122.3 (U27) moved BOOLEAN_SELECT_KEY, 8.25.0 added options to
-    # EXA_SEARCH_TYPE, 8.75.0 updated DDGS_BACKEND, and 8.77.0 updated
+    # EXA_SEARCH_TYPE, 8.75.0 updated DDGS_BACKEND, 8.77.0 updated
     # WEB_SEARCH_CHAIN's default / retired WEB_SEARCH_PROVIDER and
-    # WEB_SEARCH_FALLBACK_POLICY, so 528 of 547 keep exact bytes.
-    assert len(base["controls_sha256"]) - len(moved) == 528
+    # WEB_SEARCH_FALLBACK_POLICY, and 8.98.0 flipped COST_SOURCE_LITELLM_ENABLED
+    # default to true, so 527 of 547 keep exact bytes.
+    assert len(base["controls_sha256"]) - len(moved) == 527
 
     moved_fields = sorted(
         key

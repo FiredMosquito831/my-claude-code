@@ -407,10 +407,11 @@ def test_the_vendor_client_row_for_a_model_its_catalogue_lists(
 
 def test_litellm_is_shown_only_while_its_pricing_is_on(monkeypatch, tmp_path) -> None:
     def lite_app(enabled: bool):
+        # Obj 1 Q2: metadata view is gated on MODEL_METADATA_LITELLM_ENABLED.
         app = _app(
             monkeypatch,
             tmp_path,
-            COST_SOURCE_LITELLM_ENABLED="true" if enabled else "false",
+            MODEL_METADATA_LITELLM_ENABLED="true" if enabled else "false",
         )
         write_litellm_cache(
             {

@@ -452,7 +452,12 @@ def test_litellm_off_stays_off(monkeypatch, tmp_path) -> None:
         tmp_path,
         {"xai/gpt-image-1": {"litellm_provider": "xai", "output_cost_per_image": 0.5}},
     )
-    row = _generate_image(monkeypatch, tmp_path, _image_answer())
+    row = _generate_image(
+        monkeypatch,
+        tmp_path,
+        _image_answer(),
+        COST_SOURCE_LITELLM_ENABLED="false",
+    )
     assert row["cost_usd"] is None
     assert row["cost_source"] == "unpriced"
     assert media_rate_cards("xai", "gpt-image-1", litellm_enabled=False) == ()

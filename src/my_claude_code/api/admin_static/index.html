@@ -7724,12 +7724,13 @@ TAVILY_CHUNKS_PER_SOURCE=3</code></pre>
                   <code>auto</code>, <code>reported_only</code>, or
                   <code>computed_only</code>, the last being how you audit a provider's
                   own billing against a published price), and the LiteLLM source
-                  (<code>COST_SOURCE_LITELLM_ENABLED</code>, off). <strong>Since 7.97.0
-                  turning it on downloads LiteLLM's price map</strong> into
+                  (<code>COST_SOURCE_LITELLM_ENABLED</code>, on by default,
+                  decoupled from <code>MODEL_METADATA_LITELLM_ENABLED</code>, also on).
+                  <strong>Both share one download</strong> of LiteLLM's map into
                   <code>~/.mcc/cache/litellm-prices.json</code> &mdash; at once, then in the
                   background after a catalogue sweep whenever the copy is older than
                   <code>LITELLM_CACHE_TTL_SECONDS</code> &mdash; and until the first download
-                  lands LiteLLM prices nothing. Off, nothing is fetched. The
+                  lands LiteLLM prices nothing. Both off, nothing is fetched. The
                   <a href="#guide-learned">Models</a> page shows the
                   resolved input, output, cache and reasoning rates per model in USD per
                   million tokens, each with the rung it came from &mdash; so you can see

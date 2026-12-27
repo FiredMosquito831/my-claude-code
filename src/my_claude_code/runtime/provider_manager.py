@@ -812,13 +812,14 @@ class ProviderRuntimeManager:
         return openrouter_live_catalogue(self._current.settings)
 
     def litellm_model_catalogue(self) -> LiteLLMCatalogue | None:
-        """LiteLLM's model map as a kind and display rung (7.85.0).
+        """LiteLLM's model map as a metadata, kind and display rung (7.85.0).
 
-        ``None`` unless LiteLLM pricing is on (``COST_SOURCE_LITELLM_ENABLED``,
-        off by default) and its file is on disk -- which every consumer reads
-        as "no such rung", the build before 7.85.0. Read by the kind lists and
-        the Models page at the seams that read OpenRouter's live list; never
-        by routing, and never by pricing, which keeps its own rate-card walk.
+        ``None`` unless ``MODEL_METADATA_LITELLM_ENABLED`` is on (on by default
+        per USER DECISIONS 2026-12-26, Obj 1 Q2; decoupled from billing) and
+        its file is on disk -- which every consumer reads as "no such rung".
+        Read by the kind lists and the Models page at the seams that read
+        OpenRouter's live list; never by routing, and never by pricing, which
+        keeps its own rate-card walk gated on ``COST_SOURCE_LITELLM_ENABLED``.
         """
         return litellm_model_catalogue(self._current.settings)
 
@@ -889,16 +890,14 @@ class ProviderRuntimeManager:
             )
 
     def schedule_litellm_refresh(self, settings: Settings | None = None) -> None:
-        """Fetch LiteLLM's price table in the background if it is due (7.97.0).
+        """Fetch LiteLLM's table in the background if it is due (7.97.0).
 
-        Due = ``COST_SOURCE_LITELLM_ENABLED`` is on and the table on disk is
-        absent or older than ``LITELLM_CACHE_TTL_SECONDS``. Until 7.97.0 the
-        fetch existed (``refresh_litellm_cache``: conditional GET, integrity
-        check, the pinned commit as the floor) and nothing called it, so the
-        source priced nothing unless the file was already on disk. Same shape
-        as :meth:`schedule_openrouter_live_refresh`: one download at a time,
-        the path bound here on the caller's thread, never on a request path.
-        Off -- what ships -- nothing is fetched.
+        Due = ``MODEL_METADATA_LITELLM_ENABLED`` or
+        ``COST_SOURCE_LITELLM_ENABLED`` is on and the table on disk is absent
+        or older than ``LITELLM_CACHE_TTL_SECONDS``. Both toggles share this
+        single download. Same shape as :meth:`schedule_openrouter_live_refresh`:
+        one download at a time, the path bound here on the caller's thread,
+        never on a request path. Both off, nothing is fetched.
         """
         if self._closing or self._closed:
             return

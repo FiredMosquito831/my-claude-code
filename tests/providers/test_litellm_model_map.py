@@ -121,9 +121,11 @@ def test_nothing_matched_states_nothing() -> None:
 
 def test_the_catalogue_exists_only_with_litellm_pricing_on(tmp_path: Path) -> None:
     path = _seed(tmp_path / "litellm-prices.json", _INDEX)
-    off = Settings.model_validate({"COST_SOURCE_LITELLM_ENABLED": "false"})
+    # Obj 1 Q2: metadata catalogue is gated on MODEL_METADATA_LITELLM_ENABLED
+    # independently of COST_SOURCE_LITELLM_ENABLED.
+    off = Settings.model_validate({"MODEL_METADATA_LITELLM_ENABLED": "false"})
     assert litellm_model_catalogue(off, path) is None
-    on = Settings.model_validate({"COST_SOURCE_LITELLM_ENABLED": "true"})
+    on = Settings.model_validate({"MODEL_METADATA_LITELLM_ENABLED": "true"})
     catalogue = litellm_model_catalogue(on, path)
     assert catalogue is not None
     answer = catalogue("openai", "gpt-4o")

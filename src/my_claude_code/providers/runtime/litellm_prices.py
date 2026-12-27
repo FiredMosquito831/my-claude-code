@@ -37,7 +37,9 @@ Three traps, all of them measured, all of them handled here:
 
 import asyncio
 import json
+import math
 import os
+import re
 import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -57,6 +59,7 @@ from my_claude_code.application.cost import (
 from my_claude_code.application.litellm_model_map import (
     LiteLLMCatalogue,
     LiteLLMModel,
+    LiteLLMReasoning,
     LiteLLMStatement,
 )
 from my_claude_code.application.media_cost import MediaRateCard
@@ -364,16 +367,35 @@ def _touch_litellm_cache(cache_path: Path) -> bool:
     return True
 
 
-def litellm_refresh_is_due(settings: Settings, path: Path | None = None) -> bool:
-    """Whether the sweep should fetch: the source is on, and no fresh table is on disk.
+def litellm_metadata_enabled(settings: Settings) -> bool:
+    """Whether LiteLLM metadata extraction is on (``MODEL_METADATA_LITELLM_ENABLED``)."""
 
-    The freshness rule is :func:`read_litellm_cache`'s own -- the cache file's
-    mtime against ``LITELLM_CACHE_TTL_SECONDS`` -- read from a ``stat`` so the
-    question costs nothing next to parsing the 2.3 MB table. Off (what ships),
-    nothing is ever fetched (7.97.0).
+    return bool(getattr(settings, "model_metadata_litellm_enabled", False))
+
+
+def litellm_pricing_enabled(settings: Settings) -> bool:
+    """Whether LiteLLM request billing is on (``COST_SOURCE_LITELLM_ENABLED``)."""
+
+    return bool(getattr(settings, "cost_source_litellm_enabled", False))
+
+
+def litellm_fetch_enabled(settings: Settings) -> bool:
+    """Whether the single shared ``litellm-prices.json`` file should be fetched."""
+
+    return litellm_metadata_enabled(settings) or litellm_pricing_enabled(settings)
+
+
+def litellm_refresh_is_due(settings: Settings, path: Path | None = None) -> bool:
+    """Whether the sweep should fetch: either LiteLLM toggle is on and cache is stale.
+
+    ``MODEL_METADATA_LITELLM_ENABLED`` and ``COST_SOURCE_LITELLM_ENABLED`` share
+    this single download. The freshness rule is :func:`read_litellm_cache`'s own
+    -- the cache file's mtime against ``LITELLM_CACHE_TTL_SECONDS`` -- read from
+    a ``stat`` so the question costs nothing next to parsing the JSON table.
+    When both toggles are off, nothing is ever fetched.
     """
 
-    if not bool(getattr(settings, "cost_source_litellm_enabled", False)):
+    if not litellm_fetch_enabled(settings):
         return False
     cache_path = path if path is not None else litellm_cache_path()
     try:
@@ -401,7 +423,9 @@ def litellm_refresh_status(
 ) -> dict[str, Any]:
     """Return non-blocking freshness and single-flight/backoff status."""
 
-    enabled = bool(getattr(settings, "cost_source_litellm_enabled", False))
+    metadata_on = litellm_metadata_enabled(settings)
+    pricing_on = litellm_pricing_enabled(settings)
+    enabled = metadata_on or pricing_on
     cache_path = path if path is not None else litellm_cache_path()
     mtime_dt = _cache_file_mtime(cache_path)
     present = mtime_dt is not None
@@ -415,6 +439,8 @@ def litellm_refresh_status(
     status.update(
         {
             "enabled": enabled,
+            "metadata_enabled": metadata_on,
+            "pricing_enabled": pricing_on,
             "present": present,
             "fresh": fresh,
             "validated_at": None if mtime_dt is None else mtime_dt.timestamp(),
@@ -662,6 +688,167 @@ def litellm_media_card(
 # --------------------------------------------------------------------------
 
 
+#: Declarative mapping of every boolean ``supports_*`` flag observed in
+#: ``litellm-prices.json`` (75 keys, audited 2026-12-27) to its normalized
+#: sidecar key name. Strict tri-state: absent or non-bool values are NEVER
+#: coerced to ``False`` (IV.16).
+_LITELLM_CAPABILITY_FLAGS: Mapping[str, str] = {
+    "supports_adaptive_thinking": "supports_adaptive_thinking",
+    "supports_all_json_schema_keywords": "supports_all_json_schema_keywords",
+    "supports_anthropic_compaction": "supports_anthropic_compaction",
+    "supports_anthropic_thinking_payload": "supports_anthropic_thinking_payload",
+    "supports_assistant_prefill": "supports_assistant_prefill",
+    "supports_audio_input": "supports_audio_input",
+    "supports_audio_output": "supports_audio_output",
+    "supports_bedrock_chat_completions_minimal_reasoning_effort": "supports_bedrock_chat_completions_minimal_reasoning_effort",
+    "supports_bedrock_converse_cache_point": "supports_bedrock_converse_cache_point",
+    "supports_bedrock_converse_reasoning_effort_block": "supports_bedrock_converse_reasoning_effort_block",
+    "supports_bedrock_converse_tool_result_images": "supports_bedrock_converse_tool_result_images",
+    "supports_bedrock_invoke_messages": "supports_bedrock_invoke_messages",
+    "supports_bedrock_invoke_prompt": "supports_bedrock_invoke_prompt",
+    "supports_bedrock_native_structured_output": "supports_bedrock_native_structured_output",
+    "supports_bedrock_native_structured_output_by_default": "supports_bedrock_native_structured_output_by_default",
+    "supports_bedrock_runtime_chat_completions_inline_reasoning": "supports_bedrock_runtime_chat_completions_inline_reasoning",
+    "supports_bedrock_runtime_chat_completions_response_format": "supports_bedrock_runtime_chat_completions_response_format",
+    "supports_bedrock_runtime_chat_completions_tools_with_reasoning": "supports_bedrock_runtime_chat_completions_tools_with_reasoning",
+    "supports_bedrock_tool_cache_point": "supports_bedrock_tool_cache_point",
+    "supports_between_tools_thinking": "supports_between_tools_thinking",
+    "supports_box_questions": "supports_box_questions",
+    "supports_computer_use": "supports_computer_use",
+    "supports_continuation": "supports_continuation",
+    "supports_continuous_language_detection": "supports_continuous_language_detection",
+    "supports_embedding_dimensions": "supports_embedding_dimensions",
+    "supports_embedding_image_input": "supports_embedding_image_input",
+    "supports_fast_mode": "supports_fast_mode",
+    "supports_forced_tool_use": "supports_forced_tool_use",
+    "supports_function_calling": "supports_tool_calls",
+    "supports_image_input": "supports_image_input",
+    "supports_image_size": "supports_image_size",
+    "supports_legacy_thinking": "supports_legacy_thinking",
+    "supports_logit_bias": "supports_logit_bias",
+    "supports_logprobs": "supports_logprobs",
+    "supports_low_reasoning_effort": "supports_low_reasoning_effort",
+    "supports_max_completion_tokens": "supports_max_completion_tokens",
+    "supports_max_reasoning_effort": "supports_max_reasoning_effort",
+    "supports_media_in_tool_response": "supports_media_in_tool_response",
+    "supports_mid_conversation_system": "supports_mid_conversation_system",
+    "supports_minimal_reasoning_effort": "supports_minimal_reasoning_effort",
+    "supports_multimodal": "supports_multimodal",
+    "supports_native_streaming": "supports_native_streaming",
+    "supports_native_structured_output": "supports_native_structured_output",
+    "supports_none_reasoning_effort": "supports_none_reasoning_effort",
+    "supports_openai_prompt_cache_breakpoint": "supports_openai_prompt_cache_breakpoint",
+    "supports_output_config": "supports_output_config",
+    "supports_parallel_function_calling": "supports_parallel_tool_calls",
+    "supports_parallel_tool_use_config": "supports_parallel_tool_use_config",
+    "supports_part_media_resolution": "supports_part_media_resolution",
+    "supports_pdf_input": "supports_pdf_input",
+    "supports_per_turn_effort": "supports_per_turn_effort",
+    "supports_persistent_reasoning": "supports_persistent_reasoning",
+    "supports_prompt_cache_breakpoint": "supports_prompt_cache_breakpoint",
+    "supports_prompt_caching": "supports_prompt_caching",
+    "supports_reasoning": "supports_reasoning",
+    "supports_regex_lookaround": "supports_regex_lookaround",
+    "supports_response_schema": "supports_structured_output",
+    "supports_sampling_params": "supports_sampling_params",
+    "supports_search_tools_with_functions": "supports_search_tools_with_functions",
+    "supports_service_tier": "supports_service_tier",
+    "supports_speech_metadata": "supports_speech_metadata",
+    "supports_speed": "supports_speed",
+    "supports_stop_sequences": "supports_stop_sequences",
+    "supports_stream_options": "supports_stream_options",
+    "supports_system_messages": "supports_system_messages",
+    "supports_thinking_block_binding": "supports_thinking_block_binding",
+    "supports_thinking_cache_preservation": "supports_thinking_cache_preservation",
+    "supports_tool_choice": "supports_tool_choice",
+    "supports_tool_schema_defs": "supports_tool_schema_defs",
+    "supports_tool_search": "supports_tool_search",
+    "supports_url_context": "supports_url_context",
+    "supports_video_input": "supports_video_input",
+    "supports_vision": "supports_vision",
+    "supports_web_search": "supports_web_search",
+    "supports_xhigh_reasoning_effort": "supports_xhigh_reasoning_effort",
+}
+
+#: Dialect-hint fields captured into ``LiteLLMModel.dialect_hints`` (sidecar only).
+_LITELLM_DIALECT_BOOL_HINTS: tuple[str, ...] = (
+    "use_openai_responses_path",
+    "uses_embed_content",
+    "gemini_requires_thought_signature",
+    "gemini_uses_thinking_level",
+    "gemini_uses_v1alpha_api",
+    "gemini_supports_media_resolution",
+)
+_LITELLM_DIALECT_STR_HINTS: tuple[str, ...] = ("token_count_tokenizer",)
+
+#: Reasoning effort flag names parsed into ``LiteLLMReasoning.effort_flags``.
+_LITELLM_EFFORT_FLAGS: tuple[tuple[str, str], ...] = (
+    ("none", "supports_none_reasoning_effort"),
+    ("minimal", "supports_minimal_reasoning_effort"),
+    ("low", "supports_low_reasoning_effort"),
+    ("medium", "supports_medium_reasoning_effort"),
+    ("high", "supports_high_reasoning_effort"),
+    ("xhigh", "supports_xhigh_reasoning_effort"),
+    ("max", "supports_max_reasoning_effort"),
+)
+
+#: Fields already read by the core pricing / media rate cards (excluded from
+#: ``pricing_extended`` so nothing is duplicated).
+_CORE_PRICING_FIELDS = frozenset(
+    {
+        *(source for source, _target in _RATE_FIELDS),
+        _ONE_HOUR_WRITE_FIELD,
+        *(source for source, _target in _MEDIA_RATE_FIELDS),
+    }
+)
+
+_CONTEXT_TIER_RE = re.compile(
+    r"^(?P<base>.+?)_above_(?P<threshold>\d+k)_tokens(?:_(?P<tier>[a-z]+))?$"
+)
+_SERVICE_TIER_SUFFIXES: tuple[str, ...] = (
+    "_batches",
+    "_priority",
+    "_flex",
+    "_ultrafast",
+    "_balanced",
+    "_decisions",
+)
+_MULTIPLIER_KEYS = frozenset(
+    {
+        "fedramp_uplift_multiplier",
+        "regional_endpoint_uplift_multiplier",
+        "regional_processing_uplift_multiplier_eu",
+        "regional_processing_uplift_multiplier_us",
+        "background_completion_window_discount_multiplier_2h",
+        "background_completion_window_discount_multiplier_8h",
+    }
+)
+_SCHEDULE_KEYS = frozenset({"tiered_pricing", "off_peak_pricing", "scheduled_pricing"})
+_TOOL_PRICING_KEYS = frozenset(
+    {
+        "search_context_cost_per_query",
+        "google_maps_grounding_cost_per_query",
+        "code_interpreter_cost_per_session",
+        "input_cost_per_query",
+        "input_cost_per_request",
+        "cost_per_additional_result",
+        "input_cost_per_text_message",
+        "citation_cost_per_token",
+        "guardrail_cost_per_unit",
+    }
+)
+_OTHER_EXTENDED_PRICING_PREFIXES: tuple[str, ...] = (
+    "cache_creation_input_token_cost_above_12hr",
+    "cache_creation_input_token_cost_above_1hr",
+    "explicit_cache_read_input_token_cost",
+    "input_cost_per_token_cache_hit",
+    "input_dbu_cost_per_token",
+    "output_dbu_cost_per_token",
+    "cost_per_second",
+    "output_cost_per_billable_unit",
+)
+
+
 def _litellm_words(value: Any) -> tuple[str, ...] | None:
     """A published word list, lower-cased, de-duplicated and sorted, or ``None``.
 
@@ -679,11 +866,242 @@ def _litellm_words(value: Any) -> tuple[str, ...] | None:
     return tuple(sorted(words)) if words else None
 
 
+def _litellm_ordered_words(value: Any) -> tuple[str, ...] | None:
+    """A published word list, lower-cased, de-duplicated in published order."""
+
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
+        return None
+    seen: dict[str, None] = {}
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            return None
+        seen[entry.strip().lower()] = None
+    return tuple(seen) if seen else None
+
+
 def _litellm_text(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
     return text or None
+
+
+def _litellm_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _litellm_positive_int(value: Any) -> int | None:
+    """Return a positive integer from ``int`` or whole-number ``float``; ignore 0."""
+
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if (
+        isinstance(value, float)
+        and math.isfinite(value)
+        and value > 0
+        and value.is_integer()
+    ):
+        return int(value)
+    return None
+
+
+def _litellm_non_negative_number(value: Any) -> float | None:
+    """Return a finite non-negative float verbatim (preserving literal ``0.0``)."""
+
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def _litellm_capability_flags(entry: Mapping[str, Any]) -> dict[str, bool] | None:
+    """Extract all declared boolean ``supports_*`` flags without coercing absences."""
+
+    flags: dict[str, bool] = {}
+    for source_key, normalized_key in _LITELLM_CAPABILITY_FLAGS.items():
+        value = entry.get(source_key)
+        if isinstance(value, bool):
+            flags[normalized_key] = value
+    return flags or None
+
+
+def _litellm_reasoning(entry: Mapping[str, Any]) -> LiteLLMReasoning | None:
+    """Extract LiteLLM reasoning metadata from one entry, or ``None`` if absent."""
+
+    effort_levels = _litellm_ordered_words(entry.get("reasoning_effort_levels")) or ()
+    default_effort = _litellm_text(entry.get("default_reasoning_effort"))
+    if default_effort is not None:
+        default_effort = default_effort.lower()
+    mandatory = _litellm_bool(entry.get("thinking_always_on"))
+    default_enabled = _litellm_bool(entry.get("thinking_on_by_default"))
+    adaptive_thinking = _litellm_bool(entry.get("supports_adaptive_thinking"))
+    effort_flags: dict[str, bool] = {}
+    for level, source_key in _LITELLM_EFFORT_FLAGS:
+        flag = _litellm_bool(entry.get(source_key))
+        if flag is not None:
+            effort_flags[level] = flag
+    contexts = _litellm_ordered_words(entry.get("reasoning_contexts")) or ()
+    modes = _litellm_ordered_words(entry.get("reasoning_modes")) or ()
+    between_tools = _litellm_bool(entry.get("supports_between_tools_thinking"))
+    cache_pres = _litellm_bool(entry.get("supports_thinking_cache_preservation"))
+    persistent = _litellm_bool(entry.get("supports_persistent_reasoning"))
+    ceiling = _litellm_text(entry.get("bedrock_output_config_effort_ceiling"))
+    if ceiling is not None:
+        ceiling = ceiling.lower()
+    if (
+        not effort_levels
+        and default_effort is None
+        and mandatory is None
+        and default_enabled is None
+        and adaptive_thinking is None
+        and not effort_flags
+        and not contexts
+        and not modes
+        and between_tools is None
+        and cache_pres is None
+        and persistent is None
+        and ceiling is None
+    ):
+        return None
+    return LiteLLMReasoning(
+        effort_levels=effort_levels,
+        default_effort=default_effort,
+        mandatory=mandatory,
+        default_enabled=default_enabled,
+        adaptive_thinking=adaptive_thinking,
+        effort_flags=effort_flags,
+        contexts=contexts,
+        modes=modes,
+        between_tools_thinking=between_tools,
+        thinking_cache_preservation=cache_pres,
+        persistent_reasoning=persistent,
+        effort_ceiling=ceiling,
+    )
+
+
+def _litellm_dialect_hints(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract non-canonical routing/dialect hint fields from one LiteLLM entry."""
+
+    hints: dict[str, Any] = {}
+    for key in _LITELLM_DIALECT_BOOL_HINTS:
+        flag = _litellm_bool(entry.get(key))
+        if flag is not None:
+            hints[key] = flag
+    for key in _LITELLM_DIALECT_STR_HINTS:
+        text = _litellm_text(entry.get(key))
+        if text is not None:
+            hints[key] = text
+    return hints or None
+
+
+def _bucket_put(
+    buckets: dict[str, dict[str, Any]], bucket: str, key: str, value: Any
+) -> None:
+    target = buckets.get(bucket)
+    if target is None:
+        target = {}
+        buckets[bucket] = target
+    target[key] = value
+
+
+def _litellm_pricing_extended(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Classify extended LiteLLM pricing fields verbatim (no ``1e6`` scaling)."""
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for key, raw in entry.items():
+        if key in _CORE_PRICING_FIELDS or key in _LITELLM_CAPABILITY_FLAGS:
+            continue
+        if key in _SCHEDULE_KEYS:
+            if isinstance(raw, dict | list) and raw:
+                _bucket_put(buckets, "schedules", key, raw)
+            continue
+        if key in _MULTIPLIER_KEYS:
+            num = _litellm_non_negative_number(raw)
+            if num is not None:
+                _bucket_put(buckets, "multipliers", key, num)
+            continue
+        if key in _TOOL_PRICING_KEYS:
+            if isinstance(raw, dict) and raw:
+                _bucket_put(buckets, "tools", key, raw)
+            else:
+                num = _litellm_non_negative_number(raw)
+                if num is not None:
+                    _bucket_put(buckets, "tools", key, num)
+            continue
+        if key.startswith(("ocr_cost_", "annotation_cost_")):
+            num = _litellm_non_negative_number(raw)
+            if num is not None:
+                _bucket_put(buckets, "document", key, num)
+            continue
+        if key.startswith(
+            (
+                "output_cost_per_image",
+                "input_cost_per_image",
+                "output_cost_per_pixel",
+                "input_cost_per_pixel",
+                "cache_read_input_image_token_cost",
+            )
+        ):
+            num = _litellm_non_negative_number(raw)
+            if num is not None:
+                _bucket_put(buckets, "image", key, num)
+            continue
+        if key.startswith(("output_cost_per_video", "input_cost_per_video")) or (
+            key.startswith("output_cost_per_second_")
+        ):
+            if key == "output_cost_per_video_clip" and isinstance(raw, dict) and raw:
+                _bucket_put(buckets, "video", key, raw)
+            else:
+                num = _litellm_non_negative_number(raw)
+                if num is not None:
+                    _bucket_put(buckets, "video", key, num)
+            continue
+        if key.startswith(
+            (
+                "input_cost_per_audio_per_second",
+                "output_cost_per_character",
+                "cache_read_input_audio_token_cost",
+                "cache_creation_input_audio_token_cost",
+                "input_cost_per_audio_token_",
+            )
+        ):
+            num = _litellm_non_negative_number(raw)
+            if num is not None:
+                _bucket_put(buckets, "audio", key, num)
+            continue
+        if "cost" not in key:
+            continue
+        num = _litellm_non_negative_number(raw)
+        if num is None:
+            continue
+        match = _CONTEXT_TIER_RE.match(key)
+        if match is not None:
+            threshold = f"above_{match.group('threshold')}"
+            tier = match.group("tier")
+            inner_key = f"{match.group('base')}_{tier}" if tier else match.group("base")
+            context_tiers = buckets.setdefault("context_tiers", {})
+            tier_map = context_tiers.setdefault(threshold, {})
+            tier_map[inner_key] = num
+            continue
+        placed_tier = False
+        for suffix in _SERVICE_TIER_SUFFIXES:
+            if key.endswith(suffix):
+                tier_name = suffix[1:]
+                base_name = key[: -len(suffix)]
+                service_tiers = buckets.setdefault("service_tiers", {})
+                tier_map = service_tiers.setdefault(tier_name, {})
+                tier_map[base_name] = num
+                placed_tier = True
+                break
+        if placed_tier:
+            continue
+        if key.startswith(_OTHER_EXTENDED_PRICING_PREFIXES):
+            _bucket_put(buckets, "other", key, num)
+    return buckets or None
 
 
 def _litellm_modalities(entry: Mapping[str, Any]) -> DeclaredModalities | None:
@@ -714,15 +1132,30 @@ def litellm_model_facts(
 
     The same candidate walk pricing uses (:func:`_candidate_entries`): a key
     naming the routed provider first, then a bare key only where its own
-    ``litellm_provider`` agrees -- so ``gemini-2.5-pro`` (Vertex's entry) never
-    describes a Google AI Studio route. Each statement comes from the first
-    entry that makes it.
+    ``litellm_provider`` agrees (exact/alias ``LITELLM_PROVIDER_ALIASES``,
+    IV.24). Each statement comes from the first entry that makes it.
     """
 
     modalities: LiteLLMStatement[DeclaredModalities] | None = None
     words: LiteLLMStatement[tuple[str, ...]] | None = None
     endpoints: LiteLLMStatement[tuple[str, ...]] | None = None
     deprecation: LiteLLMStatement[str] | None = None
+    max_input_tokens: LiteLLMStatement[int] | None = None
+    max_output_tokens: LiteLLMStatement[int] | None = None
+    replacement_model_id: LiteLLMStatement[str] | None = None
+    deprecation_source: LiteLLMStatement[str] | None = None
+    embedding_dimensions: LiteLLMStatement[int] | None = None
+    prompt_cache_min_tokens: LiteLLMStatement[int] | None = None
+    supported_regions: LiteLLMStatement[tuple[str, ...]] | None = None
+    supported_audio_formats: LiteLLMStatement[tuple[str, ...]] | None = None
+    source_url: LiteLLMStatement[str] | None = None
+    alias_of: LiteLLMStatement[str] | None = None
+    rpm: LiteLLMStatement[int] | None = None
+    tpm: LiteLLMStatement[int] | None = None
+    capability_flags: LiteLLMStatement[Mapping[str, bool]] | None = None
+    reasoning: LiteLLMStatement[LiteLLMReasoning] | None = None
+    dialect_hints: LiteLLMStatement[Mapping[str, Any]] | None = None
+    pricing_extended: LiteLLMStatement[Mapping[str, Any]] | None = None
     try:
         for key, entry, label in _candidate_entries(index, provider_id, model_id):
             if modalities is None:
@@ -741,6 +1174,70 @@ def litellm_model_facts(
                 day = _litellm_text(entry.get("deprecation_date"))
                 if day is not None:
                     deprecation = LiteLLMStatement(day, key, label)
+            if max_input_tokens is None:
+                val = _litellm_positive_int(entry.get("max_input_tokens"))
+                if val is not None:
+                    max_input_tokens = LiteLLMStatement(val, key, label)
+            if max_output_tokens is None:
+                val = _litellm_positive_int(entry.get("max_output_tokens"))
+                if val is not None:
+                    max_output_tokens = LiteLLMStatement(val, key, label)
+            if replacement_model_id is None:
+                text = _litellm_text(entry.get("successor_model"))
+                if text is not None:
+                    replacement_model_id = LiteLLMStatement(text, key, label)
+            if deprecation_source is None:
+                text = _litellm_text(entry.get("deprecation_source"))
+                if text is not None:
+                    deprecation_source = LiteLLMStatement(text, key, label)
+            if embedding_dimensions is None:
+                val = _litellm_positive_int(entry.get("output_vector_size"))
+                if val is not None:
+                    embedding_dimensions = LiteLLMStatement(val, key, label)
+            if prompt_cache_min_tokens is None:
+                val = _litellm_positive_int(entry.get("prompt_cache_min_tokens"))
+                if val is not None:
+                    prompt_cache_min_tokens = LiteLLMStatement(val, key, label)
+            if supported_regions is None:
+                regions = _litellm_words(entry.get("supported_regions"))
+                if regions is not None:
+                    supported_regions = LiteLLMStatement(regions, key, label)
+            if supported_audio_formats is None:
+                formats = _litellm_words(entry.get("supported_audio_formats"))
+                if formats is not None:
+                    supported_audio_formats = LiteLLMStatement(formats, key, label)
+            if source_url is None:
+                text = _litellm_text(entry.get("source"))
+                if text is not None:
+                    source_url = LiteLLMStatement(text, key, label)
+            if alias_of is None:
+                text = _litellm_text(entry.get("alias_of"))
+                if text is not None:
+                    alias_of = LiteLLMStatement(text, key, label)
+            if rpm is None:
+                val = _litellm_positive_int(entry.get("rpm"))
+                if val is not None:
+                    rpm = LiteLLMStatement(val, key, label)
+            if tpm is None:
+                val = _litellm_positive_int(entry.get("tpm"))
+                if val is not None:
+                    tpm = LiteLLMStatement(val, key, label)
+            if capability_flags is None:
+                flags = _litellm_capability_flags(entry)
+                if flags is not None:
+                    capability_flags = LiteLLMStatement(flags, key, label)
+            if reasoning is None:
+                parsed_reasoning = _litellm_reasoning(entry)
+                if parsed_reasoning is not None:
+                    reasoning = LiteLLMStatement(parsed_reasoning, key, label)
+            if dialect_hints is None:
+                hints = _litellm_dialect_hints(entry)
+                if hints is not None:
+                    dialect_hints = LiteLLMStatement(hints, key, label)
+            if pricing_extended is None:
+                ext = _litellm_pricing_extended(entry)
+                if ext is not None:
+                    pricing_extended = LiteLLMStatement(ext, key, label)
     except Exception:
         return None
     if (
@@ -748,6 +1245,22 @@ def litellm_model_facts(
         and words is None
         and endpoints is None
         and deprecation is None
+        and max_input_tokens is None
+        and max_output_tokens is None
+        and replacement_model_id is None
+        and deprecation_source is None
+        and embedding_dimensions is None
+        and prompt_cache_min_tokens is None
+        and supported_regions is None
+        and supported_audio_formats is None
+        and source_url is None
+        and alias_of is None
+        and rpm is None
+        and tpm is None
+        and capability_flags is None
+        and reasoning is None
+        and dialect_hints is None
+        and pricing_extended is None
     ):
         return None
     return LiteLLMModel(
@@ -755,6 +1268,22 @@ def litellm_model_facts(
         words=words,
         endpoints=endpoints,
         deprecation_date=deprecation,
+        max_input_tokens=max_input_tokens,
+        max_output_tokens=max_output_tokens,
+        replacement_model_id=replacement_model_id,
+        deprecation_source=deprecation_source,
+        embedding_dimensions=embedding_dimensions,
+        prompt_cache_min_tokens=prompt_cache_min_tokens,
+        supported_regions=supported_regions,
+        supported_audio_formats=supported_audio_formats,
+        source_url=source_url,
+        alias_of=alias_of,
+        rpm=rpm,
+        tpm=tpm,
+        capability_flags=capability_flags,
+        reasoning=reasoning,
+        dialect_hints=dialect_hints,
+        pricing_extended=pricing_extended,
     )
 
 
@@ -805,15 +1334,15 @@ def _stored_map(path: Path) -> tuple[str, Mapping[str, Any]] | None:
 def litellm_model_catalogue(
     settings: Settings, path: Path | None = None
 ) -> LiteLLMCatalogue | None:
-    """LiteLLM's map bound for one listing or page (7.85.0).
+    """LiteLLM's map bound for one listing or page (7.85.0; decoupled Obj 1 Q2).
 
     ``None`` -- which every consumer reads as "this rung does not exist" --
-    unless LiteLLM pricing is on (``COST_SOURCE_LITELLM_ENABLED``) and its
-    file is on disk and readable. The file's mark goes into the Models page's
-    cache key, so a new map is a new page.
+    unless ``MODEL_METADATA_LITELLM_ENABLED`` is on and its file is on disk
+    and readable. Decoupled from ``COST_SOURCE_LITELLM_ENABLED``. The file's
+    mark goes into the Models page's cache key, so a new map is a new page.
     """
 
-    if not bool(getattr(settings, "cost_source_litellm_enabled", False)):
+    if not litellm_metadata_enabled(settings):
         return None
     stored = _stored_map(path if path is not None else litellm_cache_path())
     if stored is None:
@@ -838,11 +1367,11 @@ def litellm_model_entries(
     For the Models page's "Everything known" view: the entries pricing's own
     walk (:func:`_candidate_entries`) meets, in its order, as
     ``(key, entry, match)``, with when the file was fetched. ``None`` exactly
-    where :func:`litellm_model_catalogue` is -- LiteLLM pricing off, or no
-    readable file -- so the view never shows a map nothing else reads.
+    where :func:`litellm_model_catalogue` is -- ``MODEL_METADATA_LITELLM_ENABLED``
+    off, or no readable file -- so the view never shows a map nothing else reads.
     """
 
-    if not bool(getattr(settings, "cost_source_litellm_enabled", False)):
+    if not litellm_metadata_enabled(settings):
         return None
     cache_path = path if path is not None else litellm_cache_path()
     stored = _stored_map(cache_path)
@@ -872,10 +1401,13 @@ __all__ = [
     "LITELLM_PROVIDER_ALIASES",
     "LiteLLMPriceCache",
     "litellm_cache_path",
+    "litellm_fetch_enabled",
     "litellm_media_card",
+    "litellm_metadata_enabled",
     "litellm_model_catalogue",
     "litellm_model_entries",
     "litellm_model_facts",
+    "litellm_pricing_enabled",
     "litellm_rate_card",
     "litellm_refresh_is_due",
     "litellm_refresh_status",
