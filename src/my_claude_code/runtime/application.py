@@ -64,7 +64,10 @@ from my_claude_code.config.logging_config import (
     configure_raw_diagnostics,
     set_third_party_verbosity,
 )
-from my_claude_code.config.media_overrides import current_media_overrides
+from my_claude_code.config.media_overrides import (
+    current_media_overrides,
+    merged_capability_overrides,
+)
 from my_claude_code.config.media_surfaces import (
     CUSTOM_MEDIA_VIDEO,
     MEDIA_OPERATION_VIDEO_CONTENT,
@@ -1241,6 +1244,8 @@ class ApplicationRuntime:
         models_dev_entry, models_dev_as_of = models_dev_entry_lookup()(
             provider_id, model_id
         )
+        overrides = current_media_overrides()
+        cap_overrides = merged_capability_overrides(overrides, cleaned_ref, ops)
         cap_profile = resolve_media_capability_profile(
             cleaned_ref,
             MediaCapabilityInputs(
@@ -1250,11 +1255,11 @@ class ApplicationRuntime:
                 models_dev_entry=models_dev_entry,
                 litellm_entry=litellm_entry,
                 learned_facts=learned_rows,
+                operator_overrides=cap_overrides,
                 openrouter_live_as_of=(None if live is None else live.fetched_at),
                 models_dev_as_of=models_dev_as_of,
             ),
         )
-        overrides = current_media_overrides()
         outcomes: list[MediaProbeOutcome] = []
         for op in ops:
             ladder = resolve_media_endpoint_ladder(

@@ -702,10 +702,13 @@ CUSTOM_VIDEO_CONTENT_FALLBACK = "videos/{id}/content"
 CUSTOM_MEDIA_OPERATIONS: tuple[str, ...] = (
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_EDIT,
+    MEDIA_OPERATION_IMAGE_VARIATION,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
     CUSTOM_MEDIA_VIDEO,
+    MEDIA_OPERATION_VIDEO_EDIT,
+    MEDIA_OPERATION_OCR,
 )
 
 
@@ -731,12 +734,25 @@ def custom_media_surfaces(
             surfaces.append(image_generation_surface(encoding=encoding))
         elif operation == MEDIA_OPERATION_IMAGE_EDIT:
             surfaces.append(image_edit_surface(encoding=encoding))
+        elif operation == MEDIA_OPERATION_IMAGE_VARIATION:
+            surfaces.append(image_variation_surface())
         elif operation == MEDIA_OPERATION_SPEECH:
             surfaces.append(speech_surface(encoding=encoding))
         elif operation == MEDIA_OPERATION_TRANSCRIBE:
             surfaces.append(transcription_surface(encoding=encoding))
         elif operation == MEDIA_OPERATION_TRANSLATE:
             surfaces.append(translation_surface(encoding=encoding))
+        elif operation == MEDIA_OPERATION_VIDEO_EDIT:
+            surfaces.append(
+                MediaSurface(
+                    operation=MEDIA_OPERATION_VIDEO_EDIT,
+                    shape=MEDIA_SHAPE_OPENAI_VIDEOS,
+                    path="videos/edits",
+                    encoding=encoding,
+                )
+            )
+        elif operation == MEDIA_OPERATION_OCR:
+            surfaces.append(ocr_surface(encoding=encoding or MEDIA_ENCODING_JSON))
         else:
             surfaces.extend(
                 video_surfaces(

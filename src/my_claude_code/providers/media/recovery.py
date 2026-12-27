@@ -7,6 +7,7 @@ Preserves ``test_media_learned_params.py`` semantics under default
 """
 
 import dataclasses
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from my_claude_code.application.media.request import (
     MediaRequest,
     MediaUpload,
 )
+from my_claude_code.application.media_cost import MediaRateCard
 from my_claude_code.config.media_overrides import (
     MediaOperationOverride,
     MediaOverridesDocument,
@@ -276,6 +278,24 @@ def apply_media_preflight(
             if def_key not in CORE_PROTECTED_PARAMS and def_key not in body:
                 body[def_key] = def_val
                 adaptations.append(f"override:default:{def_key}")
+        policy = resolved_override.policy
+        if policy is not None:
+            for policy_key, policy_val in (
+                ("voice", policy.default_voice),
+                ("language", policy.default_language),
+                ("style", policy.default_style),
+            ):
+                if (
+                    policy_val is not None
+                    and policy_key not in CORE_PROTECTED_PARAMS
+                    and policy_key not in body
+                ):
+                    body[policy_key] = policy_val
+                    adaptations.append(f"policy:default:{policy_key}")
+        for force_key, force_val in resolved_override.force_params.items():
+            if force_key not in CORE_PROTECTED_PARAMS:
+                body[force_key] = force_val
+                adaptations.append(f"override:force:{force_key}")
 
     explicit_encoding = (
         resolved_override.encoding
@@ -738,12 +758,66 @@ def persist_media_recovery_facts(
         )
 
 
+def check_media_policy(
+    override: MediaOperationOverride | None,
+    *,
+    card: MediaRateCard | None,
+    estimated_usd: float | None,
+) -> str | None:
+    """Return an explicit refusal reason when ``override.policy`` blocks the call.
+
+    Opt-in only: returns ``None`` whenever ``override`` or ``override.policy``
+    is ``None`` (or neither ``allow_paid=False`` nor ``max_cost_per_call_usd``
+    is set). When ``allow_paid is False``, fails closed on BOTH confirmed-paid
+    AND unknown-price models (``card is None`` or ``estimated_usd is None``).
+    """
+
+    if override is None or override.policy is None:
+        return None
+    policy = override.policy
+    if policy.allow_paid is False:
+        if card is None or estimated_usd is None:
+            return (
+                "Media policy blocks call: price is unknown and allow_paid=false "
+                "(fail-closed). Remove policy.allow_paid=false or use a confirmed-free model."
+            )
+        if (
+            isinstance(estimated_usd, bool)
+            or not isinstance(estimated_usd, int | float)
+            or not math.isfinite(float(estimated_usd))
+            or float(estimated_usd) < 0
+        ):
+            return (
+                "Media policy blocks call: estimated cost is invalid and "
+                "allow_paid=false (fail-closed)."
+            )
+        if float(estimated_usd) > 0:
+            return (
+                f"Media policy blocks paid call: estimated ${float(estimated_usd):.6g} "
+                "> $0 with allow_paid=false."
+            )
+    if policy.max_cost_per_call_usd is not None and estimated_usd is not None:
+        if (
+            isinstance(estimated_usd, bool)
+            or not isinstance(estimated_usd, int | float)
+            or not math.isfinite(float(estimated_usd))
+        ):
+            return None
+        if float(estimated_usd) > policy.max_cost_per_call_usd:
+            return (
+                f"Media policy blocks call: estimated ${float(estimated_usd):.6g} "
+                f"exceeds max_cost_per_call_usd=${policy.max_cost_per_call_usd:.6g}."
+            )
+    return None
+
+
 __all__ = [
     "CORE_PROTECTED_PARAMS",
     "LOSSLESS_STRIPPABLE_PARAMS",
     "OPTIONAL_STRIPPABLE_PARAMS",
     "MediaRecoveryStep",
     "apply_media_preflight",
+    "check_media_policy",
     "persist_media_recovery_facts",
     "retry_plan_on_media_failure",
 ]

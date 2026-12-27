@@ -77,6 +77,8 @@ from my_claude_code.application.openrouter_live import LiveCatalogue
 from my_claude_code.application.route_health import RouteHealthRegistry
 from my_claude_code.config.admin.status import provider_config_status
 from my_claude_code.config.media_overrides import (
+    ASYNC_MODES,
+    PREFERRED_INPUT_MODES,
     MediaEncodingOverride,
     MediaOperationOverride,
     MediaOverridesDocument,
@@ -84,7 +86,12 @@ from my_claude_code.config.media_overrides import (
     effective_media_override,
     is_valid_media_override_field,
     load_media_overrides,
+    merged_capability_overrides,
     save_media_overrides,
+    validate_capability_overrides,
+    validate_choice,
+    validate_media_param_value,
+    validate_media_policy,
     with_media_override,
     without_media_override,
 )
@@ -321,6 +328,8 @@ def ref_capability_profile(
     *,
     models_dev_entry: Mapping[str, Any] | None = None,
     models_dev_as_of: str | None = None,
+    operator_overrides: Mapping[str, Any] | None = None,
+    overrides_doc: MediaOverridesDocument | None = None,
 ) -> MediaCapabilityProfile:
     """Resolve one rail model's :class:`MediaCapabilityProfile` from bound inputs."""
 
@@ -336,6 +345,11 @@ def ref_capability_profile(
         )
         if models_dev_as_of is None:
             models_dev_as_of = resolved_as_of
+    if operator_overrides is not None:
+        cap_overrides: Mapping[str, Any] = operator_overrides
+    else:
+        doc = overrides_doc if overrides_doc is not None else current_media_overrides()
+        cap_overrides = merged_capability_overrides(doc, model_ref)
     return resolve_media_capability_profile(
         model_ref,
         MediaCapabilityInputs(
@@ -345,6 +359,7 @@ def ref_capability_profile(
             models_dev_entry=models_dev_entry,
             litellm_entry=litellm_entry,
             learned_facts=inputs.learned.get(model_ref, ()),
+            operator_overrides=cap_overrides,
             provider_list_as_of=inputs.records_as_of,
             openrouter_live_as_of=(
                 None if inputs.live is None else inputs.live.fetched_at
@@ -683,7 +698,12 @@ def _row_inspector_bundle(
 ) -> dict[str, Any]:
     """Compute request schema, capability, ladders, learned facts, and overrides."""
 
-    cap_profile = ref_capability_profile(model_ref, descriptor, schema_inputs_val)
+    cap_profile = ref_capability_profile(
+        model_ref,
+        descriptor,
+        schema_inputs_val,
+        overrides_doc=overrides_doc,
+    )
     request_schema = ref_request_schemas(
         model_ref,
         descriptor,
@@ -980,10 +1000,13 @@ def media_request_catalogue(
                 order.append(ref)
         rail_orders.append((rail, order))
 
+    overrides_doc = current_media_overrides()
     schemas: dict[str, dict[str, dict[str, Any]]] = {}
     for ref, entry in entries.items():
         descriptor = descriptors.get(entry["provider"])
-        cap_profile = ref_capability_profile(ref, descriptor, schema)
+        cap_profile = ref_capability_profile(
+            ref, descriptor, schema, overrides_doc=overrides_doc
+        )
         schemas[ref] = ref_request_schemas(
             ref,
             descriptor,
@@ -1197,6 +1220,13 @@ class MediaOverridePayload(BaseModel):
     encoding: str | None = None
     param_defaults: dict[str, Any] = Field(default_factory=dict, alias="paramDefaults")
     unset_params: list[str] = Field(default_factory=list, alias="unsetParams")
+    capability_overrides: dict[str, Any] | None = Field(
+        default=None, alias="capabilityOverrides"
+    )
+    force_params: dict[str, Any] | None = Field(default=None, alias="forceParams")
+    preferred_input_mode: str | None = Field(default=None, alias="preferredInputMode")
+    async_mode: str | None = Field(default=None, alias="asyncMode")
+    policy: dict[str, Any] | None = None
 
 
 class MediaOverrideRemovePayload(BaseModel):
@@ -1306,7 +1336,43 @@ async def set_media_override(
                 status_code=400,
                 detail=f"Invalid param_defaults field name: {raw_key!r}",
             )
-        clean_defaults[key] = value
+        try:
+            clean_defaults[key] = validate_media_param_value(
+                value, label=f"param_defaults.{key}"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    clean_force: dict[str, Any] = {}
+    for raw_key, value in (payload.force_params or {}).items():
+        key = str(raw_key).strip()
+        if not is_valid_media_override_field(key):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid force_params field name: {raw_key!r}",
+            )
+        try:
+            clean_force[key] = validate_media_param_value(
+                value, label=f"force_params.{key}"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        clean_caps = validate_capability_overrides(payload.capability_overrides)
+        clean_input_mode = validate_choice(
+            payload.preferred_input_mode,
+            PREFERRED_INPUT_MODES,
+            field_label="preferred_input_mode",
+        )
+        clean_async_mode = validate_choice(
+            payload.async_mode,
+            ASYNC_MODES,
+            field_label="async_mode",
+        )
+        clean_policy = validate_media_policy(payload.policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     clean_unset: list[str] = []
     for raw_name in payload.unset_params or ():
@@ -1342,6 +1408,11 @@ async def set_media_override(
         encoding=clean_encoding,
         param_defaults=clean_defaults,
         unset_params=tuple(clean_unset),
+        capability_overrides=clean_caps,
+        force_params=clean_force,
+        preferred_input_mode=clean_input_mode,
+        async_mode=clean_async_mode,
+        policy=clean_policy,
     )
 
     def save() -> None:

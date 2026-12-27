@@ -45,7 +45,10 @@ from my_claude_code.config.constants import (
 )
 from my_claude_code.config.credential_names import credential_fingerprint
 from my_claude_code.config.credentials import mask_key_label, mask_proxy_label
-from my_claude_code.config.media_overrides import current_media_overrides
+from my_claude_code.config.media_overrides import (
+    current_media_overrides,
+    merged_capability_overrides,
+)
 from my_claude_code.config.media_surfaces import (
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
     MediaSurface,
@@ -342,6 +345,7 @@ class MediaRegistry:
         *,
         settings: Settings | None = None,
     ) -> ResolvedMediaEndpointLadder:
+        overrides = current_media_overrides()
         provider_id, sep, item_key = target_ref.strip().partition("/")
         capability_profile = None
         if sep and provider_id and item_key:
@@ -354,11 +358,15 @@ class MediaRegistry:
             models_dev_entry, models_dev_as_of = models_dev_entry_lookup()(
                 provider_id, item_key
             )
+            cap_overrides = merged_capability_overrides(
+                overrides, target_ref, (operation,)
+            )
             if (
                 info is not None
                 or live_entry is not None
                 or litellm_entry is not None
                 or models_dev_entry is not None
+                or cap_overrides
             ):
                 capability_profile = resolve_media_capability_profile(
                     target_ref,
@@ -368,6 +376,7 @@ class MediaRegistry:
                         openrouter_live=live_entry,
                         models_dev_entry=models_dev_entry,
                         litellm_entry=litellm_entry,
+                        operator_overrides=cap_overrides,
                         openrouter_live_as_of=(
                             None if live is None else live.fetched_at
                         ),
@@ -379,7 +388,7 @@ class MediaRegistry:
             operation,
             surfaces=surfaces,
             capability_profile=capability_profile,
-            overrides=current_media_overrides(),
+            overrides=overrides,
             learned_facts=learned_fact_store().all_facts(),
         )
 

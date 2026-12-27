@@ -34,11 +34,13 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
+    MEDIA_OPERATION_IMAGE_VARIATION,
     MEDIA_OPERATION_OCR,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
     MEDIA_OPERATION_VIDEO_CREATE,
+    MEDIA_OPERATION_VIDEO_EDIT,
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
     MEDIA_SHAPE_GEMINI_NATIVE_OCR,
     MEDIA_SHAPE_GEMINI_TRANSCRIBE,
@@ -82,7 +84,9 @@ _CAPABILITY_OPERATIONS: frozenset[str] = frozenset(
     {
         MEDIA_OPERATION_IMAGE_GENERATE,
         MEDIA_OPERATION_IMAGE_EDIT,
+        MEDIA_OPERATION_IMAGE_VARIATION,
         MEDIA_OPERATION_VIDEO_CREATE,
+        MEDIA_OPERATION_VIDEO_EDIT,
         MEDIA_OPERATION_SPEECH,
         MEDIA_OPERATION_TRANSCRIBE,
         MEDIA_OPERATION_TRANSLATE,
@@ -94,6 +98,7 @@ _SYNC_OPERATIONS: frozenset[str] = frozenset(
     {
         MEDIA_OPERATION_IMAGE_GENERATE,
         MEDIA_OPERATION_IMAGE_EDIT,
+        MEDIA_OPERATION_IMAGE_VARIATION,
         MEDIA_OPERATION_SPEECH,
         MEDIA_OPERATION_TRANSCRIBE,
         MEDIA_OPERATION_TRANSLATE,
@@ -707,8 +712,10 @@ def resolve_media_capability_profile(
     if isinstance(overrides.get("sync_mode"), str) and overrides["sync_mode"].strip():
         sync_mode = overrides["sync_mode"].strip()
         provenance["sync_mode"] = (SOURCE_OPERATOR, None)
-    elif MEDIA_OPERATION_VIDEO_CREATE in profile_operations or any(
-        m.lower() == "predictlongrunning" for m in methods
+    elif (
+        MEDIA_OPERATION_VIDEO_CREATE in profile_operations
+        or MEDIA_OPERATION_VIDEO_EDIT in profile_operations
+        or any(m.lower() == "predictlongrunning" for m in methods)
     ):
         sync_mode = "async_job"
         provenance["sync_mode"] = provenance.get(
