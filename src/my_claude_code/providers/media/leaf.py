@@ -33,7 +33,7 @@ import json
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Protocol
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from loguru import logger
@@ -59,6 +59,7 @@ from my_claude_code.config.credentials import mask_key_label
 from my_claude_code.config.media_drivers import (
     MediaDriverSpec,
     driver_spec_for_shape,
+    extract_dotted_path,
     poll_host_allowed,
 )
 from my_claude_code.config.media_overrides import (
@@ -77,6 +78,7 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_VIDEO_CREATE,
     MEDIA_OPERATION_VIDEO_EDIT,
+    MEDIA_SHAPE_DEEPGRAM_AUDIO,
     MEDIA_SHAPE_ELEVENLABS_SFX,
     MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
     MEDIA_SHAPE_GEMINI_NATIVE_OCR,
@@ -132,7 +134,7 @@ from my_claude_code.core.ocr_media import (
     parse_vision_chat_ocr_answer,
 )
 from my_claude_code.core.openai_images import inline_image_urls, url_only_images
-from my_claude_code.core.openai_videos import parse_job
+from my_claude_code.core.openai_videos import UpstreamJob, normalise_status, parse_job
 from my_claude_code.core.openrouter_media import (
     OpenRouterAnswerError,
     parse_openrouter_image_answer,
@@ -171,6 +173,7 @@ from my_claude_code.providers.runtime.openrouter_catalogue import (
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .adapters import _NIM_RIVA_USED, WireBody, _audio_upload, build_wire_body
+from .auth_signers import auth_headers_for_driver
 from .download import (
     MAX_MEDIA_REDIRECTS,
     MediaDownloadBlockedError,
@@ -514,6 +517,194 @@ async def validate_optional_job_url(
     return url
 
 
+def _resolve_surface_path(
+    path: str, model: str, request_body: Mapping[str, object]
+) -> str:
+    """Resolve ``{model}`` (preserving ``/`` segments for bare ``{model}``) and ``{voice_id}``."""
+
+    if path == "{model}":
+        raw_segments = [
+            seg for seg in model.strip("/").split("/") if seg and seg != "."
+        ]
+        if any(seg == ".." for seg in raw_segments):
+            raise ValueError("model path must not contain traversal segments")
+        resolved = "/".join(quote(seg, safe="") for seg in raw_segments)
+    else:
+        resolved = model_path(path, model)
+    if "{voice_id}" in resolved:
+        raw_voice = request_body.get("voice") or request_body.get("voice_id")
+        voice = (
+            raw_voice.strip()
+            if isinstance(raw_voice, str) and raw_voice.strip()
+            else model
+        )
+        resolved = resolved.replace("{voice_id}", quote(voice, safe=""))
+    return resolved
+
+
+def _first_http_url(value: object) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned if cleaned.startswith(("http://", "https://")) else None
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned.startswith(("http://", "https://")):
+                    return cleaned
+    return None
+
+
+def parse_driver_job(
+    body: bytes, driver_spec: MediaDriverSpec | None = None
+) -> UpstreamJob | None:
+    """Parse an async job answer honoring ``driver_spec`` dotted paths and ``status_map``."""
+
+    base = parse_job(body)
+    if driver_spec is None:
+        return base
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return base
+    if not isinstance(payload, Mapping):
+        return base
+
+    selectors = dict(driver_spec.response_extract)
+    raw_id = (
+        extract_dotted_path(payload, selectors["id"]) if "id" in selectors else None
+    )
+    job_id = (
+        raw_id.strip()
+        if isinstance(raw_id, str) and raw_id.strip()
+        else (None if base is None else base.id)
+    )
+
+    raw_status_val = (
+        extract_dotted_path(payload, selectors["status"])
+        if "status" in selectors
+        else None
+    )
+    status_raw = (
+        raw_status_val.strip()
+        if isinstance(raw_status_val, str) and raw_status_val.strip()
+        else (None if base is None else base.status_raw)
+    )
+    status = (
+        normalise_status(status_raw, driver_spec.status_map)
+        if status_raw is not None
+        else (None if base is None else base.status)
+    )
+
+    raw_poll = (
+        extract_dotted_path(payload, selectors["poll_url"])
+        if "poll_url" in selectors
+        else None
+    )
+    poll_url = _first_http_url(raw_poll) or (None if base is None else base.poll_url)
+
+    raw_content = (
+        extract_dotted_path(payload, selectors["content_url"])
+        if "content_url" in selectors
+        else None
+    )
+    content_url = _first_http_url(raw_content) or (
+        None if base is None else base.content_url
+    )
+
+    raw_error = (
+        extract_dotted_path(payload, selectors["error"])
+        if "error" in selectors
+        else None
+    )
+    error_message: str | None = None if base is None else base.error_message
+    if isinstance(raw_error, str) and raw_error.strip():
+        error_message = raw_error.strip()
+    elif isinstance(raw_error, Mapping):
+        nested_msg = raw_error.get("message")
+        if isinstance(nested_msg, str) and nested_msg.strip():
+            error_message = nested_msg.strip()
+
+    progress = None if base is None else base.progress
+    if "progress" in selectors:
+        raw_prog = extract_dotted_path(payload, selectors["progress"])
+        if isinstance(raw_prog, int | float) and not isinstance(raw_prog, bool):
+            scaled = (
+                int(raw_prog * 100) if 0.0 < float(raw_prog) <= 1.0 else int(raw_prog)
+            )
+            progress = max(0, min(100, scaled))
+    if status == "completed":
+        progress = 100
+
+    if base is None:
+        return UpstreamJob(
+            id=job_id,
+            status_raw=status_raw,
+            status=status,
+            progress=progress,
+            error_message=error_message,
+            poll_url=poll_url,
+            content_url=content_url,
+        )
+    return dataclasses.replace(
+        base,
+        id=job_id,
+        status_raw=status_raw,
+        status=status,
+        progress=progress,
+        error_message=error_message,
+        poll_url=poll_url,
+        content_url=content_url,
+    )
+
+
+def _deepgram_asr_answer(answer: MediaResponse, body: WireBody) -> MediaResponse:
+    """Normalize a Deepgram ``POST /v1/listen`` JSON response to OpenAI transcript JSON."""
+
+    if "application/json" not in answer.content_type.lower():
+        return answer
+    try:
+        payload = json.loads(answer.body)
+    except ValueError:
+        return answer
+    if not isinstance(payload, Mapping):
+        return answer
+    spec = driver_spec_for_shape(MEDIA_SHAPE_DEEPGRAM_AUDIO)
+    selectors = dict(spec.response_extract) if spec is not None else {}
+    transcript = extract_dotted_path(
+        payload, selectors.get("text", "results.channels.0.alternatives.0.transcript")
+    )
+    duration = extract_dotted_path(
+        payload, selectors.get("duration", "metadata.duration")
+    )
+    if not isinstance(transcript, str):
+        raise ExecutionFailure(
+            kind=FailureKind.UPSTREAM,
+            status_code=502,
+            message="Deepgram ASR response missing transcript text",
+            retryable=False,
+        )
+    normalized: dict[str, object] = {"text": transcript}
+    if isinstance(duration, int | float) and not isinstance(duration, bool):
+        normalized["duration"] = float(duration)
+    rendered = json.dumps(normalized, separators=(",", ":")).encode("utf-8")
+    return MediaResponse(
+        status_code=answer.status_code,
+        content_type="application/json",
+        body=rendered,
+        headers={**answer.headers, "content-type": "application/json"},
+        usage=answer.usage,
+        audio_seconds=float(duration)
+        if isinstance(duration, int | float) and not isinstance(duration, bool)
+        else answer.audio_seconds,
+        not_forwarded=body.not_forwarded,
+        adaptations=answer.adaptations,
+        media_surface=answer.media_surface,
+        media_surface_source=answer.media_surface_source,
+        adaptation=answer.adaptation,
+    )
+
+
 def _host(url: str) -> str:
     return (urlsplit(url).hostname or "").lower()
 
@@ -732,20 +923,24 @@ class MediaLeaf:
         stream: bool,
         auth_header: str | None = None,
         idempotency_key: str | None = None,
+        driver_spec: MediaDriverSpec | None = None,
     ) -> httpx.Response:
         """POST one body; a refusal is read whole and raised as HTTPStatusError.
 
         The same shape the Responses transport uses, so ``classify_provider_failure``
         and every error matcher read the host's own words and real status.
         ``auth_header`` is the surface's declared key header (the bare key);
-        ``None`` sends ``Authorization: Bearer``.
+        ``None`` sends ``Authorization: Bearer`` (or ``driver_spec.auth_mode``).
         """
         headers: dict[str, str] = {}
         if self._config.api_key:
-            if auth_header is None:
-                headers["Authorization"] = f"Bearer {self._config.api_key}"
-            else:
-                headers[auth_header] = self._config.api_key
+            headers.update(
+                auth_headers_for_driver(
+                    driver_spec,
+                    self._config.api_key,
+                    auth_header_override=auth_header,
+                )
+            )
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         if body.multipart is not None:
@@ -755,7 +950,7 @@ class MediaLeaf:
                 "POST", url, headers=headers, content=body.multipart.stream()
             )
         elif body.encoded is not None:
-            headers["Content-Type"] = "application/json"
+            headers["Content-Type"] = body.content_type or "application/json"
             request = self._client.build_request(
                 "POST", url, headers=headers, content=body.encoded
             )
@@ -778,6 +973,7 @@ class MediaLeaf:
         stream: bool,
         params: Mapping[str, str] | None = None,
         auth_header: str | None = None,
+        driver_spec: MediaDriverSpec | None = None,
         max_redirects: int = MAX_MEDIA_REDIRECTS,
     ) -> httpx.Response:
         """A body-less call (GET, DELETE) on a job; refusals read like ``_send``'s.
@@ -786,8 +982,8 @@ class MediaLeaf:
         ``is_same_origin(url, base_url)`` so a key is only ever sent to the
         provider's own origin. ``auth_header`` selects the header carrying the
         bare key (e.g. ``x-goog-api-key``); ``None`` sends
-        ``Authorization: Bearer``. A GET follows at most
-        ``max_redirects`` (default ``MAX_MEDIA_REDIRECTS``) redirects manually
+        ``Authorization: Bearer`` (or ``driver_spec.auth_mode``). A GET follows at
+        most ``max_redirects`` (default ``MAX_MEDIA_REDIRECTS``) redirects manually
         (``follow_redirects=False``), validating every hop against SSRF rules
         and stripping all credential headers (including custom ``auth_header``)
         when crossing origin.
@@ -799,10 +995,13 @@ class MediaLeaf:
             and is_same_origin(url, self._config.base_url)
         )
         if attach_auth:
-            if auth_header is None:
-                headers["Authorization"] = f"Bearer {self._config.api_key}"
-            else:
-                headers[auth_header] = self._config.api_key
+            headers.update(
+                auth_headers_for_driver(
+                    driver_spec,
+                    self._config.api_key,
+                    auth_header_override=auth_header,
+                )
+            )
         if method.upper() == "GET":
             extra_auth = (auth_header,) if auth_header else ()
             try:
@@ -1028,10 +1227,13 @@ class MediaLeaf:
                 yield answer
                 return
 
+            active_driver_spec = driver_spec_for_shape(active_surface.shape)
             url = media_url(
                 self._config.base_url,
-                model_path(
-                    active_surface.path, current_attempt.resolved.provider_model
+                _resolve_surface_path(
+                    active_surface.path,
+                    current_attempt.resolved.provider_model,
+                    current_attempt.request.body,
                 ),
             )
             body = await build_wire_body(
@@ -1053,6 +1255,7 @@ class MediaLeaf:
                         stream,
                         active_surface.auth_header,
                         idempotency_key=current_attempt.request.idempotency_key,
+                        driver_spec=active_driver_spec,
                         provider_failure_override=post_retry_override,
                     )
             except Exception as error:
@@ -1125,8 +1328,10 @@ class MediaLeaf:
                 MEDIA_OPERATION_VIDEO_CREATE,
                 MEDIA_OPERATION_VIDEO_EDIT,
             ):
-                accepted_job = self._require_job_id(response)
                 active_driver_spec = driver_spec_for_shape(active_surface.shape)
+                accepted_job = self._require_job_id(
+                    response, driver_spec=active_driver_spec
+                )
                 validated_poll_url = await validate_optional_job_url(
                     accepted_job.poll_url,
                     trusted_origin=self._config.base_url,
@@ -1221,6 +1426,8 @@ class MediaLeaf:
                 MEDIA_SHAPE_MINIMAX_MUSIC,
             ):
                 answer = await self._audio_gen_answer(active_surface, answer, body)
+            elif active_surface.shape == MEDIA_SHAPE_DEEPGRAM_AUDIO:
+                answer = _deepgram_asr_answer(answer, body)
             elif current_attempt.request.inline_urls:
                 answer = await self._inlined(answer)
             # 8.8.0: a successful answer is a metadata line too, and never
@@ -1686,14 +1893,19 @@ class MediaLeaf:
             retryable=False,
         )
 
-    def _require_job_id(self, response: httpx.Response):
+    def _require_job_id(
+        self,
+        response: httpx.Response,
+        *,
+        driver_spec: MediaDriverSpec | None = None,
+    ):
         """A video create is accepted only when the answer names the job.
 
         A 2xx without a string ``id`` is no job anyone can poll: raised as an
         upstream failure so the model is charged and the chain moves on --
         it is not acceptance.
         """
-        job = parse_job(response.content)
+        job = parse_driver_job(response.content, driver_spec)
         if job is None or job.id is None:
             raise ExecutionFailure(
                 kind=FailureKind.UPSTREAM,

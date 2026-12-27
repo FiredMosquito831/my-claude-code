@@ -47,7 +47,6 @@ from my_claude_code.core.failures import (
     failure_kind,
     find_execution_failure,
 )
-from my_claude_code.core.openai_videos import parse_job
 from my_claude_code.providers.credential_rotation import CredentialRotationState
 from my_claude_code.providers.failure_policy import classify_provider_failure
 from my_claude_code.providers.http import maybe_await_aclose
@@ -57,7 +56,7 @@ from .download import (
     is_same_origin,
     validate_media_download_url_async,
 )
-from .leaf import MediaLeaf, validate_optional_job_url
+from .leaf import MediaLeaf, parse_driver_job, validate_optional_job_url
 
 #: Upstream response headers carried onto a buffered answer (never auth).
 _KEPT_HEADERS = ("content-type", "x-request-id", "request-id")
@@ -242,11 +241,12 @@ class PinnedMediaClient:
                 model=model,
                 request_id=request_id,
                 auth_header=auth_header,
+                driver_spec=driver_spec,
             )
         validated_poll_url: str | None = None
         validated_content_url: str | None = None
         if operation == MEDIA_OPERATION_VIDEO_RETRIEVE:
-            parsed = parse_job(response.content)
+            parsed = parse_driver_job(response.content, driver_spec)
             if parsed is not None:
                 validated_poll_url = await validate_optional_job_url(
                     parsed.poll_url,
@@ -326,6 +326,7 @@ class PinnedMediaClient:
                 retryable=False,
             ) from error
         stack = contextlib.AsyncExitStack()
+        driver_spec = self._driver_spec_for_job(job_dialect=job_dialect)
         # The slot is held for the body's whole life, as a streamed attempt
         # holds it, and freed by ``close``.
         await stack.enter_async_context(self._leaf.rate_limiter.concurrency_slot())
@@ -339,6 +340,7 @@ class PinnedMediaClient:
                 model=model,
                 request_id=request_id,
                 auth_header=effective_auth_header,
+                driver_spec=driver_spec,
             )
         except BaseException:
             await stack.aclose()
@@ -365,6 +367,7 @@ class PinnedMediaClient:
         model: str,
         request_id: str,
         auth_header: str | None = None,
+        driver_spec: MediaDriverSpec | None = None,
     ) -> httpx.Response:
         """One call up the attempt's own retry ladder, classified the same way."""
         leaf = self._leaf
@@ -379,6 +382,7 @@ class PinnedMediaClient:
                 stream=stream,
                 params=params,
                 auth_header=auth_header,
+                driver_spec=driver_spec,
             )
         except Exception as error:
             failure = classify_provider_failure(

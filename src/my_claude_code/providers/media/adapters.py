@@ -28,6 +28,7 @@ from typing import Any
 
 from my_claude_code.application.catalogues.codex import CODEX_BASE_INSTRUCTIONS
 from my_claude_code.application.media.request import MediaAttempt, MediaUpload
+from my_claude_code.config.media_drivers import driver_spec_for_shape
 from my_claude_code.config.media_overrides import (
     MediaOverridesDocument,
     current_media_overrides,
@@ -37,9 +38,15 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_ENCODING_MULTIPART,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_SPEECH,
     MEDIA_SHAPE_AGNES_ASYNC,
+    MEDIA_SHAPE_ASSEMBLYAI_TRANSCRIPTS,
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
+    MEDIA_SHAPE_CUSTOM_ASYNC_JSON,
+    MEDIA_SHAPE_DEEPGRAM_AUDIO,
+    MEDIA_SHAPE_ELEVENLABS_AUDIO,
     MEDIA_SHAPE_ELEVENLABS_SFX,
+    MEDIA_SHAPE_FAL_QUEUE,
     MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
     MEDIA_SHAPE_GEMINI_NATIVE_OCR,
     MEDIA_SHAPE_GEMINI_PREDICT_IMAGE,
@@ -47,6 +54,9 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_SHAPE_GEMINI_TRANSLATE,
     MEDIA_SHAPE_GEMINI_TTS,
     MEDIA_SHAPE_GEMINI_VEO_LRO,
+    MEDIA_SHAPE_KLING_TASKS,
+    MEDIA_SHAPE_LUMA_GENERATIONS,
+    MEDIA_SHAPE_MINIMAX_MEDIA,
     MEDIA_SHAPE_MINIMAX_MUSIC,
     MEDIA_SHAPE_MISTRAL_IMAGE_TOOL,
     MEDIA_SHAPE_MISTRAL_OCR,
@@ -59,6 +69,9 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
     MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
     MEDIA_SHAPE_OPENROUTER_IMAGES,
+    MEDIA_SHAPE_REPLICATE_PREDICTIONS,
+    MEDIA_SHAPE_RUNWAY_TASKS,
+    MEDIA_SHAPE_STABILITY_AUDIO,
     MEDIA_SHAPE_VISION_OCR_CHAT,
     MISTRAL_IMAGE_TOOL_TYPE,
     MediaSurface,
@@ -175,9 +188,16 @@ _VISION_OCR_CHAT_USED = frozenset(
 _OFF_LOOP_SHAPES = frozenset(
     {
         MEDIA_SHAPE_AGNES_ASYNC,
+        MEDIA_SHAPE_ASSEMBLYAI_TRANSCRIPTS,
         MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
+        MEDIA_SHAPE_CUSTOM_ASYNC_JSON,
+        MEDIA_SHAPE_DEEPGRAM_AUDIO,
+        MEDIA_SHAPE_FAL_QUEUE,
         MEDIA_SHAPE_GEMINI_TRANSCRIBE,
         MEDIA_SHAPE_GEMINI_TRANSLATE,
+        MEDIA_SHAPE_KLING_TASKS,
+        MEDIA_SHAPE_LUMA_GENERATIONS,
+        MEDIA_SHAPE_MINIMAX_MEDIA,
         MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
         MEDIA_SHAPE_OPENROUTER_IMAGES,
         MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
@@ -185,6 +205,8 @@ _OFF_LOOP_SHAPES = frozenset(
         MEDIA_SHAPE_GEMINI_VEO_LRO,
         MEDIA_SHAPE_MISTRAL_OCR,
         MEDIA_SHAPE_GEMINI_NATIVE_OCR,
+        MEDIA_SHAPE_REPLICATE_PREDICTIONS,
+        MEDIA_SHAPE_RUNWAY_TASKS,
         MEDIA_SHAPE_VISION_OCR_CHAT,
     }
 )
@@ -198,6 +220,8 @@ class WireBody:
     multipart: MultipartBody | None = None
     #: A JSON body already encoded, off the loop (it carries base64 audio).
     encoded: bytes | None = None
+    #: Optional Content-Type override when ``encoded`` carries raw binary bytes.
+    content_type: str | None = None
     #: Client fields this shape has no exact place for, so not sent.
     not_forwarded: tuple[str, ...] = ()
     #: Lossless or opt-in adaptations applied while building this body.
@@ -1454,6 +1478,554 @@ def _minimax_music_body(attempt: MediaAttempt) -> WireBody:
     )
 
 
+def _set_dotted_path(target: dict[str, Any], path: str, value: Any) -> None:
+    """Assign ``value`` inside ``target`` along a dot-separated key path (zero ``eval``)."""
+
+    parts = [segment for segment in path.split(".") if segment]
+    if not parts:
+        return
+    cursor: dict[str, Any] = target
+    for segment in parts[:-1]:
+        existing = cursor.get(segment)
+        if not isinstance(existing, dict):
+            existing = {}
+            cursor[segment] = existing
+        cursor = existing
+    cursor[parts[-1]] = value
+
+
+def _seconds_int_or_float(value: Any) -> int | float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = float(value.strip())
+        except ValueError:
+            return None
+        return int(parsed) if parsed.is_integer() else parsed
+    return None
+
+
+def _seconds_string(value: Any) -> str | None:
+    num = _seconds_int_or_float(value)
+    if num is not None:
+        return str(num)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _first_image_ref(attempt: MediaAttempt) -> tuple[str | None, bool]:
+    raw = attempt.request.body
+    for key in ("first_frame", "start_frame", "image_url", "image", "input_reference"):
+        value = raw.get(key)
+        extracted = extract_image_url(value) if value is not None else None
+        if isinstance(extracted, str) and extracted.strip():
+            return extracted.strip(), False
+    for upload in attempt.request.uploads:
+        if upload.field in {
+            "first_frame",
+            "start_frame",
+            "image",
+            "input_reference",
+            "file",
+        }:
+            return upload_to_data_uri(upload), True
+    return None, False
+
+
+def _fal_queue_body(attempt: MediaAttempt) -> WireBody:
+    """fal.ai queue JSON submission (model travels in the URL path)."""
+
+    raw = attempt.request.body
+    payload: dict[str, Any] = {}
+    adaptations: list[str] = []
+    for key, value in raw.items():
+        if key in {"model", "stream"} or value is None:
+            continue
+        if key == "seconds":
+            duration = _seconds_int_or_float(value)
+            payload["duration"] = duration if duration is not None else value
+            adaptations.append("seconds->duration")
+        elif key == "start_frame":
+            payload["image_url"] = value
+            adaptations.append("start_frame->image_url")
+        else:
+            payload[key] = value
+    image_ref, from_upload = _first_image_ref(attempt)
+    if from_upload and image_ref is not None and "image_url" not in payload:
+        payload["image_url"] = image_ref
+        adaptations.append("encoding:multipart->json")
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        adaptations=tuple(adaptations),
+    )
+
+
+def _replicate_predictions_body(attempt: MediaAttempt) -> WireBody:
+    """Replicate ``POST /v1/predictions`` JSON body (``{"input": {...}}``)."""
+
+    raw = attempt.request.body
+    adaptations: list[str] = []
+    input_obj: dict[str, Any] = {}
+    raw_input = raw.get("input")
+    if isinstance(raw_input, dict):
+        input_obj.update(raw_input)
+    for key, value in raw.items():
+        if key in {
+            "model",
+            "version",
+            "webhook",
+            "webhook_events_filter",
+            "input",
+            "stream",
+        }:
+            continue
+        if value is None:
+            continue
+        if key == "seconds":
+            duration = _seconds_int_or_float(value)
+            input_obj["duration"] = duration if duration is not None else value
+            adaptations.append("seconds->duration")
+        elif key == "image_url":
+            input_obj["image"] = value
+            adaptations.append("image_url->image")
+        else:
+            input_obj[key] = value
+    image_ref, from_upload = _first_image_ref(attempt)
+    if from_upload and image_ref is not None and "image" not in input_obj:
+        input_obj["image"] = image_ref
+        adaptations.append("encoding:multipart->json")
+    payload: dict[str, Any] = {"input": input_obj}
+    if isinstance(raw.get("version"), str) and raw["version"].strip():
+        payload["version"] = raw["version"].strip()
+    elif attempt.resolved.provider_model:
+        payload["model"] = attempt.resolved.provider_model
+    for meta_key in ("webhook", "webhook_events_filter"):
+        if meta_key in raw and raw[meta_key] is not None:
+            payload[meta_key] = raw[meta_key]
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        adaptations=tuple(adaptations),
+    )
+
+
+_RUNWAY_USED = frozenset(
+    {
+        "model",
+        "prompt",
+        "promptText",
+        "image_url",
+        "start_frame",
+        "promptImage",
+        "input_reference",
+        "seconds",
+        "duration",
+        "aspect_ratio",
+        "ratio",
+        "seed",
+    }
+)
+
+
+def _runway_tasks_body(attempt: MediaAttempt) -> WireBody:
+    """Runway ``POST /v1/*_to_video`` JSON body."""
+
+    raw = attempt.request.body
+    payload: dict[str, Any] = {"model": attempt.resolved.provider_model}
+    adaptations: list[str] = []
+    prompt_text = raw.get("promptText")
+    if isinstance(prompt_text, str) and prompt_text.strip():
+        payload["promptText"] = prompt_text
+    elif "prompt" in raw and raw["prompt"] is not None:
+        payload["promptText"] = raw["prompt"]
+        adaptations.append("prompt->promptText")
+    prompt_image = raw.get("promptImage")
+    if prompt_image is not None:
+        payload["promptImage"] = prompt_image
+    else:
+        image_ref, from_upload = _first_image_ref(attempt)
+        if image_ref is not None:
+            payload["promptImage"] = image_ref
+            if from_upload:
+                adaptations.append("encoding:multipart->json")
+            elif "promptImage" not in raw:
+                adaptations.append("image_url->promptImage")
+    duration = _seconds_int_or_float(raw.get("duration") or raw.get("seconds"))
+    if duration is not None:
+        payload["duration"] = duration
+        if "seconds" in raw and "duration" not in raw:
+            adaptations.append("seconds->duration")
+    ratio = raw.get("ratio") or raw.get("aspect_ratio")
+    if isinstance(ratio, str) and ratio.strip():
+        payload["ratio"] = ratio.strip()
+        if "aspect_ratio" in raw and "ratio" not in raw:
+            adaptations.append("aspect_ratio->ratio")
+    if "seed" in raw and raw["seed"] is not None:
+        payload["seed"] = raw["seed"]
+    notes = tuple(name for name in raw if name not in _RUNWAY_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+        adaptations=tuple(adaptations),
+    )
+
+
+_KLING_USED = frozenset(
+    {
+        "model",
+        "model_name",
+        "prompt",
+        "negative_prompt",
+        "seconds",
+        "duration",
+        "aspect_ratio",
+        "image",
+        "image_url",
+        "start_frame",
+        "end_frame",
+        "image_tail",
+        "mode",
+        "cfg_scale",
+    }
+)
+
+
+def _kling_tasks_body(attempt: MediaAttempt) -> WireBody:
+    """Kling AI ``POST /v1/videos/*`` JSON body (duration encoded as string)."""
+
+    raw = attempt.request.body
+    payload: dict[str, Any] = {"model_name": attempt.resolved.provider_model}
+    adaptations: list[str] = []
+    if "prompt" in raw and raw["prompt"] is not None:
+        payload["prompt"] = raw["prompt"]
+    for key in ("negative_prompt", "aspect_ratio", "mode", "cfg_scale"):
+        if key in raw and raw[key] is not None:
+            payload[key] = raw[key]
+    duration_str = _seconds_string(raw.get("duration") or raw.get("seconds"))
+    if duration_str is not None:
+        payload["duration"] = duration_str
+        if "seconds" in raw and "duration" not in raw:
+            adaptations.append("seconds->duration")
+    image_ref, from_upload = _first_image_ref(attempt)
+    if image_ref is not None:
+        payload["image"] = image_ref
+        if from_upload:
+            adaptations.append("encoding:multipart->json")
+        elif "image" not in raw:
+            adaptations.append("image_url->image")
+    tail = raw.get("image_tail") or raw.get("end_frame")
+    if tail is None:
+        for upload in attempt.request.uploads:
+            if upload.field in {"end_frame", "image_tail", "last_frame"}:
+                tail = upload_to_data_uri(upload)
+                if "encoding:multipart->json" not in adaptations:
+                    adaptations.append("encoding:multipart->json")
+                break
+    if tail is not None:
+        payload["image_tail"] = tail
+    notes = tuple(name for name in raw if name not in _KLING_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+        adaptations=tuple(adaptations),
+    )
+
+
+_LUMA_USED = frozenset(
+    {
+        "model",
+        "prompt",
+        "aspect_ratio",
+        "loop",
+        "resolution",
+        "duration",
+        "seconds",
+        "keyframes",
+        "image_url",
+        "start_frame",
+        "end_frame",
+    }
+)
+
+
+def _luma_generations_body(attempt: MediaAttempt) -> WireBody:
+    """Luma Dream Machine ``POST /dream-machine/v1/generations`` JSON body."""
+
+    raw = attempt.request.body
+    payload: dict[str, Any] = {"model": attempt.resolved.provider_model}
+    adaptations: list[str] = []
+    if "prompt" in raw and raw["prompt"] is not None:
+        payload["prompt"] = raw["prompt"]
+    for key in ("aspect_ratio", "loop", "resolution"):
+        if key in raw and raw[key] is not None:
+            payload[key] = raw[key]
+    duration_str = _seconds_string(raw.get("duration") or raw.get("seconds"))
+    if duration_str is not None:
+        payload["duration"] = duration_str
+    keyframes: dict[str, Any] = (
+        dict(raw["keyframes"]) if isinstance(raw.get("keyframes"), dict) else {}
+    )
+    frame0, from_upload = _first_image_ref(attempt)
+    if frame0 is not None and "frame0" not in keyframes:
+        keyframes["frame0"] = {"type": "image", "url": frame0}
+        if from_upload:
+            adaptations.append("encoding:multipart->json")
+        else:
+            adaptations.append("image_url->keyframes.frame0.url")
+    frame1 = raw.get("end_frame")
+    if frame1 is None:
+        for upload in attempt.request.uploads:
+            if upload.field in {"end_frame", "last_frame"}:
+                frame1 = upload_to_data_uri(upload)
+                if "encoding:multipart->json" not in adaptations:
+                    adaptations.append("encoding:multipart->json")
+                break
+    if isinstance(frame1, str) and frame1.strip() and "frame1" not in keyframes:
+        keyframes["frame1"] = {"type": "image", "url": frame1.strip()}
+    if keyframes:
+        payload["keyframes"] = keyframes
+    notes = tuple(name for name in raw if name not in _LUMA_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+        adaptations=tuple(adaptations),
+    )
+
+
+_MINIMAX_MEDIA_USED = frozenset(
+    {
+        "model",
+        "prompt",
+        "seconds",
+        "duration",
+        "resolution",
+        "prompt_optimizer",
+        "first_frame_image",
+        "image_url",
+        "start_frame",
+        "input_reference",
+    }
+)
+
+
+def _minimax_media_body(attempt: MediaAttempt) -> WireBody:
+    """MiniMax ``POST /v1/video_generation`` JSON body."""
+
+    raw = attempt.request.body
+    payload: dict[str, Any] = {"model": attempt.resolved.provider_model}
+    adaptations: list[str] = []
+    if "prompt" in raw and raw["prompt"] is not None:
+        payload["prompt"] = raw["prompt"]
+    for key in ("resolution", "prompt_optimizer"):
+        if key in raw and raw[key] is not None:
+            payload[key] = raw[key]
+    duration = _seconds_int_or_float(raw.get("duration") or raw.get("seconds"))
+    if duration is not None:
+        payload["duration"] = duration
+        if "seconds" in raw and "duration" not in raw:
+            adaptations.append("seconds->duration")
+    first_frame = raw.get("first_frame_image")
+    if first_frame is not None:
+        payload["first_frame_image"] = first_frame
+    else:
+        image_ref, from_upload = _first_image_ref(attempt)
+        if image_ref is not None:
+            payload["first_frame_image"] = image_ref
+            if from_upload:
+                adaptations.append("encoding:multipart->json")
+            else:
+                adaptations.append("image_url->first_frame_image")
+    notes = tuple(name for name in raw if name not in _MINIMAX_MEDIA_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+        adaptations=tuple(adaptations),
+    )
+
+
+_ELEVENLABS_AUDIO_USED = frozenset(
+    {
+        "input",
+        "text",
+        "model",
+        "model_id",
+        "voice",
+        "voice_id",
+        "voice_settings",
+        "language_code",
+    }
+)
+
+
+def _elevenlabs_audio_body(attempt: MediaAttempt) -> WireBody:
+    """ElevenLabs ``POST /v1/text-to-speech/{voice_id}`` JSON body."""
+
+    raw = attempt.request.body
+    text = raw.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raw_input = raw.get("input")
+        text = raw_input if isinstance(raw_input, str) else ""
+    payload: dict[str, Any] = {
+        "text": text,
+        "model_id": str(raw.get("model_id") or attempt.resolved.provider_model),
+    }
+    adaptations: list[str] = []
+    if "input" in raw and "text" not in raw:
+        adaptations.append("input->text")
+    for key in ("voice_settings", "language_code"):
+        if key in raw and raw[key] is not None:
+            payload[key] = raw[key]
+    notes = tuple(name for name in raw if name not in _ELEVENLABS_AUDIO_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+        adaptations=tuple(adaptations),
+    )
+
+
+def _deepgram_audio_body(attempt: MediaAttempt) -> WireBody:
+    """Deepgram ``POST /v1/listen`` (ASR) and ``POST /v1/speak`` (TTS) body."""
+
+    raw = attempt.request.body
+    if attempt.request.operation == MEDIA_OPERATION_SPEECH:
+        text = raw.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raw_input = raw.get("input")
+            text = raw_input if isinstance(raw_input, str) else ""
+        payload: dict[str, Any] = {"text": text}
+        return WireBody(
+            json=payload,
+            encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            adaptations=("input->text",)
+            if "input" in raw and "text" not in raw
+            else (),
+        )
+    if attempt.request.uploads:
+        audio = _audio_upload(attempt.request.uploads)
+        audio.file.seek(0)
+        data = audio.file.read()
+        audio.file.seek(0)
+        return WireBody(
+            encoded=data,
+            content_type=audio.content_type or "application/octet-stream",
+        )
+    audio_url = raw.get("audio_url") or raw.get("url")
+    payload_asr: dict[str, Any] = {}
+    if isinstance(audio_url, str) and audio_url.strip():
+        payload_asr["url"] = audio_url.strip()
+    return WireBody(
+        json=payload_asr,
+        encoded=json.dumps(payload_asr, separators=(",", ":")).encode("utf-8"),
+    )
+
+
+_ASSEMBLYAI_USED = frozenset(
+    {
+        "audio_url",
+        "file",
+        "language",
+        "language_code",
+        "speech_model",
+        "speaker_labels",
+        "punctuate",
+        "format_text",
+        "model",
+    }
+)
+
+
+def _assemblyai_transcripts_body(attempt: MediaAttempt) -> WireBody:
+    """AssemblyAI ``POST /v2/transcript`` JSON body."""
+
+    raw = attempt.request.body
+    payload: dict[str, Any] = {}
+    adaptations: list[str] = []
+    audio_url = raw.get("audio_url")
+    if isinstance(audio_url, str) and audio_url.strip():
+        payload["audio_url"] = audio_url.strip()
+    elif attempt.request.uploads:
+        payload["audio_url"] = upload_to_data_uri(
+            _audio_upload(attempt.request.uploads)
+        )
+        adaptations.append("encoding:multipart->json")
+    lang = raw.get("language_code") or raw.get("language")
+    if isinstance(lang, str) and lang.strip():
+        payload["language_code"] = lang.strip()
+        if "language" in raw and "language_code" not in raw:
+            adaptations.append("language->language_code")
+    for key in ("speech_model", "speaker_labels", "punctuate", "format_text"):
+        if key in raw and raw[key] is not None:
+            payload[key] = raw[key]
+    notes = tuple(name for name in raw if name not in _ASSEMBLYAI_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+        adaptations=tuple(adaptations),
+    )
+
+
+def _stability_audio_body(attempt: MediaAttempt) -> WireBody:
+    """Stability multipart body (``POST /v2beta/stable-image/generate/core``)."""
+
+    return WireBody(multipart=_openai_multipart(attempt))
+
+
+def _custom_async_json_body(surface: MediaSurface, attempt: MediaAttempt) -> WireBody:
+    """Declarative custom async JSON body driven by ``field_map``/``renames`` (zero ``eval``)."""
+
+    spec = driver_spec_for_shape(surface.shape)
+    field_map: dict[str, str] = {}
+    if spec is not None:
+        field_map.update(spec.field_map)
+    if surface.renames:
+        field_map.update(surface.renames)
+
+    payload: dict[str, Any] = {}
+    adaptations: list[str] = []
+    for key, value in attempt.request.body.items():
+        if key == "stream" or value is None:
+            continue
+        if key == "model":
+            payload["model"] = attempt.resolved.provider_model
+            continue
+        target = field_map.get(key, key)
+        if target != key:
+            adaptations.append(f"{key}->{target}")
+        if "." in target:
+            _set_dotted_path(payload, target, value)
+        else:
+            payload[target] = value
+    if "model" not in payload and attempt.resolved.provider_model:
+        payload["model"] = attempt.resolved.provider_model
+    for upload in attempt.request.uploads:
+        target = field_map.get(upload.field, upload.field)
+        uri = upload_to_data_uri(upload)
+        if "." in target:
+            _set_dotted_path(payload, target, uri)
+        else:
+            payload[target] = uri
+        if "encoding:multipart->json" not in adaptations:
+            adaptations.append("encoding:multipart->json")
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        adaptations=tuple(adaptations),
+    )
+
+
 def build_request_body(
     surface: MediaSurface,
     attempt: MediaAttempt,
@@ -1625,4 +2197,26 @@ def build_request_body(
         return _elevenlabs_sfx_body(attempt)
     if surface.shape == MEDIA_SHAPE_MINIMAX_MUSIC:
         return _minimax_music_body(attempt)
+    if surface.shape == MEDIA_SHAPE_FAL_QUEUE:
+        return _fal_queue_body(attempt)
+    if surface.shape == MEDIA_SHAPE_REPLICATE_PREDICTIONS:
+        return _replicate_predictions_body(attempt)
+    if surface.shape == MEDIA_SHAPE_RUNWAY_TASKS:
+        return _runway_tasks_body(attempt)
+    if surface.shape == MEDIA_SHAPE_KLING_TASKS:
+        return _kling_tasks_body(attempt)
+    if surface.shape == MEDIA_SHAPE_LUMA_GENERATIONS:
+        return _luma_generations_body(attempt)
+    if surface.shape == MEDIA_SHAPE_MINIMAX_MEDIA:
+        return _minimax_media_body(attempt)
+    if surface.shape == MEDIA_SHAPE_ELEVENLABS_AUDIO:
+        return _elevenlabs_audio_body(attempt)
+    if surface.shape == MEDIA_SHAPE_DEEPGRAM_AUDIO:
+        return _deepgram_audio_body(attempt)
+    if surface.shape == MEDIA_SHAPE_ASSEMBLYAI_TRANSCRIPTS:
+        return _assemblyai_transcripts_body(attempt)
+    if surface.shape == MEDIA_SHAPE_STABILITY_AUDIO:
+        return _stability_audio_body(attempt)
+    if surface.shape == MEDIA_SHAPE_CUSTOM_ASYNC_JSON:
+        return _custom_async_json_body(surface, attempt)
     raise ValueError(f"unknown media shape {surface.shape!r}")
