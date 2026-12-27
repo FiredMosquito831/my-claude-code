@@ -11,6 +11,19 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from my_claude_code.config.settings import Settings
 
 from .dependencies import get_services, get_settings, require_proxy_auth
+from .mcp_http_protocol import (
+    MCP_DEFAULT_PROTOCOL_VERSION,
+    MCP_ERROR_DISABLED,
+    MCP_ERROR_INVALID_PARAMS,
+    MCP_SUPPORTED_PROTOCOL_VERSIONS,
+    ParsedJsonRpcRequest,
+    dispatch_mcp_jsonrpc,
+    ensure_tool_result_envelope,
+    jsonrpc_error_payload,
+    jsonrpc_result_payload,
+    negotiate_protocol_version,
+    render_mcp_response,
+)
 from .ports import ApiServices
 from .request_ids import new_request_id
 from .websearch_capture import record_rest_web_tool_call
@@ -23,8 +36,8 @@ except importlib.metadata.PackageNotFoundError:
 
 websearch_mcp_router = APIRouter()
 
-MCP_PROTOCOL_VERSION = "2025-03-26"
-_SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+MCP_PROTOCOL_VERSION = MCP_DEFAULT_PROTOCOL_VERSION
+_SUPPORTED_PROTOCOL_VERSIONS = MCP_SUPPORTED_PROTOCOL_VERSIONS
 
 _WEB_SEARCH_MCP_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -559,11 +572,11 @@ async def _execute_mcp_tool(
 
 
 def _disabled_response(request: Request, req_id: Any) -> Response:
-    return _render_mcp_response(
+    return render_mcp_response(
         request,
-        _jsonrpc_error_payload(
+        jsonrpc_error_payload(
             req_id,
-            code=-32000,
+            code=MCP_ERROR_DISABLED,
             message=(
                 "HTTP MCP web search endpoint is disabled "
                 "(WEB_SEARCH_MCP_HTTP_ENABLED=false)."
@@ -603,123 +616,56 @@ async def handle_websearch_mcp(
         if not settings.web_search_mcp_http_enabled:
             return _disabled_response(request, None)
 
-        raw_body = await request.body()
-        try:
-            payload = json.loads(raw_body.decode("utf-8"))
-        except Exception:
-            return _render_mcp_response(
-                request,
-                _jsonrpc_error_payload(
-                    None, code=-32700, message="Parse error: invalid JSON payload."
-                ),
-                status_code=400,
-            )
-
-        if (
-            not isinstance(payload, dict)
-            or payload.get("jsonrpc") != "2.0"
-            or not isinstance(payload.get("method"), str)
-            or not payload["method"].strip()
-        ):
-            req_id = payload.get("id") if isinstance(payload, dict) else None
-            return _render_mcp_response(
-                request,
-                _jsonrpc_error_payload(
-                    req_id,
-                    code=-32600,
-                    message="Invalid Request: expected JSON-RPC 2.0 object with non-empty string 'method'.",
-                ),
-                status_code=400,
-            )
-
-        method = payload["method"].strip()
-        params = payload.get("params")
-        has_id = "id" in payload and payload["id"] is not None
-
-        # Notifications return 202 Accepted with empty body per MCP Streamable HTTP spec.
-        if not has_id:
-            return Response(status_code=202)
-
-        req_id = payload["id"]
-
-        if method == "initialize":
-            client_version = (
-                params.get("protocolVersion")
-                if isinstance(params, dict)
-                and isinstance(params.get("protocolVersion"), str)
+        async def _call_tool(parsed: ParsedJsonRpcRequest) -> Response:
+            params = parsed.params
+            req_id = parsed.req_id
+            negotiated = (
+                negotiate_protocol_version(parsed.explicit_protocol_version)
+                if parsed.explicit_protocol_version is not None
                 else None
             )
-            negotiated = (
-                client_version
-                if client_version in _SUPPORTED_PROTOCOL_VERSIONS
-                else MCP_PROTOCOL_VERSION
-            )
-            return _render_mcp_response(
-                request,
-                _jsonrpc_result_payload(
-                    req_id,
-                    {
-                        "protocolVersion": negotiated,
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {
-                            "name": "mcc-websearch",
-                            "version": _SERVER_VERSION,
-                        },
-                    },
-                ),
-            )
-
-        if method == "ping":
-            return _render_mcp_response(request, _jsonrpc_result_payload(req_id, {}))
-
-        if method == "tools/list":
-            return _render_mcp_response(
-                request,
-                _jsonrpc_result_payload(
-                    req_id, {"tools": [dict(t) for t in MCP_WEBSEARCH_TOOLS]}
-                ),
-            )
-
-        if method == "tools/call":
             if not isinstance(params, dict):
-                return _render_mcp_response(
+                return render_mcp_response(
                     request,
-                    _jsonrpc_error_payload(
+                    jsonrpc_error_payload(
                         req_id,
-                        code=-32602,
+                        code=MCP_ERROR_INVALID_PARAMS,
                         message=(
                             "Invalid params: 'params' must be an object with 'name' and 'arguments'. "
                             f"Available tools: {', '.join(_MCP_TOOLS_BY_NAME)}."
                         ),
                         data=_available_tools_error_data(),
                     ),
+                    protocol_version=negotiated,
                 )
             tool_name = params.get("name")
             if not isinstance(tool_name, str) or tool_name not in _MCP_TOOLS_BY_NAME:
-                return _render_mcp_response(
+                return render_mcp_response(
                     request,
-                    _jsonrpc_error_payload(
+                    jsonrpc_error_payload(
                         req_id,
-                        code=-32602,
+                        code=MCP_ERROR_INVALID_PARAMS,
                         message=(
                             f"Invalid params: unknown tool {tool_name!r}. "
                             f"Available tools: {', '.join(_MCP_TOOLS_BY_NAME)}."
                         ),
                         data=_available_tools_error_data(),
                     ),
+                    protocol_version=negotiated,
                 )
             raw_args = params.get("arguments", {})
             validated_args, val_err = _validate_tool_arguments(tool_name, raw_args)
             if validated_args is None:
-                return _render_mcp_response(
+                return render_mcp_response(
                     request,
-                    _jsonrpc_result_payload(
+                    jsonrpc_result_payload(
                         req_id,
                         _call_tool_error(
                             val_err or f"Invalid arguments for {tool_name}.",
                             schema=_MCP_TOOLS_BY_NAME[tool_name]["inputSchema"],
                         ),
                     ),
+                    protocol_version=negotiated,
                 )
             result = await _execute_mcp_tool(
                 tool_name=tool_name,
@@ -728,17 +674,18 @@ async def handle_websearch_mcp(
                 settings=settings,
                 request_id=new_request_id(),
             )
-            return _render_mcp_response(
-                request, _jsonrpc_result_payload(req_id, result)
+            return render_mcp_response(
+                request,
+                jsonrpc_result_payload(req_id, ensure_tool_result_envelope(result)),
+                protocol_version=negotiated,
             )
 
-        return _render_mcp_response(
+        return await dispatch_mcp_jsonrpc(
             request,
-            _jsonrpc_error_payload(
-                req_id,
-                code=-32601,
-                message=f"Method not found: {method!r}",
-            ),
+            server_name="mcc-websearch",
+            server_version=_SERVER_VERSION,
+            list_tools=lambda: MCP_WEBSEARCH_TOOLS,
+            call_tool=_call_tool,
         )
     finally:
         await lease.release()

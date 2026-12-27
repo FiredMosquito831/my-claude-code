@@ -2996,6 +2996,12 @@ files and user secret directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `
 `~/.config/gcloud`), and can be restricted further with `MCC_MCP_ALLOWED_INPUT_DIRS`
 (comma- or semicolon-separated). When `MODEL_AUDIO_GEN` is configured, `mcc-mcp` also
 offers `generate_music` and `generate_sound_effect` (omitted when the rail is empty).
+An opt-in pure-FastAPI Streamable HTTP MCP endpoint is also available at
+`POST /v1/mcp/media` when `MEDIA_MCP_HTTP_ENABLED=true` (default `false`), behind
+proxy auth and supporting `2024-11-05` through `2026-07-28` stateless MCP;
+`MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES` defaults to `false` so arbitrary host paths and
+`save_to` are refused over HTTP (accepting SSRF-guarded `http(s)://` URLs and
+`data:` URIs only).
 Gemini CLI starts MCP servers only in a folder you trusted. With its button on, every
 Codex start waits up to about 3 seconds for the server, Codex also lists its own sub-agent
 tools, and a broken `mcc-mcp` stops Codex until you press **Remove MCP server**

@@ -1480,6 +1480,12 @@ MCP_MEDIA_APPS_DEFAULT = ""
 # (``out_dir``, ``cwd``, and OS temp dir).
 MCC_MCP_ALLOWED_INPUT_DIRS_DEFAULT = ""
 MCC_MCP_ALLOWED_OUTPUT_DIRS_DEFAULT = ""
+# Opt-in pure-FastAPI Streamable HTTP MCP endpoint at ``POST /v1/mcp/media``
+# (8.105.0, Q3=(a)/Q6=(a)). Disabled by default so existing routes and startup
+# stay unchanged; local filesystem reads/writes stay disabled over HTTP unless
+# explicitly opted into.
+MEDIA_MCP_HTTP_ENABLED_DEFAULT = False
+MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES_DEFAULT = False
 
 # What the vision adapter does with a request whose images the route's own
 # model is published as unable to read.

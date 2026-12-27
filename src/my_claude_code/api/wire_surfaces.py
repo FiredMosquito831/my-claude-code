@@ -70,6 +70,8 @@ MEDIA_PLAN_ENDPOINT = "/v1/media/plan"
 WEBSEARCH_ENDPOINT = "/v1/websearch"
 WEBFETCH_ENDPOINT = "/v1/webfetch"
 WEBSEARCH_MCP_HTTP_PATH = "/v1/mcp/websearch"
+#: 8.105.0: opt-in pure-FastAPI Streamable HTTP MCP endpoint for media tools.
+MEDIA_MCP_HTTP_ENDPOINT = "/v1/mcp/media"
 BRAVE_SEARCH_COMPAT_ENDPOINT = "/res/v1/web/search"
 SEARXNG_SEARCH_COMPAT_ENDPOINT = "/search"
 
