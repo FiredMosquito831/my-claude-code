@@ -13608,11 +13608,10 @@ def test_jsdom_coding_agents_filter_nothing_matches_and_no_control_leaves(
     # web-search cards this fixture draws carry no settings on the face), so
     # the absolute number was 160; 8.64.0 (PR-M5) adds MODEL_OCR* (+3 data-key
     # attributes); 8.102.0 (MM-8) adds MODEL_AUDIO_GEN* and CHAT_*_FALLBACK_MODE
-    # (+5 data-key attributes -> 168). What the test is about is the INVARIANCE, and
-    # the three assertions below still hold it.
-    assert coding_agents_filter["dataKeyCountEmpty"] == 168
-    assert coding_agents_filter["dataKeyCountFiltered"] == 168
-    assert coding_agents_filter["dataKeyCountCleared"] == 168
+    # (+5 data-key attributes + 2 select inner data-key refs -> 170).
+    assert coding_agents_filter["dataKeyCountEmpty"] == 170
+    assert coding_agents_filter["dataKeyCountFiltered"] == 170
+    assert coding_agents_filter["dataKeyCountCleared"] == 170
 
 
 def test_jsdom_coding_agents_filter_typing_sends_nothing_and_clearing_restores(
