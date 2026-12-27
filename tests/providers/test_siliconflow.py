@@ -84,6 +84,16 @@ async def test_siliconflow_discovers_media_models_and_isolates_from_chat(
             return SimpleNamespace(
                 data=[SimpleNamespace(id="FunAudioLLM/CosyVoice2-0.5B")]
             )
+        if sub_type == "text-to-video":
+            return SimpleNamespace(data=[SimpleNamespace(id="Wan-AI/Wan2.1-T2V")])
+        if sub_type == "embedding":
+            return SimpleNamespace(data=[SimpleNamespace(id="BAAI/bge-m3")])
+        if sub_type == "rerank":
+            return SimpleNamespace(data=[SimpleNamespace(id="BAAI/bge-reranker-v2-m3")])
+        if sub_type == "image-to-image":
+            return SimpleNamespace(
+                data=[SimpleNamespace(id="black-forest-labs/FLUX-i2i")]
+            )
         raise AssertionError(f"Unexpected query: {params}")
 
     siliconflow_provider._client.get = AsyncMock(side_effect=fake_get)
@@ -95,11 +105,19 @@ async def test_siliconflow_discovers_media_models_and_isolates_from_chat(
         {"sub_type": "chat"},
         {"sub_type": "text-to-image"},
         {"sub_type": "audio"},
+        {"sub_type": "text-to-video"},
+        {"sub_type": "embedding"},
+        {"sub_type": "rerank"},
+        {"sub_type": "image-to-image"},
     ]
     assert set(by_id) == {
         "Qwen/Qwen3-32B",
         "black-forest-labs/FLUX.1-schnell",
         "FunAudioLLM/CosyVoice2-0.5B",
+        "Wan-AI/Wan2.1-T2V",
+        "BAAI/bge-m3",
+        "BAAI/bge-reranker-v2-m3",
+        "black-forest-labs/FLUX-i2i",
     }
     flux = by_id["black-forest-labs/FLUX.1-schnell"]
     assert flux.declared is not None
@@ -163,3 +181,26 @@ async def test_siliconflow_supplementary_failures_tolerate_gracefully(
     siliconflow_provider._client.get = AsyncMock(side_effect=fake_get)
     infos = await siliconflow_provider.list_model_infos()
     assert {info.model_id for info in infos} == {"Qwen/Qwen3-32B"}
+
+
+@pytest.mark.asyncio
+async def test_siliconflow_single_supplementary_failure_keeps_chat_and_others(
+    siliconflow_provider,
+):
+    async def fake_get(path, *, cast_to=object, options=None):
+        del path, cast_to
+        sub_type = ((options or {}).get("params") or {}).get("sub_type")
+        if sub_type == "text-to-video":
+            raise RuntimeError("500 error")
+        return SimpleNamespace(data=[SimpleNamespace(id=f"model-{sub_type}")])
+
+    siliconflow_provider._client.get = AsyncMock(side_effect=fake_get)
+    infos = await siliconflow_provider.list_model_infos()
+    assert {info.model_id for info in infos} == {
+        "model-chat",
+        "model-text-to-image",
+        "model-audio",
+        "model-embedding",
+        "model-rerank",
+        "model-image-to-image",
+    }
