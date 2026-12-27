@@ -45,6 +45,7 @@ reasons, never stored as another host's parameter list.
 """
 
 import asyncio
+import copy
 import json
 import math
 import threading
@@ -266,6 +267,51 @@ def _text(value: Any) -> str | None:
     return text or None
 
 
+def _bool_or_none(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _raw_price_text(value: Any) -> str | None:
+    """Verbatim raw USD price string for metadata-only fields (never scaled)."""
+
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, int | float):
+        return str(value) if math.isfinite(float(value)) else None
+    return None
+
+
+def _copy_non_empty_mapping(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping) or not value:
+        return None
+    return copy.deepcopy({str(k): v for k, v in value.items()})
+
+
+def _alias_target_from_row(value: Any) -> dict[str, Any] | str | None:
+    if isinstance(value, Mapping):
+        return _copy_non_empty_mapping(value)
+    return _text(value)
+
+
+def _pricing_overrides_from_row(value: Any) -> list[Any] | dict[str, Any] | None:
+    if isinstance(value, Mapping):
+        return _copy_non_empty_mapping(value)
+    if isinstance(value, list) and value:
+        return copy.deepcopy(value)
+    return None
+
+
+def _endpoints_from_row(row: Mapping[str, Any]) -> tuple[str, ...] | None:
+    raw = row.get("endpoints")
+    if not isinstance(raw, list | tuple):
+        return None
+    cleaned = [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    return tuple(dict.fromkeys(cleaned)) if cleaned else None
+
+
 def _voices_from_row(row: Mapping[str, Any]) -> tuple[str, ...] | None:
     """Parse ``supported_voices`` preserving ``None`` (absent) vs ``()`` (empty)."""
 
@@ -342,6 +388,16 @@ def _facts(row: Mapping[str, Any], slug: str, info: ProviderModelInfo) -> LiveMo
         tools = None if declared is None else declared.tool_calls
     pricing = row.get("pricing")
     rates: Mapping[str, Any] = pricing if isinstance(pricing, Mapping) else {}
+    top_provider_raw = row.get("top_provider")
+    top_provider: Mapping[str, Any] = (
+        top_provider_raw if isinstance(top_provider_raw, Mapping) else {}
+    )
+    arch_raw = row.get("architecture")
+    arch: Mapping[str, Any] = arch_raw if isinstance(arch_raw, Mapping) else {}
+    reasoning_raw = row.get("reasoning")
+    reasoning: Mapping[str, Any] = (
+        reasoning_raw if isinstance(reasoning_raw, Mapping) else {}
+    )
     return LiveModel(
         slugs=(slug,),
         match=LIVE_MATCH_EXACT,
@@ -367,6 +423,21 @@ def _facts(row: Mapping[str, Any], slug: str, info: ProviderModelInfo) -> LiveMo
         image_output_token_price=_positive_unit_price(rates.get("image_output")),
         image_token_price=_positive_unit_price(rates.get("image_token")),
         request_price=_positive_unit_price(rates.get("request")),
+        display_name=_text(row.get("name")),
+        canonical_slug=_text(row.get("canonical_slug")),
+        alias_target=_alias_target_from_row(row.get("alias_target")),
+        hugging_face_id=_text(row.get("hugging_face_id")),
+        is_open_weight=_bool_or_none(row.get("is_open_weight")),
+        is_moderated=_bool_or_none(top_provider.get("is_moderated")),
+        per_request_limits=_copy_non_empty_mapping(row.get("per_request_limits")),
+        tokenizer=_text(arch.get("tokenizer")),
+        instruct_type=_text(arch.get("instruct_type")),
+        default_effort=_text(reasoning.get("default_effort")),
+        reasoning_persistent=_bool_or_none(reasoning.get("persistent")),
+        endpoints=_endpoints_from_row(row),
+        web_search_price=_raw_price_text(rates.get("web_search")),
+        pricing_overrides=_pricing_overrides_from_row(rates.get("overrides")),
+        image_price_raw=_raw_price_text(rates.get("image")),
     )
 
 
@@ -403,7 +474,13 @@ def _merged(models: Sequence[LiveModel], match: str, own_list: bool) -> LiveMode
 
 
 def _hashable(value: Any) -> Any:
-    return value if not isinstance(value, list | dict) else repr(value)
+    if isinstance(value, Mapping | list):
+        return json.dumps(value, sort_keys=True, default=str)
+    if isinstance(value, tuple) and any(
+        isinstance(item, Mapping | list) for item in value
+    ):
+        return json.dumps(value, sort_keys=True, default=str)
+    return value
 
 
 def match_live_model(
