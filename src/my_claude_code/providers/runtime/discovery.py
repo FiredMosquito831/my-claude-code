@@ -392,6 +392,37 @@ def list_available_catalog_providers(
     }
 
 
+def catalog_directory_snapshot(
+    *,
+    models_dev_path: Path | None = None,
+    litellm_path: Path | None = None,
+) -> dict[str, Any]:
+    """Return offline directory summaries plus honest cache-availability flags.
+
+    Uses the exact same local cache readers as ``list_available_catalog_providers``
+    so callers never confuse a missing cache file with a valid empty catalog.
+    Zero outbound network calls.
+    """
+
+    md_available = models_dev.read_models_dev_cache(models_dev_path) is not None
+    ll_target = (
+        litellm_path
+        if litellm_path is not None
+        else litellm_prices.litellm_cache_path()
+    )
+    ll_available = litellm_prices._stored_map(ll_target) is not None
+    directory = list_available_catalog_providers(
+        models_dev_path=models_dev_path, litellm_path=litellm_path
+    )
+    return {
+        **directory,
+        "sources_available": {
+            "models_dev": md_available,
+            "litellm": ll_available,
+        },
+    }
+
+
 def merge_catalog_supplement(
     live_infos: Iterable[ProviderModelInfo],
     catalog_infos: Iterable[ProviderModelInfo],

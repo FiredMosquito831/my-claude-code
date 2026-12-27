@@ -1721,6 +1721,35 @@ def litellm_discovery_infos(
     return tuple(seen.values())
 
 
+_CATALOG_MEDIA_MODES = frozenset(
+    {
+        "image",
+        "image_generation",
+        "image_edit",
+        "image_variation",
+        "video",
+        "video_generation",
+        "video_edit",
+        "speech",
+        "audio_speech",
+        "transcription",
+        "audio_transcription",
+        "audio",
+        "music",
+        "music_generation",
+        "music_generate",
+        "sfx",
+        "sfx_generate",
+        "sound_effects",
+        "ocr",
+        "realtime",
+    }
+)
+_CATALOG_MEDIA_OUTPUT_MODALITIES = frozenset(
+    {"image", "video", "audio", "speech", "transcription", "music", "sfx"}
+)
+
+
 def list_litellm_catalog_providers(
     path: Path | None = None, *, today: date | None = None
 ) -> list[dict[str, Any]]:
@@ -1731,6 +1760,7 @@ def list_litellm_catalog_providers(
         return []
     active_counts: dict[str, int] = {}
     deprecated_counts: dict[str, int] = {}
+    media_counts: dict[str, int] = {}
     modes_by_provider: dict[str, set[str]] = {}
     outputs_by_provider: dict[str, set[str]] = {}
     for raw_key, entry in stored[1].items():
@@ -1741,6 +1771,7 @@ def list_litellm_catalog_providers(
             continue
         active_counts.setdefault(provider_name, 0)
         deprecated_counts.setdefault(provider_name, 0)
+        media_counts.setdefault(provider_name, 0)
         modes = modes_by_provider.setdefault(provider_name, set())
         outputs = outputs_by_provider.setdefault(provider_name, set())
         if _litellm_is_deprecated(entry, today=today):
@@ -1748,16 +1779,24 @@ def list_litellm_catalog_providers(
         else:
             active_counts[provider_name] += 1
         mode = _litellm_text(entry.get("mode"))
-        if mode is not None:
-            modes.add(mode.lower())
+        mode_lower = mode.lower() if mode is not None else None
+        if mode_lower is not None:
+            modes.add(mode_lower)
         out_mods = _litellm_words(entry.get("supported_output_modalities"))
+        out_mods_lower: tuple[str, ...] = ()
         if out_mods:
-            outputs.update(out_mods)
+            out_mods_lower = tuple(str(item).lower() for item in out_mods)
+            outputs.update(out_mods_lower)
+        if (mode_lower is not None and mode_lower in _CATALOG_MEDIA_MODES) or any(
+            item in _CATALOG_MEDIA_OUTPUT_MODALITIES for item in out_mods_lower
+        ):
+            media_counts[provider_name] += 1
     return [
         {
             "source": "litellm",
             "litellm_provider": name,
             "model_count": active_counts[name] + deprecated_counts[name],
+            "media_count": media_counts[name],
             "active_model_count": active_counts[name],
             "deprecated_count": deprecated_counts[name],
             "modes": sorted(modes_by_provider[name]),
