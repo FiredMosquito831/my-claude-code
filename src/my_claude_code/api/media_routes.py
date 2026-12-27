@@ -68,11 +68,15 @@ from my_claude_code.application.media.request import (
     MediaRequest,
     MediaResponse,
     MediaUpload,
+    validate_idempotency_key,
 )
 from my_claude_code.application.model_metadata import ProviderModelInfo
 from my_claude_code.application.openrouter_live import LiveCatalogue
 from my_claude_code.application.ports import RequestRuntimeLease
-from my_claude_code.config.mcp_media import MCP_MEDIA_INLINE_IMAGES_HEADER
+from my_claude_code.config.mcp_media import (
+    MCP_MEDIA_DIAGNOSTICS_HEADER,
+    MCP_MEDIA_INLINE_IMAGES_HEADER,
+)
 from my_claude_code.config.media_overrides import (
     MediaOverridesDocument,
     current_media_overrides,
@@ -345,6 +349,39 @@ def _stream_flag(value: Any) -> bool:
     return value is True
 
 
+def _diagnostics_asked(request: Request) -> bool:
+    """Whether the caller opted into ``x-mcc-*`` diagnostics headers (Q2=(a))."""
+    value = request.headers.get(MCP_MEDIA_DIAGNOSTICS_HEADER, "")
+    return value.strip().lower() in {"1", "true", "yes"}
+
+
+def _extract_idempotency_key(
+    request: Request,
+) -> tuple[str | None, JSONResponse | None]:
+    """Validate optional ``Idempotency-Key`` pass-through header (Q8=(a))."""
+    if "idempotency-key" not in request.headers:
+        return None, None
+    try:
+        return validate_idempotency_key(request.headers.get("idempotency-key")), None
+    except ValueError as exc:
+        return None, _invalid(str(exc))
+
+
+async def _attach_diagnostics_headers(
+    response: Response,
+    capture: MediaCapture,
+    *,
+    outputs: MediaOutputs | None = None,
+    price: bool = True,
+) -> Response:
+    diag = await asyncio.to_thread(
+        capture.diagnostic_headers, outputs=outputs, price=price
+    )
+    for key, val in diag.items():
+        response.headers[key] = val
+    return response
+
+
 async def _serve(
     request: Request,
     services: ApiServices,
@@ -363,6 +400,7 @@ async def _serve(
     envelope a failure before the answer is worded in.
     """
     request_id = get_request_id(request)
+    diagnostics = _diagnostics_asked(request)
     media = services.media
     if media is None:
         await cleanup()
@@ -440,7 +478,7 @@ async def _serve(
 
     if one_event:
         try:
-            return await _complete_as_one_event(
+            response = await _complete_as_one_event(
                 first,
                 stream,
                 lease,
@@ -448,14 +486,20 @@ async def _serve(
                 _parser_for(media_request),
                 operation=media_request.operation,
             )
+            if diagnostics:
+                await _attach_diagnostics_headers(response, capture)
+            return response
         finally:
             await cleanup()
     if not media_request.stream:
         answer = _complete_response if complete is None else complete
         try:
-            return await answer(
+            response = await answer(
                 first, stream, lease, capture, _parser_for(media_request)
             )
+            if diagnostics:
+                await _attach_diagnostics_headers(response, capture)
+            return response
         finally:
             await cleanup()
     first_content_type = (
@@ -477,6 +521,15 @@ async def _serve(
         ),
         media_type=stream_media_type,
     )
+    if diagnostics:
+        stream_outputs = (
+            _with_leaf_measures(MediaOutputs(), first)
+            if isinstance(first, MediaResponse)
+            else None
+        )
+        await _attach_diagnostics_headers(
+            response, capture, outputs=stream_outputs, price=False
+        )
     bound = await bind_response_lifetime(response, lease.release)
     assert isinstance(bound, Response)
     return bound
@@ -495,12 +548,16 @@ async def create_image(
     prompt = payload.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return _invalid("'prompt' is required and must be a string.")
+    idempotency_key, bad_key = _extract_idempotency_key(request)
+    if bad_key is not None:
+        return bad_key
     media_request = MediaRequest(
         operation=MEDIA_OPERATION_IMAGE_GENERATE,
         rail=MediaRail.IMAGE,
         model=str(payload.get("model") or ""),
         body={key: value for key, value in payload.items() if key != "model"},
         stream=payload.get("stream") is True,
+        idempotency_key=idempotency_key,
     )
     media_request, complete = _with_inline_pictures(request, services, media_request)
     return await _serve(
@@ -558,6 +615,10 @@ async def edit_image(
         if not any(upload.field.startswith("image") for upload in uploads):
             await close_form()
             return _invalid("An 'image' file is required to edit an image.")
+        idempotency_key, bad_key = _extract_idempotency_key(request)
+        if bad_key is not None:
+            await close_form()
+            return bad_key
         media_request = MediaRequest(
             operation=MEDIA_OPERATION_IMAGE_EDIT,
             rail=MediaRail.IMAGE,
@@ -565,6 +626,7 @@ async def edit_image(
             body={key: value for key, value in fields.items() if key != "model"},
             stream=_stream_flag(fields.get("stream")),
             uploads=uploads,
+            idempotency_key=idempotency_key,
         )
         media_request, complete = _with_inline_pictures(
             request, services, media_request
@@ -587,12 +649,16 @@ async def edit_image(
         return _invalid("'prompt' is required and must be a string.")
     if not payload.get("images"):
         return _invalid("'images' is required to edit an image.")
+    idempotency_key, bad_key = _extract_idempotency_key(request)
+    if bad_key is not None:
+        return bad_key
     media_request = MediaRequest(
         operation=MEDIA_OPERATION_IMAGE_EDIT,
         rail=MediaRail.IMAGE,
         model=str(payload.get("model") or ""),
         body={key: value for key, value in payload.items() if key != "model"},
         stream=payload.get("stream") is True,
+        idempotency_key=idempotency_key,
     )
     media_request, complete = _with_inline_pictures(request, services, media_request)
     return await _serve(
@@ -629,6 +695,10 @@ async def create_image_variation(
     if not any(upload.field.startswith("image") for upload in uploads):
         await close_form()
         return _invalid("An 'image' file is required to create an image variation.")
+    idempotency_key, bad_key = _extract_idempotency_key(request)
+    if bad_key is not None:
+        await close_form()
+        return bad_key
     media_request = MediaRequest(
         operation=MEDIA_OPERATION_IMAGE_VARIATION,
         rail=MediaRail.IMAGE,
@@ -636,6 +706,7 @@ async def create_image_variation(
         body={key: value for key, value in fields.items() if key != "model"},
         stream=_stream_flag(fields.get("stream")),
         uploads=uploads,
+        idempotency_key=idempotency_key,
     )
     media_request, complete = _with_inline_pictures(request, services, media_request)
     return await _serve(
@@ -999,12 +1070,16 @@ async def create_speech(
     text = payload.get("input")
     if not isinstance(text, str) or not text.strip():
         return _invalid("'input' is required and must be a string.")
+    idempotency_key, bad_key = _extract_idempotency_key(request)
+    if bad_key is not None:
+        return bad_key
     media_request = MediaRequest(
         operation=MEDIA_OPERATION_SPEECH,
         rail=MediaRail.TTS,
         model=str(payload.get("model") or ""),
         body={key: value for key, value in payload.items() if key != "model"},
         stream=payload.get("stream_format") == "sse" or payload.get("stream") is True,
+        idempotency_key=idempotency_key,
     )
     return await _serve(
         request, services, media_request, endpoint=AUDIO_SPEECH_ENDPOINT
@@ -1026,12 +1101,16 @@ async def create_music(
         return _invalid("'prompt' is required and must be a string.")
     if payload.get("stream") is True:
         return _invalid("Streaming is not supported on /v1/audio/generations.")
+    idempotency_key, bad_key = _extract_idempotency_key(request)
+    if bad_key is not None:
+        return bad_key
     media_request = MediaRequest(
         operation=MEDIA_OPERATION_MUSIC_GENERATE,
         rail=MediaRail.AUDIO_GEN,
         model=str(payload.get("model") or ""),
         body={key: value for key, value in payload.items() if key != "model"},
         stream=False,
+        idempotency_key=idempotency_key,
     )
     return await _serve(
         request, services, media_request, endpoint=AUDIO_GENERATIONS_ENDPOINT
@@ -1059,12 +1138,16 @@ async def create_sound_effect(
         body = {key: value for key, value in payload.items() if key != "model"}
     if payload.get("stream") is True:
         return _invalid("Streaming is not supported on /v1/audio/sound-effects.")
+    idempotency_key, bad_key = _extract_idempotency_key(request)
+    if bad_key is not None:
+        return bad_key
     media_request = MediaRequest(
         operation=MEDIA_OPERATION_SFX_GENERATE,
         rail=MediaRail.AUDIO_GEN,
         model=str(payload.get("model") or ""),
         body=body,
         stream=False,
+        idempotency_key=idempotency_key,
     )
     return await _serve(
         request, services, media_request, endpoint=AUDIO_SOUND_EFFECTS_ENDPOINT
@@ -1098,6 +1181,10 @@ def _audio_route(operation: str, endpoint: str):
         if not any(upload.field == "file" for upload in uploads):
             await close_form()
             return _invalid("A 'file' with the audio is required.")
+        idempotency_key, bad_key = _extract_idempotency_key(request)
+        if bad_key is not None:
+            await close_form()
+            return bad_key
         media_request = MediaRequest(
             operation=operation,
             rail=MediaRail.ASR,
@@ -1105,6 +1192,7 @@ def _audio_route(operation: str, endpoint: str):
             body={key: value for key, value in fields.items() if key != "model"},
             stream=_stream_flag(fields.get("stream")),
             uploads=uploads,
+            idempotency_key=idempotency_key,
         )
         return await _serve(
             request, services, media_request, endpoint=endpoint, cleanup=close_form
@@ -1172,6 +1260,10 @@ async def ocr_document(
         if not any(upload.field in ("file", "document") for upload in uploads):
             await close_form()
             return _invalid("A 'file' with the document or image is required.")
+        idempotency_key, bad_key = _extract_idempotency_key(request)
+        if bad_key is not None:
+            await close_form()
+            return bad_key
         media_request = MediaRequest(
             operation=MEDIA_OPERATION_OCR,
             rail=MediaRail.OCR,
@@ -1180,6 +1272,7 @@ async def ocr_document(
             stream=False,
             uploads=uploads,
             multipart=True,
+            idempotency_key=idempotency_key,
         )
         return await _serve(
             request,
@@ -1199,12 +1292,16 @@ async def ocr_document(
         )
     if payload.get("stream") is True:
         return _invalid("Streaming is not supported on /v1/ocr.")
+    idempotency_key, bad_key = _extract_idempotency_key(request)
+    if bad_key is not None:
+        return bad_key
     media_request = MediaRequest(
         operation=MEDIA_OPERATION_OCR,
         rail=MediaRail.OCR,
         model=str(payload.get("model") or ""),
         body={key: value for key, value in payload.items() if key != "model"},
         stream=False,
+        idempotency_key=idempotency_key,
     )
     return await _serve(
         request,

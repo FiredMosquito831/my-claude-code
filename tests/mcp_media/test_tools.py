@@ -194,7 +194,15 @@ def test_tool_list_is_a_pure_function_of_the_catalogue() -> None:
 
 def test_tools_follow_the_catalogue_order_media_status_first() -> None:
     names = [t.name for t in derive_tools(_catalogue(video_models=(V,)))]
-    assert names == ["media_status", "generate_image", "create_video", "get_video"]
+    assert names == [
+        "media_status",
+        "generate_image",
+        "create_video",
+        "get_video",
+        "list_media_models",
+        "describe_media_model",
+        "plan_media_request",
+    ]
 
 
 def test_no_model_name_branch() -> None:
@@ -309,7 +317,13 @@ def test_enum_only_when_every_serving_model_states_the_same_values() -> None:
 def test_empty_rail_has_no_tool() -> None:
     names = [t.name for t in derive_tools(_catalogue())]
     # The Speech rail and the image edit operation have no model: no tool.
-    assert names == ["media_status", "generate_image"]
+    assert names == [
+        "media_status",
+        "generate_image",
+        "list_media_models",
+        "describe_media_model",
+        "plan_media_request",
+    ]
     assert "get_video" not in names
     # No catalogue at all (MCC not answering, nothing saved): status alone.
     assert [t.name for t in derive_tools(None)] == ["media_status"]

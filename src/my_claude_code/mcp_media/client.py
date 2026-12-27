@@ -26,7 +26,7 @@ It is never put in a tool result, a log line or an error message.
 import importlib.metadata
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -43,6 +43,8 @@ from my_claude_code.core.client_fingerprint import HARNESS_HEADER
 #: Spelled here because ``api`` is out of this package's reach; a test pins
 #: it to ``api.wire_surfaces.MEDIA_MODELS_ENDPOINT``.
 MEDIA_CATALOGUE_PATH = "/v1/media/models"
+#: ``POST`` route that computes a zero-spend dry-run plan for a media request.
+MEDIA_PLAN_PATH = "/v1/media/plan"
 #: MCC's liveness route (no token needed).
 HEALTH_PATH = "/health"
 
@@ -157,6 +159,7 @@ class MccResponse:
     status: int
     content_type: str
     content: bytes
+    headers: Mapping[str, str] = field(default_factory=dict)
 
     def json(self) -> Any:
         return json.loads(self.content.decode("utf-8"))
@@ -277,6 +280,7 @@ class MccClient:
             status=response.status_code,
             content_type=response.headers.get("content-type", ""),
             content=response.content,
+            headers={k.lower(): v for k, v in response.headers.items()},
         )
 
 

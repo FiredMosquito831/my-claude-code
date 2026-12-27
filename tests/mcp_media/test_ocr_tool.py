@@ -51,7 +51,13 @@ def test_derive_tools_emits_ocr_document_when_ocr_configured() -> None:
         "data": [],
     }
     tools = derive_tools(catalogue)
-    assert [tool.name for tool in tools] == ["media_status", TOOL_OCR_DOCUMENT]
+    assert [tool.name for tool in tools] == [
+        "media_status",
+        TOOL_OCR_DOCUMENT,
+        "list_media_models",
+        "describe_media_model",
+        "plan_media_request",
+    ]
     ocr_tool = tools[1]
     assert ocr_tool.spends is True
     assert ocr_tool.endpoint == "/v1/ocr"

@@ -7,7 +7,6 @@ Preserves ``test_media_learned_params.py`` semantics under default
 """
 
 import dataclasses
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,12 +17,12 @@ import httpx
 from my_claude_code.application.media.endpoint_ladder import (
     ResolvedMediaEndpointLadder,
 )
+from my_claude_code.application.media.planner import check_media_policy
 from my_claude_code.application.media.request import (
     MediaAttempt,
     MediaRequest,
     MediaUpload,
 )
-from my_claude_code.application.media_cost import MediaRateCard
 from my_claude_code.config.media_overrides import (
     MediaOperationOverride,
     MediaOverridesDocument,
@@ -768,59 +767,6 @@ def persist_media_recovery_facts(
             detail=operation,
             evidence=f"recovered to {key}",
         )
-
-
-def check_media_policy(
-    override: MediaOperationOverride | None,
-    *,
-    card: MediaRateCard | None,
-    estimated_usd: float | None,
-) -> str | None:
-    """Return an explicit refusal reason when ``override.policy`` blocks the call.
-
-    Opt-in only: returns ``None`` whenever ``override`` or ``override.policy``
-    is ``None`` (or neither ``allow_paid=False`` nor ``max_cost_per_call_usd``
-    is set). When ``allow_paid is False``, fails closed on BOTH confirmed-paid
-    AND unknown-price models (``card is None`` or ``estimated_usd is None``).
-    """
-
-    if override is None or override.policy is None:
-        return None
-    policy = override.policy
-    if policy.allow_paid is False:
-        if card is None or estimated_usd is None:
-            return (
-                "Media policy blocks call: price is unknown and allow_paid=false "
-                "(fail-closed). Remove policy.allow_paid=false or use a confirmed-free model."
-            )
-        if (
-            isinstance(estimated_usd, bool)
-            or not isinstance(estimated_usd, int | float)
-            or not math.isfinite(float(estimated_usd))
-            or float(estimated_usd) < 0
-        ):
-            return (
-                "Media policy blocks call: estimated cost is invalid and "
-                "allow_paid=false (fail-closed)."
-            )
-        if float(estimated_usd) > 0:
-            return (
-                f"Media policy blocks paid call: estimated ${float(estimated_usd):.6g} "
-                "> $0 with allow_paid=false."
-            )
-    if policy.max_cost_per_call_usd is not None and estimated_usd is not None:
-        if (
-            isinstance(estimated_usd, bool)
-            or not isinstance(estimated_usd, int | float)
-            or not math.isfinite(float(estimated_usd))
-        ):
-            return None
-        if float(estimated_usd) > policy.max_cost_per_call_usd:
-            return (
-                f"Media policy blocks call: estimated ${float(estimated_usd):.6g} "
-                f"exceeds max_cost_per_call_usd=${policy.max_cost_per_call_usd:.6g}."
-            )
-    return None
 
 
 __all__ = [

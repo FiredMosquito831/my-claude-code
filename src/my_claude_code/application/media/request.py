@@ -198,6 +198,8 @@ class MediaRequest:
     #: Gemini ``imageConfig`` values forwarded only to native shapes that
     #: support them, without altering OpenAI pass-through JSON bodies).
     extras: Mapping[str, Any] = field(default_factory=dict)
+    #: Optional validated ``Idempotency-Key`` forwarded on spending POSTs (8.104.0).
+    idempotency_key: str | None = None
 
     @property
     def prompt(self) -> str | None:
@@ -207,6 +209,32 @@ class MediaRequest:
             if isinstance(value, str):
                 return value
         return None
+
+
+#: Maximum length of a pass-through ``Idempotency-Key`` header (Q8).
+MAX_IDEMPOTENCY_KEY_LENGTH = 256
+
+
+def validate_idempotency_key(raw: str | None) -> str | None:
+    """Validate printable ASCII ``Idempotency-Key`` (1..256 chars, zero CRLF).
+
+    Returns ``None`` when absent. Raises ``ValueError`` when explicitly set
+    to an empty, over-long, non-ASCII, or control-character-bearing value.
+    """
+    if raw is None:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in raw):
+        raise ValueError(
+            "Invalid Idempotency-Key header: must contain printable ASCII only with no CRLF or control characters."
+        )
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("Invalid Idempotency-Key header: must not be empty.")
+    if len(cleaned) > MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise ValueError(
+            f"Invalid Idempotency-Key header: exceeds {MAX_IDEMPOTENCY_KEY_LENGTH} characters."
+        )
+    return cleaned
 
 
 @dataclass(frozen=True, slots=True)

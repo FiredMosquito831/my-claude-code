@@ -75,6 +75,19 @@ MCP_MEDIA_CONFIG_DIR_ENV = "MCC_CONFIG_DIR"
 #: provider's link itself (full IP masking). Sent by ``mcc-mcp`` only; a
 #: request without it is answered exactly as before.
 MCP_MEDIA_INLINE_IMAGES_HEADER = "x-mcc-inline-images"
+#: Opt-in request header asking REST media routes to attach safe ASCII
+#: ``x-mcc-*`` routing, adaptation, and cost response headers (8.104.0, F7).
+#: Without this header, HTTP responses remain byte-identical.
+MCP_MEDIA_DIAGNOSTICS_HEADER = "x-mcc-diagnostics"
+X_MCC_MODEL_USED_HEADER = "x-mcc-model-used"
+X_MCC_PROVIDER_USED_HEADER = "x-mcc-provider-used"
+X_MCC_ENDPOINT_USED_HEADER = "x-mcc-endpoint-used"
+X_MCC_SURFACE_SOURCE_HEADER = "x-mcc-surface-source"
+X_MCC_COST_USD_HEADER = "x-mcc-cost-usd"
+X_MCC_COST_SOURCE_HEADER = "x-mcc-cost-source"
+X_MCC_ADAPTATION_HEADER = "x-mcc-adaptation"
+#: Upper bound on serialized ``x-mcc-adaptation`` header bytes (ASCII JSON).
+MAX_ADAPTATION_HEADER_BYTES = 4096
 #: Fallback output directory for ``mcc-mcp`` when ``--out`` is not passed.
 MCC_MEDIA_OUTPUT_DIR_ENV = "MCC_MEDIA_OUTPUT_DIR"
 #: Set to ``"0"`` / ``"false"`` to suppress inline ``ImageContent`` previews in ``mcc-mcp``.
@@ -91,6 +104,9 @@ MCC_MCP_ALLOWED_OUTPUT_DIRS_ENV = "MCC_MCP_ALLOWED_OUTPUT_DIRS"
 # -- the tools, by name ----------------------------------------------------------
 
 TOOL_MEDIA_STATUS = "media_status"
+TOOL_LIST_MEDIA_MODELS = "list_media_models"
+TOOL_DESCRIBE_MEDIA_MODEL = "describe_media_model"
+TOOL_PLAN_MEDIA_REQUEST = "plan_media_request"
 TOOL_GENERATE_IMAGE = "generate_image"
 TOOL_EDIT_IMAGE = "edit_image"
 TOOL_CREATE_IMAGE_VARIATION = "create_image_variation"
@@ -125,6 +141,9 @@ MCP_MEDIA_SPENDING_TOOLS: tuple[str, ...] = (
 #: Tools that spend nothing: status, discovery, and non-destructive video reads.
 MCP_MEDIA_FREE_TOOLS: tuple[str, ...] = (
     TOOL_MEDIA_STATUS,
+    TOOL_LIST_MEDIA_MODELS,
+    TOOL_DESCRIBE_MEDIA_MODEL,
+    TOOL_PLAN_MEDIA_REQUEST,
     TOOL_LIST_VOICES,
     TOOL_GET_VIDEO,
     TOOL_LIST_VIDEOS,
