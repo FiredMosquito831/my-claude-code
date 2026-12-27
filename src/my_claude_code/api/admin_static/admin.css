@@ -17197,5 +17197,238 @@ audio.req-media-preview {
   margin-top: 20px;
 }
 
+/* PR-D6: Keyless Catalog Directory Browser & optional catalog matching fields */
+.catalog-dir-card {
+  width: min(860px, 94vw);
+  max-height: min(86vh, 860px);
+}
+
+.catalog-dir-heading {
+  min-width: 0;
+}
+
+.catalog-dir-subtitle {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.catalog-dir-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px 20px;
+  overflow: hidden;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.catalog-dir-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.catalog-dir-search {
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--input);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.catalog-dir-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.catalog-dir-pill {
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--card);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.catalog-dir-pill:hover {
+  background: var(--card-hover);
+}
+
+.catalog-dir-pill-active {
+  background: var(--accent-muted);
+  border-color: var(--accent-border);
+  color: var(--text-strong);
+}
+
+.catalog-dir-check {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.catalog-dir-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.catalog-dir-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 160px;
+  padding-right: 4px;
+}
+
+.catalog-dir-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--card);
+}
+
+.catalog-dir-row:hover {
+  background: var(--card-hover);
+  border-color: var(--line-strong);
+}
+
+.catalog-dir-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.catalog-dir-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.catalog-dir-name {
+  color: var(--text-strong);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.catalog-dir-id {
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--panel-strong);
+  padding: 1px 6px;
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+
+.catalog-dir-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-md);
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--line-strong);
+}
+
+.catalog-dir-badge-models-dev {
+  background: var(--accent-muted);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.catalog-dir-badge-litellm {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.catalog-dir-meta {
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.catalog-dir-url {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.catalog-dir-prefill {
+  flex: none;
+}
+
+.catalog-dir-empty {
+  margin: 24px 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.cp-catalog-details {
+  grid-column: 1 / -1;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  background: var(--panel-strong);
+}
+
+.cp-catalog-details > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.cp-catalog-fields {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .catalog-dir-body {
+    padding: 12px 14px 16px;
+  }
+
+  .catalog-dir-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .catalog-dir-prefill {
+    width: 100%;
+  }
+
+  .catalog-dir-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
 
 

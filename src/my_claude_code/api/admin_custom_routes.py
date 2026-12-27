@@ -72,6 +72,7 @@ from my_claude_code.config.reasoning_enum import normalize_effort_words
 from my_claude_code.config.settings import Settings
 from my_claude_code.core.usage.reading import READINGS
 from my_claude_code.core.usage_capture import OBSERVER as USAGE_OBSERVER
+from my_claude_code.providers.runtime.discovery import catalog_directory_snapshot
 from my_claude_code.providers.runtime.rotating import RotatingProvider
 
 from .admin_routes import (
@@ -574,6 +575,134 @@ def _attach_discovery(
         # ``test_error`` since the card existed.
         result["test_error"] = str(discovery.get("error_type", "discovery_failed"))
     return result
+
+
+_CATALOG_SOURCES = frozenset({"all", "models_dev", "litellm"})
+
+
+def _compact_catalog_entry(raw: Mapping[str, Any], *, source: str) -> dict[str, Any]:
+    """Normalize one offline directory summary row for the dashboard browser."""
+
+    if source == "models_dev":
+        entry_id = str(raw.get("bucket_id") or "").strip()
+        name = str(raw.get("name") or entry_id).strip() or entry_id
+        base_url_raw = raw.get("api")
+        base_url = (
+            base_url_raw.strip()
+            if isinstance(base_url_raw, str) and base_url_raw.strip()
+            else None
+        )
+        modes = [
+            str(item).strip()
+            for item in (raw.get("types") or raw.get("output_modalities") or ())
+            if isinstance(item, str) and item.strip()
+        ]
+        models_dev_bucket: str | None = entry_id or None
+        litellm_provider: str | None = None
+    else:
+        entry_id = str(raw.get("litellm_provider") or "").strip()
+        name = entry_id
+        base_url = None
+        modes = [
+            str(item).strip()
+            for item in (raw.get("modes") or raw.get("output_modalities") or ())
+            if isinstance(item, str) and item.strip()
+        ]
+        models_dev_bucket = None
+        litellm_provider = entry_id or None
+    return {
+        "source": source,
+        "id": entry_id,
+        "name": name,
+        "base_url": base_url,
+        "model_count": int(raw.get("model_count") or 0),
+        "media_count": int(raw.get("media_count") or 0),
+        "active_model_count": int(raw.get("active_model_count") or 0),
+        "deprecated_count": int(raw.get("deprecated_count") or 0),
+        "models_dev_bucket": models_dev_bucket,
+        "litellm_provider": litellm_provider,
+        "discovery_mode": source,
+        "modes_summary": ", ".join(modes[:6])
+        + (f" (+{len(modes) - 6})" if len(modes) > 6 else ""),
+    }
+
+
+@router.get("/admin/api/catalog-directory")
+async def get_catalog_directory(
+    request: Request,
+    q: str = Query(default=""),
+    source: str = Query(default="all"),
+    media_only: bool = Query(default=False),
+):
+    """Return read-only offline directory entries from cached models.dev & LiteLLM."""
+    require_loopback_admin(request)
+    normalized_source = source.strip().lower() or "all"
+    if normalized_source not in _CATALOG_SOURCES:
+        raise HTTPException(
+            status_code=422,
+            detail="source must be one of: all, models_dev, litellm",
+        )
+    snapshot = await asyncio.to_thread(catalog_directory_snapshot)
+    raw_sources = snapshot.get("sources_available")
+    sources_available = {
+        "models_dev": bool(
+            raw_sources.get("models_dev")
+            if isinstance(raw_sources, Mapping)
+            else bool(snapshot.get("models_dev"))
+        ),
+        "litellm": bool(
+            raw_sources.get("litellm")
+            if isinstance(raw_sources, Mapping)
+            else bool(snapshot.get("litellm"))
+        ),
+    }
+    entries: list[dict[str, Any]] = []
+    if normalized_source in {"all", "models_dev"}:
+        entries.extend(
+            _compact_catalog_entry(row, source="models_dev")
+            for row in (snapshot.get("models_dev") or ())
+            if isinstance(row, Mapping)
+        )
+    if normalized_source in {"all", "litellm"}:
+        entries.extend(
+            _compact_catalog_entry(row, source="litellm")
+            for row in (snapshot.get("litellm") or ())
+            if isinstance(row, Mapping)
+        )
+
+    query = q.strip().lower()
+    if query:
+        entries = [
+            entry
+            for entry in entries
+            if query in entry["id"].lower()
+            or query in entry["name"].lower()
+            or (entry["base_url"] is not None and query in entry["base_url"].lower())
+        ]
+    if media_only:
+        entries = [entry for entry in entries if entry["media_count"] > 0]
+        entries.sort(
+            key=lambda entry: (
+                -entry["media_count"],
+                -entry["model_count"],
+                entry["name"].lower(),
+                entry["id"].lower(),
+                entry["source"],
+            )
+        )
+    else:
+        entries.sort(
+            key=lambda entry: (
+                entry["name"].lower(),
+                entry["id"].lower(),
+                entry["source"],
+            )
+        )
+    return {
+        "providers": entries,
+        "sources_available": sources_available,
+        "total": len(entries),
+    }
 
 
 @router.get("/admin/api/custom-providers")

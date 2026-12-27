@@ -326,13 +326,22 @@
             <section class="provider-strip" aria-label="Custom providers">
               <div class="strip-header">
                 <h3 id="customProvidersHeading">Custom providers</h3>
-                <button
-                  id="addCustomProviderButton"
-                  class="secondary-button"
-                  type="button"
-                >
-                  Add custom provider
-                </button>
+                <div class="observability-actions">
+                  <button
+                    id="browseCatalogButton"
+                    class="secondary-button"
+                    type="button"
+                  >
+                    Browse catalog
+                  </button>
+                  <button
+                    id="addCustomProviderButton"
+                    class="secondary-button"
+                    type="button"
+                  >
+                    Add custom provider
+                  </button>
+                </div>
               </div>
               <div id="customProviderGrid" class="provider-grid"></div>
             </section>
@@ -9288,6 +9297,80 @@ EXA_API_KEY_ROTATION=failover</code></pre>
             <button id="skillPlanConfirm" class="primary-button" type="button">
               Apply
             </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- PR-D6: Offline read-only catalog directory browser (models.dev & LiteLLM) -->
+      <div
+        id="catalogDirectoryModal"
+        class="requests-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="catalogDirectoryTitle"
+        hidden
+      >
+        <div class="requests-modal-card provider-detail-card catalog-dir-card">
+          <div class="requests-modal-header">
+            <div class="catalog-dir-heading">
+              <h3 id="catalogDirectoryTitle">Browse catalog directory</h3>
+              <p class="catalog-dir-subtitle">
+                Offline read-only directory from cached models.dev and LiteLLM data.
+                Selecting Prefill never saves automatically.
+              </p>
+            </div>
+            <button id="catalogDirectoryClose" class="secondary-button" type="button">
+              Close
+            </button>
+          </div>
+          <div class="catalog-dir-body">
+            <div class="catalog-dir-toolbar">
+              <input
+                id="catalogDirectorySearch"
+                class="catalog-dir-search"
+                type="search"
+                placeholder="Search by name, id, or URL…"
+                autocomplete="off"
+                aria-label="Search catalog providers"
+              />
+              <div
+                id="catalogDirectoryPills"
+                class="catalog-dir-pills"
+                role="group"
+                aria-label="Filter by catalog source"
+              >
+                <button
+                  class="catalog-dir-pill catalog-dir-pill-active"
+                  type="button"
+                  data-catalog-source="all"
+                  aria-pressed="true"
+                >
+                  All
+                </button>
+                <button
+                  class="catalog-dir-pill"
+                  type="button"
+                  data-catalog-source="models_dev"
+                  aria-pressed="false"
+                >
+                  models.dev
+                </button>
+                <button
+                  class="catalog-dir-pill"
+                  type="button"
+                  data-catalog-source="litellm"
+                  aria-pressed="false"
+                >
+                  LiteLLM
+                </button>
+              </div>
+              <label class="catalog-dir-check" for="catalogDirectoryMediaOnly">
+                <input id="catalogDirectoryMediaOnly" type="checkbox" />
+                <span>Media models only</span>
+              </label>
+            </div>
+            <p id="catalogDirectoryStatus" class="catalog-dir-status" role="status"></p>
+            <div id="catalogDirectoryList" class="catalog-dir-list"></div>
           </div>
         </div>
       </div>

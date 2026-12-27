@@ -725,6 +725,35 @@ def models_dev_discovery_infos(
     return tuple(discovered)
 
 
+_CATALOG_MEDIA_TYPES = frozenset(
+    {
+        "image",
+        "image_generation",
+        "image_edit",
+        "image_variation",
+        "video",
+        "video_generation",
+        "video_edit",
+        "speech",
+        "audio_speech",
+        "transcription",
+        "audio_transcription",
+        "audio",
+        "music",
+        "music_generation",
+        "music_generate",
+        "sfx",
+        "sfx_generate",
+        "sound_effects",
+        "ocr",
+        "realtime",
+    }
+)
+_CATALOG_MEDIA_OUTPUT_MODALITIES = frozenset(
+    {"image", "video", "audio", "speech", "transcription", "music", "sfx"}
+)
+
+
 def list_models_dev_catalog_providers(path: Path | None = None) -> list[dict[str, Any]]:
     """Return read-only offline directory summaries for all cached models.dev buckets."""
 
@@ -741,6 +770,7 @@ def list_models_dev_catalog_providers(path: Path | None = None) -> list[dict[str
             models = {}
         active_count = 0
         deprecated_count = 0
+        media_count = 0
         types_seen: set[str] = set()
         output_modalities: set[str] = set()
         for meta in models.values():
@@ -752,11 +782,18 @@ def list_models_dev_catalog_providers(path: Path | None = None) -> list[dict[str
             else:
                 active_count += 1
             mtype = _models_dev_non_empty_str(meta.get("type"))
-            if mtype is not None:
-                types_seen.add(mtype.lower())
+            mtype_lower = mtype.lower() if mtype is not None else None
+            if mtype_lower is not None:
+                types_seen.add(mtype_lower)
             out_mods = _models_dev_output_modalities(meta)
+            out_mods_lower: tuple[str, ...] = ()
             if out_mods:
-                output_modalities.update(out_mods)
+                out_mods_lower = tuple(str(item).lower() for item in out_mods)
+                output_modalities.update(out_mods_lower)
+            if (mtype_lower is not None and mtype_lower in _CATALOG_MEDIA_TYPES) or any(
+                item in _CATALOG_MEDIA_OUTPUT_MODALITIES for item in out_mods_lower
+            ):
+                media_count += 1
         env = bucket.get("env")
         env_list = (
             [item for item in env if isinstance(item, str) and item.strip()]
@@ -773,6 +810,7 @@ def list_models_dev_catalog_providers(path: Path | None = None) -> list[dict[str
                 "doc": _models_dev_non_empty_str(bucket.get("doc")),
                 "env": env_list,
                 "model_count": active_count + deprecated_count,
+                "media_count": media_count,
                 "active_model_count": active_count,
                 "deprecated_count": deprecated_count,
                 "types": sorted(types_seen),

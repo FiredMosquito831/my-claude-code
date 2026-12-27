@@ -138,6 +138,9 @@ const state = {
   skillTargetMessages: {},
   mcpModeDiffState: null,
   skillPlanModalState: null,
+  catalogDirectorySource: "all",
+  catalogDirectoryLoadId: 0,
+  catalogDirectorySearchTimer: null,
   // What the last Configure or Undo said, per app id. A write is followed by
   // a reload, which rebuilds the card and would otherwise discard the one
   // sentence telling the user what just happened to their file.
@@ -31552,7 +31555,7 @@ const CUSTOM_PROVIDER_CREATE_SUBTITLE = "New custom provider";
  * `refreshConfigState` -- rebuilds this body too, and there is one dialog, one
  * focus trap and one scroll lock in the dashboard rather than two. `kind` is
  * what tells the rebuilder which body builder to run. */
-function openCustomProviderOverlay(provider, card) {
+function openCustomProviderOverlay(provider, card, prefill = null) {
   const { modal, title, subtitle, body } = providerOverlayElements();
   if (!modal) return;
   // One open takes one scroll lock; see openProviderOverlay.
@@ -31574,7 +31577,7 @@ function openCustomProviderOverlay(provider, card) {
     ? customProviderStatusLine(provider)
     : CUSTOM_PROVIDER_CREATE_SUBTITLE;
   body.textContent = "";
-  body.appendChild(buildCustomProviderOverlayBody(provider));
+  body.appendChild(buildCustomProviderOverlayBody(provider, prefill));
   applyParkedEdits(body);
   modal.hidden = false;
   lockBackgroundScroll();
@@ -31583,11 +31586,15 @@ function openCustomProviderOverlay(provider, card) {
     // card: the panel opens with the rail in front of the reader.
     loadCustomProviderKeyHealth(provider.provider_id);
   }
-  // A new provider starts at the first field; an existing one at the dialog's
-  // Close button, which is where this dialog has always put focus.
+  // A new provider starts at the first field (or API key / Base URL when
+  // prefilled from the catalog directory); an existing one at Close.
   const target = provider
     ? byId("providerDetailClose")
-    : body.querySelector("#cpDisplayName");
+    : prefill && prefill.display_name
+      ? prefill.base_url
+        ? body.querySelector("#cpApiKey")
+        : body.querySelector("#cpBaseUrl")
+      : body.querySelector("#cpDisplayName");
   if (target) target.focus();
 }
 
@@ -31656,7 +31663,7 @@ const CUSTOM_PROVIDER_FORM_HELP = {
  * and the API key input visible. Editing an existing provider prefills every
  * control from its registry entry and hides the API key field -- the key
  * lives in the provider's key rail, and a stored key never renders back. */
-function buildCustomProviderSettingsForm(provider) {
+function buildCustomProviderSettingsForm(provider, prefill = null) {
   const form = document.createElement("form");
   form.id = "customProviderForm";
   form.className = "cp-form";
@@ -31988,6 +31995,57 @@ function buildCustomProviderSettingsForm(provider) {
   affinityFooter.appendChild(affinitySummary);
   form.appendChild(affinityFooter);
 
+  const catalogDetails = document.createElement("details");
+  catalogDetails.className = "cp-catalog-details";
+  const catalogSummary = document.createElement("summary");
+  catalogSummary.textContent = "Catalog matching & discovery (optional)";
+  const catalogFields = document.createElement("div");
+  catalogFields.className = "cp-catalog-fields";
+  const modelsDevBucket = textInput("cpModelsDevBucket", "e.g. openrouter");
+  modelsDevBucket.setAttribute("aria-describedby", "desc-cpCatalogFields");
+  const modelsDevBucketField = field("field");
+  modelsDevBucketField.append(
+    labelFor("cpModelsDevBucket", "models.dev bucket (optional)"),
+    modelsDevBucket,
+  );
+  const litellmProvider = textInput("cpLitellmProvider", "e.g. fal_ai");
+  litellmProvider.setAttribute("aria-describedby", "desc-cpCatalogFields");
+  const litellmProviderField = field("field");
+  litellmProviderField.append(
+    labelFor("cpLitellmProvider", "LiteLLM provider (optional)"),
+    litellmProvider,
+  );
+  const discoveryMode = document.createElement("select");
+  discoveryMode.id = "cpDiscoveryMode";
+  discoveryMode.setAttribute("aria-describedby", "desc-cpCatalogFields");
+  const discoveryModeChoices =
+    provider && Array.isArray(provider.available_discovery_modes) && provider.available_discovery_modes.length
+      ? provider.available_discovery_modes
+      : ["live_listing", "models_dev", "litellm", "manual_only", "hybrid"];
+  discoveryModeChoices.forEach((value) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value;
+    discoveryMode.appendChild(option);
+  });
+  const discoveryModeField = field("field");
+  discoveryModeField.append(
+    labelFor("cpDiscoveryMode", "Discovery mode"),
+    discoveryMode,
+  );
+  catalogFields.append(
+    modelsDevBucketField,
+    litellmProviderField,
+    discoveryModeField,
+    help(
+      "desc-cpCatalogFields",
+      "Leave blank to keep automatic unambiguous host matching and live /models discovery. " +
+        "Choose models_dev or litellm to seed discovery from cached offline catalogs.",
+    ),
+  );
+  catalogDetails.append(catalogSummary, catalogFields);
+  form.appendChild(catalogDetails);
+
   const actions = document.createElement("div");
   actions.className = "cp-form-actions";
   const submit = document.createElement("button");
@@ -32004,11 +32062,45 @@ function buildCustomProviderSettingsForm(provider) {
   form.appendChild(actions);
 
   // Prefill from the provider exactly as the separate Edit form did; in create
-  // mode every field starts at its default and the API key field is shown.
-  displayName.value = provider ? provider.display_name : "";
-  baseUrl.value = provider ? provider.base_url : "";
+  // mode every field starts at its default (or optional directory prefill) and
+  // the API key field is shown.
+  const activePrefill = !provider && prefill ? prefill : null;
+  displayName.value = provider
+    ? provider.display_name
+    : activePrefill
+      ? activePrefill.display_name || ""
+      : "";
+  baseUrl.value = provider
+    ? provider.base_url
+    : activePrefill
+      ? activePrefill.base_url || ""
+      : "";
   rotation.value = provider ? provider.credential_rotation : "failover";
   proxy.value = provider && provider.proxy ? provider.proxy : "";
+  modelsDevBucket.value = provider
+    ? provider.models_dev_bucket || ""
+    : activePrefill
+      ? activePrefill.models_dev_bucket || ""
+      : "";
+  litellmProvider.value = provider
+    ? provider.litellm_provider || ""
+    : activePrefill
+      ? activePrefill.litellm_provider || ""
+      : "";
+  const initialDiscoveryMode = provider
+    ? provider.discovery_mode || "live_listing"
+    : activePrefill
+      ? activePrefill.discovery_mode || "live_listing"
+      : "live_listing";
+  discoveryMode.value = discoveryModeChoices.includes(initialDiscoveryMode)
+    ? initialDiscoveryMode
+    : "live_listing";
+  catalogDetails.open = Boolean(
+    activePrefill ||
+      modelsDevBucket.value ||
+      litellmProvider.value ||
+      (discoveryMode.value && discoveryMode.value !== "live_listing"),
+  );
   renderCustomProviderSurfaces(provider, form);
   renderCustomProviderMediaOperations(provider, form);
   renderCustomProviderCacheAffinity(provider, form);
@@ -32090,12 +32182,12 @@ function restoreCustomProviderFormDraft(body, draft) {
  * (top-left of the body, where the first control sits) and nowhere near each
  * other. `tests/api/test_admin_custom_cards_jsdom.py` asserts the distance in
  * the rendered body. */
-function buildCustomProviderOverlayBody(provider) {
+function buildCustomProviderOverlayBody(provider, prefill = null) {
   const body = document.createElement("section");
   body.className = "pv-detail cp-detail";
 
   if (!provider) {
-    body.appendChild(buildCustomProviderSettingsForm(null));
+    body.appendChild(buildCustomProviderSettingsForm(null, prefill));
     return body;
   }
 
@@ -32782,12 +32874,37 @@ async function submitCustomProviderForm(event, provider, form) {
       media_encodings: customProviderMediaEncodingsValue(form),
       cache_affinity: customProviderCacheAffinityValue(form),
     };
+    const catalogFields = {};
+    const bucketInput = form.querySelector("#cpModelsDevBucket");
+    const litellmInput = form.querySelector("#cpLitellmProvider");
+    const modeSelect = form.querySelector("#cpDiscoveryMode");
+    const bucketValue = bucketInput ? bucketInput.value.trim() : "";
+    const litellmValue = litellmInput ? litellmInput.value.trim() : "";
+    const modeValue = modeSelect ? modeSelect.value.trim() : "";
+    const storedBucket = provider && provider.models_dev_bucket ? provider.models_dev_bucket : "";
+    const storedLitellm = provider && provider.litellm_provider ? provider.litellm_provider : "";
+    const storedMode = provider && provider.discovery_mode ? provider.discovery_mode : "live_listing";
+    // Keep POST/PATCH payloads 100% byte-identical when catalog fields are
+    // left blank / default, while still sending explicit clears when editing.
+    if (bucketValue || (editingId && storedBucket)) {
+      catalogFields.models_dev_bucket = bucketValue;
+    }
+    if (litellmValue || (editingId && storedLitellm)) {
+      catalogFields.litellm_provider = litellmValue;
+    }
+    if (
+      (modeValue && modeValue !== "live_listing") ||
+      (editingId && storedMode !== "live_listing" && modeValue !== storedMode)
+    ) {
+      catalogFields.discovery_mode = modeValue || "live_listing";
+    }
     if (editingId) {
       await api(`/admin/api/custom-providers/${editingId}`, {
         method: "PATCH",
         body: JSON.stringify({
           ...fields,
           ...affinityNames,
+          ...catalogFields,
         }),
       });
       showMessage(`Updated ${editingId}.`, "ok");
@@ -32805,6 +32922,7 @@ async function submitCustomProviderForm(event, provider, form) {
           media_encodings: fields.media_encodings,
           cache_affinity: fields.cache_affinity,
           ...affinityNames,
+          ...catalogFields,
         }),
       });
       const discovery = result.discovery || {};
@@ -32865,6 +32983,218 @@ async function submitCustomProviderForm(event, provider, form) {
 byId("addCustomProviderButton").addEventListener("click", () =>
   openCustomProviderOverlay(null, byId("addCustomProviderButton")),
 );
+
+/* --------------------------------------------------------------------- */
+/* Keyless catalog directory browser (PR-D6)                             */
+/* --------------------------------------------------------------------- */
+
+function openCatalogDirectoryModal() {
+  const modal = byId("catalogDirectoryModal");
+  if (!modal) return;
+  if (modal.hidden) {
+    modal.hidden = false;
+    lockBackgroundScroll();
+  }
+  const search = byId("catalogDirectorySearch");
+  if (search) search.focus();
+  loadCatalogDirectory();
+}
+
+function closeCatalogDirectoryModal({ returnFocus = true } = {}) {
+  const modal = byId("catalogDirectoryModal");
+  if (!modal || modal.hidden) return;
+  if (state.catalogDirectorySearchTimer !== null) {
+    window.clearTimeout(state.catalogDirectorySearchTimer);
+    state.catalogDirectorySearchTimer = null;
+  }
+  modal.hidden = true;
+  unlockBackgroundScroll();
+  if (returnFocus) {
+    const opener = byId("browseCatalogButton");
+    if (opener) opener.focus();
+  }
+}
+
+function catalogCountText(entry) {
+  const total = Number(entry.model_count || 0).toLocaleString();
+  const media = Number(entry.media_count || 0);
+  if (media > 0) {
+    return `${total} models · ${media.toLocaleString()} media`;
+  }
+  return `${total} models`;
+}
+
+function renderCatalogDirectoryRows(payload) {
+  const list = byId("catalogDirectoryList");
+  const status = byId("catalogDirectoryStatus");
+  if (!list || !status) return;
+  list.textContent = "";
+
+  const available = payload && payload.sources_available ? payload.sources_available : {};
+  const missingSources = [];
+  if (available.models_dev === false) missingSources.push("models.dev");
+  if (available.litellm === false) missingSources.push("LiteLLM");
+
+  const providers = Array.isArray(payload && payload.providers) ? payload.providers : [];
+  const total = Number(payload && payload.total !== undefined ? payload.total : providers.length);
+  const statusParts = [`${total.toLocaleString()} catalog provider${total === 1 ? "" : "s"}`];
+  if (missingSources.length > 0) {
+    statusParts.push(`Cache unavailable locally: ${missingSources.join(", ")}`);
+  }
+  status.textContent = statusParts.join(" · ");
+
+  if (providers.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "catalog-dir-empty";
+    empty.textContent =
+      missingSources.length === 2
+        ? "No cached catalog files are available locally yet."
+        : "No catalog providers match your current filters.";
+    list.appendChild(empty);
+    return;
+  }
+
+  providers.forEach((entry) => {
+    const row = document.createElement("div");
+    row.className = "catalog-dir-row";
+
+    const main = document.createElement("div");
+    main.className = "catalog-dir-main";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "catalog-dir-title-row";
+
+    const name = document.createElement("strong");
+    name.className = "catalog-dir-name";
+    name.textContent = entry.name || entry.id;
+    titleRow.appendChild(name);
+
+    if (entry.id && entry.name && entry.name !== entry.id) {
+      const idEl = document.createElement("code");
+      idEl.className = "catalog-dir-id";
+      idEl.textContent = entry.id;
+      titleRow.appendChild(idEl);
+    }
+
+    const badge = document.createElement("span");
+    const isModelsDev = entry.source === "models_dev";
+    badge.className = isModelsDev
+      ? "catalog-dir-badge catalog-dir-badge-models-dev"
+      : "catalog-dir-badge catalog-dir-badge-litellm";
+    badge.textContent = isModelsDev ? "models.dev" : "LiteLLM";
+    titleRow.appendChild(badge);
+    main.appendChild(titleRow);
+
+    const meta = document.createElement("div");
+    meta.className = "catalog-dir-meta";
+    const metaParts = [catalogCountText(entry)];
+    if (entry.modes_summary) {
+      metaParts.push(entry.modes_summary);
+    }
+    meta.textContent = metaParts.join(" · ");
+    main.appendChild(meta);
+
+    if (entry.base_url) {
+      const urlEl = document.createElement("div");
+      urlEl.className = "catalog-dir-url";
+      urlEl.textContent = entry.base_url;
+      main.appendChild(urlEl);
+    }
+
+    const prefillBtn = document.createElement("button");
+    prefillBtn.className = "secondary-button catalog-dir-prefill";
+    prefillBtn.type = "button";
+    prefillBtn.textContent = "Prefill";
+    prefillBtn.addEventListener("click", () => {
+      closeCatalogDirectoryModal({ returnFocus: false });
+      openCustomProviderOverlay(null, byId("addCustomProviderButton"), {
+        display_name: entry.name || entry.id || "",
+        base_url: entry.base_url || "",
+        models_dev_bucket: entry.models_dev_bucket || "",
+        litellm_provider: entry.litellm_provider || "",
+        discovery_mode: entry.discovery_mode || entry.source || "live_listing",
+      });
+    });
+
+    row.append(main, prefillBtn);
+    list.appendChild(row);
+  });
+}
+
+async function loadCatalogDirectory() {
+  const status = byId("catalogDirectoryStatus");
+  const list = byId("catalogDirectoryList");
+  const search = byId("catalogDirectorySearch");
+  const mediaOnly = byId("catalogDirectoryMediaOnly");
+  if (!status || !list) return;
+
+  const loadId = ++state.catalogDirectoryLoadId;
+  const params = new URLSearchParams();
+  const q = search ? search.value.trim() : "";
+  if (q) params.set("q", q);
+  if (state.catalogDirectorySource && state.catalogDirectorySource !== "all") {
+    params.set("source", state.catalogDirectorySource);
+  }
+  if (mediaOnly && mediaOnly.checked) {
+    params.set("media_only", "true");
+  }
+  status.textContent = "Loading catalog directory…";
+  try {
+    const query = params.toString();
+    const payload = await api(
+      query ? `/admin/api/catalog-directory?${query}` : "/admin/api/catalog-directory",
+    );
+    if (loadId !== state.catalogDirectoryLoadId) return;
+    renderCatalogDirectoryRows(payload);
+  } catch (error) {
+    if (loadId !== state.catalogDirectoryLoadId) return;
+    list.textContent = "";
+    status.textContent = `Could not load catalog directory: ${error.message}`;
+  }
+}
+
+function initCatalogDirectoryDialog() {
+  const opener = byId("browseCatalogButton");
+  const modal = byId("catalogDirectoryModal");
+  const closeBtn = byId("catalogDirectoryClose");
+  const search = byId("catalogDirectorySearch");
+  const mediaOnly = byId("catalogDirectoryMediaOnly");
+  const pillsWrap = byId("catalogDirectoryPills");
+  if (!opener || !modal || !closeBtn) return;
+
+  opener.addEventListener("click", openCatalogDirectoryModal);
+  closeBtn.addEventListener("click", () => closeCatalogDirectoryModal());
+  dialogKit({ modal, close: () => closeCatalogDirectoryModal() });
+
+  if (search) {
+    search.addEventListener("input", () => {
+      if (state.catalogDirectorySearchTimer !== null) {
+        window.clearTimeout(state.catalogDirectorySearchTimer);
+      }
+      state.catalogDirectorySearchTimer = window.setTimeout(() => {
+        state.catalogDirectorySearchTimer = null;
+        loadCatalogDirectory();
+      }, 150);
+    });
+  }
+  if (mediaOnly) {
+    mediaOnly.addEventListener("change", () => loadCatalogDirectory());
+  }
+  if (pillsWrap) {
+    pillsWrap.querySelectorAll("[data-catalog-source]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextSource = btn.dataset.catalogSource || "all";
+        state.catalogDirectorySource = nextSource;
+        pillsWrap.querySelectorAll("[data-catalog-source]").forEach((pill) => {
+          const active = pill === btn;
+          pill.classList.toggle("catalog-dir-pill-active", active);
+          pill.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        loadCatalogDirectory();
+      });
+    });
+  }
+}
 
 /* --------------------------------------------------------------------- */
 /* Version / self-update                                                 */
@@ -48913,6 +49243,7 @@ const DASHBOARD_DIALOG_IDS = [
   "rcTunnelModal",
   "mcpModeDiffModal",
   "skillPlanModal",
+  "catalogDirectoryModal",
 ];
 
 /* Everything Tab may reach inside an open dialog, in document order.
@@ -49444,6 +49775,7 @@ dialogKit({ modal: byId("providerDetailModal"), close: closeProviderDetail });
 byId("rcTunnelClose").addEventListener("click", closeRcTunnelOverlay);
 dialogKit({ modal: byId("rcTunnelModal"), close: closeRcTunnelOverlay });
 initMcpModeAndSkillDialogs();
+initCatalogDirectoryDialog();
 byId("reqRawExportToggle").addEventListener("click", toggleRawExportPanel);
 byId("reqRawExportDownload").addEventListener("click", () => {
   runRawRequestExport();

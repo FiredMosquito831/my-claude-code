@@ -414,6 +414,16 @@ IMPORT_EXCEPTIONS: dict[tuple[str, str], str] = {
     ),
     (
         "my_claude_code.api.admin_custom_routes",
+        "my_claude_code.providers.runtime.discovery",
+    ): (
+        "Owner: admin dashboard keyless catalog directory browser (PR-D6). "
+        "Reason: GET /admin/api/catalog-directory reads cached offline "
+        "models.dev and LiteLLM directory summaries through the single "
+        "discovery helper rather than duplicating cache readers in api/. "
+        "Read-only, zero outbound network, loopback admin only."
+    ),
+    (
+        "my_claude_code.api.admin_custom_routes",
         "my_claude_code.providers.runtime.rotating",
     ): (
         "Owner: admin dashboard custom provider key health API. "
