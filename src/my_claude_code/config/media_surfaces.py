@@ -80,6 +80,18 @@ MEDIA_SHAPE_OPENAI_AUDIO_GEN = "openai_audio_gen"
 MEDIA_SHAPE_OPENROUTER_AUDIO_GEN = "openrouter_audio_gen"
 MEDIA_SHAPE_ELEVENLABS_SFX = "elevenlabs_sfx"
 MEDIA_SHAPE_MINIMAX_MUSIC = "minimax_music"
+#: 8.107.0: Wave 2-4 declarative external media protocol drivers.
+MEDIA_SHAPE_FAL_QUEUE = "fal_queue"
+MEDIA_SHAPE_REPLICATE_PREDICTIONS = "replicate_predictions"
+MEDIA_SHAPE_RUNWAY_TASKS = "runway_tasks"
+MEDIA_SHAPE_KLING_TASKS = "kling_tasks"
+MEDIA_SHAPE_LUMA_GENERATIONS = "luma_generations"
+MEDIA_SHAPE_MINIMAX_MEDIA = "minimax_media"
+MEDIA_SHAPE_ELEVENLABS_AUDIO = "elevenlabs_audio"
+MEDIA_SHAPE_DEEPGRAM_AUDIO = "deepgram_audio"
+MEDIA_SHAPE_ASSEMBLYAI_TRANSCRIPTS = "assemblyai_transcripts"
+MEDIA_SHAPE_STABILITY_AUDIO = "stability_audio"
+MEDIA_SHAPE_CUSTOM_ASYNC_JSON = "custom_async_json"
 
 #: A surface whose host documents a JSON body only (``MediaSurface.encoding``).
 MEDIA_ENCODING_JSON = "json"
@@ -126,6 +138,17 @@ MEDIA_SHAPES: tuple[str, ...] = (
     MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
     MEDIA_SHAPE_ELEVENLABS_SFX,
     MEDIA_SHAPE_MINIMAX_MUSIC,
+    MEDIA_SHAPE_FAL_QUEUE,
+    MEDIA_SHAPE_REPLICATE_PREDICTIONS,
+    MEDIA_SHAPE_RUNWAY_TASKS,
+    MEDIA_SHAPE_KLING_TASKS,
+    MEDIA_SHAPE_LUMA_GENERATIONS,
+    MEDIA_SHAPE_MINIMAX_MEDIA,
+    MEDIA_SHAPE_ELEVENLABS_AUDIO,
+    MEDIA_SHAPE_DEEPGRAM_AUDIO,
+    MEDIA_SHAPE_ASSEMBLYAI_TRANSCRIPTS,
+    MEDIA_SHAPE_STABILITY_AUDIO,
+    MEDIA_SHAPE_CUSTOM_ASYNC_JSON,
 )
 
 #: The header Gemini's native API reads the key from (instead of Bearer).
@@ -696,6 +719,264 @@ def minimax_music_surface() -> MediaSurface:
         path="music_generation",
         encoding=MEDIA_ENCODING_JSON,
     )
+
+
+def fal_queue_surfaces() -> tuple[MediaSurface, ...]:
+    """fal.ai async queue surfaces (``POST /{model}`` + status/response poll)."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_IMAGE_GENERATE,
+            shape=MEDIA_SHAPE_FAL_QUEUE,
+            path="{model}",
+            encoding=MEDIA_ENCODING_JSON,
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_FAL_QUEUE,
+            path="{model}",
+            encoding=MEDIA_ENCODING_JSON,
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_FAL_QUEUE,
+            path="requests/{id}/status",
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CONTENT,
+            shape=MEDIA_SHAPE_FAL_QUEUE,
+            path="requests/{id}",
+            auth_header="Authorization",
+        ),
+    )
+
+
+def replicate_prediction_surfaces() -> tuple[MediaSurface, ...]:
+    """Replicate async predictions surfaces (``POST /v1/predictions`` + poll)."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_IMAGE_GENERATE,
+            shape=MEDIA_SHAPE_REPLICATE_PREDICTIONS,
+            path="v1/predictions",
+            encoding=MEDIA_ENCODING_JSON,
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_REPLICATE_PREDICTIONS,
+            path="v1/predictions",
+            encoding=MEDIA_ENCODING_JSON,
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_REPLICATE_PREDICTIONS,
+            path="v1/predictions/{id}",
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_DELETE,
+            shape=MEDIA_SHAPE_REPLICATE_PREDICTIONS,
+            path="v1/predictions/{id}/cancel",
+            auth_header="Authorization",
+        ),
+    )
+
+
+def runway_task_surfaces(
+    *, create_path: str = "v1/image_to_video"
+) -> tuple[MediaSurface, ...]:
+    """Runway async task surfaces (``POST /v1/*_to_video`` + ``GET /v1/tasks/{id}``)."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_RUNWAY_TASKS,
+            path=create_path,
+            encoding=MEDIA_ENCODING_JSON,
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_RUNWAY_TASKS,
+            path="v1/tasks/{id}",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_DELETE,
+            shape=MEDIA_SHAPE_RUNWAY_TASKS,
+            path="v1/tasks/{id}",
+        ),
+    )
+
+
+def kling_task_surfaces(
+    *, create_path: str = "v1/videos/text2video"
+) -> tuple[MediaSurface, ...]:
+    """Kling AI async video task surfaces with pure-stdlib HS256 JWT auth."""
+
+    retrieve_path = f"{create_path.rstrip('/')}/{{id}}"
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_KLING_TASKS,
+            path=create_path,
+            encoding=MEDIA_ENCODING_JSON,
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_KLING_TASKS,
+            path=retrieve_path,
+        ),
+    )
+
+
+def luma_generation_surfaces() -> tuple[MediaSurface, ...]:
+    """Luma Dream Machine async generation surfaces."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_LUMA_GENERATIONS,
+            path="dream-machine/v1/generations",
+            encoding=MEDIA_ENCODING_JSON,
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_LUMA_GENERATIONS,
+            path="dream-machine/v1/generations/{id}",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_DELETE,
+            shape=MEDIA_SHAPE_LUMA_GENERATIONS,
+            path="dream-machine/v1/generations/{id}",
+        ),
+    )
+
+
+def minimax_media_surfaces() -> tuple[MediaSurface, ...]:
+    """MiniMax async video generation surfaces (``?task_id={id}`` poll)."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_MINIMAX_MEDIA,
+            path="v1/video_generation",
+            encoding=MEDIA_ENCODING_JSON,
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_MINIMAX_MEDIA,
+            path="v1/query/video_generation?task_id={id}",
+        ),
+    )
+
+
+def elevenlabs_audio_surfaces() -> tuple[MediaSurface, ...]:
+    """ElevenLabs sync binary TTS surface (``POST /v1/text-to-speech/{voice_id}``)."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_SPEECH,
+            shape=MEDIA_SHAPE_ELEVENLABS_AUDIO,
+            path="v1/text-to-speech/{voice_id}",
+            encoding=MEDIA_ENCODING_JSON,
+            auth_header="xi-api-key",
+        ),
+    )
+
+
+def deepgram_audio_surfaces() -> tuple[MediaSurface, ...]:
+    """Deepgram sync ASR (``POST /v1/listen``) and TTS (``POST /v1/speak``) surfaces."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_TRANSCRIBE,
+            shape=MEDIA_SHAPE_DEEPGRAM_AUDIO,
+            path="v1/listen",
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_SPEECH,
+            shape=MEDIA_SHAPE_DEEPGRAM_AUDIO,
+            path="v1/speak",
+            encoding=MEDIA_ENCODING_JSON,
+            auth_header="Authorization",
+        ),
+    )
+
+
+def assemblyai_transcript_surfaces() -> tuple[MediaSurface, ...]:
+    """AssemblyAI async transcript surfaces (``POST /v2/transcript`` + poll)."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_TRANSCRIBE,
+            shape=MEDIA_SHAPE_ASSEMBLYAI_TRANSCRIPTS,
+            path="v2/transcript",
+            encoding=MEDIA_ENCODING_JSON,
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_ASSEMBLYAI_TRANSCRIPTS,
+            path="v2/transcript/{id}",
+            auth_header="Authorization",
+        ),
+    )
+
+
+def stability_audio_surfaces() -> tuple[MediaSurface, ...]:
+    """Stability multipart generation surface (``POST /v2beta/stable-image/generate/core``)."""
+
+    return (
+        MediaSurface(
+            operation=MEDIA_OPERATION_IMAGE_GENERATE,
+            shape=MEDIA_SHAPE_STABILITY_AUDIO,
+            path="v2beta/stable-image/generate/core",
+            encoding=MEDIA_ENCODING_MULTIPART,
+        ),
+    )
+
+
+def custom_async_json_surfaces(
+    *,
+    create_path: str = "jobs",
+    retrieve_path: str = "jobs/{id}",
+    content_path: str | None = None,
+    auth_header: str | None = None,
+    renames: tuple[tuple[str, str], ...] = (),
+) -> tuple[MediaSurface, ...]:
+    """Declarative custom async JSON job surfaces (zero ``eval``/``exec``)."""
+
+    surfaces = [
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_CUSTOM_ASYNC_JSON,
+            path=create_path,
+            encoding=MEDIA_ENCODING_JSON,
+            auth_header=auth_header,
+            renames=renames,
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_CUSTOM_ASYNC_JSON,
+            path=retrieve_path,
+            auth_header=auth_header,
+        ),
+    ]
+    if content_path is not None:
+        surfaces.append(
+            MediaSurface(
+                operation=MEDIA_OPERATION_VIDEO_CONTENT,
+                shape=MEDIA_SHAPE_CUSTOM_ASYNC_JSON,
+                path=content_path,
+                auth_header=auth_header,
+            )
+        )
+    return tuple(surfaces)
 
 
 def gemini_ocr_surface() -> MediaSurface:

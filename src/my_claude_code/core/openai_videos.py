@@ -17,7 +17,7 @@ on a few hundred bytes of JSON.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,10 +68,18 @@ STATUS_COMPLETED = "completed"
 STATUS_FAILED = "failed"
 
 
-def normalise_status(raw: str) -> str:
+def normalise_status(
+    raw: str,
+    status_map: Sequence[tuple[str, str]] = (),
+) -> str:
     """The OpenAI status for a host's word; an unknown word is returned as-is."""
 
-    return _STATUS.get(raw.strip().lower(), raw)
+    key = raw.strip().lower()
+    if status_map:
+        for vendor_word, canonical in status_map:
+            if vendor_word.strip().lower() == key:
+                return canonical
+    return _STATUS.get(key, raw)
 
 
 @dataclass(frozen=True, slots=True)
