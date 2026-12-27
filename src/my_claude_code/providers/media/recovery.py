@@ -30,6 +30,7 @@ from my_claude_code.config.media_overrides import (
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_ENCODING_MULTIPART,
+    MEDIA_SHAPE_GEMINI_PREDICT_IMAGE,
     MediaSurface,
     fallback_operation_for,
     surface_key,
@@ -41,6 +42,7 @@ from my_claude_code.providers.recovery import (
     FACT_MEDIA_PARAM_ENUM,
     FACT_MEDIA_PARAM_REFUSED,
     PROVIDER_WIDE_MODEL_ID,
+    SOURCE_OBSERVATION,
     SOURCE_REJECTION,
     learned_fact_store,
 )
@@ -192,6 +194,8 @@ def _sent_fields(body: Mapping[str, Any], uploads: tuple[MediaUpload, ...]) -> s
 
 def _surface_supports_request(surface: MediaSurface, request: MediaRequest) -> bool:
     if request.stream and not surface.stream:
+        return False
+    if surface.shape == MEDIA_SHAPE_GEMINI_PREDICT_IMAGE and request.uploads:
         return False
     if (
         request.uploads
@@ -700,12 +704,35 @@ def persist_media_recovery_facts(
         )
     if switched_endpoint:
         key = surface_key(active_surface)
+        now = datetime.now(UTC)
+        merged: list[str] = []
+        for existing in store.all_facts():
+            if _is_fact_stale(existing, now):
+                continue
+            if (
+                existing.provider_id.casefold() == provider_id.casefold()
+                and existing.model_id.casefold() == model_id.casefold()
+                and existing.fact_kind == FACT_MEDIA_ENDPOINT_SURFACE
+                and existing.detail == operation
+            ):
+                if isinstance(existing.value, str) and existing.value.strip():
+                    merged.append(existing.value.strip())
+                elif isinstance(existing.value, Sequence) and not isinstance(
+                    existing.value, bytes | bytearray
+                ):
+                    merged.extend(
+                        entry.strip()
+                        for entry in existing.value
+                        if isinstance(entry, str) and entry.strip()
+                    )
+        merged.append(key)
+        merged_unique = list(dict.fromkeys(merged))
         store.record(
             provider_id,
             model_id,
             FACT_MEDIA_ENDPOINT_SURFACE,
-            [key],
-            source=SOURCE_REJECTION,
+            merged_unique,
+            source=SOURCE_OBSERVATION,
             detail=operation,
             evidence=f"recovered to {key}",
         )

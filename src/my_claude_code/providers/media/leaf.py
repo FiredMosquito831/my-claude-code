@@ -37,7 +37,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from my_claude_code.application.media.endpoint_ladder import ResolvedMediaEndpointLadder
+from my_claude_code.application.media.endpoint_ladder import (
+    MediaEndpointCandidate,
+    ResolvedMediaEndpointLadder,
+)
 from my_claude_code.application.media.ports import MediaProviderPort
 from my_claude_code.application.media.request import (
     MediaAttempt,
@@ -188,6 +191,26 @@ def _surface_serves(surface: MediaSurface, request: MediaRequest) -> bool:
     return True
 
 
+def _first_servable_candidate(
+    ladder: ResolvedMediaEndpointLadder,
+    request: MediaRequest,
+) -> MediaEndpointCandidate | None:
+    """First ladder candidate (starting at ``winner``) that can serve ``request``."""
+
+    ordered = (
+        (
+            ladder.winner,
+            *(c for c in ladder.candidates if c is not ladder.winner),
+        )
+        if ladder.winner is not None
+        else ladder.candidates
+    )
+    for candidate in ordered:
+        if _surface_serves(candidate.surface, request):
+            return candidate
+    return None
+
+
 def surfaces_serve(surfaces: tuple[MediaSurface, ...], request: MediaRequest) -> bool:
     """Whether a provider declaring ``surfaces`` can serve ``request`` at all.
 
@@ -310,9 +333,13 @@ class MediaLeaf:
     ) -> MediaSurface | None:
         if self._endpoint_ladder is not None and model_ref:
             ladder = self._endpoint_ladder(model_ref, request.operation, self._surfaces)
-            if ladder.winner is not None:
-                return ladder.winner.surface
+            servable = _first_servable_candidate(ladder, request)
+            if servable is not None:
+                return servable.surface
         candidates = effective_surfaces_for(self._surfaces, request.operation)
+        for candidate in candidates:
+            if _surface_serves(candidate, request):
+                return candidate
         return candidates[0] if candidates else None
 
     def supports(self, request: MediaRequest) -> bool:
@@ -505,21 +532,38 @@ class MediaLeaf:
             if self._endpoint_ladder is not None and attempt.resolved.provider_model_ref
             else None
         )
-        if ladder is not None and ladder.winner is not None:
-            active_candidate = ladder.winner
-            active_surface: MediaSurface | None = active_candidate.surface
-            surface_source = active_candidate.source
-            is_pinned = (
-                active_candidate.source == "operator"
-                and active_candidate.detail == "pinned"
-            )
-        else:
-            candidates = effective_surfaces_for(
-                self._surfaces, attempt.request.operation
-            )
-            active_surface = candidates[0] if candidates else None
-            surface_source = "provider_default"
-            is_pinned = False
+        candidates = effective_surfaces_for(self._surfaces, attempt.request.operation)
+        active_surface: MediaSurface | None = None
+        surface_source = "provider_default"
+        is_pinned = False
+        if ladder is not None and (ladder.winner is not None or ladder.candidates):
+            active_candidate = _first_servable_candidate(ladder, attempt.request)
+            if active_candidate is not None:
+                active_surface = active_candidate.surface
+                surface_source = active_candidate.source
+                is_pinned = (
+                    active_candidate.source == "operator"
+                    and active_candidate.detail == "pinned"
+                )
+        if active_surface is None:
+            for candidate in candidates:
+                if _surface_serves(candidate, attempt.request):
+                    active_surface = candidate
+                    surface_source = "provider_default"
+                    is_pinned = False
+                    break
+        if active_surface is None:
+            if ladder is not None and ladder.winner is not None:
+                active_surface = ladder.winner.surface
+                surface_source = ladder.winner.source
+                is_pinned = (
+                    ladder.winner.source == "operator"
+                    and ladder.winner.detail == "pinned"
+                )
+            else:
+                active_surface = candidates[0] if candidates else None
+                surface_source = "provider_default"
+                is_pinned = False
         if active_surface is None:  # pragma: no cover - the gate runs first
             raise RuntimeError(
                 f"{self._provider_id} declares no {attempt.request.operation} surface"

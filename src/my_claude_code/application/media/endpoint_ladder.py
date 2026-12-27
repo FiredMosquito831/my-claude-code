@@ -131,7 +131,9 @@ def _fact_attr_or_key(fact: object, name: str, default: Any = None) -> Any:
     return getattr(fact, name, default)
 
 
-def _is_fact_stale(fact: object, now: datetime) -> bool:
+def is_fact_stale(fact: object, now: datetime) -> bool:
+    """Return whether a learned fact row or object is retired or stale."""
+
     if isinstance(fact, Mapping):
         return bool(fact.get("retired")) or bool(fact.get("stale"))
     if bool(getattr(fact, "retired", False)):
@@ -140,6 +142,9 @@ def _is_fact_stale(fact: object, now: datetime) -> bool:
     if callable(checker):
         return bool(checker(now))
     return False
+
+
+_is_fact_stale = is_fact_stale
 
 
 def _string_list(value: object) -> tuple[str, ...]:
@@ -395,5 +400,6 @@ __all__ = [
     "MeasuredMediaEndpointSet",
     "MediaEndpointCandidate",
     "ResolvedMediaEndpointLadder",
+    "is_fact_stale",
     "resolve_media_endpoint_ladder",
 ]

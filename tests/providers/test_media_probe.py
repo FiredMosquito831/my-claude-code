@@ -346,3 +346,127 @@ def test_probe_closes_200_without_streaming_and_never_records_internal_sentinel(
     assert outcome.status == "ignored"
     assert stream_read is False
     assert all(PROBE_SENTINEL_PARAM not in f.detail for f in outcome.facts)
+
+
+def test_probe_does_not_demote_surfaces_on_404_model_not_found() -> None:
+    """M-08: 404 model_not_found stops probing without recording FACT_MEDIA_ENDPOINT_REFUSED."""
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "code": "model_not_found",
+                    "message": "model 'typo' not found",
+                }
+            },
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await probe_media_operation_dialect(
+                "https://gateway.example/v1",
+                "sk-test-1234567890",
+                "typo",
+                MEDIA_OPERATION_VIDEO_CREATE,
+                (video_surfaces()[0], gemini_veo_lro_surfaces()[0]),
+                client=client,
+            )
+
+    outcome = asyncio.run(run())
+    assert outcome.refused_surfaces == ()
+    assert not any(f.fact_kind == FACT_MEDIA_ENDPOINT_REFUSED for f in outcome.facts)
+    assert len(seen_paths) == 1
+    assert outcome.status == "unknown"
+
+
+def test_probe_per_field_sentinels_uncover_all_fields_against_fail_fast_validator() -> (
+    None
+):
+    """M-24: per-field sentinel probes catch >1 refused field and never send core inputs."""
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        # Fail-fast validator: stops at the first invalid field it sees.
+        if "size" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"param": "size", "message": "size is not supported"}},
+            )
+        if "aspect_ratio" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "param": "aspect_ratio",
+                        "message": "aspect_ratio must be one of 1:1, 16:9",
+                    }
+                },
+            )
+        if "response_format" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "param": "response_format",
+                        "message": "response_format is not supported",
+                    }
+                },
+            )
+        return httpx.Response(
+            400,
+            json={"error": {"param": "prompt", "message": "prompt is required"}},
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await probe_media_operation_dialect(
+                "https://img.example/v1",
+                "sk-test-1234567890",
+                "m1",
+                MEDIA_OPERATION_IMAGE_GENERATE,
+                (image_generation_surface(),),
+                client=client,
+            )
+
+    outcome = asyncio.run(run())
+    assert "size" in outcome.refused_params
+    assert "response_format" in outcome.refused_params
+    assert dict(outcome.param_enums) == {"aspect_ratio": ("1:1", "16:9")}
+    # Never send core billable inputs during probing.
+    for body in seen_bodies:
+        assert not ({"prompt", "input", "file", "document"} & set(body))
+
+
+def test_probe_chat_wrapped_surface_reports_reachability_only() -> None:
+    """M-24: empty chat body must not claim per-model image generation support."""
+    from my_claude_code.config.media_surfaces import (
+        openrouter_image_generation_surface,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400, json={"error": {"message": "messages must be non-empty"}}
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await probe_media_operation_dialect(
+                "https://or.example/v1",
+                "sk-test-1234567890",
+                "text-only-model",
+                MEDIA_OPERATION_IMAGE_GENERATE,
+                (openrouter_image_generation_surface(),),
+                client=client,
+            )
+
+    outcome = asyncio.run(run())
+    assert outcome.confirmed_surfaces == ()
+    assert not any(f.fact_kind == FACT_MEDIA_ENDPOINT_SURFACE for f in outcome.facts)
+    assert outcome.status == "unknown"
+    assert "reachable" in outcome.detail
+    assert "not verified" in outcome.detail

@@ -286,25 +286,25 @@ def test_surfaces_fallback_learned_facts_and_operator_overrides() -> None:
     learned = [
         {
             "fact_kind": FACT_MEDIA_PARAM_REQUIRED,
-            "detail": "image_generate:mode",
+            "detail": "image_edit:mode",
             "last_confirmed_at": "2026-11-26T00:00:00Z",
             "stale": False,
         },
         {
             "fact_kind": FACT_MEDIA_PARAM_REFUSED,
-            "detail": "image_generate:response_format",
+            "detail": "image_edit:response_format",
             "last_confirmed_at": "2026-11-27T00:00:00Z",
             "stale": False,
         },
         {
             "fact_kind": FACT_MEDIA_PARAM_REFUSED,
-            "detail": "image_generate:stale_param",
+            "detail": "image_edit:stale_param",
             "last_confirmed_at": "2026-11-01T00:00:00Z",
             "stale": True,
         },
         {
             "fact_kind": FACT_MEDIA_PARAM_ENUM,
-            "detail": "image_generate:size",
+            "detail": "image_edit:size",
             "value": ["1024x1024", "1536x1024"],
             "stale": False,
         },
@@ -345,3 +345,124 @@ def test_malformed_published_row_is_ignored_safely() -> None:
         ),
     )
     assert profile.operations == frozenset({MEDIA_OPERATION_IMAGE_GENERATE})
+
+
+def test_param_facts_scoped_by_operation_and_respect_retired_and_timestamps() -> None:
+    """M-09: op prefix isolates facts; retired/expired ignored; newest enum wins."""
+    from datetime import UTC, datetime, timedelta
+
+    from my_claude_code.providers.recovery import SOURCE_REJECTION, LearnedFact
+
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    expired_iso = (now - timedelta(days=90)).isoformat().replace("+00:00", "Z")
+    fresh_old_iso = (now - timedelta(days=5)).isoformat().replace("+00:00", "Z")
+    fresh_new_iso = (now - timedelta(days=1)).isoformat().replace("+00:00", "Z")
+
+    learned = [
+        # video_create facts must NOT leak into image_generate
+        {
+            "fact_kind": FACT_MEDIA_PARAM_ENUM,
+            "detail": "video_create:size",
+            "value": ["720p", "1080p"],
+            "last_confirmed_at": fresh_new_iso,
+            "stale": False,
+        },
+        {
+            "fact_kind": FACT_MEDIA_PARAM_REFUSED,
+            "detail": "video_create:size",
+            "last_confirmed_at": fresh_new_iso,
+            "stale": False,
+        },
+        # Newest enum wins even when older row appears later in sequence
+        {
+            "fact_kind": FACT_MEDIA_PARAM_ENUM,
+            "detail": "image_generate:size",
+            "value": ["1024x1024", "1536x1024"],
+            "last_confirmed_at": fresh_new_iso,
+            "stale": False,
+        },
+        {
+            "fact_kind": FACT_MEDIA_PARAM_ENUM,
+            "detail": "image_generate:size",
+            "value": ["512x512"],
+            "last_confirmed_at": fresh_old_iso,
+            "stale": False,
+        },
+        # retired=True mapping row ignored
+        {
+            "fact_kind": FACT_MEDIA_PARAM_REQUIRED,
+            "detail": "image_generate:retired_param",
+            "last_confirmed_at": fresh_new_iso,
+            "retired": True,
+        },
+        # Legacy unprefixed fact still applies
+        {
+            "fact_kind": FACT_MEDIA_PARAM_REQUIRED,
+            "detail": "legacy_field",
+            "last_confirmed_at": fresh_new_iso,
+            "stale": False,
+        },
+        # Expired LearnedFact object (is_stale(now) == True) ignored
+        LearnedFact(
+            provider_id="p",
+            model_id="m",
+            fact_kind=FACT_MEDIA_PARAM_REFUSED,
+            value=True,
+            learned_at=expired_iso,
+            last_confirmed_at=expired_iso,
+            source=SOURCE_REJECTION,
+            detail="image_generate:expired_obj",
+        ),
+        # Retired LearnedFact object ignored
+        LearnedFact(
+            provider_id="p",
+            model_id="m",
+            fact_kind=FACT_MEDIA_PARAM_REQUIRED,
+            value=True,
+            learned_at=fresh_new_iso,
+            last_confirmed_at=fresh_new_iso,
+            source=SOURCE_REJECTION,
+            detail="image_generate:retired_obj",
+            retired=True,
+        ),
+    ]
+
+    img_profile = resolve_media_capability_profile(
+        "p/m",
+        MediaCapabilityInputs(
+            surfaces=(image_generation_surface(), *video_surfaces()),
+            learned_facts=learned,
+        ),
+        operations=(MEDIA_OPERATION_IMAGE_GENERATE,),
+        now=now,
+    )
+    assert img_profile.accepted_sizes == ("1024x1024", "1536x1024")
+    assert img_profile.refused_params == frozenset()
+    assert img_profile.required_params == frozenset({"legacy_field"})
+
+    # Scoping solely via single-operation surface also blocks video_create:size leak.
+    img_only = resolve_media_capability_profile(
+        "p/m",
+        MediaCapabilityInputs(
+            surfaces=(image_generation_surface(),),
+            learned_facts=learned,
+        ),
+        now=now,
+    )
+    assert img_only.accepted_sizes == ("1024x1024", "1536x1024")
+    assert img_only.refused_params == frozenset()
+    assert img_only.required_params == frozenset({"legacy_field"})
+
+    # speech must NOT inherit video_create:size or image_generate:size.
+    speech_profile = resolve_media_capability_profile(
+        "p/m",
+        MediaCapabilityInputs(
+            surfaces=(speech_surface(),),
+            learned_facts=learned,
+        ),
+        operations=(MEDIA_OPERATION_SPEECH,),
+        now=now,
+    )
+    assert speech_profile.accepted_sizes is None
+    assert speech_profile.refused_params == frozenset()
+    assert speech_profile.required_params == frozenset({"legacy_field"})

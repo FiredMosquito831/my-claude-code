@@ -76,6 +76,7 @@ from .param_refusal import (
     REQUIRED,
     is_media_encoding_refusal,
     is_media_surface_shaped_failure,
+    is_model_not_found_error,
     parse_media_param_refusal,
 )
 
@@ -88,10 +89,19 @@ PROBE_SENTINEL_PARAM = "__mcc_probe_invalid_param"
 PROBE_SENTINEL_ENUM_VALUE = "__mcc_invalid_enum__"
 
 UNPROBEABLE_STATUSES: frozenset[int] = frozenset({401, 402, 403})
-_REFUSED_SURFACE_STATUSES: frozenset[int] = frozenset({404, 405, 501})
 _VALIDATION_STATUSES: frozenset[int] = frozenset({400, 415, 422})
 _MAX_PROBE_BODY_BYTES = 64 * 1024
 _MAX_EVIDENCE_CHARS = 220
+
+#: Non-passthrough chat-wrapped probes send an empty chat body, which only
+#: proves chat endpoint reachability -- never per-model image/OCR generation.
+_CHAT_REACHABILITY_ONLY_SHAPES: frozenset[str] = frozenset(
+    {
+        MEDIA_SHAPE_MISTRAL_IMAGE_TOOL,
+        MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
+        MEDIA_SHAPE_VISION_OCR_CHAT,
+    }
+)
 
 #: Operations where OpenAI SDKs default to multipart/form-data.
 _MULTIPART_CAPABLE_OPERATIONS: frozenset[str] = frozenset(
@@ -363,24 +373,36 @@ def _record_fact(
     facts_by_key[(fact.fact_kind, fact.detail)] = fact
 
 
-def _sentinel_probe_payload(
+def _sentinel_probe_payloads(
     operation: str,
     model_id: str,
     renames: tuple[tuple[str, str], ...],
-) -> tuple[dict[str, Any], set[str]]:
+) -> tuple[tuple[dict[str, Any], set[str]], ...]:
+    """Return bounded per-field validation-only sentinel payloads.
+
+    Sending one invalid optional field per request prevents fail-fast
+    validators from hiding later refused/enum fields behind field #1.
+    Never includes core inputs (``prompt``, ``input``, ``file``, ``document``).
+    """
     rename_map = dict(renames)
     candidate_fields = _OPERATION_PROBE_FIELDS.get(operation, ())
-    body: dict[str, Any] = {"model": model_id}
-    sent: set[str] = {"model"}
-    if candidate_fields:
-        for field_name in candidate_fields:
-            wire_name = rename_map.get(field_name, field_name)
-            body[wire_name] = PROBE_SENTINEL_ENUM_VALUE
-            sent.add(field_name)
-    else:
-        body[PROBE_SENTINEL_PARAM] = PROBE_SENTINEL_ENUM_VALUE
-        sent.add(PROBE_SENTINEL_PARAM)
-    return body, sent
+    if not candidate_fields:
+        return (
+            (
+                {"model": model_id, PROBE_SENTINEL_PARAM: PROBE_SENTINEL_ENUM_VALUE},
+                {"model", PROBE_SENTINEL_PARAM},
+            ),
+        )
+    payloads: list[tuple[dict[str, Any], set[str]]] = []
+    for field_name in candidate_fields:
+        wire_name = rename_map.get(field_name, field_name)
+        payloads.append(
+            (
+                {"model": model_id, wire_name: PROBE_SENTINEL_ENUM_VALUE},
+                {"model", field_name},
+            )
+        )
+    return tuple(payloads)
 
 
 async def probe_media_operation_dialect(
@@ -411,11 +433,13 @@ async def probe_media_operation_dialect(
     refused_encodings: list[str] = []
     refused_surfaces: list[str] = []
     confirmed_surfaces: list[str] = []
+    reachability_notes: list[str] = []
     required_params: list[str] = []
     refused_params: list[str] = []
     param_enums: dict[str, tuple[str, ...]] = {}
     surface_statuses: list[str] = []
     unprobeable_code: int | None = None
+    model_missing = False
     last_error = ""
 
     try:
@@ -465,9 +489,12 @@ async def probe_media_operation_dialect(
                         valid_encoding = valid_encoding or enc
                         continue
 
-                    if status_code in _REFUSED_SURFACE_STATUSES or (
-                        is_media_surface_shaped_failure(status_code, content)
-                    ):
+                    if is_model_not_found_error(status_code, content):
+                        last_error = _sanitize_evidence(content, f"HTTP {status_code}")
+                        model_missing = True
+                        break
+
+                    if is_media_surface_shaped_failure(status_code, content):
                         if skey not in refused_surfaces:
                             refused_surfaces.append(skey)
                         _record_fact(
@@ -540,61 +567,68 @@ async def probe_media_operation_dialect(
 
                     last_error = f"HTTP {status_code}"
 
-                if unprobeable_code is not None:
+                if unprobeable_code is not None or model_missing:
                     break
                 if surface_rejected or valid_encoding is None:
                     continue
 
-                # Sentinel parameter/enum validation probe (never carries prompt/input/file).
-                sentinel_body, sentinel_sent = _sentinel_probe_payload(
+                # Per-field sentinel parameter/enum validation probes (never carry
+                # core inputs like prompt/input/file/document).
+                for sentinel_body, sentinel_sent in _sentinel_probe_payloads(
                     operation, model_id, surface.renames
-                )
-                try:
-                    if valid_encoding == MEDIA_ENCODING_MULTIPART:
-                        mp_fields = [(k, str(v)) for k, v in sentinel_body.items()]
-                        status_code, content = await _send_probe(
-                            http,
-                            url,
-                            headers,
-                            multipart_body=MultipartBody.build(mp_fields, ()),
-                        )
-                    else:
-                        status_code, content = await _send_probe(
-                            http, url, headers, json_body=sentinel_body
-                        )
-                except Exception as exc:
-                    logger.debug(
-                        "Media sentinel param probe failed for {} ({}): {}",
-                        operation,
-                        skey,
-                        type(exc).__name__,
-                    )
-                    continue
-
-                if status_code in UNPROBEABLE_STATUSES:
-                    unprobeable_code = status_code
-                    break
-                if status_code < 300:
-                    surface_statuses.append("ignored")
-                elif (
-                    status_code in _VALIDATION_STATUSES
-                    and not is_media_surface_shaped_failure(status_code, content)
-                    and is_media_encoding_refusal(
-                        status_code, content, sent_encoding=valid_encoding
-                    )
-                    is None
                 ):
-                    _extract_param_feedback(
-                        status_code=status_code,
-                        content=content,
-                        operation=operation,
-                        sent_fields=sentinel_sent,
-                        renames_back=renames_back,
-                        facts_by_key=facts_by_key,
-                        required_params=required_params,
-                        refused_params=refused_params,
-                        param_enums=param_enums,
-                    )
+                    try:
+                        if valid_encoding == MEDIA_ENCODING_MULTIPART:
+                            mp_fields = [(k, str(v)) for k, v in sentinel_body.items()]
+                            status_code, content = await _send_probe(
+                                http,
+                                url,
+                                headers,
+                                multipart_body=MultipartBody.build(mp_fields, ()),
+                            )
+                        else:
+                            status_code, content = await _send_probe(
+                                http, url, headers, json_body=sentinel_body
+                            )
+                    except Exception as exc:
+                        logger.debug(
+                            "Media sentinel param probe failed for {} ({}): {}",
+                            operation,
+                            skey,
+                            type(exc).__name__,
+                        )
+                        continue
+
+                    if status_code in UNPROBEABLE_STATUSES:
+                        unprobeable_code = status_code
+                        break
+                    if is_model_not_found_error(status_code, content):
+                        last_error = _sanitize_evidence(content, f"HTTP {status_code}")
+                        model_missing = True
+                        break
+                    if status_code < 300:
+                        surface_statuses.append("ignored")
+                    elif (
+                        status_code in _VALIDATION_STATUSES
+                        and not is_media_surface_shaped_failure(status_code, content)
+                        and is_media_encoding_refusal(
+                            status_code, content, sent_encoding=valid_encoding
+                        )
+                        is None
+                    ):
+                        _extract_param_feedback(
+                            status_code=status_code,
+                            content=content,
+                            operation=operation,
+                            sent_fields=sentinel_sent,
+                            renames_back=renames_back,
+                            facts_by_key=facts_by_key,
+                            required_params=required_params,
+                            refused_params=refused_params,
+                            param_enums=param_enums,
+                        )
+                if unprobeable_code is not None or model_missing:
+                    break
             else:
                 probe_body = _non_passthrough_probe_body(surface, model_id)
                 try:
@@ -617,9 +651,11 @@ async def probe_media_operation_dialect(
                 if status_code < 300:
                     surface_statuses.append("ignored")
                     continue
-                if status_code in _REFUSED_SURFACE_STATUSES or (
-                    is_media_surface_shaped_failure(status_code, content)
-                ):
+                if is_model_not_found_error(status_code, content):
+                    last_error = _sanitize_evidence(content, f"HTTP {status_code}")
+                    model_missing = True
+                    break
+                if is_media_surface_shaped_failure(status_code, content):
                     if skey not in refused_surfaces:
                         refused_surfaces.append(skey)
                     _record_fact(
@@ -635,6 +671,14 @@ async def probe_media_operation_dialect(
                     )
                     continue
                 if status_code in _VALIDATION_STATUSES:
+                    if surface.shape in _CHAT_REACHABILITY_ONLY_SHAPES:
+                        # An empty chat body only proves endpoint reachability;
+                        # never claim per-model image/OCR generation support.
+                        reachability_notes.append(
+                            f"{skey} endpoint reachable (chat-wrapped; "
+                            "per-model generation not verified)"
+                        )
+                        continue
                     if skey not in confirmed_surfaces:
                         confirmed_surfaces.append(skey)
                     _record_fact(
@@ -700,6 +744,9 @@ async def probe_media_operation_dialect(
     elif "ignored" in surface_statuses:
         status = "ignored"
         detail = "200 (validation ignored)"
+    elif reachability_notes:
+        status = "unknown"
+        detail = "; ".join(reachability_notes)
     else:
         status = "unknown"
         detail = last_error or "no response"

@@ -126,14 +126,42 @@ _SENTENCE_REFUSED: tuple[re.Pattern[str], ...] = (
 _PYDANTIC_REQUIRED_TYPES = frozenset({"missing", "value_error.missing"})
 _PYDANTIC_REFUSED_TYPES = frozenset({"extra_forbidden", "value_error.extra"})
 
+#: Quota, billing, and credit phrases that must never be read as missing or
+#: refused request parameters (``M-23``; ``IV.5``/``V.3`` echo-safety).
+_QUOTA_OR_BILLING_PHRASE = re.compile(
+    r"\b(?:credits?\s+required|extra\s+credits?|quota|billing|payment\s+required"
+    r"|insufficient\s+(?:credits?|funds?|balance|quota|allowance|tier))\b",
+    re.I,
+)
+
+#: Structured error codes indicating a missing or invalid model (never a wrong
+#: endpoint surface or a request parameter constraint).
+_MODEL_NOT_FOUND_CODES: frozenset[str] = frozenset(
+    {"model_not_found", "invalid_model", "unknown_model", "no_such_model"}
+)
+_MODEL_NOT_FOUND_TEXT = re.compile(
+    r"\bmodel\b.{0,80}\b(?:not\s+found|does\s+not\s+exist|doesn'?t\s+exist"
+    r"|unknown|unavailable)\b"
+    r"|\bno\s+such\s+model\b"
+    r"|\bunknown\s+model\b"
+    r"|\binvalid\s+model\b"
+    r"|\bmodel_not_found\b",
+    re.I,
+)
+
+#: Value-span inside stated enum lists: keep decimal floats (``0.25, 0.5, 1.0``)
+#: and dotted names intact while still stopping at sentence-ending ``.``, ``;``,
+#: or newline.
+_ENUM_VALUE_SPAN = r"(?:[^\n.;]|\.(?=[A-Za-z0-9_]))+"
+
 #: Stated enum / allowed-value patterns in 400/422 refusal sentences.
 _ENUM_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?:must|should)\s+be\s+one\s+of\s*:?\s*(?P<values>[^\n.;]+)",
+        rf"(?:must|should)\s+be\s+one\s+of\s*:?\s*(?P<values>{_ENUM_VALUE_SPAN})",
         re.I,
     ),
     re.compile(
-        r"(?:expected|allowed|supported|valid)\s+(?:one\s+of\s*:?\s*|(?:values|options|sizes|durations|formats)\s*(?:are|:)\s*)(?P<values>[^\n.;]+)",
+        rf"(?:expected|allowed|supported|valid)\s*(?::\s*|\s+(?:one\s+of\s*:?\s*|(?:values|options|sizes|durations|formats)\s*(?:are|:)\s*))(?P<values>{_ENUM_VALUE_SPAN})",
         re.I,
     ),
     re.compile(
@@ -268,10 +296,14 @@ def _direction(said: _Said) -> tuple[str, str] | None:
             # A pydantic entry about a value (a wrong type, out of range) is
             # not a statement about the field being needed or refused.
             return None
+        if _QUOTA_OR_BILLING_PHRASE.search(said.message):
+            return None
         if _REQUIRED_WORDS.search(said.message):
             return REQUIRED, said.param
         if _REFUSED_WORDS.search(said.message):
             return REFUSED, said.param
+        return None
+    if _QUOTA_OR_BILLING_PHRASE.search(said.message):
         return None
     for pattern in _SENTENCE_REQUIRED:
         match = pattern.search(said.message)
@@ -301,6 +333,8 @@ def param_refusals(
     if not 400 <= status_code < 500 or status_code in _NOT_ABOUT_A_FIELD:
         return ()
     if not content or len(content) > _MAX_BODY_BYTES:
+        return ()
+    if is_model_not_found_error(status_code, content):
         return ()
     try:
         document = json.loads(content)
@@ -363,6 +397,8 @@ def parse_param_enum_refusal(
     if status_code not in {400, 422}:
         return ()
     if not content or len(content) > _MAX_BODY_BYTES:
+        return ()
+    if is_model_not_found_error(status_code, content):
         return ()
     try:
         document = json.loads(content)
@@ -430,11 +466,51 @@ def parse_media_param_refusal(
     return refusals, enums
 
 
+def is_model_not_found_error(status_code: int, content: bytes) -> bool:
+    """Whether an HTTP 400/404/422 response reports a missing/invalid model."""
+
+    if status_code not in {400, 404, 422}:
+        return False
+    if not content or len(content) > _MAX_BODY_BYTES:
+        return False
+    try:
+        document = json.loads(content)
+    except ValueError:
+        document = None
+    if isinstance(document, Mapping):
+        error = document.get("error")
+        codes: list[str] = []
+        messages: list[str] = []
+        if isinstance(error, Mapping):
+            codes.append(_text(error.get("code")).lower())
+            codes.append(_text(error.get("type")).lower())
+            messages.append(_text(error.get("message")))
+        elif isinstance(error, str):
+            messages.append(error.strip())
+        codes.append(_text(document.get("code")).lower())
+        messages.append(_text(document.get("message")))
+        detail = document.get("detail")
+        if isinstance(detail, str):
+            messages.append(detail.strip())
+        if any(code in _MODEL_NOT_FOUND_CODES for code in codes if code):
+            return True
+        combined = " ".join(msg for msg in messages if msg)
+        if combined and _MODEL_NOT_FOUND_TEXT.search(combined):
+            return _SURFACE_SHAPED_TEXT.search(combined) is None
+        return False
+    text = content.decode("utf-8", errors="ignore")
+    if _SURFACE_SHAPED_TEXT.search(text):
+        return False
+    return _MODEL_NOT_FOUND_TEXT.search(text) is not None
+
+
 def is_media_surface_shaped_failure(status_code: int, content: bytes) -> bool:
     """Whether an HTTP failure indicates the wrong media endpoint or method."""
 
-    if status_code in {404, 405, 501}:
+    if status_code in {405, 501}:
         return True
+    if status_code == 404:
+        return not is_model_not_found_error(status_code, content)
     if status_code not in {400, 422, 500}:
         return False
     if not content or len(content) > _MAX_BODY_BYTES:
@@ -498,6 +574,8 @@ def note_param_refusal(
         if surface.shape not in PASSTHROUGH_SHAPES:
             return
         response = error.response
+        if is_model_not_found_error(response.status_code, response.content):
+            return
         refusals = param_refusals(
             response.status_code,
             response.content,

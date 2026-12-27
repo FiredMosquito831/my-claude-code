@@ -690,3 +690,61 @@ def test_optional_capability_profile_enriches_without_breaking_defaults() -> Non
         "accepts_encodings": ["json"],
         "supported_generation_methods": [],
     }
+
+
+def test_request_schemas_uses_endpoint_ladder_winner_not_effective_zero() -> None:
+    """M-30: request_schemas matches resolve_media_endpoint_ladder(...).winner."""
+    from my_claude_code.application.media.endpoint_ladder import (
+        FACT_MEDIA_ENDPOINT_SURFACE,
+    )
+    from my_claude_code.config.media_surfaces import (
+        gemini_generate_content_image_surface,
+        mistral_image_tool_surface,
+    )
+
+    passthrough_first = image_generation_surface()
+    translated_second = mistral_image_tool_surface()
+    # Learned surface promotes translated_second over effective[0] (passthrough_first).
+    learned = [
+        {
+            "provider_id": "gw",
+            "model_id": "m1",
+            "fact_kind": FACT_MEDIA_ENDPOINT_SURFACE,
+            "detail": "image_generate",
+            "value": ["mistral_image_tool"],
+            "stale": False,
+        }
+    ]
+    result = request_schemas(
+        model_ref="gw/m1",
+        operations=("image_generate",),
+        surfaces=(passthrough_first, translated_second),
+        operator={},
+        learned=learned,
+    )
+    schema = result["image_generate"]
+    # translated_second (mistral_image_tool) only forwards prompt; quality is NOT forwarded.
+    assert _state(schema, "quality") == STATE_NOT_FORWARDED
+    assert schema["additionalProperties"]["x-mcc"]["state"] == STATE_NOT_FORWARDED
+
+    # Also verify capability_profile supported_generation_methods promotes non-first surface.
+    from my_claude_code.application.media.capabilities import MediaCapabilityProfile
+
+    cap = MediaCapabilityProfile(
+        operations=frozenset({"image_generate"}),
+        supported_generation_methods=frozenset({"generateContent"}),
+    )
+    cap_result = request_schemas(
+        model_ref="gw/m2",
+        operations=("image_generate",),
+        surfaces=(translated_second, gemini_generate_content_image_surface()),
+        operator={},
+        learned=[],
+        capability_profile=cap,
+    )
+    # gemini_generate_content_image is a passthrough shape (not in TRANSLATED_SHAPES),
+    # unlike mistral_image_tool which was effective[0].
+    assert (
+        cap_result["image_generate"]["additionalProperties"]["x-mcc"]["state"]
+        == STATE_NOT_KNOWN
+    )
