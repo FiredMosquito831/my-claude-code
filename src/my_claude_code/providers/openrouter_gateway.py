@@ -103,6 +103,21 @@ class OpenRouterGatewayProvider(OpenAIChatProvider):
                 )
             except TypeError:
                 return await self._client.models.list()
+        if self._provider_id in {"nous_portal", "kilo"}:
+            try:
+                return await self._client.models.list(
+                    extra_query={"output_modalities": "all"}
+                )
+            except TypeError:
+                return await self._client.models.list()
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                if status is None:
+                    response = getattr(exc, "response", None)
+                    status = getattr(response, "status_code", None)
+                if status in {400, 422}:
+                    return await self._client.models.list()
+                raise
         return await self._client.models.list()
 
 

@@ -144,7 +144,7 @@ class GeminiProvider(OpenAIChatProvider):
         return _merge_gemini_native_models(primary_infos, native_models)
 
     async def _fetch_native_models_payload(self) -> Any:
-        """Fetch native Gemini ``/v1beta/models`` metadata; return ``None`` on error."""
+        """Fetch native Gemini ``/v1beta/models`` metadata across pages; return ``None`` on error."""
         http_client = getattr(self._client, "_client", None)
         if not isinstance(http_client, httpx.AsyncClient):
             return None
@@ -157,22 +157,59 @@ class GeminiProvider(OpenAIChatProvider):
         )
         if api_key:
             headers[GEMINI_API_KEY_HEADER] = api_key
-        try:
-            response = await http_client.get(
-                native_url,
-                headers=headers,
-                params={"pageSize": "100"},
-            )
-            response.raise_for_status()
-            return response.json()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.debug(
-                "Gemini native model-list enrichment skipped: {}",
-                type(exc).__name__,
-            )
+
+        merged_models: list[Any] = []
+        first_payload: Mapping[str, Any] | None = None
+        seen_tokens: set[str] = set()
+        page_token: str | None = None
+        for _ in range(_MAX_NATIVE_MODEL_PAGES):
+            params: dict[str, str] = {"pageSize": "100"}
+            if page_token is not None:
+                params["pageToken"] = page_token
+            try:
+                response = await http_client.get(
+                    native_url,
+                    headers=headers,
+                    params=params,
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "Gemini native model-list enrichment skipped: {}",
+                    type(exc).__name__,
+                )
+                if first_payload is None:
+                    return None
+                break
+            if not isinstance(payload, Mapping):
+                if first_payload is None:
+                    return payload
+                break
+            if first_payload is None:
+                first_payload = payload
+            page_models = payload.get("models")
+            if isinstance(page_models, list):
+                merged_models.extend(page_models)
+            next_token = payload.get("nextPageToken")
+            if not isinstance(next_token, str):
+                break
+            next_token = next_token.strip()
+            if not next_token or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            page_token = next_token
+
+        if first_payload is None:
             return None
+        if not seen_tokens:
+            return first_payload
+        combined = dict(first_payload)
+        combined["models"] = merged_models
+        combined.pop("nextPageToken", None)
+        return combined
 
     def _build_request_body(
         self,
@@ -214,6 +251,9 @@ class GeminiProvider(OpenAIChatProvider):
             ).unsupported_body_keys,
         )
         return body
+
+
+_MAX_NATIVE_MODEL_PAGES = 20
 
 
 def _gemini_native_models_url(base_url: str) -> str:
@@ -264,6 +304,7 @@ def _merge_native_published_row(
         "topP",
         "topK",
         "maxTemperature",
+        "thinking",
     ):
         if key in native_row and (key not in merged or key.startswith("supported")):
             merged[key] = native_row[key]

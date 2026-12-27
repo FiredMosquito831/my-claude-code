@@ -991,13 +991,17 @@ _CAPABILITY_ENDPOINT_FLAGS: tuple[tuple[str, str], ...] = (
 #:   dialect (OpenRouter, Nous Portal, Kilo); Command Code;
 #: - ``context_window``: HyperCharm, Vercel's AI Gateway, Groq;
 #: - ``context_size``: Novita;
-#: - ``max_context_length``: Mistral (its documented field; no keyless copy).
+#: - ``max_context_length``: Mistral (its documented field; no keyless copy);
+#: - ``limit.context``: OpenCode Zen / Go, Kimi Coding;
+#: - ``input_token_limit``: InferHub.
 _CONTEXT_LENGTH_PATHS: tuple[tuple[str, ...], ...] = (
     ("top_provider", "context_length"),
     ("context_length",),
     ("context_window",),
     ("context_size",),
     ("max_context_length",),
+    ("limit", "context"),
+    ("input_token_limit",),
 )
 #: The deployment's own ceiling on generated tokens.
 #:
@@ -1005,12 +1009,14 @@ _CONTEXT_LENGTH_PATHS: tuple[tuple[str, ...], ...] = (
 #: - ``max_output_tokens``: Novita, HyperCharm;
 #: - ``max_completion_tokens``: Groq;
 #: - ``max_tokens``: Vercel's AI Gateway, which publishes it beside
-#:   ``context_window`` as the generation limit.
+#:   ``context_window`` as the generation limit;
+#: - ``limit.output``: OpenCode Zen / Go.
 _OUTPUT_LIMIT_PATHS: tuple[tuple[str, ...], ...] = (
     ("top_provider", "max_completion_tokens"),
     ("max_output_tokens",),
     ("max_completion_tokens",),
     ("max_tokens",),
+    ("limit", "output"),
 )
 
 #: How a price path's value is denominated.
@@ -1034,7 +1040,9 @@ type PriceUnit = Literal["by_type", "per_million"]
 #:   beside it is in ten-thousandths of a dollar and reads ``0`` on the rows that
 #:   carry no ``pricing`` object at all -- two of them billed by tier -- so it is
 #:   deliberately not read: that ``0`` is not a free price);
-#: - ``pricing.input``/``output``: HyperCharm (numbers), Vercel (strings).
+#: - ``pricing.input``/``output``: HyperCharm (numbers), Vercel (strings);
+#: - ``pricing.input_per_m``/``output_per_m``: already USD per million;
+#: - ``pricing.official_in``/``official_out``: InferHub (already USD per million).
 _PRICE_PATHS: tuple[tuple[tuple[str, ...], tuple[str, ...], PriceUnit], ...] = (
     (("pricing", "prompt"), ("pricing", "completion"), "by_type"),
     (
@@ -1043,6 +1051,8 @@ _PRICE_PATHS: tuple[tuple[tuple[str, ...], tuple[str, ...], PriceUnit], ...] = (
         "per_million",
     ),
     (("pricing", "input"), ("pricing", "output"), "by_type"),
+    (("pricing", "input_per_m"), ("pricing", "output_per_m"), "per_million"),
+    (("pricing", "official_in"), ("pricing", "official_out"), "per_million"),
 )
 _PER_MILLION = Decimal(1_000_000)
 
@@ -1075,14 +1085,26 @@ _TOOL_CALL_WORDS = frozenset(
 )
 #: Explicit booleans, which state either answer: featherless
 #: ``capabilities.reasoning`` (the path its profile already reads), Mistral
-#: ``capabilities.function_calling`` (its documented field; no keyless copy).
-_REASONING_BOOLEAN_PATHS: tuple[tuple[str, ...], ...] = (("capabilities", "reasoning"),)
+#: ``capabilities.function_calling``, OpenCode nested
+#: ``capabilities.{reasoning,tools}.supported``, Kimi ``think_efforts.support``
+#: / ``supports_image_in``, NVIDIA NIM top-level ``supports_thinking`` /
+#: ``supports_tools``, Gemini native ``thinking``.
+_REASONING_BOOLEAN_PATHS: tuple[tuple[str, ...], ...] = (
+    ("capabilities", "reasoning"),
+    ("capabilities", "reasoning", "supported"),
+    ("supports_thinking",),
+    ("think_efforts", "support"),
+    ("thinking",),
+)
 _TOOL_CALL_BOOLEAN_PATHS: tuple[tuple[str, ...], ...] = (
     ("capabilities", "function_calling"),
+    ("capabilities", "tools", "supported"),
+    ("supports_tools",),
 )
 _VISION_BOOLEAN_PATHS: tuple[tuple[str, ...], ...] = (
     ("capabilities", "vision"),
     ("vision",),
+    ("supports_image_in",),
 )
 #: A ``reasoning`` object states the model reasons only when it lists an
 #: effort level or makes thinking mandatory: OpenRouter publishes
@@ -1101,10 +1123,12 @@ _REASONING_PARAMETERS = frozenset({"reasoning", "reasoning_effort"})
 
 #: The day the row says the model is retired from this list: the OpenRouter
 #: dialect's ``expiration_date`` (``"2026-10-09"``; OpenRouter, Nous Portal,
-#: Kilo) and Vercel's ``deprecated_at`` (an epoch in milliseconds).
+#: Kilo), Vercel's ``deprecated_at`` (an epoch in milliseconds), and Mistral's
+#: ``deprecation`` (an RFC 3339 timestamp).
 _RETIREMENT_PATHS: tuple[tuple[str, ...], ...] = (
     ("expiration_date",),
     ("deprecated_at",),
+    ("deprecation",),
 )
 #: The row's own training-data cutoff: the OpenRouter dialect's
 #: ``knowledge_cutoff`` (``"2025-03-31"``), Vercel's ``knowledge`` (``"2025-04"``).
@@ -1115,8 +1139,13 @@ _KNOWLEDGE_CUTOFF_PATHS: tuple[tuple[str, ...], ...] = (
 #: The row's own description (OpenRouter dialect, Novita, Vercel, Cline).
 _DESCRIPTION_PATHS: tuple[tuple[str, ...], ...] = (("description",),)
 #: A date the row states about the model itself, whatever the rest of the list
-#: says: Vercel's ``released`` (an epoch in seconds).
-_RELEASE_DATE_PATHS: tuple[tuple[str, ...], ...] = (("released",),)
+#: says: Vercel's ``released`` (an epoch in seconds), Mistral's ``released_at``,
+#: OpenCode's ``release_date``.
+_RELEASE_DATE_PATHS: tuple[tuple[str, ...], ...] = (
+    ("released",),
+    ("released_at",),
+    ("release_date",),
+)
 #: The list's own per-row date, read as the day the model was published only
 #: where the listing's values are real dates (:func:`listing_date_field`):
 #: ``created`` (OpenAI-shaped lists; an epoch in seconds) and ``created_at``
@@ -1501,7 +1530,193 @@ def _declared_modalities(item: Any) -> DeclaredModalities | None:
         outputs = _words(_stated_path(item, output_path))
         if inputs is not None and outputs is not None:
             return DeclaredModalities(inputs=inputs, outputs=outputs)
-    return _modalities_from_summary(_stated_path(item, _MODALITY_SUMMARY_PATH))
+    summary = _modalities_from_summary(_stated_path(item, _MODALITY_SUMMARY_PATH))
+    if summary is not None:
+        return summary
+    inputs = _singular_modality_words(_stated_path(item, ("modality",)))
+    outputs = _singular_modality_words(_stated_path(item, ("output_modality",)))
+    if inputs is not None and outputs is not None:
+        return DeclaredModalities(inputs=inputs, outputs=outputs)
+    return None
+
+
+def _singular_modality_words(value: Any) -> tuple[str, ...] | None:
+    """Parse a singular comma-separated modality string (e.g. ``"text,image"``)."""
+
+    if not isinstance(value, str) or _MODALITY_SUMMARY_ARROW in value:
+        return None
+    parts = [part.strip().lower() for part in value.split(",")]
+    words = sorted({part for part in parts if part})
+    return tuple(words) if words else None
+
+
+#: Cached-input price paths, already denominated in USD per million tokens.
+_CACHED_INPUT_PRICE_PATHS: tuple[tuple[str, ...], ...] = (
+    ("pricing", "cached_input_per_m"),
+    ("pricing", "cache_hit"),
+)
+#: Structured-output boolean paths across flat and nested dialect shapes.
+_STRUCTURED_OUTPUT_BOOLEAN_PATHS: tuple[tuple[str, ...], ...] = (
+    ("supports_structured_output",),
+    ("capabilities", "structured_output"),
+    ("structured_output",),
+)
+#: Replacement / upgrade model id paths across provider dialects.
+_REPLACEMENT_MODEL_PATHS: tuple[tuple[str, ...], ...] = (
+    ("deprecation_replacement_model",),
+    ("recommendedUpgradeModel",),
+)
+#: Reasoning effort vocabulary paths (string lists or ``{"value": ...}`` objects).
+_REASONING_EFFORT_VOCAB_PATHS: tuple[tuple[str, ...], ...] = (
+    ("reasoning_efforts",),
+    ("reasoning_levels",),
+    ("capabilities", "reasoning", "effort"),
+    ("effort", "supported_levels"),
+    ("think_efforts", "valid_efforts"),
+    ("reasoning", "effort", "valid"),
+    ("reasoning", "effort_levels"),
+)
+#: Reasoning default effort paths across provider dialects.
+_REASONING_DEFAULT_PATHS: tuple[tuple[str, ...], ...] = (
+    ("reasoning_default",),
+    ("effort", "default_level"),
+    ("think_efforts", "default_effort"),
+    ("reasoning", "effort", "default"),
+    ("reasoning", "default_effort_level"),
+)
+
+
+def _effort_vocab(value: Any) -> tuple[str, ...] | None:
+    if not _is_sequence(value):
+        return None
+    found: list[str] = []
+    seen: set[str] = set()
+    for entry in value:
+        raw = entry.get("value") if isinstance(entry, Mapping) else entry
+        word = _word(raw)
+        if word is None or word in seen:
+            continue
+        seen.add(word)
+        found.append(word)
+    return tuple(found) if found else None
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def extract_row_extras(item: Any) -> dict[str, Any]:
+    """Read non-canonical extended fields from one native ``/models`` row.
+
+    Kept outside ``ProviderModelDeclaration`` and ``canonical_model_info`` so
+    existing canonical documents and baselines stay byte-identical (Obj 1 Q7).
+    Only keys that are genuinely present and valid are returned; never invents
+    defaults or raises.
+    """
+
+    extras: dict[str, Any] = {}
+    try:
+        cached_input = _first_stated(
+            item,
+            _CACHED_INPUT_PRICE_PATHS,
+            lambda value: _price(value, "per_million"),
+        )
+        if cached_input is not None:
+            extras["cached_input_price"] = cached_input
+
+        structured_output = _first_stated(
+            item, _STRUCTURED_OUTPUT_BOOLEAN_PATHS, _boolean
+        )
+        if structured_output is not None:
+            extras["supports_structured_output"] = structured_output
+
+        for field_name in ("supports_video_in", "supports_cache", "open_weights"):
+            flag = _boolean(_field(item, field_name))
+            if flag is not None:
+                extras[field_name] = flag
+
+        modality = _singular_modality_words(_field(item, "modality"))
+        if modality is not None:
+            extras["modality"] = modality
+        output_modality = _singular_modality_words(_field(item, "output_modality"))
+        if output_modality is not None:
+            extras["output_modality"] = output_modality
+
+        replacement = _first_stated(item, _REPLACEMENT_MODEL_PATHS, _text)
+        if replacement is not None:
+            extras["replacement_model_id"] = replacement
+
+        display_name = _text(_field(item, "displayName"))
+        if display_name is not None:
+            extras["display_name"] = display_name
+
+        for key in ("family", "recommended_api", "last_updated", "status"):
+            text = _text(_field(item, key))
+            if text is not None:
+                extras[key] = text
+
+        aliases = _words(_field(item, "aliases"))
+        if aliases is not None:
+            extras["aliases"] = aliases
+
+        max_images = _positive_int_or_none(_field(item, "max_images"))
+        if max_images is not None:
+            extras["max_images"] = max_images
+
+        default_temp = _finite_number(_field(item, "default_model_temperature"))
+        if default_temp is not None:
+            extras["default_model_temperature"] = default_temp
+
+        for dict_key in (
+            "audio_speech_capabilities",
+            "audio_transcription_capabilities",
+            "api_capabilities",
+            "think_efforts",
+        ):
+            mapping = _field(item, dict_key)
+            if isinstance(mapping, Mapping) and mapping:
+                extras[dict_key] = dict(mapping)
+
+        reasoning_efforts = _first_stated(
+            item, _REASONING_EFFORT_VOCAB_PATHS, _effort_vocab
+        )
+        if reasoning_efforts is not None:
+            extras["reasoning_efforts"] = reasoning_efforts
+
+        reasoning_default = _first_stated(item, _REASONING_DEFAULT_PATHS, _word)
+        if reasoning_default is not None:
+            extras["reasoning_default"] = reasoning_default
+
+        effort_obj = _field(item, "effort")
+        if isinstance(effort_obj, Mapping):
+            effort_levels = _effort_vocab(effort_obj.get("supported_levels"))
+            if effort_levels is not None:
+                extras["effort_supported_levels"] = effort_levels
+            effort_default = _word(effort_obj.get("default_level"))
+            if effort_default is not None:
+                extras["effort_default_level"] = effort_default
+
+        reasoning_type = _word(_stated_path(item, ("reasoning", "type")))
+        if reasoning_type is not None:
+            extras["reasoning_type"] = reasoning_type
+    except Exception:
+        return {}
+    return extras
+
+
+def row_extras_from_published_row(published_row: str | None) -> dict[str, Any]:
+    """Decode ``published_row`` JSON text and return :func:`extract_row_extras`."""
+
+    if not published_row:
+        return {}
+    try:
+        parsed = json.loads(published_row)
+    except ValueError, TypeError:
+        return {}
+    return extract_row_extras(parsed) if isinstance(parsed, Mapping) else {}
 
 
 def _modalities_from_summary(value: Any) -> DeclaredModalities | None:

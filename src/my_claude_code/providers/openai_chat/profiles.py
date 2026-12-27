@@ -1034,6 +1034,28 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
                     query_params=(("sub_type", "audio"),),
                     default_model_type="audio",
                 ),
+                OpenAIModelListing(
+                    path="/models",
+                    query_params=(("sub_type", "text-to-video"),),
+                    default_declared_modalities=(("text",), ("video",)),
+                    default_model_type="text-to-video",
+                ),
+                OpenAIModelListing(
+                    path="/models",
+                    query_params=(("sub_type", "embedding"),),
+                    default_model_type="embedding",
+                ),
+                OpenAIModelListing(
+                    path="/models",
+                    query_params=(("sub_type", "rerank"),),
+                    default_model_type="rerank",
+                ),
+                OpenAIModelListing(
+                    path="/models",
+                    query_params=(("sub_type", "image-to-image"),),
+                    default_declared_modalities=(("image", "text"), ("image",)),
+                    default_model_type="image-to-image",
+                ),
             ),
         ),
     ),

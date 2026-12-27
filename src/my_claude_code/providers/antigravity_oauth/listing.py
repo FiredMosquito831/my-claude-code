@@ -23,6 +23,7 @@ OpenAI/OpenRouter row dialects, and a bespoke RPC shape belongs in the
 provider package (the ``providers/vertex/models.py`` precedent).
 """
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -198,6 +199,24 @@ def output_cap_for(parse: RosterParse, model_id: str) -> int | None:
     return None if entry is None else entry.max_output_tokens
 
 
+def _entry_published_row(entry: ModelRosterEntry) -> str | None:
+    row: dict[str, Any] = {"modelId": entry.model_id}
+    if entry.display_name:
+        row["displayName"] = entry.display_name
+    if entry.max_output_tokens is not None:
+        row["maxOutputTokens"] = entry.max_output_tokens
+    if entry.model_tier:
+        row["modelTier"] = entry.model_tier
+    if entry.is_internal is not None:
+        row["isInternal"] = entry.is_internal
+    if entry.recommended_upgrade_model:
+        row["recommendedUpgradeModel"] = entry.recommended_upgrade_model
+    try:
+        return json.dumps(row, ensure_ascii=False, separators=(",", ":"), default=str)
+    except Exception:
+        return None
+
+
 def model_infos(parse: RosterParse) -> frozenset[ProviderModelInfo]:
     """The listable rows as catalogue records, carrying their published caps."""
 
@@ -205,6 +224,16 @@ def model_infos(parse: RosterParse) -> frozenset[ProviderModelInfo]:
         ProviderModelInfo(
             model_id=entry.model_id,
             max_output_tokens=entry.max_output_tokens,
+            listing=(
+                ModelListingEvidence(
+                    provenance=ModelListingProvenance.GATEWAY,
+                    detail=entry.display_name or "fetchAvailableModels",
+                    replacement_model_id=entry.recommended_upgrade_model or None,
+                )
+                if (entry.display_name or entry.recommended_upgrade_model)
+                else None
+            ),
+            published_row=_entry_published_row(entry),
         )
         for entry in parse.listed()
     )

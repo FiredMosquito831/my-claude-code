@@ -14,10 +14,7 @@ from my_claude_code.providers.google_openai import (
     validate_google_extra_body,
 )
 from my_claude_code.providers.http import maybe_await_aclose
-from my_claude_code.providers.model_listing import (
-    ModelListResponseError,
-    model_infos_from_ids,
-)
+from my_claude_code.providers.model_listing import ModelListResponseError
 from my_claude_code.providers.openai_chat import (
     OpenAIChatProfile,
     OpenAIChatRequestPolicy,
@@ -28,7 +25,7 @@ from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .auth import GoogleAccessTokenProvider
 from .endpoint import vertex_openai_base_url, vertex_publisher_models_url
-from .models import extract_vertex_model_page
+from .models import extract_vertex_model_info_page
 
 _REQUEST_POLICY = OpenAIChatRequestPolicy(
     provider_name="VERTEX",
@@ -92,14 +89,15 @@ class VertexProvider(GoogleOpenAIProvider):
             await self._model_list_client.aclose()
 
     async def list_model_infos(self) -> frozenset[ProviderModelInfo]:
-        """List Vertex publisher models and translate their resource names."""
-        model_ids: set[str] = set()
+        """List Vertex publisher models and preserve row metadata."""
+        infos_by_id: dict[str, ProviderModelInfo] = {}
         page_token: str | None = None
         seen_page_tokens: set[str] = set()
         while True:
             payload = await self._list_model_page(page_token)
-            page_ids, page_token = extract_vertex_model_page(payload)
-            model_ids.update(page_ids)
+            page_infos, page_token = extract_vertex_model_info_page(payload)
+            for info in page_infos:
+                infos_by_id.setdefault(info.model_id, info)
             if page_token is None:
                 break
             if page_token in seen_page_tokens:
@@ -107,12 +105,12 @@ class VertexProvider(GoogleOpenAIProvider):
                     "VERTEX model-list response is malformed: repeated nextPageToken"
                 )
             seen_page_tokens.add(page_token)
-        if not model_ids:
+        if not infos_by_id:
             raise ModelListResponseError(
                 "VERTEX model-list response is malformed: response did not include "
                 "any model ids"
             )
-        return model_infos_from_ids(model_ids)
+        return frozenset(infos_by_id.values())
 
     async def _list_model_page(self, page_token: str | None) -> Any:
         async def request() -> httpx.Response:
