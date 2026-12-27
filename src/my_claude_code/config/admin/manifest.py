@@ -1367,6 +1367,38 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         ),
         affects_providers=False,
     ),
+    ConfigFieldSpec(
+        "MEDIA_MCP_HTTP_ENABLED",
+        "HTTP MCP Media Server",
+        "mcp_media",
+        "boolean",
+        settings_attr="media_mcp_http_enabled",
+        default="false",
+        description=(
+            "Opt-in pure-FastAPI Streamable HTTP MCP endpoint at POST "
+            "/v1/mcp/media (supporting 2024-11-05 through 2026-07-28 "
+            "stateless). Protected by proxy auth and off by default; zero "
+            "impact on existing routes or stdio mcc-mcp."
+        ),
+        affects_providers=False,
+    ),
+    ConfigFieldSpec(
+        "MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES",
+        "Allow local files on HTTP MCP",
+        "mcp_media",
+        "boolean",
+        settings_attr="media_mcp_http_allow_local_files",
+        default="false",
+        description=(
+            "When false (default), POST /v1/mcp/media refuses arbitrary host "
+            "filesystem paths on input file arguments and save_to, accepting "
+            "only http(s) URLs (SSRF-guarded) and data: URIs and returning "
+            "outputs inline. When true, the secret/config denylist and "
+            "MCC_MCP_ALLOWED_INPUT_DIRS / MCC_MCP_ALLOWED_OUTPUT_DIRS still "
+            "apply."
+        ),
+        affects_providers=False,
+    ),
     # ---- Dashboard appearance (8.1.0; the first design added in 8.2.0) ----
     # The four machine defaults behind the Appearance card. Each is a plain
     # vocabulary value with no numeric bound to publish, so there is no

@@ -881,6 +881,16 @@ restore:
   `mcc-mcp` also exposes `generate_music` (`POST /v1/audio/generations`) and
   `generate_sound_effect` (`POST /v1/audio/sound-effects`), omitting them when the
   rail is empty.
+- **Opt-in Streamable HTTP MCP (`8.105.0`):** Set `MEDIA_MCP_HTTP_ENABLED=true`
+  (default `false`) to expose the same `mcc_media` tool definitions and plain
+  Draft 2020-12 `outputSchema` over pure-FastAPI `POST /v1/mcp/media` (protected
+  by proxy auth, supporting `2024-11-05` through `2026-07-28` stateless
+  `server/discover` and `params._meta`, plus SSE `notifications/progress` frames
+  during `wait_seconds` video polls when `Accept: text/event-stream` is sent).
+  `MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES` defaults to `false`: HTTP callers may pass
+  only SSRF-guarded `http(s)://` URLs or `data:` URIs, and `save_to` is refused
+  so outputs return inline. Even when set to `true`, the secret/config denylist
+  and `MCC_MCP_ALLOWED_INPUT_DIRS` / `MCC_MCP_ALLOWED_OUTPUT_DIRS` still apply.
 
 ## Codex
 

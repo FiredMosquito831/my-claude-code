@@ -52,6 +52,7 @@ from .admin_websearch_routes import router as admin_websearch_router
 from .gemini_media_routes import router as gemini_media_router
 from .gemini_routes import gemini_router
 from .media_catalog_routes import router as media_catalog_router
+from .media_mcp_http_routes import media_mcp_http_router
 from .media_routes import router as media_router
 from .media_video_routes import router as media_video_router
 from .model_door_errors import (
@@ -196,6 +197,7 @@ def create_app(services: ApiServices) -> FastAPI:
     app.include_router(media_router)
     app.include_router(media_video_router)
     app.include_router(media_catalog_router)
+    app.include_router(media_mcp_http_router)
     app.include_router(websearch_router)
     app.include_router(websearch_mcp_router)
     app.include_router(router)

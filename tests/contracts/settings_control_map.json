@@ -1128,6 +1128,14 @@
       "control": "field-MCC_MCP_ALLOWED_OUTPUT_DIRS",
       "page": "coding_agents"
     },
+    "MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES": {
+      "control": "field-MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES",
+      "page": "coding_agents"
+    },
+    "MEDIA_MCP_HTTP_ENABLED": {
+      "control": "field-MEDIA_MCP_HTTP_ENABLED",
+      "page": "coding_agents"
+    },
     "MEDIA_APPROXIMATE_PARAM_MAPPING": {
       "control": "field-MEDIA_APPROXIMATE_PARAM_MAPPING",
       "page": "limits"

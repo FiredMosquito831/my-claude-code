@@ -116,6 +116,8 @@ from .constants import (
     MCC_MCP_ALLOWED_OUTPUT_DIRS_DEFAULT,
     MCP_MEDIA_APPS_DEFAULT,
     MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
+    MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES_DEFAULT,
+    MEDIA_MCP_HTTP_ENABLED_DEFAULT,
     MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
     MEDIA_PARAM_RECOVERY_MODES,
     MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
@@ -1267,6 +1269,17 @@ class Settings(BaseSettings):
     mcc_mcp_allowed_output_dirs: str = Field(
         default=MCC_MCP_ALLOWED_OUTPUT_DIRS_DEFAULT,
         validation_alias="MCC_MCP_ALLOWED_OUTPUT_DIRS",
+    )
+    # Opt-in pure-FastAPI Streamable HTTP MCP endpoint ``POST /v1/mcp/media``
+    # (8.105.0, Q3=(a)/Q6=(a)). Disabled by default; local host file paths are
+    # refused over HTTP unless explicitly enabled.
+    media_mcp_http_enabled: bool = Field(
+        default=MEDIA_MCP_HTTP_ENABLED_DEFAULT,
+        validation_alias="MEDIA_MCP_HTTP_ENABLED",
+    )
+    media_mcp_http_allow_local_files: bool = Field(
+        default=MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES_DEFAULT,
+        validation_alias="MEDIA_MCP_HTTP_ALLOW_LOCAL_FILES",
     )
 
     # ==================== Model visibility ====================
