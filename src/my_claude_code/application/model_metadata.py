@@ -33,9 +33,27 @@ class ModelListingProvenance(StrEnum):
     #: A reference catalogue (models.dev) that describes the same vendor but
     #: not necessarily the same deployment.
     MODELS_DEV = "models_dev"
+    #: LiteLLM's reference catalogue (``model_prices_and_context_window.json``)
+    #: for an exact mapped ``litellm_provider`` (never prefix-guessed, IV.24).
+    LITELLM = "litellm"
     #: A literal list compiled by hand. Nobody stands behind it; it exists so
     #: a fresh offline install has a non-empty picker.
     SEED = "seed"
+
+
+#: Honest marker stamped on S4 catalog-only discovery rows so pickers and the
+#: Models page never pretend an unprobed catalogue entry is confirmed on the
+#: operator's API key (Obj 1 Q1=(a), IV.16, IV.24).
+CATALOG_ONLY_NOTE = "catalog-only (unverified on your key)"
+
+#: Provenance values representing external reference catalog discovery (S4)
+#: rather than direct gateway/vendor/observed existence evidence (S1-S3).
+CATALOG_DISCOVERY_PROVENANCE: frozenset[ModelListingProvenance] = frozenset(
+    {
+        ModelListingProvenance.MODELS_DEV,
+        ModelListingProvenance.LITELLM,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)

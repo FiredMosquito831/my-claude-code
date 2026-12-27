@@ -497,6 +497,14 @@ def _without_new_rows(capabilities: dict[str, Any]) -> dict[str, Any]:
 
 
 def _page_without_new_rows(page: dict[str, Any]) -> dict[str, Any]:
+    # PR-D5 (v8.100.0) adds ModelListingProvenance.LITELLM to PROVENANCE_LABELS,
+    # which is rendered verbatim in the page payload (+44 bytes). Assert its
+    # exact label before stripping so this keeps metadata_ladder_equality_baseline.json
+    # 0-diff untouched while still pinning every other byte of the page digest.
+    labels = page.get("provenance_labels")
+    if isinstance(labels, dict) and "litellm" in labels:
+        assert labels["litellm"] == "LiteLLM reference catalogue"
+        labels.pop("litellm")
     for provider in page["providers"]:
         for model in provider["models"]:
             model["capabilities"] = _without_new_rows(model["capabilities"])

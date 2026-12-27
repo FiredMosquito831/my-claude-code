@@ -34,6 +34,10 @@ from my_claude_code.config.affinity_policy import (
     normalize_affinity_policy,
     write_affinity_policy_row,
 )
+from my_claude_code.config.constants import (
+    DEFAULT_DISCOVERY_MODE,
+    DISCOVERY_MODES,
+)
 from my_claude_code.config.credential_names import (
     credential_fingerprint,
     custom_pool_id,
@@ -57,10 +61,12 @@ from my_claude_code.config.provider_registry import (
     ProviderRegistry,
     custom_provider_id,
     get_provider_registry,
+    normalize_catalog_identifier,
     normalize_custom_cache_affinity,
     normalize_custom_media_encodings,
     normalize_custom_media_operations,
     normalize_custom_surfaces,
+    normalize_discovery_mode,
 )
 from my_claude_code.config.reasoning_enum import normalize_effort_words
 from my_claude_code.config.settings import Settings
@@ -157,6 +163,11 @@ class CustomProviderCreatePayload(BaseModel):
     # default; refused for the §4.2 protected providers like every generic
     # field).
     cache_affinity_incoming: bool | None = None
+    # PR-D5 (Obj 1 Q3, Danube 032 parity): optional explicit catalog identifiers
+    # and discovery mode. Absent keeps unambiguous host auto-match and live_listing.
+    models_dev_bucket: str | None = None
+    litellm_provider: str | None = None
+    discovery_mode: str | None = None
 
 
 class CustomProviderUpdatePayload(BaseModel):
@@ -190,6 +201,10 @@ class CustomProviderUpdatePayload(BaseModel):
     cache_affinity_session_header: str | None = None
     # 8.91.0: ``None`` leaves the incoming opt-in as it is; a boolean sets it.
     cache_affinity_incoming: bool | None = None
+    # PR-D5: absent leaves untouched; null/"" clears back to automatic/default.
+    models_dev_bucket: str | None = None
+    litellm_provider: str | None = None
+    discovery_mode: str | None = None
 
 
 class CustomProviderKeyPayload(BaseModel):
@@ -470,6 +485,10 @@ def _serialize_entry(
             policy=_custom_affinity_policy(entry),
         ),
         "endpoint_summary": endpoint_summary,
+        "models_dev_bucket": entry.models_dev_bucket,
+        "litellm_provider": entry.litellm_provider,
+        "discovery_mode": entry.discovery_mode or DEFAULT_DISCOVERY_MODE,
+        "available_discovery_modes": list(DISCOVERY_MODES),
     }
 
 
@@ -627,6 +646,13 @@ async def create_custom_provider(
         incoming=payload.cache_affinity_incoming,
     )
     try:
+        models_dev_bucket = normalize_catalog_identifier(
+            payload.models_dev_bucket, field_name="models_dev_bucket"
+        )
+        litellm_provider = normalize_catalog_identifier(
+            payload.litellm_provider, field_name="litellm_provider"
+        )
+        discovery_mode = normalize_discovery_mode(payload.discovery_mode)
         entry = registry.add(
             display_name=display_name,
             base_url=base_url,
@@ -637,6 +663,9 @@ async def create_custom_provider(
             media_operations=media_operations,
             media_encodings=media_encodings,
             cache_affinity=cache_affinity,
+            models_dev_bucket=models_dev_bucket,
+            litellm_provider=litellm_provider,
+            discovery_mode=discovery_mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -770,6 +799,25 @@ async def update_custom_provider(
         changes["reasoning_field_ignored"] = False
         changes["reasoning_probe_status"] = "edited" if words else "cleared"
         changes["reasoning_probed_at"] = _utc_now_iso()
+    if "models_dev_bucket" in payload.model_fields_set:
+        try:
+            changes["models_dev_bucket"] = normalize_catalog_identifier(
+                payload.models_dev_bucket, field_name="models_dev_bucket"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if "litellm_provider" in payload.model_fields_set:
+        try:
+            changes["litellm_provider"] = normalize_catalog_identifier(
+                payload.litellm_provider, field_name="litellm_provider"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if "discovery_mode" in payload.model_fields_set:
+        try:
+            changes["discovery_mode"] = normalize_discovery_mode(payload.discovery_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not changes and not affinity_touched:
         raise HTTPException(status_code=422, detail="No updatable fields provided")
 

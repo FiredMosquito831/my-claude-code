@@ -118,6 +118,7 @@ from .constants import (
     MISTRAL_VIBE_CLIENT_IDENTITY_DEFAULT,
     MISTRAL_VIBE_METADATA_POLICY_DEFAULT,
     MISTRAL_VIBE_REGION_DEFAULT,
+    MODEL_DISCOVERY_CATALOG_SUPPLEMENT_DEFAULT,
     MODEL_DISCOVERY_REFRESH_SECONDS_DEFAULT,
     MODEL_METADATA_LITELLM_ENABLED_DEFAULT,
     MODEL_METADATA_OPENROUTER_LIVE_DEFAULT,
@@ -1573,6 +1574,17 @@ class Settings(BaseSettings):
         description=(
             "Seconds between background provider catalogue refreshes. "
             "0 turns the refresh off."
+        ),
+    )
+    # Whether catalog-only models from models.dev and LiteLLM are appended
+    # beside live provider listings (PR-D5, Obj 1 Q1=(a)). Off by default so
+    # /v1/models, /v1beta/models and agent catalogues remain byte-identical.
+    model_discovery_catalog_supplement: bool = Field(
+        default=MODEL_DISCOVERY_CATALOG_SUPPLEMENT_DEFAULT,
+        validation_alias="MODEL_DISCOVERY_CATALOG_SUPPLEMENT",
+        description=(
+            "Merge catalog-only models from models.dev and LiteLLM beside live "
+            "provider listings, tagged as catalog-only (unverified on your key)."
         ),
     )
     # Whether the sweep probes models it has just discovered. Off in v1.

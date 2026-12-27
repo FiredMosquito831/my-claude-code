@@ -324,6 +324,15 @@ class ProviderDescriptor:
     # ``"body"`` | ``"header"`` | ``"both"``). ``"off"`` keeps every existing
     # custom card byte-identical.
     cache_affinity: str = "off"
+    # How this provider discovers its model list (PR-D5, Danube 032 parity):
+    # ``"live_listing"`` | ``"models_dev"`` | ``"litellm"`` | ``"manual_only"``
+    # | ``"hybrid"``. Default ``"live_listing"`` preserves existing behavior.
+    discovery_mode: str = "live_listing"
+    # Optional explicit external catalogue identifiers for custom providers
+    # (PR-D5, Obj 1 Q3). Strictly feed INTO the existing metadata extraction
+    # ladder as own-bucket hints; never bypass live /models or reorder rungs.
+    models_dev_bucket: str | None = None
+    litellm_provider: str | None = None
 
     def configuration_attrs(self) -> tuple[str, ...]:
         """Return settings fields whose non-empty values configure this provider."""

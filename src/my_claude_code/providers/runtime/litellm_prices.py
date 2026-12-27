@@ -44,7 +44,7 @@ import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -67,8 +67,20 @@ from my_claude_code.application.media_cost import (
     normalize_image_tier,
     normalize_video_resolution_tier,
 )
-from my_claude_code.application.model_metadata import DeclaredModalities
+from my_claude_code.application.model_metadata import (
+    CATALOG_ONLY_NOTE,
+    DeclaredModalities,
+    ModelListingEvidence,
+    ModelListingProvenance,
+    ProviderModelDeclaration,
+    ProviderModelInfo,
+)
 from my_claude_code.config.paths import config_dir_path
+from my_claude_code.config.provider_registry import (
+    CUSTOM_PROVIDER_ID_PREFIX,
+    get_provider_registry,
+    normalize_catalog_identifier,
+)
 from my_claude_code.config.settings import Settings, get_settings
 from my_claude_code.core.model_ids import bare_model_id, candidate_ladder
 
@@ -512,15 +524,86 @@ _LITELLM_PROVIDER_ALIASES_NORMALIZED: Mapping[str, frozenset[str]] = {
 }
 
 
+def resolve_custom_litellm_provider(
+    provider_id: str,
+    *,
+    explicit_litellm_provider: str | None = None,
+) -> str | None:
+    """Return the operator-declared LiteLLM provider for a ``custom_*`` id.
+
+    Never prefix-matches or guesses from display names (IV.24). Returns
+    ``None`` for built-in providers and for custom providers that did not
+    declare ``litellm_provider``.
+    """
+
+    if explicit_litellm_provider is not None:
+        try:
+            cleaned = normalize_catalog_identifier(
+                explicit_litellm_provider, field_name="litellm_provider"
+            )
+        except ValueError:
+            return None
+        if cleaned is not None:
+            return cleaned.lower()
+    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        return None
+    entry = get_provider_registry().get(provider_id)
+    if entry is None or not entry.litellm_provider:
+        return None
+    return entry.litellm_provider.strip().lower() or None
+
+
+def _allowed_litellm_providers(
+    provider_id: str, *, provider_override: str | None = None
+) -> frozenset[str]:
+    """Return normalized allowed LiteLLM provider heads for ``provider_id``.
+
+    Strict IV.24 isolation:
+    - An explicit ``provider_override`` allows ONLY that exact normalized head.
+    - A ``custom_*`` provider uses ONLY its explicit ``litellm_provider`` (else empty).
+    - A provider listed in :data:`LITELLM_PROVIDER_ALIASES` uses ONLY that exact set
+      (so ``mistral_vibe`` stays empty, ``opencode`` and ``opencode_go`` stay disjoint,
+      and ``anthropic`` excludes ``anthropic_google_cloud``).
+    - Any other built-in provider allows only exact self-match.
+    """
+
+    if provider_override is not None:
+        try:
+            cleaned = normalize_catalog_identifier(
+                provider_override, field_name="litellm_provider"
+            )
+        except ValueError:
+            return frozenset()
+        if not cleaned:
+            return frozenset()
+        norm = _normalize_provider(cleaned.split("-", 1)[0])
+        return frozenset({norm}) if norm else frozenset()
+
+    routed_raw = provider_id.strip().lower()
+    if not routed_raw:
+        return frozenset()
+    if routed_raw in _LITELLM_PROVIDER_ALIASES_NORMALIZED:
+        return _LITELLM_PROVIDER_ALIASES_NORMALIZED[routed_raw]
+    if routed_raw.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        custom_name = resolve_custom_litellm_provider(routed_raw)
+        if not custom_name:
+            return frozenset()
+        norm = _normalize_provider(custom_name.split("-", 1)[0])
+        return frozenset({norm}) if norm else frozenset()
+    norm = _normalize_provider(routed_raw)
+    return frozenset({norm}) if norm else frozenset()
+
+
 def _provider_agrees(routed_provider: str, entry_provider: Any) -> bool:
     """Whether a bare key's own provider is the provider we routed to.
 
     LiteLLM qualifies some provider names with a catalogue suffix
     (``vertex_ai-language-models``), so the head before the first hyphen is
-    normalized and compared strictly -- exact self-match or an explicit entry
-    in :data:`LITELLM_PROVIDER_ALIASES`. No prefix heuristic is used, so
-    sibling accounts such as ``opencode`` and ``opencode_go`` never cross-read
-    each other (IV.24).
+    normalized and compared strictly -- exact self-match, an explicit entry
+    in :data:`LITELLM_PROVIDER_ALIASES`, or an operator-declared
+    ``litellm_provider`` on a ``custom_*`` record. No prefix heuristic is used,
+    so sibling accounts such as ``opencode`` and ``opencode_go`` never
+    cross-read each other (IV.24).
     """
     if not isinstance(entry_provider, str) or not entry_provider:
         return False
@@ -529,6 +612,9 @@ def _provider_agrees(routed_provider: str, entry_provider: Any) -> bool:
     entry = _normalize_provider(entry_provider.split("-", 1)[0])
     if not routed or not entry:
         return False
+    if routed_raw.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        allowed = _allowed_litellm_providers(routed_raw)
+        return bool(allowed) and entry in allowed
     if routed == entry:
         return True
     allowed = _LITELLM_PROVIDER_ALIASES_NORMALIZED.get(routed_raw)
@@ -587,9 +673,20 @@ def _candidate_entries(
     routed = provider_id.strip().lower()
     bare = bare_model_id(model_id)
     normalized = _normalize_provider(routed)
+    custom_explicit = (
+        resolve_custom_litellm_provider(routed)
+        if routed.startswith(CUSTOM_PROVIDER_ID_PREFIX)
+        else None
+    )
     aliases = sorted(LITELLM_PROVIDER_ALIASES.get(routed, ()))
+    if custom_explicit:
+        prefixes: tuple[str, ...] = tuple(
+            dict.fromkeys((custom_explicit, _normalize_provider(custom_explicit)))
+        )
+    else:
+        prefixes = tuple(dict.fromkeys((routed, normalized, *aliases)))
 
-    for prefix in dict.fromkeys((routed, normalized, *aliases)):
+    for prefix in prefixes:
         if not prefix:
             continue
         for name in dict.fromkeys((model_id.strip().lower(), bare)):
@@ -1498,6 +1595,178 @@ def litellm_model_entries(
     return fetched_at, entries
 
 
+def _litellm_is_deprecated(
+    entry: Mapping[str, Any], *, today: date | None = None
+) -> bool:
+    """Whether ``entry`` carries a ``deprecation_date`` on or before ``today``."""
+
+    raw = _litellm_text(entry.get("deprecation_date"))
+    if raw is None or len(raw) < 10:
+        return False
+    try:
+        dep_date = date.fromisoformat(raw[:10])
+    except ValueError:
+        return False
+    cutoff = today if today is not None else datetime.now(UTC).date()
+    return dep_date <= cutoff
+
+
+def _litellm_price_per_million(value: Any) -> float | None:
+    """Convert a LiteLLM USD-per-token scalar to USD-per-million; keep 0.0."""
+
+    num = _litellm_non_negative_number(value)
+    return None if num is None else num * 1_000_000.0
+
+
+def litellm_discovery_infos(
+    provider_id: str,
+    *,
+    provider_override: str | None = None,
+    include_deprecated: bool = False,
+    settings: Settings | None = None,
+    path: Path | None = None,
+    today: date | None = None,
+) -> tuple[ProviderModelInfo, ...]:
+    """Build offline S4 LiteLLM discovery infos for one provider.
+
+    Respects ``MODEL_METADATA_LITELLM_ENABLED`` and strict ``IV.24`` isolation
+    via :data:`LITELLM_PROVIDER_ALIASES` (so ``opencode`` never reads
+    ``opencode_go``, ``mistral_vibe`` yields nothing, and ``anthropic`` never
+    reads ``anthropic_google_cloud``). Skips deprecated rows by default
+    (Obj 1 Q8=(a)). Every row carries :attr:`ModelListingProvenance.LITELLM`
+    and :data:`CATALOG_ONLY_NOTE`. Zero outbound network calls.
+    """
+
+    effective_settings = settings
+    if effective_settings is None:
+        try:
+            effective_settings = get_settings()
+        except Exception:
+            return ()
+    if not litellm_metadata_enabled(effective_settings):
+        return ()
+    allowed = _allowed_litellm_providers(
+        provider_id, provider_override=provider_override
+    )
+    if not allowed:
+        return ()
+    stored = _stored_map(path if path is not None else litellm_cache_path())
+    if stored is None:
+        return ()
+    index = stored[1]
+    seen: dict[str, ProviderModelInfo] = {}
+    for raw_key in sorted(index):
+        if raw_key in _NON_MODEL_KEYS or not isinstance(raw_key, str):
+            continue
+        entry = index.get(raw_key)
+        if not isinstance(entry, Mapping):
+            continue
+        entry_provider_raw = _litellm_text(entry.get("litellm_provider"))
+        if entry_provider_raw is None:
+            continue
+        entry_head = _normalize_provider(entry_provider_raw.split("-", 1)[0])
+        if entry_head not in allowed:
+            continue
+        if not include_deprecated and _litellm_is_deprecated(entry, today=today):
+            continue
+        model_id = raw_key
+        outer_prefix = f"{entry_provider_raw}/"
+        if model_id.startswith(outer_prefix) and len(model_id) > len(outer_prefix):
+            model_id = model_id[len(outer_prefix) :]
+        if not model_id.strip() or model_id in seen:
+            continue
+        modalities = _litellm_modalities(entry)
+        mode = _litellm_text(entry.get("mode"))
+        endpoints = _litellm_words(entry.get("supported_endpoints"))
+        retires_at = _litellm_text(entry.get("deprecation_date"))
+        replacement = _litellm_text(entry.get("successor_model"))
+        supports_vision = _litellm_bool(entry.get("supports_vision"))
+        supports_tool_calls = _litellm_bool(entry.get("supports_function_calling"))
+        declared = (
+            ProviderModelDeclaration(
+                modalities=modalities,
+                model_type=mode.lower() if mode else None,
+                endpoints=endpoints,
+                tool_calls=supports_tool_calls,
+                retires_at=retires_at,
+            )
+            if (
+                modalities is not None
+                or mode is not None
+                or endpoints is not None
+                or supports_tool_calls is not None
+                or retires_at is not None
+            )
+            else None
+        )
+        seen[model_id] = ProviderModelInfo(
+            model_id=model_id,
+            supports_vision=supports_vision,
+            context_length=_litellm_positive_int(entry.get("max_input_tokens")),
+            max_output_tokens=_litellm_positive_int(entry.get("max_output_tokens")),
+            input_price=_litellm_price_per_million(entry.get("input_cost_per_token")),
+            output_price=_litellm_price_per_million(entry.get("output_cost_per_token")),
+            listing=ModelListingEvidence(
+                provenance=ModelListingProvenance.LITELLM,
+                detail=f"litellm ({entry_provider_raw}) — {CATALOG_ONLY_NOTE}",
+                retirement_at=retires_at,
+                replacement_model_id=replacement,
+                offered_by_default=True,
+            ),
+            declared=declared,
+            published_row=json.dumps(
+                dict(entry), ensure_ascii=True, separators=(",", ":"), sort_keys=True
+            ),
+        )
+    return tuple(seen.values())
+
+
+def list_litellm_catalog_providers(
+    path: Path | None = None, *, today: date | None = None
+) -> list[dict[str, Any]]:
+    """Return read-only offline directory summaries for all cached LiteLLM providers."""
+
+    stored = _stored_map(path if path is not None else litellm_cache_path())
+    if stored is None:
+        return []
+    active_counts: dict[str, int] = {}
+    deprecated_counts: dict[str, int] = {}
+    modes_by_provider: dict[str, set[str]] = {}
+    outputs_by_provider: dict[str, set[str]] = {}
+    for raw_key, entry in stored[1].items():
+        if raw_key in _NON_MODEL_KEYS or not isinstance(entry, Mapping):
+            continue
+        provider_name = _litellm_text(entry.get("litellm_provider"))
+        if provider_name is None:
+            continue
+        active_counts.setdefault(provider_name, 0)
+        deprecated_counts.setdefault(provider_name, 0)
+        modes = modes_by_provider.setdefault(provider_name, set())
+        outputs = outputs_by_provider.setdefault(provider_name, set())
+        if _litellm_is_deprecated(entry, today=today):
+            deprecated_counts[provider_name] += 1
+        else:
+            active_counts[provider_name] += 1
+        mode = _litellm_text(entry.get("mode"))
+        if mode is not None:
+            modes.add(mode.lower())
+        out_mods = _litellm_words(entry.get("supported_output_modalities"))
+        if out_mods:
+            outputs.update(out_mods)
+    return [
+        {
+            "source": "litellm",
+            "litellm_provider": name,
+            "model_count": active_counts[name] + deprecated_counts[name],
+            "active_model_count": active_counts[name],
+            "deprecated_count": deprecated_counts[name],
+            "modes": sorted(modes_by_provider[name]),
+            "output_modalities": sorted(outputs_by_provider[name]),
+        }
+        for name in sorted(active_counts)
+    ]
+
+
 __all__ = [
     "LITELLM_MAX_SHRINK_RATIO",
     "LITELLM_MIN_ENTRIES",
@@ -1506,7 +1775,9 @@ __all__ = [
     "LITELLM_PRICES_URL",
     "LITELLM_PROVIDER_ALIASES",
     "LiteLLMPriceCache",
+    "list_litellm_catalog_providers",
     "litellm_cache_path",
+    "litellm_discovery_infos",
     "litellm_fetch_enabled",
     "litellm_media_card",
     "litellm_metadata_enabled",
@@ -1522,6 +1793,7 @@ __all__ = [
     "refresh_litellm_cache",
     "reset_litellm_model_map_cache",
     "reset_litellm_refresh_state",
+    "resolve_custom_litellm_provider",
     "schedule_litellm_refresh",
     "write_litellm_cache",
 ]

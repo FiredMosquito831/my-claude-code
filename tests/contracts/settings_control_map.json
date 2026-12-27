@@ -1272,6 +1272,10 @@
       "control": "field-MODEL_HAIKU",
       "page": "model_config"
     },
+    "MODEL_DISCOVERY_CATALOG_SUPPLEMENT": {
+      "control": "field-MODEL_DISCOVERY_CATALOG_SUPPLEMENT",
+      "page": "model_config"
+    },
     "MODEL_HAIKU_FALLBACKS": {
       "control": "field-MODEL_HAIKU_FALLBACKS",
       "page": "model_config"

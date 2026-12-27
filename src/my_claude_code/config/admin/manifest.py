@@ -1422,6 +1422,26 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         ),
     ),
     ConfigFieldSpec(
+        "MODEL_DISCOVERY_CATALOG_SUPPLEMENT",
+        "Supplement live listings with catalog-only models",
+        "models",
+        "boolean",
+        settings_attr="model_discovery_catalog_supplement",
+        default="false",
+        restart_required=False,
+        affects_providers=False,
+        advanced=True,
+        description=(
+            "Off by default so each provider's live /models listing stays "
+            "authoritative and /v1/models remains byte-identical. When on, "
+            "missing non-deprecated models from models.dev and LiteLLM's "
+            "exact-mapped provider bucket are appended beside live rows and "
+            "tagged as catalog-only (unverified on your key). Never overrides "
+            "live /models rows, never hides configured rail models, and never "
+            "crosses sibling accounts. Applies without a restart."
+        ),
+    ),
+    ConfigFieldSpec(
         "REASONING_POLICY",
         "Reasoning Policy",
         "reasoning",

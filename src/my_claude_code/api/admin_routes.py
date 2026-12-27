@@ -3460,7 +3460,16 @@ async def models_status(
 ):
     """Return structured discovery and external catalogue freshness status."""
     require_loopback_admin(request)
-    return {"discovery_status": services.admin.discovery_status()}
+    status = services.admin.discovery_status()
+    payload: dict[str, Any] = {"discovery_status": status}
+    catalogues = status.get("catalogues") if isinstance(status, Mapping) else None
+    if isinstance(catalogues, Mapping):
+        payload["sources"] = {
+            "models_dev": dict(catalogues.get("models_dev") or {}),
+            "litellm": dict(catalogues.get("litellm") or {}),
+            "openrouter_live": dict(catalogues.get("openrouter") or {}),
+        }
+    return payload
 
 
 # --------------------------------------------------------------------- desktop tray

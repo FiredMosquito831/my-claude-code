@@ -3,6 +3,8 @@
 import asyncio
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import httpx
 from loguru import logger
@@ -12,7 +14,9 @@ from my_claude_code.application.model_metadata import (
     ProviderModelInfo,
     ProviderModelRefreshResult,
 )
+from my_claude_code.config.constants import DEFAULT_DISCOVERY_MODE
 from my_claude_code.config.model_refs import configured_chat_model_refs
+from my_claude_code.config.provider_catalog import ProviderDescriptor
 from my_claude_code.config.provider_registry import get_provider_registry
 from my_claude_code.config.settings import Settings
 from my_claude_code.core.diagnostics import redact_sensitive_error_text
@@ -24,7 +28,7 @@ from my_claude_code.providers.recovery import (
     upstream_status_code,
 )
 
-from . import models_dev
+from . import litellm_prices, models_dev
 from .config import provider_credential
 from .direct_leg import AttributedLeg, DirectFallbackLeg
 from .model_cache import ProviderModelCache
@@ -365,6 +369,95 @@ def model_list_provider_ids_for_settings(
     )
 
 
+def list_available_catalog_providers(
+    *,
+    models_dev_path: Path | None = None,
+    litellm_path: Path | None = None,
+) -> dict[str, Any]:
+    """Return read-only offline directory summaries over models.dev and LiteLLM.
+
+    Powers keyless catalog browsing (Danube 032 parity, PR-D6). Zero outbound
+    network calls; missing cache files yield empty lists.
+    """
+
+    md_providers = models_dev.list_models_dev_catalog_providers(path=models_dev_path)
+    ll_providers = litellm_prices.list_litellm_catalog_providers(path=litellm_path)
+    return {
+        "models_dev": md_providers,
+        "litellm": ll_providers,
+        "counts": {
+            "models_dev_providers": len(md_providers),
+            "litellm_providers": len(ll_providers),
+        },
+    }
+
+
+def merge_catalog_supplement(
+    live_infos: Iterable[ProviderModelInfo],
+    catalog_infos: Iterable[ProviderModelInfo],
+) -> tuple[ProviderModelInfo, ...]:
+    """Append missing catalog-only model infos without overwriting live S1 rows.
+
+    Preserves every live row verbatim and deduplicates strictly by ``model_id``.
+    """
+
+    merged: list[ProviderModelInfo] = list(live_infos)
+    seen_ids = {info.model_id for info in merged}
+    for info in catalog_infos:
+        if info.model_id in seen_ids:
+            continue
+        seen_ids.add(info.model_id)
+        merged.append(info)
+    return tuple(merged)
+
+
+def _catalog_discovery_infos(
+    provider_id: str,
+    descriptor: ProviderDescriptor | None,
+    *,
+    settings: Settings,
+    sources: tuple[str, ...] = ("models_dev", "litellm"),
+    include_deprecated: bool = False,
+) -> tuple[ProviderModelInfo, ...]:
+    """Gather offline S4 catalog discovery rows in reliability order (models.dev -> litellm)."""
+
+    bucket_override = descriptor.models_dev_bucket if descriptor is not None else None
+    litellm_override = descriptor.litellm_provider if descriptor is not None else None
+    collected: list[ProviderModelInfo] = []
+    seen_ids: set[str] = set()
+    for source in sources:
+        if source == "models_dev":
+            rows = models_dev.models_dev_discovery_infos(
+                provider_id,
+                bucket_override=bucket_override,
+                include_deprecated=include_deprecated,
+            )
+        elif source == "litellm":
+            rows = litellm_prices.litellm_discovery_infos(
+                provider_id,
+                provider_override=litellm_override,
+                include_deprecated=include_deprecated,
+                settings=settings,
+            )
+        else:
+            rows = ()
+        for row in rows:
+            if row.model_id in seen_ids:
+                continue
+            seen_ids.add(row.model_id)
+            collected.append(row)
+    return tuple(collected)
+
+
+def _provider_discovery_mode(descriptor: ProviderDescriptor | None) -> str:
+    if descriptor is None:
+        return DEFAULT_DISCOVERY_MODE
+    mode = getattr(descriptor, "discovery_mode", None)
+    if isinstance(mode, str) and mode:
+        return mode
+    return DEFAULT_DISCOVERY_MODE
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderSweepOutcome:
     """One provider's place in a sweep: its listing, or why it has none."""
@@ -372,6 +465,8 @@ class ProviderSweepOutcome:
     provider_id: str
     listing: frozenset[ProviderModelInfo] | None = None
     failure: ProviderDiscoveryFailure | None = None
+    skipped: bool = False
+    supplement_from_catalog: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,10 +586,42 @@ class ProviderModelDiscovery:
 
         outcomes: list[ProviderSweepOutcome] = []
         tasks: dict[str, asyncio.Task[frozenset[ProviderModelInfo]]] = {}
+        descriptors = get_provider_registry().all_descriptors()
+        supplement_enabled = bool(
+            getattr(self._settings, "model_discovery_catalog_supplement", False)
+        )
+        modes: dict[str, str] = {}
         # Read before anything is fetched: the diff below is against what the
         # catalogue held when this sweep started, not against itself.
         previous_ids = self._model_cache.cached_model_ids()
         for provider_id in provider_ids:
+            descriptor = descriptors.get(provider_id)
+            mode = _provider_discovery_mode(descriptor)
+            modes[provider_id] = mode
+            if mode == "manual_only":
+                outcomes.append(
+                    ProviderSweepOutcome(provider_id=provider_id, skipped=True)
+                )
+                continue
+            if mode in {"models_dev", "litellm"}:
+                catalog_rows = _catalog_discovery_infos(
+                    provider_id,
+                    descriptor,
+                    settings=self._settings,
+                    sources=(mode,),
+                )
+                if catalog_rows:
+                    outcomes.append(
+                        ProviderSweepOutcome(
+                            provider_id=provider_id,
+                            listing=frozenset(catalog_rows),
+                        )
+                    )
+                else:
+                    outcomes.append(
+                        ProviderSweepOutcome(provider_id=provider_id, skipped=True)
+                    )
+                continue
             # Resolving a provider builds an SSL context and an HTTP client --
             # tens of milliseconds each, seconds for the first one while the
             # OpenAI SDK is cold. Since F-START-1b that construction runs in a
@@ -508,11 +635,23 @@ class ProviderModelDiscovery:
                     self._provider_resolver, provider_id
                 )
             except Exception as exc:
-                outcomes.append(
-                    ProviderSweepOutcome(
-                        provider_id=provider_id,
-                        failure=self._record_discovery_failure(provider_id, exc),
+                failure = self._record_discovery_failure(provider_id, exc)
+                if mode == "hybrid" or supplement_enabled:
+                    catalog_rows = _catalog_discovery_infos(
+                        provider_id,
+                        descriptor,
+                        settings=self._settings,
                     )
+                    if catalog_rows:
+                        outcomes.append(
+                            ProviderSweepOutcome(
+                                provider_id=provider_id,
+                                listing=frozenset(catalog_rows),
+                            )
+                        )
+                        continue
+                outcomes.append(
+                    ProviderSweepOutcome(provider_id=provider_id, failure=failure)
                 )
                 continue
             tasks[provider_id] = asyncio.create_task(
@@ -524,18 +663,42 @@ class ProviderModelDiscovery:
             for (provider_id, _task), result in zip(
                 tasks.items(), results, strict=True
             ):
+                descriptor = descriptors.get(provider_id)
+                mode = modes.get(provider_id, DEFAULT_DISCOVERY_MODE)
+                should_supplement = mode == "hybrid" or supplement_enabled
                 if isinstance(result, BaseException):
                     if isinstance(result, asyncio.CancelledError):
                         raise result
+                    failure = self._record_discovery_failure(provider_id, result)
+                    if mode == "hybrid" or (
+                        supplement_enabled and failure.status_code in {404, 405}
+                    ):
+                        catalog_rows = _catalog_discovery_infos(
+                            provider_id,
+                            descriptor,
+                            settings=self._settings,
+                        )
+                        if catalog_rows:
+                            outcomes.append(
+                                ProviderSweepOutcome(
+                                    provider_id=provider_id,
+                                    listing=frozenset(catalog_rows),
+                                )
+                            )
+                            continue
                     outcomes.append(
                         ProviderSweepOutcome(
                             provider_id=provider_id,
-                            failure=self._record_discovery_failure(provider_id, result),
+                            failure=failure,
                         )
                     )
                     continue
                 outcomes.append(
-                    ProviderSweepOutcome(provider_id=provider_id, listing=result)
+                    ProviderSweepOutcome(
+                        provider_id=provider_id,
+                        listing=result,
+                        supplement_from_catalog=should_supplement,
+                    )
                 )
         return FetchedModelLists(
             outcomes=tuple(outcomes), previous_ids=dict(previous_ids)
@@ -560,8 +723,11 @@ class ProviderModelDiscovery:
         refreshed_provider_ids: list[str] = []
         failed_provider_ids: list[str] = []
         failures: list[ProviderDiscoveryFailure] = []
+        descriptors = get_provider_registry().all_descriptors()
         for outcome in fetched.outcomes:
             provider_id = outcome.provider_id
+            if outcome.skipped:
+                continue
             if outcome.failure is not None or outcome.listing is None:
                 if accept_provider is not None and not accept_provider(provider_id):
                     continue
@@ -577,10 +743,19 @@ class ProviderModelDiscovery:
             await asyncio.sleep(0)
             if accept_provider is not None and not accept_provider(provider_id):
                 continue
+            listing: Iterable[ProviderModelInfo] = outcome.listing
+            if outcome.supplement_from_catalog:
+                catalog_rows = _catalog_discovery_infos(
+                    provider_id,
+                    descriptors.get(provider_id),
+                    settings=self._settings,
+                )
+                if catalog_rows:
+                    listing = merge_catalog_supplement(outcome.listing, catalog_rows)
             try:
                 await cache_enriched_model_infos(
                     provider_id,
-                    outcome.listing,
+                    listing,
                     self._model_cache.cache_model_infos,
                     previous_ids=previous_ids,
                     quiet=self._quiet,
