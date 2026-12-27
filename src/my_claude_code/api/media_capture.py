@@ -66,7 +66,7 @@ from my_claude_code.core.credential_attribution import install_attribution
 from my_claude_code.core.diagnostics import safe_exception_message
 from my_claude_code.core.failures import failure_kind_name
 from my_claude_code.core.image_geometry import raw_dimensions
-from my_claude_code.core.media_outputs import MediaOutputs
+from my_claude_code.core.media_outputs import MediaOutputs, build_adaptation_report
 from my_claude_code.core.media_store import (
     MediaOutputRecord,
     media_root,
@@ -351,6 +351,26 @@ class MediaCapture:
                 media["surface"] = outputs.media_surface
             if outputs.media_surface_source is not None:
                 media["surface_source"] = outputs.media_surface_source
+        adaptation_report = build_adaptation_report(
+            () if outputs is None else outputs.adaptations,
+            not_forwarded,
+            provenance={
+                k: v
+                for k, v in (
+                    ("surface", None if outputs is None else outputs.media_surface),
+                    (
+                        "surface_source",
+                        None if outputs is None else outputs.media_surface_source,
+                    ),
+                )
+                if v is not None
+            }
+            if (outputs is not None and outputs.adaptations) or not_forwarded
+            else None,
+            base=None if outputs is None else outputs.adaptation,
+        )
+        if adaptation_report is not None:
+            media["adaptation"] = adaptation_report
         params["media"] = media
         return params
 

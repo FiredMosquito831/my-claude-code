@@ -56,6 +56,11 @@ from my_claude_code.config.constants import (
     MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT,
 )
 from my_claude_code.config.credentials import mask_key_label
+from my_claude_code.config.media_drivers import (
+    MediaDriverSpec,
+    driver_spec_for_shape,
+    poll_host_allowed,
+)
 from my_claude_code.config.media_overrides import (
     MediaOverridesDocument,
     current_media_overrides,
@@ -80,6 +85,7 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_SHAPE_MISTRAL_OCR,
     MEDIA_SHAPE_NIM_RIVA_GRPC,
     MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
+    MEDIA_SHAPE_OPENROUTER_IMAGES,
     MEDIA_SHAPE_VISION_OCR_CHAT,
     MISTRAL_IMAGE_FILE_CONTENT_PATH,
     MediaSurface,
@@ -103,6 +109,7 @@ from my_claude_code.core.gemini_native_media import (
     speech_answer,
     transcript_answer,
 )
+from my_claude_code.core.media_outputs import build_adaptation_report
 from my_claude_code.core.mistral_media import (
     MistralAnswerError,
     images_answer,
@@ -119,6 +126,7 @@ from my_claude_code.core.openai_videos import parse_job
 from my_claude_code.core.openrouter_media import (
     OpenRouterAnswerError,
     parse_openrouter_image_answer,
+    parse_openrouter_images_answer,
 )
 from my_claude_code.core.proxy_attribution import (
     DIRECT_PROXY_LABEL,
@@ -452,10 +460,22 @@ async def validate_optional_job_url(
     resolve_host: ResolveHost | None = None,
     provider_id: str,
     field: str,
+    driver_spec: MediaDriverSpec | None = None,
 ) -> str | None:
     """Validate an async job ``poll_url``/``content_url``; drop with warning if unsafe."""
 
     if not url:
+        return None
+    if (
+        driver_spec is not None
+        and driver_spec.allowed_poll_host_suffixes
+        and not poll_host_allowed(url, driver_spec, trusted_origin)
+    ):
+        logger.warning(
+            "MEDIA JOB: {} returned {} outside allowed host suffixes; ignoring",
+            provider_id,
+            field,
+        )
         return None
     try:
         await validate_media_download_url_async(
@@ -735,6 +755,7 @@ class MediaLeaf:
         stream: bool,
         params: Mapping[str, str] | None = None,
         auth_header: str | None = None,
+        max_redirects: int = MAX_MEDIA_REDIRECTS,
     ) -> httpx.Response:
         """A body-less call (GET, DELETE) on a job; refusals read like ``_send``'s.
 
@@ -743,9 +764,10 @@ class MediaLeaf:
         provider's own origin. ``auth_header`` selects the header carrying the
         bare key (e.g. ``x-goog-api-key``); ``None`` sends
         ``Authorization: Bearer``. A GET follows at most
-        ``MAX_MEDIA_REDIRECTS`` redirects manually (``follow_redirects=False``),
-        validating every hop against SSRF rules and stripping all credential
-        headers (including custom ``auth_header``) when crossing origin.
+        ``max_redirects`` (default ``MAX_MEDIA_REDIRECTS``) redirects manually
+        (``follow_redirects=False``), validating every hop against SSRF rules
+        and stripping all credential headers (including custom ``auth_header``)
+        when crossing origin.
         """
         headers: dict[str, str] = {}
         attach_auth = (
@@ -770,7 +792,7 @@ class MediaLeaf:
                     trusted_origin=self._config.base_url,
                     extra_auth_headers=extra_auth,
                     resolve_host=self._resolve_host,
-                    max_redirects=MAX_MEDIA_REDIRECTS,
+                    max_redirects=max_redirects,
                 )
             except MediaDownloadBlockedError as error:
                 raise ExecutionFailure(
@@ -894,7 +916,15 @@ class MediaLeaf:
             )
 
         mode, approximate_mapping, retry_ambiguous_post = self._recovery_settings()
-        post_retry_override = None if retry_ambiguous_post else no_ambiguous_post_retry
+        driver_spec = driver_spec_for_shape(active_surface.shape)
+        post_retry_override = (
+            None
+            if (
+                retry_ambiguous_post
+                or (driver_spec is not None and driver_spec.idempotent_submit)
+            )
+            else no_ambiguous_post_retry
+        )
         learned_facts = learned_fact_store().all_facts()
         overrides = current_media_overrides()
         current_attempt, preflight_adaptations = apply_media_preflight(
@@ -953,6 +983,16 @@ class MediaLeaf:
                     adaptations=tuple(dict.fromkeys(adaptations)),
                     media_surface=surface_key(active_surface),
                     media_surface_source=surface_source,
+                    adaptation=build_adaptation_report(
+                        tuple(dict.fromkeys(adaptations)),
+                        riva_not_forwarded,
+                        provenance={
+                            "surface": surface_key(active_surface),
+                            "surface_source": surface_source,
+                        }
+                        if adaptations or riva_not_forwarded
+                        else None,
+                    ),
                 )
                 if capture_enabled():
                     for line in media_line(
@@ -1062,12 +1102,14 @@ class MediaLeaf:
                 MEDIA_OPERATION_VIDEO_EDIT,
             ):
                 accepted_job = self._require_job_id(response)
+                active_driver_spec = driver_spec_for_shape(active_surface.shape)
                 validated_poll_url = await validate_optional_job_url(
                     accepted_job.poll_url,
                     trusted_origin=self._config.base_url,
                     resolve_host=self._resolve_host,
                     provider_id=self._provider_id,
                     field="poll_url",
+                    driver_spec=active_driver_spec,
                 )
                 validated_content_url = await validate_optional_job_url(
                     accepted_job.content_url,
@@ -1075,6 +1117,7 @@ class MediaLeaf:
                     resolve_host=self._resolve_host,
                     provider_id=self._provider_id,
                     field="content_url",
+                    driver_spec=active_driver_spec,
                 )
             persist_media_recovery_facts(
                 provider_id=self._provider_id,
@@ -1088,6 +1131,16 @@ class MediaLeaf:
 
         all_adaptations = tuple(dict.fromkeys([*adaptations, *body.adaptations]))
         used_surface_key = surface_key(active_surface)
+        adaptation_report = build_adaptation_report(
+            all_adaptations,
+            body.not_forwarded,
+            provenance={
+                "surface": used_surface_key,
+                "surface_source": surface_source,
+            }
+            if all_adaptations or body.not_forwarded
+            else None,
+        )
         if not stream:
             answer = MediaResponse(
                 status_code=response.status_code,
@@ -1104,6 +1157,7 @@ class MediaLeaf:
                 media_surface_source=surface_source,
                 poll_url=validated_poll_url,
                 content_url=validated_content_url,
+                adaptation=adaptation_report,
             )
             if active_surface.shape in (
                 MEDIA_SHAPE_GEMINI_TTS,
@@ -1120,6 +1174,10 @@ class MediaLeaf:
                 answer = await self._gemini_image_answer(active_surface, answer, body)
             elif active_surface.shape == MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE:
                 answer = await self._openrouter_image_answer(
+                    current_attempt, answer, body
+                )
+            elif active_surface.shape == MEDIA_SHAPE_OPENROUTER_IMAGES:
+                answer = await self._openrouter_images_answer(
                     current_attempt, answer, body
                 )
             elif active_surface.shape == MEDIA_SHAPE_MISTRAL_IMAGE_TOOL:
@@ -1169,6 +1227,7 @@ class MediaLeaf:
                         adaptations=all_adaptations,
                         media_surface=used_surface_key,
                         media_surface_source=surface_source,
+                        adaptation=adaptation_report,
                     )
                 else:
                     yield raw
@@ -1246,6 +1305,7 @@ class MediaLeaf:
             adaptations=answer.adaptations,
             media_surface=answer.media_surface,
             media_surface_source=answer.media_surface_source,
+            adaptation=answer.adaptation,
         )
 
     async def _mistral_image_answer(
@@ -1316,6 +1376,7 @@ class MediaLeaf:
             adaptations=answer.adaptations,
             media_surface=answer.media_surface,
             media_surface_source=answer.media_surface_source,
+            adaptation=answer.adaptation,
         )
 
     async def _ocr_answer(
@@ -1413,6 +1474,42 @@ class MediaLeaf:
             adaptations=answer.adaptations,
             media_surface=answer.media_surface,
             media_surface_source=answer.media_surface_source,
+            adaptation=answer.adaptation,
+        )
+        if attempt.request.inline_urls:
+            result = await self._inlined(result)
+        return result
+
+    async def _openrouter_images_answer(
+        self,
+        attempt: MediaAttempt,
+        answer: MediaResponse,
+        body: WireBody,
+    ) -> MediaResponse:
+        """An OpenRouter ``POST /api/v1/images`` answer normalized to OpenAI Images JSON."""
+        try:
+            translated = await asyncio.to_thread(
+                parse_openrouter_images_answer, answer.body
+            )
+        except OpenRouterAnswerError as error:
+            raise ExecutionFailure(
+                kind=FailureKind.UPSTREAM,
+                status_code=502,
+                message=f"{self._provider_id} answered {error}",
+                retryable=False,
+            ) from error
+        result = MediaResponse(
+            status_code=answer.status_code,
+            content_type=translated.content_type,
+            body=translated.body,
+            headers={**answer.headers, "content-type": translated.content_type},
+            usage=translated.usage,
+            text=translated.text,
+            not_forwarded=body.not_forwarded,
+            adaptations=answer.adaptations,
+            media_surface=answer.media_surface,
+            media_surface_source=answer.media_surface_source,
+            adaptation=answer.adaptation,
         )
         if attempt.request.inline_urls:
             result = await self._inlined(result)

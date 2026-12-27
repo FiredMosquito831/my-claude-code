@@ -28,6 +28,11 @@ from typing import Any
 
 from my_claude_code.application.catalogues.codex import CODEX_BASE_INSTRUCTIONS
 from my_claude_code.application.media.request import MediaAttempt, MediaUpload
+from my_claude_code.config.media_overrides import (
+    MediaOverridesDocument,
+    current_media_overrides,
+    effective_media_override,
+)
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_ENCODING_MULTIPART,
@@ -49,6 +54,7 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_SHAPE_OPENAI_TRANSCRIPTIONS,
     MEDIA_SHAPE_OPENAI_VIDEOS,
     MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
+    MEDIA_SHAPE_OPENROUTER_IMAGES,
     MEDIA_SHAPE_VISION_OCR_CHAT,
     MISTRAL_IMAGE_TOOL_TYPE,
     MediaSurface,
@@ -72,7 +78,10 @@ from my_claude_code.core.ocr_media import (
     mistral_ocr_request,
     vision_chat_ocr_request,
 )
-from my_claude_code.core.openrouter_media import openrouter_chat_image_request
+from my_claude_code.core.openrouter_media import (
+    openrouter_chat_image_request,
+    openrouter_images_request,
+)
 
 from .multipart import MultipartBody
 from .translation import (
@@ -114,6 +123,23 @@ _CHATGPT_OAUTH_IMAGE_USED = frozenset(
 _OPENROUTER_IMAGE_USED = frozenset(
     {"prompt", "size", "aspect_ratio", "image_size", "image_config", "images", "image"}
 )
+_OPENROUTER_IMAGES_USED = frozenset(
+    {
+        "prompt",
+        "n",
+        "response_format",
+        "size",
+        "resolution",
+        "aspect_ratio",
+        "image_size",
+        "image_config",
+        "seed",
+        "provider",
+        "input_references",
+        "images",
+        "image",
+    }
+)
 _GEMINI_IMAGE_USED = frozenset(
     {"prompt", "size", "aspect_ratio", "image_size", "image_config", "images", "image"}
 )
@@ -149,6 +175,7 @@ _OFF_LOOP_SHAPES = frozenset(
         MEDIA_SHAPE_GEMINI_TRANSCRIBE,
         MEDIA_SHAPE_GEMINI_TRANSLATE,
         MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
+        MEDIA_SHAPE_OPENROUTER_IMAGES,
         MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
         MEDIA_SHAPE_GEMINI_PREDICT_IMAGE,
         MEDIA_SHAPE_GEMINI_VEO_LRO,
@@ -290,6 +317,22 @@ _AGNES_MAX_REFERENCE_IMAGES = 5
 _AGNES_MAX_REFERENCE_AUDIOS = 3
 
 
+def _policy_ref_frame_mode(attempt: MediaAttempt) -> str | None:
+    overrides = current_media_overrides()
+    if not isinstance(overrides, MediaOverridesDocument) or overrides.is_empty:
+        return None
+    resolved_override = effective_media_override(
+        overrides,
+        attempt.resolved.provider_model_ref,
+        attempt.request.operation,
+    )
+    policy = resolved_override.policy
+    if policy is None or not isinstance(policy.ref_frame_mode, str):
+        return None
+    cleaned = policy.ref_frame_mode.strip().lower()
+    return cleaned if cleaned in _AGNES_VIDEO_MODES else None
+
+
 def _agnes_async_video_body(attempt: MediaAttempt) -> WireBody:
     """Agnes AI ``POST /v1/videos`` JSON contract (Danube 031/032)."""
 
@@ -350,8 +393,12 @@ def _agnes_async_video_body(attempt: MediaAttempt) -> WireBody:
         body["audios"] = audios
 
     raw_mode = raw.get("mode")
+    policy_mode = _policy_ref_frame_mode(attempt)
     if isinstance(raw_mode, str) and raw_mode.strip() in _AGNES_VIDEO_MODES:
         body["mode"] = raw_mode.strip()
+    elif policy_mode is not None:
+        body["mode"] = policy_mode
+        adaptations.append("policy:default:mode")
     elif first_frame is not None or last_frame is not None:
         body["mode"] = "keyframe"
     elif images or audios:
@@ -745,6 +792,91 @@ def _openrouter_chat_image_body(
     )
 
 
+def _openrouter_images_body(
+    attempt: MediaAttempt, *, approximate_mapping: bool = False
+) -> WireBody:
+    """Dedicated OpenRouter ``POST /api/v1/images`` JSON request body."""
+
+    raw_body = dict(attempt.request.body)
+    forwarded = _apply_extra_image_config(raw_body, attempt.request.extras)
+    cfg_aspect, image_size = _image_config_fields(raw_body)
+    if cfg_aspect and "aspect_ratio" not in raw_body:
+        raw_body["aspect_ratio"] = cfg_aspect
+    if image_size and "resolution" not in raw_body:
+        raw_body["resolution"] = image_size
+    translated, adaptations, size_nf = translate_size_and_aspect(
+        raw_body,
+        target_fields=("aspect_ratio", "resolution"),
+        approximate=approximate_mapping,
+    )
+    aspect_ratio = translated.get("aspect_ratio")
+    aspect_str = (
+        aspect_ratio.strip()
+        if isinstance(aspect_ratio, str) and aspect_ratio.strip()
+        else None
+    )
+    resolution = translated.get("resolution")
+    resolution_str = (
+        resolution.strip()
+        if isinstance(resolution, str) and resolution.strip()
+        else None
+    )
+    refs: list[Any] = []
+    extra_adaptations: list[str] = []
+    if attempt.request.uploads:
+        refs.extend(upload_to_data_uri(upload) for upload in attempt.request.uploads)
+        extra_adaptations.append("encoding:multipart->json")
+    raw_refs = attempt.request.body.get("input_references")
+    if isinstance(raw_refs, list | tuple):
+        refs.extend(raw_refs)
+    if not refs:
+        raw_images = attempt.request.body.get("images")
+        if isinstance(raw_images, list | tuple):
+            for entry in raw_images:
+                url = extract_image_url(entry)
+                if isinstance(url, str) and url.strip():
+                    refs.append(url.strip())
+    if not refs and attempt.request.body.get("image") is not None:
+        url = extract_image_url(attempt.request.body.get("image"))
+        if isinstance(url, str) and url.strip():
+            refs.append(url.strip())
+    notes = list(size_nf)
+    for name in attempt.request.body:
+        if name not in _OPENROUTER_IMAGES_USED and name not in notes:
+            notes.append(name)
+    raw_n = attempt.request.body.get("n")
+    n = _positive_int(raw_n)
+    raw_seed = attempt.request.body.get("seed")
+    seed = (
+        raw_seed
+        if isinstance(raw_seed, int) and not isinstance(raw_seed, bool)
+        else None
+    )
+    raw_fmt = attempt.request.body.get("response_format")
+    response_format = (
+        raw_fmt.strip() if isinstance(raw_fmt, str) and raw_fmt.strip() else None
+    )
+    raw_provider = attempt.request.body.get("provider")
+    provider_map = raw_provider if isinstance(raw_provider, dict) else None
+    payload = openrouter_images_request(
+        _prompt_text(attempt),
+        attempt.resolved.provider_model,
+        input_references=refs,
+        aspect_ratio=aspect_str,
+        resolution=resolution_str,
+        n=n,
+        response_format=response_format,
+        seed=seed,
+        provider=provider_map,
+    )
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=tuple(notes),
+        adaptations=(*adaptations, *forwarded, *extra_adaptations),
+    )
+
+
 def _gemini_generate_content_image_body(
     attempt: MediaAttempt, *, approximate_mapping: bool = False
 ) -> WireBody:
@@ -780,6 +912,91 @@ def _gemini_generate_content_image_body(
         encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         not_forwarded=tuple(notes),
         adaptations=(*adaptations, *forwarded),
+    )
+
+
+def _openrouter_images_body(
+    attempt: MediaAttempt, *, approximate_mapping: bool = False
+) -> WireBody:
+    """Dedicated OpenRouter ``POST /api/v1/images`` JSON request body."""
+
+    raw_body = dict(attempt.request.body)
+    forwarded = _apply_extra_image_config(raw_body, attempt.request.extras)
+    cfg_aspect, image_size = _image_config_fields(raw_body)
+    if cfg_aspect and "aspect_ratio" not in raw_body:
+        raw_body["aspect_ratio"] = cfg_aspect
+    if image_size and "resolution" not in raw_body:
+        raw_body["resolution"] = image_size
+    translated, adaptations, size_nf = translate_size_and_aspect(
+        raw_body,
+        target_fields=("aspect_ratio", "resolution"),
+        approximate=approximate_mapping,
+    )
+    aspect_ratio = translated.get("aspect_ratio")
+    aspect_str = (
+        aspect_ratio.strip()
+        if isinstance(aspect_ratio, str) and aspect_ratio.strip()
+        else None
+    )
+    resolution = translated.get("resolution")
+    resolution_str = (
+        resolution.strip()
+        if isinstance(resolution, str) and resolution.strip()
+        else None
+    )
+    refs: list[Any] = []
+    extra_adaptations: list[str] = []
+    if attempt.request.uploads:
+        refs.extend(upload_to_data_uri(upload) for upload in attempt.request.uploads)
+        extra_adaptations.append("encoding:multipart->json")
+    raw_refs = attempt.request.body.get("input_references")
+    if isinstance(raw_refs, list | tuple):
+        refs.extend(raw_refs)
+    if not refs:
+        raw_images = attempt.request.body.get("images")
+        if isinstance(raw_images, list | tuple):
+            for entry in raw_images:
+                url = extract_image_url(entry)
+                if isinstance(url, str) and url.strip():
+                    refs.append(url.strip())
+    if not refs and attempt.request.body.get("image") is not None:
+        url = extract_image_url(attempt.request.body.get("image"))
+        if isinstance(url, str) and url.strip():
+            refs.append(url.strip())
+    notes = list(size_nf)
+    for name in attempt.request.body:
+        if name not in _OPENROUTER_IMAGES_USED and name not in notes:
+            notes.append(name)
+    raw_n = attempt.request.body.get("n")
+    n = _positive_int(raw_n)
+    raw_seed = attempt.request.body.get("seed")
+    seed = (
+        raw_seed
+        if isinstance(raw_seed, int) and not isinstance(raw_seed, bool)
+        else None
+    )
+    raw_fmt = attempt.request.body.get("response_format")
+    response_format = (
+        raw_fmt.strip() if isinstance(raw_fmt, str) and raw_fmt.strip() else None
+    )
+    raw_provider = attempt.request.body.get("provider")
+    provider_map = raw_provider if isinstance(raw_provider, dict) else None
+    payload = openrouter_images_request(
+        _prompt_text(attempt),
+        attempt.resolved.provider_model,
+        input_references=refs,
+        aspect_ratio=aspect_str,
+        resolution=resolution_str,
+        n=n,
+        response_format=response_format,
+        seed=seed,
+        provider=provider_map,
+    )
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=tuple(notes),
+        adaptations=(*adaptations, *forwarded, *extra_adaptations),
     )
 
 
@@ -819,6 +1036,91 @@ def _gemini_predict_image_body(
         encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         not_forwarded=tuple(notes),
         adaptations=(*adaptations, *forwarded),
+    )
+
+
+def _openrouter_images_body(
+    attempt: MediaAttempt, *, approximate_mapping: bool = False
+) -> WireBody:
+    """Dedicated OpenRouter ``POST /api/v1/images`` JSON request body."""
+
+    raw_body = dict(attempt.request.body)
+    forwarded = _apply_extra_image_config(raw_body, attempt.request.extras)
+    cfg_aspect, image_size = _image_config_fields(raw_body)
+    if cfg_aspect and "aspect_ratio" not in raw_body:
+        raw_body["aspect_ratio"] = cfg_aspect
+    if image_size and "resolution" not in raw_body:
+        raw_body["resolution"] = image_size
+    translated, adaptations, size_nf = translate_size_and_aspect(
+        raw_body,
+        target_fields=("aspect_ratio", "resolution"),
+        approximate=approximate_mapping,
+    )
+    aspect_ratio = translated.get("aspect_ratio")
+    aspect_str = (
+        aspect_ratio.strip()
+        if isinstance(aspect_ratio, str) and aspect_ratio.strip()
+        else None
+    )
+    resolution = translated.get("resolution")
+    resolution_str = (
+        resolution.strip()
+        if isinstance(resolution, str) and resolution.strip()
+        else None
+    )
+    refs: list[Any] = []
+    extra_adaptations: list[str] = []
+    if attempt.request.uploads:
+        refs.extend(upload_to_data_uri(upload) for upload in attempt.request.uploads)
+        extra_adaptations.append("encoding:multipart->json")
+    raw_refs = attempt.request.body.get("input_references")
+    if isinstance(raw_refs, list | tuple):
+        refs.extend(raw_refs)
+    if not refs:
+        raw_images = attempt.request.body.get("images")
+        if isinstance(raw_images, list | tuple):
+            for entry in raw_images:
+                url = extract_image_url(entry)
+                if isinstance(url, str) and url.strip():
+                    refs.append(url.strip())
+    if not refs and attempt.request.body.get("image") is not None:
+        url = extract_image_url(attempt.request.body.get("image"))
+        if isinstance(url, str) and url.strip():
+            refs.append(url.strip())
+    notes = list(size_nf)
+    for name in attempt.request.body:
+        if name not in _OPENROUTER_IMAGES_USED and name not in notes:
+            notes.append(name)
+    raw_n = attempt.request.body.get("n")
+    n = _positive_int(raw_n)
+    raw_seed = attempt.request.body.get("seed")
+    seed = (
+        raw_seed
+        if isinstance(raw_seed, int) and not isinstance(raw_seed, bool)
+        else None
+    )
+    raw_fmt = attempt.request.body.get("response_format")
+    response_format = (
+        raw_fmt.strip() if isinstance(raw_fmt, str) and raw_fmt.strip() else None
+    )
+    raw_provider = attempt.request.body.get("provider")
+    provider_map = raw_provider if isinstance(raw_provider, dict) else None
+    payload = openrouter_images_request(
+        _prompt_text(attempt),
+        attempt.resolved.provider_model,
+        input_references=refs,
+        aspect_ratio=aspect_str,
+        resolution=resolution_str,
+        n=n,
+        response_format=response_format,
+        seed=seed,
+        provider=provider_map,
+    )
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=tuple(notes),
+        adaptations=(*adaptations, *forwarded, *extra_adaptations),
     )
 
 
@@ -1190,6 +1492,8 @@ def build_request_body(
         return _openrouter_chat_image_body(
             attempt, approximate_mapping=approximate_mapping
         )
+    if surface.shape == MEDIA_SHAPE_OPENROUTER_IMAGES:
+        return _openrouter_images_body(attempt, approximate_mapping=approximate_mapping)
     if surface.shape == MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE:
         return _gemini_generate_content_image_body(
             attempt, approximate_mapping=approximate_mapping

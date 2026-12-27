@@ -756,6 +756,8 @@ def _with_leaf_measures(outputs: MediaOutputs, response: MediaResponse) -> Media
         and response.media_surface_source is not None
     ):
         changes["media_surface_source"] = response.media_surface_source
+    if outputs.adaptation is None and response.adaptation is not None:
+        changes["adaptation"] = response.adaptation
     if outputs.text is None and response.text is not None:
         # 8.14.0: prose an answer carried that its shape has no field for (a
         # chat answer's ``message.content`` around the image tool call). It
