@@ -71,19 +71,25 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_VIDEO_CREATE,
     MEDIA_OPERATION_VIDEO_EDIT,
+    MEDIA_SHAPE_ELEVENLABS_SFX,
     MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
     MEDIA_SHAPE_GEMINI_NATIVE_OCR,
     MEDIA_SHAPE_GEMINI_PREDICT_IMAGE,
     MEDIA_SHAPE_GEMINI_TRANSCRIBE,
     MEDIA_SHAPE_GEMINI_TRANSLATE,
     MEDIA_SHAPE_GEMINI_TTS,
+    MEDIA_SHAPE_MINIMAX_MUSIC,
     MEDIA_SHAPE_MISTRAL_IMAGE_TOOL,
     MEDIA_SHAPE_MISTRAL_OCR,
     MEDIA_SHAPE_NIM_RIVA_GRPC,
+    MEDIA_SHAPE_OPENAI_AUDIO_GEN,
+    MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
     MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
     MEDIA_SHAPE_OPENROUTER_IMAGES,
     MEDIA_SHAPE_VISION_OCR_CHAT,
@@ -102,6 +108,10 @@ from my_claude_code.config.settings import (
     configured_media_retry_ambiguous_post,
 )
 from my_claude_code.config.system_proxy import system_proxy_for
+from my_claude_code.core.audio_gen_media import (
+    AudioGenAnswerError,
+    parse_audio_gen_answer,
+)
 from my_claude_code.core.failures import ExecutionFailure, FailureKind
 from my_claude_code.core.gemini_native_media import (
     GeminiAnswerError,
@@ -200,6 +210,7 @@ def _precall_media_usage(request: MediaRequest) -> MediaUsage:
     op = request.operation
     images_out: int | None = None
     input_chars: int | None = None
+    output_audio_seconds: float | None = None
     output_video_seconds: float | None = None
     pages: int | None = None
     resolution_tier: str | None = None
@@ -235,6 +246,14 @@ def _precall_media_usage(request: MediaRequest) -> MediaUsage:
                 pass
     elif op == MEDIA_OPERATION_OCR:
         pages = 1
+    elif op in {MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE}:
+        raw_duration = body.get("duration_seconds")
+        if (
+            not isinstance(raw_duration, bool)
+            and isinstance(raw_duration, int | float)
+            and raw_duration > 0
+        ):
+            output_audio_seconds = float(raw_duration)
     raw_tier = body.get("resolution") or body.get("size")
     if isinstance(raw_tier, str) and raw_tier.strip():
         resolution_tier = raw_tier.strip()
@@ -242,6 +261,7 @@ def _precall_media_usage(request: MediaRequest) -> MediaUsage:
         operation=op,
         images_out=images_out,
         input_chars=input_chars,
+        output_audio_seconds=output_audio_seconds,
         output_video_seconds=output_video_seconds,
         pages=pages,
         resolution_tier=resolution_tier,
@@ -1190,6 +1210,13 @@ class MediaLeaf:
                 MEDIA_SHAPE_VISION_OCR_CHAT,
             ):
                 answer = await self._ocr_answer(active_surface, answer, body)
+            elif active_surface.shape in (
+                MEDIA_SHAPE_OPENAI_AUDIO_GEN,
+                MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
+                MEDIA_SHAPE_ELEVENLABS_SFX,
+                MEDIA_SHAPE_MINIMAX_MUSIC,
+            ):
+                answer = await self._audio_gen_answer(active_surface, answer, body)
             elif current_attempt.request.inline_urls:
                 answer = await self._inlined(answer)
             # 8.8.0: a successful answer is a metadata line too, and never
@@ -1514,6 +1541,55 @@ class MediaLeaf:
         if attempt.request.inline_urls:
             result = await self._inlined(result)
         return result
+
+    async def _audio_gen_answer(
+        self,
+        surface: MediaSurface,
+        answer: MediaResponse,
+        body: WireBody,
+    ) -> MediaResponse:
+        """Normalize binary/JSON/URL music or SFX answers safely off the loop."""
+        allow_hex = surface.shape == MEDIA_SHAPE_MINIMAX_MUSIC
+        try:
+            parsed = await asyncio.to_thread(
+                parse_audio_gen_answer,
+                answer.body,
+                answer.content_type,
+                allow_hex=allow_hex,
+            )
+        except AudioGenAnswerError as error:
+            raise ExecutionFailure(
+                kind=FailureKind.UPSTREAM,
+                status_code=502,
+                message=f"{self._provider_id} answered {error}",
+                retryable=False,
+            ) from error
+        audio_bytes = parsed.audio_bytes
+        content_type = parsed.content_type
+        if audio_bytes is None and parsed.url is not None:
+            audio_bytes = await self._download(parsed.url)
+            content_type = parsed.content_type or "audio/mpeg"
+        if not audio_bytes:
+            raise ExecutionFailure(
+                kind=FailureKind.UPSTREAM,
+                status_code=502,
+                message=f"{self._provider_id} produced no audio payload",
+                retryable=False,
+            )
+        return MediaResponse(
+            status_code=answer.status_code,
+            content_type=content_type,
+            body=audio_bytes,
+            headers={**answer.headers, "content-type": content_type},
+            usage=parsed.usage,
+            audio_seconds=parsed.audio_seconds,
+            text=parsed.text,
+            not_forwarded=body.not_forwarded,
+            adaptations=answer.adaptations,
+            media_surface=answer.media_surface,
+            media_surface_source=answer.media_surface_source,
+            adaptation=answer.adaptation,
+        )
 
     async def _file_bytes(self, url: str, *, request_id: str | None) -> bytes:
         """One file's bytes from the provider's OWN endpoint, classified.

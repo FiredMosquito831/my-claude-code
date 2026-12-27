@@ -253,6 +253,7 @@ _PROTOCOL_DOORS: dict[str, str] = {
     "openai_chat": DOOR_OPENAI_CHAT,
     "openai_images": DOOR_MEDIA,
     "ocr": DOOR_MEDIA,
+    "audio_gen": DOOR_MEDIA,
     "gemini": DOOR_OPENAI_CHAT,
 }
 

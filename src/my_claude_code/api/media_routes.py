@@ -82,7 +82,9 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
@@ -137,6 +139,8 @@ from .ports import ApiServices
 from .request_ids import get_request_id
 from .response_streams import ManagedStreamingResponse, bind_response_lifetime
 from .wire_surfaces import (
+    AUDIO_GENERATIONS_ENDPOINT,
+    AUDIO_SOUND_EFFECTS_ENDPOINT,
     AUDIO_SPEECH_ENDPOINT,
     AUDIO_TRANSCRIPTIONS_ENDPOINT,
     AUDIO_TRANSLATIONS_ENDPOINT,
@@ -821,7 +825,11 @@ def _parse_ocr(response: MediaResponse) -> MediaOutputs:
 
 def _parser_for(media_request: MediaRequest) -> Callable[[MediaResponse], MediaOutputs]:
     """How a buffered answer is measured, by the operation's wire shape."""
-    if media_request.operation == MEDIA_OPERATION_SPEECH:
+    if media_request.operation in (
+        MEDIA_OPERATION_SPEECH,
+        MEDIA_OPERATION_MUSIC_GENERATE,
+        MEDIA_OPERATION_SFX_GENERATE,
+    ):
         return _parse_speech
     if media_request.operation in (
         MEDIA_OPERATION_TRANSCRIBE,
@@ -1000,6 +1008,66 @@ async def create_speech(
     )
     return await _serve(
         request, services, media_request, endpoint=AUDIO_SPEECH_ENDPOINT
+    )
+
+
+@router.post(AUDIO_GENERATIONS_ENDPOINT)
+async def create_music(
+    request: Request,
+    services: ApiServices = Depends(get_services),
+    _auth=Depends(require_proxy_auth),
+):
+    """Generate music through the Music / SFX rail (``MediaRail.AUDIO_GEN``)."""
+    payload = await _read_json_object(request)
+    if payload is None:
+        return _invalid("The request body must be a JSON object.")
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return _invalid("'prompt' is required and must be a string.")
+    if payload.get("stream") is True:
+        return _invalid("Streaming is not supported on /v1/audio/generations.")
+    media_request = MediaRequest(
+        operation=MEDIA_OPERATION_MUSIC_GENERATE,
+        rail=MediaRail.AUDIO_GEN,
+        model=str(payload.get("model") or ""),
+        body={key: value for key, value in payload.items() if key != "model"},
+        stream=False,
+    )
+    return await _serve(
+        request, services, media_request, endpoint=AUDIO_GENERATIONS_ENDPOINT
+    )
+
+
+@router.post(AUDIO_SOUND_EFFECTS_ENDPOINT)
+async def create_sound_effect(
+    request: Request,
+    services: ApiServices = Depends(get_services),
+    _auth=Depends(require_proxy_auth),
+):
+    """Generate sound effects through the Music / SFX rail (``MediaRail.AUDIO_GEN``)."""
+    payload = await _read_json_object(request)
+    if payload is None:
+        return _invalid("The request body must be a JSON object.")
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        alt_text = payload.get("text")
+        if not isinstance(alt_text, str) or not alt_text.strip():
+            return _invalid("'prompt' is required and must be a string.")
+        body = {key: value for key, value in payload.items() if key != "model"}
+        body["prompt"] = alt_text
+    else:
+        body = {key: value for key, value in payload.items() if key != "model"}
+    if payload.get("stream") is True:
+        return _invalid("Streaming is not supported on /v1/audio/sound-effects.")
+    media_request = MediaRequest(
+        operation=MEDIA_OPERATION_SFX_GENERATE,
+        rail=MediaRail.AUDIO_GEN,
+        model=str(payload.get("model") or ""),
+        body=body,
+        stream=False,
+    )
+    return await _serve(
+        request, services, media_request, endpoint=AUDIO_SOUND_EFFECTS_ENDPOINT
     )
 
 
@@ -1530,4 +1598,14 @@ async def probe_images_variations(_auth=Depends(require_proxy_auth)):
 
 @router.api_route(OCR_ENDPOINT, methods=["HEAD", "OPTIONS"])
 async def probe_ocr(_auth=Depends(require_proxy_auth)):
+    return Response(status_code=204, headers={"Allow": "POST, HEAD, OPTIONS"})
+
+
+@router.api_route(AUDIO_GENERATIONS_ENDPOINT, methods=["HEAD", "OPTIONS"])
+async def probe_audio_generations(_auth=Depends(require_proxy_auth)):
+    return Response(status_code=204, headers={"Allow": "POST, HEAD, OPTIONS"})
+
+
+@router.api_route(AUDIO_SOUND_EFFECTS_ENDPOINT, methods=["HEAD", "OPTIONS"])
+async def probe_audio_sound_effects(_auth=Depends(require_proxy_auth)):
     return Response(status_code=204, headers={"Allow": "POST, HEAD, OPTIONS"})

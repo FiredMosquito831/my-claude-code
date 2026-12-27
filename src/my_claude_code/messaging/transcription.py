@@ -29,6 +29,7 @@ class TranscriptionService:
         model: str,
         device: str,
         huggingface_api_key: str = "",
+        language: str | None = None,
     ) -> None:
         if device not in {"cpu", "cuda"}:
             raise ValueError(
@@ -37,6 +38,10 @@ class TranscriptionService:
         self._model_id = _MODEL_MAP.get(model, model)
         self._device = device
         self._huggingface_api_key = huggingface_api_key
+        cleaned_language = (
+            language.strip() if isinstance(language, str) and language.strip() else None
+        )
+        self._language = cleaned_language
         self._pipeline: Any | None = None
         self._lock = asyncio.Lock()
         self._closed = False
@@ -65,7 +70,10 @@ class TranscriptionService:
     def _transcribe_sync(self, file_path: Path) -> str:
         pipe = self._get_pipeline()
         audio = _load_audio(file_path)
-        result = pipe(audio, generate_kwargs={"language": "en", "task": "transcribe"})
+        generate_kwargs: dict[str, Any] = {"task": "transcribe"}
+        if self._language is not None:
+            generate_kwargs["language"] = self._language
+        result = pipe(audio, generate_kwargs=generate_kwargs)
         text = result.get("text", "") or ""
         if isinstance(text, list):
             text = " ".join(text) if text else ""

@@ -1316,6 +1316,18 @@
       "control": null,
       "page": "model_config"
     },
+    "MODEL_AUDIO_GEN": {
+      "control": "field-MODEL_AUDIO_GEN",
+      "page": "model_config"
+    },
+    "MODEL_AUDIO_GEN_FALLBACKS": {
+      "control": "field-MODEL_AUDIO_GEN_FALLBACKS",
+      "page": "model_config"
+    },
+    "MODEL_AUDIO_GEN_PAUSED": {
+      "control": null,
+      "page": "model_config"
+    },
     "MODEL_OCR": {
       "control": "field-MODEL_OCR",
       "page": "model_config"
@@ -1979,6 +1991,14 @@
     "REQUEST_WATCHDOG_STALL_SECONDS": {
       "control": "field-REQUEST_WATCHDOG_STALL_SECONDS",
       "page": "limits"
+    },
+    "CHAT_AUDIO_FALLBACK_MODE": {
+      "control": "field-CHAT_AUDIO_FALLBACK_MODE",
+      "page": "model_config"
+    },
+    "CHAT_PDF_FALLBACK_MODE": {
+      "control": "field-CHAT_PDF_FALLBACK_MODE",
+      "page": "model_config"
     },
     "CHAT_STRUCTURED_REASONING": {
       "control": "field-CHAT_STRUCTURED_REASONING",

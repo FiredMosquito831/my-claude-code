@@ -54,6 +54,8 @@ AUDIO_SPEECH_ENDPOINT = "/v1/audio/speech"
 AUDIO_VOICES_ENDPOINT = "/v1/audio/voices"
 AUDIO_TRANSCRIPTIONS_ENDPOINT = "/v1/audio/transcriptions"
 AUDIO_TRANSLATIONS_ENDPOINT = "/v1/audio/translations"
+AUDIO_GENERATIONS_ENDPOINT = "/v1/audio/generations"
+AUDIO_SOUND_EFFECTS_ENDPOINT = "/v1/audio/sound-effects"
 VIDEOS_ENDPOINT = "/v1/videos"
 VIDEOS_EDITS_ENDPOINT = "/v1/videos/edits"
 OCR_ENDPOINT = "/v1/ocr"
@@ -81,6 +83,8 @@ _WIRE_API_BY_PATH: dict[str, WireApi] = {
     AUDIO_VOICES_ENDPOINT: "chat_completions",
     AUDIO_TRANSCRIPTIONS_ENDPOINT: "chat_completions",
     AUDIO_TRANSLATIONS_ENDPOINT: "chat_completions",
+    AUDIO_GENERATIONS_ENDPOINT: "chat_completions",
+    AUDIO_SOUND_EFFECTS_ENDPOINT: "chat_completions",
     VIDEOS_ENDPOINT: "chat_completions",
     VIDEOS_EDITS_ENDPOINT: "chat_completions",
     OCR_ENDPOINT: "chat_completions",
@@ -143,6 +147,8 @@ _MEDIA_PATHS: frozenset[str] = frozenset(
         AUDIO_SPEECH_ENDPOINT,
         AUDIO_TRANSCRIPTIONS_ENDPOINT,
         AUDIO_TRANSLATIONS_ENDPOINT,
+        AUDIO_GENERATIONS_ENDPOINT,
+        AUDIO_SOUND_EFFECTS_ENDPOINT,
         VIDEOS_ENDPOINT,
         VIDEOS_EDITS_ENDPOINT,
         OCR_ENDPOINT,

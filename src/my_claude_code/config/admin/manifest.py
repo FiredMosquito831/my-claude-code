@@ -1144,6 +1144,87 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         affects_providers=False,
     ),
     ConfigFieldSpec(
+        "MODEL_AUDIO_GEN",
+        "Music / SFX Rail",
+        "models",
+        "optional_model",
+        settings_attr="model_audio_gen",
+        description=(
+            "Model that serves POST /v1/audio/generations (music) and "
+            "POST /v1/audio/sound-effects (SFX). A media rail, never a chat tier. "
+            "A client naming a provider/model ref on this rail pins that model; "
+            "any other model name uses this rail. Only providers declaring a music "
+            "or SFX surface can serve it."
+        ),
+    ),
+    ConfigFieldSpec(
+        "MODEL_AUDIO_GEN_FALLBACKS",
+        "Music / SFX Fallback Chain",
+        "models",
+        "model_chain",
+        settings_attr="model_audio_gen_fallbacks",
+        description=(
+            "Ordered provider/model refs tried after MODEL_AUDIO_GEN fails, is "
+            "paused or is benched -- the chat engine's retry, key-rotation, 429, "
+            "bench and proxy rules, with health records of their own. Responses "
+            "from OpenAI-style, OpenRouter audio, ElevenLabs SFX and MiniMax "
+            "music shapes are normalized cleanly to audio."
+        ),
+    ),
+    ConfigFieldSpec(
+        "MODEL_AUDIO_GEN_PAUSED",
+        "Music / SFX Paused Models",
+        "models",
+        "text",
+        settings_attr="model_audio_gen_paused",
+        default="",
+        description=(
+            "Comma-separated provider/model refs on the Music / SFX rail that are "
+            "switched off. A paused model is never tried and costs no attempt, but "
+            "keeps its place and appears in the request log as skipped. When every "
+            "model on the rail is paused the endpoint names this setting."
+        ),
+        affects_providers=False,
+    ),
+    ConfigFieldSpec(
+        "CHAT_AUDIO_FALLBACK_MODE",
+        "Chat audio fallback mode",
+        "models",
+        "select",
+        settings_attr="chat_audio_fallback_mode",
+        default="off",
+        options=(
+            ConfigOptionSpec("off", "Off (default)"),
+            ConfigOptionSpec("asr", "Transcribe via MODEL_ASR"),
+        ),
+        affects_providers=False,
+        description=(
+            "Opt-in fallback for inline audio blocks on chat requests sent to "
+            "models without native audio input. Off (default) leaves chat "
+            "requests byte-identical. When set to asr and MODEL_ASR is configured, "
+            "inline audio is transcribed via the Transcription rail into text."
+        ),
+    ),
+    ConfigFieldSpec(
+        "CHAT_PDF_FALLBACK_MODE",
+        "Chat PDF fallback mode",
+        "models",
+        "select",
+        settings_attr="chat_pdf_fallback_mode",
+        default="off",
+        options=(
+            ConfigOptionSpec("off", "Off (default)"),
+            ConfigOptionSpec("ocr", "Extract text via MODEL_OCR"),
+        ),
+        affects_providers=False,
+        description=(
+            "Opt-in fallback for inline PDF document blocks on chat requests sent "
+            "to models without native PDF input. Off (default) leaves chat "
+            "requests byte-identical. When set to ocr and MODEL_OCR is configured, "
+            "inline PDFs are extracted via the OCR rail into text."
+        ),
+    ),
+    ConfigFieldSpec(
         "MEDIA_UPLOAD_MAX_MB",
         "Largest media upload (MB)",
         "models",

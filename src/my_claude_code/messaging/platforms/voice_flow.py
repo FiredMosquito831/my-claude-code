@@ -194,13 +194,12 @@ class VoiceNoteFlow:
                     raise cancellation from None
                 return True
 
-            with tempfile.NamedTemporaryFile(
-                suffix=request.temp_suffix, delete=False
-            ) as tmp:
-                tmp_path = Path(tmp.name)
+            tmp_path = await asyncio.to_thread(
+                _create_temp_audio_file, request.temp_suffix
+            )
 
             await request.download_to(tmp_path)
-            _validate_audio_file(tmp_path)
+            await asyncio.to_thread(_validate_audio_file, tmp_path)
 
             transcriber = self._transcriber
             if transcriber is None:
@@ -376,6 +375,11 @@ class VoiceNoteFlow:
                 request.message_id,
                 len(transcribed),
             )
+
+
+def _create_temp_audio_file(suffix: str) -> Path:
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        return Path(tmp.name)
 
 
 def _validate_audio_file(file_path: Path) -> None:

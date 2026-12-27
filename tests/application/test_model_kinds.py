@@ -69,11 +69,11 @@ def test_each_declared_pair_maps_to_the_rail_it_belongs_on() -> None:
 def test_a_declaration_that_fits_no_rail_is_stated_none_not_unknown() -> None:
     """An auxiliary non-chat modality is a stated "none of these", which hides it from chat."""
 
-    stated = kinds_from_modalities(_declared(("text",), ("music",)))
+    stated = kinds_from_modalities(_declared(("text",), ("extraction",)))
     assert stated == frozenset()
     kind = resolve_model_kind(
-        "p/music-gen",
-        modalities=_lookup({"p/music-gen": _declared(("text",), ("music",))}),
+        "p/extractor",
+        modalities=_lookup({"p/extractor": _declared(("text",), ("extraction",))}),
         placements={},
     )
     assert kind.known
@@ -81,7 +81,7 @@ def test_a_declaration_that_fits_no_rail_is_stated_none_not_unknown() -> None:
 
 
 def test_all_six_visible_non_rail_kinds_resolve_and_are_not_chat_listable() -> None:
-    assert len(MODEL_KINDS) == 11
+    assert len(MODEL_KINDS) == 12
     cases = {
         EMBEDDING_KIND: ("embedding", "embeddings", "/v1/embeddings", "embedContent"),
         RERANK_KIND: ("rerank", "reranking", "jina-rerank", "/v1/rerank"),
@@ -119,7 +119,6 @@ def test_all_six_visible_non_rail_kinds_resolve_and_are_not_chat_listable() -> N
 def test_auxiliary_non_chat_words_resolve_to_empty_frozenset() -> None:
     for word in (
         "extraction",
-        "music",
         "evaluation",
         "search",
         "guardrail",

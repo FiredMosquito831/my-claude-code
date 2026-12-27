@@ -49,7 +49,9 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
@@ -69,6 +71,9 @@ _TRANSCRIPT_OPERATIONS = frozenset(
 )
 _VIDEO_OPERATIONS = frozenset(
     {MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT}
+)
+_AUDIO_GEN_OPERATIONS = frozenset(
+    {MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE}
 )
 
 #: Strict canonical tier matchers -- never guess, interpolate or convert tiers.
@@ -345,6 +350,8 @@ def unit_cost(usage: MediaUsage, card: MediaRateCard) -> float | None:
         cost = _times(usage.input_audio_seconds, card.per_input_second)
         if cost is None:
             cost = _times(usage.input_audio_seconds, card.per_input_audio_second)
+    elif operation in _AUDIO_GEN_OPERATIONS:
+        cost = _times(usage.output_audio_seconds, card.per_output_second)
     elif operation in _VIDEO_OPERATIONS:
         video_tier = normalize_video_resolution_tier(usage.resolution_tier)
         if video_tier is not None and card.per_second_by_tier:

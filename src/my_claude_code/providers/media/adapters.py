@@ -39,6 +39,7 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_VARIATION,
     MEDIA_SHAPE_AGNES_ASYNC,
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
+    MEDIA_SHAPE_ELEVENLABS_SFX,
     MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
     MEDIA_SHAPE_GEMINI_NATIVE_OCR,
     MEDIA_SHAPE_GEMINI_PREDICT_IMAGE,
@@ -46,13 +47,16 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_SHAPE_GEMINI_TRANSLATE,
     MEDIA_SHAPE_GEMINI_TTS,
     MEDIA_SHAPE_GEMINI_VEO_LRO,
+    MEDIA_SHAPE_MINIMAX_MUSIC,
     MEDIA_SHAPE_MISTRAL_IMAGE_TOOL,
     MEDIA_SHAPE_MISTRAL_OCR,
     MEDIA_SHAPE_NIM_RIVA_GRPC,
+    MEDIA_SHAPE_OPENAI_AUDIO_GEN,
     MEDIA_SHAPE_OPENAI_IMAGES,
     MEDIA_SHAPE_OPENAI_SPEECH,
     MEDIA_SHAPE_OPENAI_TRANSCRIPTIONS,
     MEDIA_SHAPE_OPENAI_VIDEOS,
+    MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
     MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE,
     MEDIA_SHAPE_OPENROUTER_IMAGES,
     MEDIA_SHAPE_VISION_OCR_CHAT,
@@ -1347,6 +1351,109 @@ async def build_wire_body(
     )
 
 
+_OPENROUTER_AUDIO_GEN_USED = frozenset({"prompt", "lyrics", "output_format", "seed"})
+_ELEVENLABS_SFX_USED = frozenset(
+    {"prompt", "text", "duration_seconds", "prompt_influence", "loop", "output_format"}
+)
+_MINIMAX_MUSIC_USED = frozenset(
+    {"prompt", "lyrics", "instrumental", "output_format", "duration_seconds"}
+)
+
+
+def _openai_audio_gen_body(attempt: MediaAttempt) -> WireBody:
+    """OpenAI-style music/SFX JSON request body (passes canonical fields through)."""
+    body = dict(attempt.request.body)
+    body["model"] = attempt.resolved.provider_model
+    return WireBody(
+        json=body,
+        encoded=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+    )
+
+
+def _openrouter_audio_gen_body(attempt: MediaAttempt) -> WireBody:
+    """OpenRouter chat/audio music generation request body."""
+    raw = attempt.request.body
+    prompt = _prompt_text(attempt)
+    lyrics = raw.get("lyrics")
+    content = prompt
+    if isinstance(lyrics, str) and lyrics.strip():
+        content = f"{prompt}\n\nLyrics:\n{lyrics.strip()}"
+    payload: dict[str, Any] = {
+        "model": attempt.resolved.provider_model,
+        "modalities": ["audio", "text"],
+        "messages": [{"role": "user", "content": content}],
+    }
+    output_format = raw.get("output_format")
+    audio_cfg: dict[str, Any] = {}
+    if isinstance(output_format, str) and output_format.strip():
+        audio_cfg["format"] = output_format.strip().lower()
+    if audio_cfg:
+        payload["audio"] = audio_cfg
+    seed = raw.get("seed")
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        payload["seed"] = seed
+    notes = tuple(name for name in raw if name not in _OPENROUTER_AUDIO_GEN_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+    )
+
+
+def _elevenlabs_sfx_body(attempt: MediaAttempt) -> WireBody:
+    """ElevenLabs ``POST /sound-generation`` JSON request body."""
+    raw = attempt.request.body
+    text = raw.get("text")
+    if not isinstance(text, str) or not text.strip():
+        text = _prompt_text(attempt)
+    payload: dict[str, Any] = {"text": text}
+    duration = raw.get("duration_seconds")
+    if (
+        isinstance(duration, int | float)
+        and not isinstance(duration, bool)
+        and duration > 0
+    ):
+        payload["duration_seconds"] = float(duration)
+    influence = raw.get("prompt_influence")
+    if isinstance(influence, int | float) and not isinstance(influence, bool):
+        payload["prompt_influence"] = float(influence)
+    if isinstance(raw.get("loop"), bool):
+        payload["loop"] = raw["loop"]
+    adaptations: list[str] = []
+    if "prompt" in raw and "text" not in raw:
+        adaptations.append("prompt->text")
+    notes = tuple(name for name in raw if name not in _ELEVENLABS_SFX_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+        adaptations=tuple(adaptations),
+    )
+
+
+def _minimax_music_body(attempt: MediaAttempt) -> WireBody:
+    """MiniMax ``POST /music_generation`` JSON request body."""
+    raw = attempt.request.body
+    payload: dict[str, Any] = {
+        "model": attempt.resolved.provider_model,
+        "prompt": _prompt_text(attempt),
+    }
+    lyrics = raw.get("lyrics")
+    if isinstance(lyrics, str) and lyrics.strip():
+        payload["lyrics"] = lyrics
+    elif raw.get("instrumental") is True:
+        payload["lyrics"] = "[Instrumental]"
+    output_format = raw.get("output_format")
+    if isinstance(output_format, str) and output_format.strip():
+        payload["audio_setting"] = {"format": output_format.strip().lower()}
+    notes = tuple(name for name in raw if name not in _MINIMAX_MUSIC_USED)
+    return WireBody(
+        json=payload,
+        encoded=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        not_forwarded=notes,
+    )
+
+
 def build_request_body(
     surface: MediaSurface,
     attempt: MediaAttempt,
@@ -1510,4 +1617,12 @@ def build_request_body(
         return _gemini_ocr_body(attempt)
     if surface.shape == MEDIA_SHAPE_VISION_OCR_CHAT:
         return _vision_ocr_chat_body(attempt)
+    if surface.shape == MEDIA_SHAPE_OPENAI_AUDIO_GEN:
+        return _openai_audio_gen_body(attempt)
+    if surface.shape == MEDIA_SHAPE_OPENROUTER_AUDIO_GEN:
+        return _openrouter_audio_gen_body(attempt)
+    if surface.shape == MEDIA_SHAPE_ELEVENLABS_SFX:
+        return _elevenlabs_sfx_body(attempt)
+    if surface.shape == MEDIA_SHAPE_MINIMAX_MUSIC:
+        return _minimax_music_body(attempt)
     raise ValueError(f"unknown media shape {surface.shape!r}")

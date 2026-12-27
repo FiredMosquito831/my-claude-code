@@ -505,6 +505,12 @@ def _page_without_new_rows(page: dict[str, Any]) -> dict[str, Any]:
     if isinstance(labels, dict) and "litellm" in labels:
         assert labels["litellm"] == "LiteLLM reference catalogue"
         labels.pop("litellm")
+    # MM-8 (v8.102.0) adds MediaRail.AUDIO_GEN to KIND_LABELS. Assert its exact
+    # label before popping so metadata_ladder_equality_baseline.json stays 0-diff.
+    kind_labels = page.get("kind_labels")
+    if isinstance(kind_labels, dict) and "audio_gen" in kind_labels:
+        assert kind_labels["audio_gen"] == "Music / SFX"
+        kind_labels.pop("audio_gen")
     for provider in page["providers"]:
         for model in provider["models"]:
             model["capabilities"] = _without_new_rows(model["capabilities"])
@@ -811,6 +817,10 @@ def snapshot(
     client = TestClient(app, client=("127.0.0.1", 50000))
     pickers = client.get("/admin/api/models").json()
     out[PICKER_KINDS_KEY] = pickers.pop("kinds")
+    picker_kind_labels = pickers.get("kind_labels")
+    if isinstance(picker_kind_labels, dict) and "audio_gen" in picker_kind_labels:
+        assert picker_kind_labels["audio_gen"] == "Music / SFX"
+        picker_kind_labels.pop("audio_gen")
     out["admin/models"] = pickers
     out["v1/models"] = client.get("/v1/models").json()
     out["v1beta/models"] = build_gemini_models_payload(settings, manager)

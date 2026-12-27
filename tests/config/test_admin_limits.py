@@ -472,6 +472,13 @@ MODELS_KEYS = (
     "MODEL_OCR",
     "MODEL_OCR_FALLBACKS",
     "MODEL_OCR_PAUSED",
+    # The Music / SFX rail (8.102.0).
+    "MODEL_AUDIO_GEN",
+    "MODEL_AUDIO_GEN_FALLBACKS",
+    "MODEL_AUDIO_GEN_PAUSED",
+    # Opt-in chat inline attachment fallback (8.102.0).
+    "CHAT_AUDIO_FALLBACK_MODE",
+    "CHAT_PDF_FALLBACK_MODE",
     # The upload limit every media rail shares (7.95.0), its own card after them.
     "MEDIA_UPLOAD_MAX_MB",
     "MODEL_VISIBILITY_ALLOW",

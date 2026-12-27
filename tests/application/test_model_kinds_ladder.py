@@ -117,7 +117,6 @@ def test_words_that_name_no_kind_are_a_stated_none() -> None:
 
     for word in (
         "extraction",
-        "music",
         "evaluation",
         "search",
         "guardrail",

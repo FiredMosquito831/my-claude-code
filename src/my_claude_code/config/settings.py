@@ -35,6 +35,10 @@ from .constants import (
     ANTIGRAVITY_CLIENT_PROFILE_DEFAULT,
     ANTIGRAVITY_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
     CATALOGUE_FETCH_TIMEOUT_SECONDS,
+    CHAT_AUDIO_FALLBACK_MODE_DEFAULT,
+    CHAT_AUDIO_FALLBACK_MODES,
+    CHAT_PDF_FALLBACK_MODE_DEFAULT,
+    CHAT_PDF_FALLBACK_MODES,
     CHAT_STRUCTURED_REASONING_DEFAULT,
     CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
     CHATGPT_OAUTH_SERVICE_TIER_ALIASES,
@@ -1162,6 +1166,24 @@ class Settings(BaseSettings):
     model_ocr_fallbacks: str | None = Field(
         default=None, validation_alias="MODEL_OCR_FALLBACKS"
     )
+    # The Music / SFX rail (8.102.0): `POST /v1/audio/generations` and
+    # `/v1/audio/sound-effects` route here. A media rail, never a chat tier.
+    model_audio_gen: str | None = Field(
+        default=None, validation_alias="MODEL_AUDIO_GEN"
+    )
+    model_audio_gen_fallbacks: str | None = Field(
+        default=None, validation_alias="MODEL_AUDIO_GEN_FALLBACKS"
+    )
+    # Opt-in chat inline attachment fallback (8.102.0). Default "off" so
+    # chat requests stay byte-identical (IV.7).
+    chat_audio_fallback_mode: Literal["off", "asr"] = Field(
+        default=CHAT_AUDIO_FALLBACK_MODE_DEFAULT,
+        validation_alias="CHAT_AUDIO_FALLBACK_MODE",
+    )
+    chat_pdf_fallback_mode: Literal["off", "ocr"] = Field(
+        default=CHAT_PDF_FALLBACK_MODE_DEFAULT,
+        validation_alias="CHAT_PDF_FALLBACK_MODE",
+    )
 
     # ==================== Paused route entries ====================
     # Comma-separated `provider/model` refs the operator has switched off for
@@ -1202,6 +1224,9 @@ class Settings(BaseSettings):
     )
     model_ocr_paused: str | None = Field(
         default=None, validation_alias="MODEL_OCR_PAUSED"
+    )
+    model_audio_gen_paused: str | None = Field(
+        default=None, validation_alias="MODEL_AUDIO_GEN_PAUSED"
     )
     # The largest file a media request may upload, in MB (7.95.0). 0 sets no
     # limit of MCC's own; above 0, a larger upload is refused 413 before any
@@ -3661,6 +3686,38 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"Unknown MEDIA_PARAM_RECOVERY_MODE: {v!r}. Known modes: "
                 f"{', '.join(MEDIA_PARAM_RECOVERY_MODES)}"
+            )
+        return mode
+
+    @field_validator("chat_audio_fallback_mode", mode="before")
+    @classmethod
+    def validate_chat_audio_fallback_mode(cls, v: object) -> str:
+        """Validate opt-in chat inline audio fallback mode."""
+        if v is None:
+            return CHAT_AUDIO_FALLBACK_MODE_DEFAULT
+        mode = str(v).strip().lower()
+        if not mode:
+            return CHAT_AUDIO_FALLBACK_MODE_DEFAULT
+        if mode not in CHAT_AUDIO_FALLBACK_MODES:
+            raise ValueError(
+                f"Unknown CHAT_AUDIO_FALLBACK_MODE: {v!r}. Known modes: "
+                f"{', '.join(CHAT_AUDIO_FALLBACK_MODES)}"
+            )
+        return mode
+
+    @field_validator("chat_pdf_fallback_mode", mode="before")
+    @classmethod
+    def validate_chat_pdf_fallback_mode(cls, v: object) -> str:
+        """Validate opt-in chat inline PDF fallback mode."""
+        if v is None:
+            return CHAT_PDF_FALLBACK_MODE_DEFAULT
+        mode = str(v).strip().lower()
+        if not mode:
+            return CHAT_PDF_FALLBACK_MODE_DEFAULT
+        if mode not in CHAT_PDF_FALLBACK_MODES:
+            raise ValueError(
+                f"Unknown CHAT_PDF_FALLBACK_MODE: {v!r}. Known modes: "
+                f"{', '.join(CHAT_PDF_FALLBACK_MODES)}"
             )
         return mode
 

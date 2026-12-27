@@ -115,6 +115,8 @@ CUSTOM_MEDIA_OPERATION_LABELS: dict[str, str] = {
     "video": "Video jobs (/videos, /videos/{id})",
     "video_edit": "Video edits (/videos/edits)",
     "ocr": "OCR (/ocr)",
+    "music_generate": "Music generation (/audio/generations)",
+    "sfx_generate": "Sound effects (/audio/sound-effects)",
 }
 
 ROTATION_POLICIES = ("single", "round_robin", "least_used", "failover")

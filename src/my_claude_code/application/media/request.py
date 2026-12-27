@@ -16,7 +16,9 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
@@ -38,6 +40,7 @@ class MediaRail(StrEnum):
     ASR = "asr"
     VIDEO = "video"
     OCR = "ocr"
+    AUDIO_GEN = "audio_gen"
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +102,15 @@ RAIL_SETTINGS: Mapping[MediaRail, MediaRailSettings] = {
         paused_attr="model_ocr_paused",
         paused_env="MODEL_OCR_PAUSED",
     ),
+    MediaRail.AUDIO_GEN: MediaRailSettings(
+        label="Music / SFX",
+        model_attr="model_audio_gen",
+        model_env="MODEL_AUDIO_GEN",
+        fallbacks_attr="model_audio_gen_fallbacks",
+        fallbacks_env="MODEL_AUDIO_GEN_FALLBACKS",
+        paused_attr="model_audio_gen_paused",
+        paused_env="MODEL_AUDIO_GEN_PAUSED",
+    ),
 }
 
 #: The routed operations each rail carries (7.67.0, for the dashboard). A
@@ -114,6 +126,10 @@ RAIL_OPERATIONS: Mapping[MediaRail, tuple[str, ...]] = {
     MediaRail.ASR: (MEDIA_OPERATION_TRANSCRIBE, MEDIA_OPERATION_TRANSLATE),
     MediaRail.VIDEO: (MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT),
     MediaRail.OCR: (MEDIA_OPERATION_OCR,),
+    MediaRail.AUDIO_GEN: (
+        MEDIA_OPERATION_MUSIC_GENERATE,
+        MEDIA_OPERATION_SFX_GENERATE,
+    ),
 }
 
 #: The rail a logged ``media_operation`` is counted under.

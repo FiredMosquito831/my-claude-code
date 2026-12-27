@@ -1818,8 +1818,8 @@ MOVED_VIEWS = {
     "web_search": "Web Search Analytics adds Logical Searches and chain filters",
     # 8.64.0: Unified OCR rail (PR-M5) adds OCR rail to Model Config and updates
     # the onboarding mediaTools rail count to 5.
-    "model_config": "MEDIA_RAILS adds the OCR rail",
-    "get_started": "onboarding mediaTools step reflects 5 rails",
+    "model_config": "MEDIA_RAILS adds the OCR and Music / SFX rails",
+    "get_started": "onboarding mediaTools step reflects 6 rails",
     # 8.74.0 (PR 39): Coding agents gains 3-state MCP mode controls, Agent Skill
     # controls, and shared skill panel.
     "coding_agents": "PR 39 adds 3-state MCP modes and mcc-media Agent Skill UI",
@@ -9423,6 +9423,7 @@ def test_the_image_rail_is_its_own_card(rendered) -> None:
         "Transcription rail",
         "Video rail",
         "OCR rail",
+        "Music / SFX rail",
     ]
     assert rail["speechPrimaryInCard"] is True
 
@@ -13606,11 +13607,11 @@ def test_jsdom_coding_agents_filter_nothing_matches_and_no_control_leaves(
     # USER 2026-11-02 moved four of them into the provider dialog (the two
     # web-search cards this fixture draws carry no settings on the face), so
     # the absolute number was 160; 8.64.0 (PR-M5) adds MODEL_OCR* (+3 data-key
-    # attributes on the page). What the test is about is the INVARIANCE, and
-    # the three assertions below still hold it.
-    assert coding_agents_filter["dataKeyCountEmpty"] == 163
-    assert coding_agents_filter["dataKeyCountFiltered"] == 163
-    assert coding_agents_filter["dataKeyCountCleared"] == 163
+    # attributes); 8.102.0 (MM-8) adds MODEL_AUDIO_GEN* and CHAT_*_FALLBACK_MODE
+    # (+5 data-key attributes + 2 select inner data-key refs -> 170).
+    assert coding_agents_filter["dataKeyCountEmpty"] == 170
+    assert coding_agents_filter["dataKeyCountFiltered"] == 170
+    assert coding_agents_filter["dataKeyCountCleared"] == 170
 
 
 def test_jsdom_coding_agents_filter_typing_sends_nothing_and_clearing_restores(
@@ -14540,6 +14541,7 @@ PAUSE_LIST_FIELDS = frozenset(
         "MODEL_TTS_PAUSED",
         "MODEL_VIDEO_PAUSED",
         "MODEL_OCR_PAUSED",
+        "MODEL_AUDIO_GEN_PAUSED",
         "MODEL_VISION_PAUSED",
     }
 )
@@ -15708,7 +15710,7 @@ def test_get_started_statuses_come_from_the_loaded_payload(get_started) -> None:
     assert cards["web_search"]["pill"] == "Ready · DuckDuckGo, no key"
     assert cards["web_search"]["state"] == "ready"
     assert cards["images"]["pill"] == "Vision adapter: llama-4-scout"
-    assert cards["media_tools"]["pill"] == "1 of 5 rails"
+    assert cards["media_tools"]["pill"] == "1 of 6 rails"
     assert cards["media_tools"]["detail"] == "Tools in 2 agents"
     assert cards["analytics_cost"]["pill"] == "No requests yet"
     assert cards["several_keys"]["pill"] == "1 provider with 2+ keys"

@@ -110,7 +110,9 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
     MEDIA_OPERATION_IMAGE_GENERATE,
     MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
     MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_TRANSCRIBE,
     MEDIA_OPERATION_TRANSLATE,
@@ -160,6 +162,8 @@ OPERATION_LABELS: dict[str, str] = {
     MEDIA_OPERATION_VIDEO_CONTENT: "video content",
     MEDIA_OPERATION_VIDEO_DELETE: "video delete",
     MEDIA_OPERATION_OCR: "ocr",
+    MEDIA_OPERATION_MUSIC_GENERATE: "music generate",
+    MEDIA_OPERATION_SFX_GENERATE: "sfx generate",
 }
 
 #: What a request row that never reached a provider is filed under.
@@ -494,6 +498,22 @@ _OPERATION_CAPABILITY_KEYS: Mapping[str, tuple[str, ...]] = {
         "supported_parameters",
     ),
     MEDIA_OPERATION_OCR: (
+        "accepted_formats",
+        "supports_streaming",
+        "required_params",
+        "refused_params",
+        "supported_parameters",
+    ),
+    MEDIA_OPERATION_MUSIC_GENERATE: (
+        "accepted_durations",
+        "accepted_formats",
+        "supports_streaming",
+        "required_params",
+        "refused_params",
+        "supported_parameters",
+    ),
+    MEDIA_OPERATION_SFX_GENERATE: (
+        "accepted_durations",
         "accepted_formats",
         "supports_streaming",
         "required_params",

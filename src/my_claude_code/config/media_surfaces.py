@@ -34,6 +34,9 @@ MEDIA_OPERATION_VIDEO_CONTENT = "video_content"
 MEDIA_OPERATION_VIDEO_DELETE = "video_delete"
 #: 8.64.0: unified OCR rail (Mistral OCR, Gemini native OCR, vision-chat fallback).
 MEDIA_OPERATION_OCR = "ocr"
+#: 8.102.0: music and sound-effect generation rail (``MediaRail.AUDIO_GEN``).
+MEDIA_OPERATION_MUSIC_GENERATE = "music_generate"
+MEDIA_OPERATION_SFX_GENERATE = "sfx_generate"
 
 #: Wire-shape families: one adapter per family, never per provider.
 MEDIA_SHAPE_OPENAI_IMAGES = "openai_images"
@@ -72,6 +75,11 @@ MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE = "chatgpt_oauth_responses_image"
 MEDIA_SHAPE_AGNES_ASYNC = "agnes_async"
 #: 8.101.0: OpenRouter dedicated Images API (``POST /api/v1/images``).
 MEDIA_SHAPE_OPENROUTER_IMAGES = "openrouter_images"
+#: 8.102.0: Music and SFX generation wire shapes.
+MEDIA_SHAPE_OPENAI_AUDIO_GEN = "openai_audio_gen"
+MEDIA_SHAPE_OPENROUTER_AUDIO_GEN = "openrouter_audio_gen"
+MEDIA_SHAPE_ELEVENLABS_SFX = "elevenlabs_sfx"
+MEDIA_SHAPE_MINIMAX_MUSIC = "minimax_music"
 
 #: A surface whose host documents a JSON body only (``MediaSurface.encoding``).
 MEDIA_ENCODING_JSON = "json"
@@ -91,6 +99,8 @@ MEDIA_OPERATIONS: tuple[str, ...] = (
     MEDIA_OPERATION_VIDEO_CONTENT,
     MEDIA_OPERATION_VIDEO_DELETE,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_MUSIC_GENERATE,
+    MEDIA_OPERATION_SFX_GENERATE,
 )
 MEDIA_SHAPES: tuple[str, ...] = (
     MEDIA_SHAPE_OPENAI_IMAGES,
@@ -112,6 +122,10 @@ MEDIA_SHAPES: tuple[str, ...] = (
     MEDIA_SHAPE_CHATGPT_OAUTH_RESPONSES_IMAGE,
     MEDIA_SHAPE_AGNES_ASYNC,
     MEDIA_SHAPE_OPENROUTER_IMAGES,
+    MEDIA_SHAPE_OPENAI_AUDIO_GEN,
+    MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
+    MEDIA_SHAPE_ELEVENLABS_SFX,
+    MEDIA_SHAPE_MINIMAX_MUSIC,
 )
 
 #: The header Gemini's native API reads the key from (instead of Bearer).
@@ -624,6 +638,66 @@ def ocr_surface(
     )
 
 
+def music_generation_surface(
+    path: str = "audio/generations", *, encoding: str = MEDIA_ENCODING_JSON
+) -> MediaSurface:
+    """OpenAI-style music/audio generation surface (``POST /audio/generations``)."""
+
+    return MediaSurface(
+        operation=MEDIA_OPERATION_MUSIC_GENERATE,
+        shape=MEDIA_SHAPE_OPENAI_AUDIO_GEN,
+        path=path,
+        encoding=encoding,
+    )
+
+
+def sfx_generation_surface(
+    path: str = "audio/sound-effects", *, encoding: str = MEDIA_ENCODING_JSON
+) -> MediaSurface:
+    """OpenAI-style sound-effect generation surface (``POST /audio/sound-effects``)."""
+
+    return MediaSurface(
+        operation=MEDIA_OPERATION_SFX_GENERATE,
+        shape=MEDIA_SHAPE_OPENAI_AUDIO_GEN,
+        path=path,
+        encoding=encoding,
+    )
+
+
+def openrouter_music_generation_surface() -> MediaSurface:
+    """OpenRouter chat/audio music generation surface (e.g. ``google/lyria-*``)."""
+
+    return MediaSurface(
+        operation=MEDIA_OPERATION_MUSIC_GENERATE,
+        shape=MEDIA_SHAPE_OPENROUTER_AUDIO_GEN,
+        path="chat/completions",
+        encoding=MEDIA_ENCODING_JSON,
+    )
+
+
+def elevenlabs_sfx_surface() -> MediaSurface:
+    """ElevenLabs sound-effect generation surface (``POST /sound-generation``)."""
+
+    return MediaSurface(
+        operation=MEDIA_OPERATION_SFX_GENERATE,
+        shape=MEDIA_SHAPE_ELEVENLABS_SFX,
+        path="sound-generation",
+        encoding=MEDIA_ENCODING_JSON,
+        auth_header="xi-api-key",
+    )
+
+
+def minimax_music_surface() -> MediaSurface:
+    """MiniMax music generation surface (``POST /music_generation``)."""
+
+    return MediaSurface(
+        operation=MEDIA_OPERATION_MUSIC_GENERATE,
+        shape=MEDIA_SHAPE_MINIMAX_MUSIC,
+        path="music_generation",
+        encoding=MEDIA_ENCODING_JSON,
+    )
+
+
 def gemini_ocr_surface() -> MediaSurface:
     """Gemini native ``generateContent`` document/image OCR surface."""
 
@@ -736,6 +810,8 @@ CUSTOM_MEDIA_OPERATIONS: tuple[str, ...] = (
     CUSTOM_MEDIA_VIDEO,
     MEDIA_OPERATION_VIDEO_EDIT,
     MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_MUSIC_GENERATE,
+    MEDIA_OPERATION_SFX_GENERATE,
 )
 
 
@@ -780,6 +856,14 @@ def custom_media_surfaces(
             )
         elif operation == MEDIA_OPERATION_OCR:
             surfaces.append(ocr_surface(encoding=encoding or MEDIA_ENCODING_JSON))
+        elif operation == MEDIA_OPERATION_MUSIC_GENERATE:
+            surfaces.append(
+                music_generation_surface(encoding=encoding or MEDIA_ENCODING_JSON)
+            )
+        elif operation == MEDIA_OPERATION_SFX_GENERATE:
+            surfaces.append(
+                sfx_generation_surface(encoding=encoding or MEDIA_ENCODING_JSON)
+            )
         else:
             surfaces.extend(
                 video_surfaces(

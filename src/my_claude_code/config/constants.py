@@ -1777,6 +1777,24 @@ MEDIA_PARAM_RECOVERY_MODES: tuple[str, ...] = ("lossless", "strip_optional", "of
 MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT = False
 MEDIA_RETRY_AMBIGUOUS_POST_DEFAULT = False
 
+# Opt-in chat inline attachment fallback (8.102.0). Off by default so chat
+# requests remain byte-identical until explicitly enabled (IV.7).
+CHAT_AUDIO_FALLBACK_MODE_OFF = "off"
+CHAT_AUDIO_FALLBACK_MODE_ASR = "asr"
+CHAT_AUDIO_FALLBACK_MODES: tuple[str, ...] = (
+    CHAT_AUDIO_FALLBACK_MODE_OFF,
+    CHAT_AUDIO_FALLBACK_MODE_ASR,
+)
+CHAT_AUDIO_FALLBACK_MODE_DEFAULT = CHAT_AUDIO_FALLBACK_MODE_OFF
+
+CHAT_PDF_FALLBACK_MODE_OFF = "off"
+CHAT_PDF_FALLBACK_MODE_OCR = "ocr"
+CHAT_PDF_FALLBACK_MODES: tuple[str, ...] = (
+    CHAT_PDF_FALLBACK_MODE_OFF,
+    CHAT_PDF_FALLBACK_MODE_OCR,
+)
+CHAT_PDF_FALLBACK_MODE_DEFAULT = CHAT_PDF_FALLBACK_MODE_OFF
+
 # Optional mapping of NVIDIA NIM Riva ASR model slugs to NVCF UUID function IDs
 # (JSON object or comma-separated ``model=uuid`` entries).
 NIM_ASR_FUNCTION_IDS_ENV = "NIM_ASR_FUNCTION_IDS"
