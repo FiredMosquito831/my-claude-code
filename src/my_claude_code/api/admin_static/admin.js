@@ -12992,7 +12992,7 @@ const MEDIA_RAILS = [
     chainKey: "MODEL_AUDIO_GEN_FALLBACKS",
     tier: "audio_gen",
     title: "Music / SFX rail",
-    mcpTools: [],
+    mcpTools: ["generate_music", "generate_sound_effect"],
     note:
       "Serves POST /v1/audio/generations (music) and POST /v1/audio/sound-effects " +
       "(SFX). Supports OpenAI-style, OpenRouter audio, ElevenLabs SFX and MiniMax " +
@@ -35809,7 +35809,7 @@ function renderSharedSkillPanel() {
   panel.append(
     mcpMediaParagraph(
       "mcp-media-note",
-      "Reads MCC_BASE_URL and ANTHROPIC_AUTH_TOKEN from MCC settings; outputs honor MCC_MEDIA_OUTPUT_DIR, and inline previews honor MCC_MCP_INLINE_IMAGES.",
+      "Reads MCC_BASE_URL and ANTHROPIC_AUTH_TOKEN from MCC settings; outputs honor MCC_MEDIA_OUTPUT_DIR, MCC_MCP_ALLOWED_OUTPUT_DIRS, inline previews honor MCC_MCP_INLINE_IMAGES, and reads honor MCC_MCP_ALLOWED_INPUT_DIRS (secret/config paths are always blocked).",
     ),
   );
   return panel;

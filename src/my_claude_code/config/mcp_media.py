@@ -81,6 +81,12 @@ MCC_MEDIA_OUTPUT_DIR_ENV = "MCC_MEDIA_OUTPUT_DIR"
 MCC_MCP_INLINE_IMAGES_ENV = "MCC_MCP_INLINE_IMAGES"
 #: Optional explicit base URL override (e.g. HTTPS reverse proxy) for ``mcc-mcp``.
 MCC_BASE_URL_ENV = "MCC_BASE_URL"
+#: Extra directories ``mcc-mcp`` may read local input files from (8.103.0).
+#: Empty allows normal paths while still enforcing the secret/config denylist.
+MCC_MCP_ALLOWED_INPUT_DIRS_ENV = "MCC_MCP_ALLOWED_INPUT_DIRS"
+#: Extra root directories ``mcc-mcp`` may write ``save_to`` files into (8.103.0),
+#: in addition to ``out_dir``, ``cwd``, and the OS temp directory.
+MCC_MCP_ALLOWED_OUTPUT_DIRS_ENV = "MCC_MCP_ALLOWED_OUTPUT_DIRS"
 
 # -- the tools, by name ----------------------------------------------------------
 
@@ -98,6 +104,8 @@ TOOL_GET_VIDEO = "get_video"
 TOOL_LIST_VIDEOS = "list_videos"
 TOOL_DELETE_VIDEO = "delete_video"
 TOOL_OCR_DOCUMENT = "ocr_document"
+TOOL_GENERATE_MUSIC = "generate_music"
+TOOL_GENERATE_SOUND_EFFECT = "generate_sound_effect"
 
 #: Tools a provider bills. Never marked read-only, so an app that asks before a
 #: tool asks before these (decision 8); the OpenCode-family layer names them.
@@ -111,6 +119,8 @@ MCP_MEDIA_SPENDING_TOOLS: tuple[str, ...] = (
     TOOL_CREATE_VIDEO,
     TOOL_EDIT_VIDEO,
     TOOL_OCR_DOCUMENT,
+    TOOL_GENERATE_MUSIC,
+    TOOL_GENERATE_SOUND_EFFECT,
 )
 #: Tools that spend nothing: status, discovery, and non-destructive video reads.
 MCP_MEDIA_FREE_TOOLS: tuple[str, ...] = (
@@ -394,6 +404,23 @@ def button_app_ids() -> tuple[str, ...]:
         for app in MCP_MEDIA_APP_TABLE
         if app.support is McpMediaSupport.BUTTON
     )
+
+
+def parse_mcp_allowed_dirs(value: str | None) -> tuple[str, ...]:
+    """Parse comma-, semicolon-, or newline-separated directory paths.
+
+    Deliberately does NOT split on ``:`` so Windows drive letters (``C:\\...``)
+    stay intact across platforms.
+    """
+
+    if not value:
+        return ()
+    dirs: list[str] = []
+    for line in value.replace(";", "\n").replace(",", "\n").splitlines():
+        cleaned = line.strip()
+        if cleaned and cleaned not in dirs:
+            dirs.append(cleaned)
+    return tuple(dirs)
 
 
 def parse_mcp_media_apps(value: str | None) -> tuple[str, ...]:

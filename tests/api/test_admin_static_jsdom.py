@@ -11326,13 +11326,14 @@ def test_mcc_media_server_card_shows_status_bytes_and_copy_line(rendered: dict) 
 def test_model_config_media_rails_say_how_an_agent_reaches_them(rendered: dict) -> None:
     rail = rendered["imageRail"]
     notes = {note["rail"]: note for note in rail["mcpNotes"]}
-    assert list(notes) == ["image", "tts", "asr", "video", "ocr"]
+    assert list(notes) == ["image", "tts", "asr", "video", "ocr", "audio_gen"]
     assert all(note["inMediaCard"] for note in notes.values())
     assert "as generate_image and edit_image" in notes["image"]["text"]
     assert "as speak" in notes["tts"]["text"]
     assert "as transcribe and translate_audio" in notes["asr"]["text"]
     assert "as create_video and get_video" in notes["video"]["text"]
     assert "as ocr_document" in notes["ocr"]["text"]
+    assert "as generate_music and generate_sound_effect" in notes["audio_gen"]["text"]
     # Counted from MCP_MEDIA_APPS (the fixture's two agents); display only.
     assert "2 agents have it." in notes["image"]["text"]
     assert notes["image"]["link"] == "Add or remove it on Coding agents"

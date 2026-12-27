@@ -112,6 +112,8 @@ from .constants import (
     MAX_OUTPUT_TOKENS_CONTEXT_MARGIN,
     MAX_OUTPUT_TOKENS_FLOOR,
     MAX_OUTPUT_TOKENS_UNKNOWN_DEFAULT,
+    MCC_MCP_ALLOWED_INPUT_DIRS_DEFAULT,
+    MCC_MCP_ALLOWED_OUTPUT_DIRS_DEFAULT,
     MCP_MEDIA_APPS_DEFAULT,
     MEDIA_APPROXIMATE_PARAM_MAPPING_DEFAULT,
     MEDIA_PARAM_RECOVERY_MODE_DEFAULT,
@@ -1253,6 +1255,18 @@ class Settings(BaseSettings):
     # every generated document and launch line is exactly what it was before.
     mcp_media_apps: str = Field(
         default=MCP_MEDIA_APPS_DEFAULT, validation_alias="MCP_MEDIA_APPS"
+    )
+    # Extra allowed directories for stdio ``mcc-mcp`` reads and ``save_to``
+    # writes (8.103.0). Empty keeps normal reads (with the secret/config
+    # denylist always enforced) and default ``save_to`` roots (``out_dir``,
+    # ``cwd``, OS temp dir).
+    mcc_mcp_allowed_input_dirs: str = Field(
+        default=MCC_MCP_ALLOWED_INPUT_DIRS_DEFAULT,
+        validation_alias="MCC_MCP_ALLOWED_INPUT_DIRS",
+    )
+    mcc_mcp_allowed_output_dirs: str = Field(
+        default=MCC_MCP_ALLOWED_OUTPUT_DIRS_DEFAULT,
+        validation_alias="MCC_MCP_ALLOWED_OUTPUT_DIRS",
     )
 
     # ==================== Model visibility ====================

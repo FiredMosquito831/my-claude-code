@@ -1473,6 +1473,13 @@ WEB_FETCH_EXTRACTOR_DEFAULT = "trafilatura"
 # Empty -- the default -- adds it nowhere, and every generated document and
 # launch line is byte-identical to a release without it (opt-in, IV.7).
 MCP_MEDIA_APPS_DEFAULT = ""
+# Extra directories MCC's stdio media MCP server (``mcc-mcp``) may read from
+# or write ``save_to`` results into (8.103.0). Comma- or semicolon-separated
+# paths (never ``:``, so Windows drive letters survive). Empty keeps normal
+# reads (minus secret/config files) and default ``save_to`` roots
+# (``out_dir``, ``cwd``, and OS temp dir).
+MCC_MCP_ALLOWED_INPUT_DIRS_DEFAULT = ""
+MCC_MCP_ALLOWED_OUTPUT_DIRS_DEFAULT = ""
 
 # What the vision adapter does with a request whose images the route's own
 # model is published as unable to read.

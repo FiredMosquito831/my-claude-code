@@ -27,6 +27,7 @@ waiting. The provider bills it either way.
 
 import argparse
 import base64
+import fnmatch
 import json
 import mimetypes
 import os
@@ -47,7 +48,10 @@ from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 
 from my_claude_code.config.atomic_json import write_json_document_atomically_if_changed
+from my_claude_code.config.env_files import env_file_override
 from my_claude_code.config.mcp_media import (
+    MCC_MCP_ALLOWED_INPUT_DIRS_ENV,
+    MCC_MCP_ALLOWED_OUTPUT_DIRS_ENV,
     MCC_MCP_INLINE_IMAGES_ENV,
     MCC_MEDIA_OUTPUT_DIR_ENV,
     MCP_MEDIA_INLINE_IMAGES_HEADER,
@@ -58,6 +62,8 @@ from my_claude_code.config.mcp_media import (
     TOOL_EDIT_IMAGE,
     TOOL_EDIT_VIDEO,
     TOOL_GENERATE_IMAGE,
+    TOOL_GENERATE_MUSIC,
+    TOOL_GENERATE_SOUND_EFFECT,
     TOOL_GET_VIDEO,
     TOOL_LIST_VIDEOS,
     TOOL_LIST_VOICES,
@@ -66,11 +72,16 @@ from my_claude_code.config.mcp_media import (
     TOOL_SPEAK,
     TOOL_TRANSCRIBE,
     TOOL_TRANSLATE_AUDIO,
+    parse_mcp_allowed_dirs,
 )
 from my_claude_code.config.paths import (
+    LEGACY_CONFIG_DIRNAME,
+    MCC_CONFIG_DIRNAME,
+    config_dir_path,
     mcp_media_catalogue_cache_path,
     mcp_media_output_dir,
 )
+from my_claude_code.config.settings import get_settings
 
 from .client import (
     DEFAULT_APP_ID,
@@ -154,6 +165,12 @@ class ServerState:
     out_dir: Path
     #: Whether inline ImageContent blocks are attached (MCC_MCP_INLINE_IMAGES).
     inline_images: bool = True
+    #: Extra allowed input/output roots (8.103.0, F6).
+    allowed_input_dirs: tuple[Path, ...] = ()
+    allowed_output_dirs: tuple[Path, ...] = ()
+    #: Config and home directories for the secret/config read denylist (F6).
+    config_dir: Path = field(default_factory=lambda: config_dir_path().resolve())
+    home_dir: Path = field(default_factory=lambda: Path.home().resolve())
     log: SessionLog = field(default_factory=SessionLog)
     tools: tuple[MediaTool, ...] = ()
     catalogue: Mapping[str, Any] | None = None
@@ -312,15 +329,186 @@ def _first_field(fields: Sequence[tuple[str, str]], key: str) -> str | None:
     return None
 
 
+#: Windows reserved device stems (case-insensitive, with or without extension).
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_SENSITIVE_MCC_FILE_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "custom_providers.json",
+    "*oauth*.json",
+    "requests*.db",
+    "requests*.db-*",
+    "requests*.db.*",
+    "websearch.db",
+    "websearch.db-*",
+    "websearch.db.*",
+    "credential_names.json",
+    "proxy*.json",
+)
+_SENSITIVE_HOME_RELPATHS: tuple[tuple[str, ...], ...] = (
+    (".ssh",),
+    (".aws",),
+    (".gnupg",),
+    (".netrc",),
+    (".kube",),
+    (".config", "gcloud"),
+)
+
+
+def _norm_path(path: Path) -> Path:
+    return Path(os.path.normcase(str(path.resolve())))
+
+
+def _is_under(candidate: Path, root: Path) -> bool:
+    norm_cand = _norm_path(candidate)
+    norm_root = _norm_path(root)
+    return norm_cand == norm_root or norm_cand.is_relative_to(norm_root)
+
+
+def _sensitive_input_reason(state: ServerState, resolved: Path) -> str | None:
+    """Return a non-empty reason if ``resolved`` hits the secret/config denylist."""
+
+    home = state.home_dir.resolve()
+    for parts in _SENSITIVE_HOME_RELPATHS:
+        secret_root = home.joinpath(*parts)
+        if _is_under(resolved, secret_root):
+            return f"~/{'/'.join(parts)}"
+    config_roots: list[Path] = [state.config_dir.resolve()]
+    for legacy_name in (MCC_CONFIG_DIRNAME, LEGACY_CONFIG_DIRNAME):
+        candidate_root = home / legacy_name
+        if not any(_norm_path(candidate_root) == _norm_path(r) for r in config_roots):
+            config_roots.append(candidate_root)
+    lower_name = resolved.name.lower()
+    for cfg_root in config_roots:
+        if _is_under(resolved, cfg_root):
+            for pattern in _SENSITIVE_MCC_FILE_PATTERNS:
+                if fnmatch.fnmatch(lower_name, pattern):
+                    return f"MCC config secret ({pattern})"
+    return None
+
+
+def _is_windows_reserved_name(filename: str) -> bool:
+    stem = filename.split(".", 1)[0].rstrip(" .").upper()
+    return stem in _WINDOWS_RESERVED_STEMS
+
+
+def _safe_b64decode(raw_value: str, label: str) -> bytes:
+    """Decode base64 strictly, turning corrupt upstream payloads into ToolFailure."""
+
+    encoded = raw_value.strip()
+    if encoded.startswith("data:") and ";base64," in encoded:
+        encoded = encoded.split(";base64,", 1)[1]
+    compact = "".join(encoded.split())
+    if not compact:
+        raise ToolFailure(f"Invalid base64 data for {label}: empty payload.")
+    try:
+        return base64.b64decode(compact, validate=True)
+    except ValueError as exc:
+        raise ToolFailure(f"Invalid base64 data for {label}: {exc}") from exc
+
+
+def _require_audio_response(response: MccResponse, tool_name: str) -> None:
+    """Reject empty or non-audio HTTP 200 bodies (HTML/JSON/text error pages)."""
+
+    if not response.content:
+        raise ToolFailure(
+            f"MCC answered HTTP {response.status} for {tool_name} with an empty audio body."
+        )
+    base_type = (response.content_type or "").split(";", 1)[0].strip().lower()
+    head = response.content[:64].lstrip().lower()
+    is_non_audio_type = (
+        base_type.startswith("text/")
+        or base_type in {"application/json", "application/xml", "application/xhtml+xml"}
+        or base_type.endswith("+json")
+        or base_type.endswith("+xml")
+    )
+    looks_like_html_or_json = base_type in ("", "application/octet-stream") and (
+        head.startswith(b"<!doctype html")
+        or head.startswith(b"<html")
+        or (head.startswith(b"{") and _json_object(response) is not None)
+    )
+    if is_non_audio_type or looks_like_html_or_json:
+        snippet = " ".join(response.content.decode("utf-8", errors="replace").split())[
+            :200
+        ]
+        raise ToolFailure(
+            f"MCC answered HTTP {response.status} for {tool_name} with non-audio "
+            f"content ({base_type or 'unknown'}): {snippet}"
+        )
+
+
+def _check_save_target(
+    state: ServerState, save_to: str | None
+) -> tuple[Path, str | None]:
+    """Validate ``save_to`` against allowed output roots and Windows reserved names."""
+
+    folder, asked = resolve_target(save_to, default_dir=state.out_dir, cwd=state.cwd)
+    if asked is not None:
+        if _INVALID_FILENAME_CHARS.search(asked):
+            raise ToolFailure(f"Refusing to save to invalid filename '{asked}'.")
+        if _is_windows_reserved_name(asked):
+            raise ToolFailure(
+                f"Refusing to save to reserved Windows device name '{asked}'."
+            )
+    if save_to and save_to.strip():
+        resolved_folder = folder.resolve()
+        allowed_roots = (
+            state.out_dir,
+            state.cwd,
+            Path(tempfile.gettempdir()),
+            *state.allowed_output_dirs,
+        )
+        if not any(_is_under(resolved_folder, root) for root in allowed_roots):
+            raise ToolFailure(
+                f"Refusing to save outside allowed output directories "
+                f"({describe_folder(resolved_folder)}). Allowed: out_dir, cwd, "
+                "OS temp dir, or MCC_MCP_ALLOWED_OUTPUT_DIRS."
+            )
+        if asked is not None:
+            resolved_file = (resolved_folder / asked).resolve()
+            if not any(_is_under(resolved_file, root) for root in allowed_roots):
+                raise ToolFailure(
+                    f"Refusing to save outside allowed output directories "
+                    f"({describe_folder(resolved_file)}). Allowed: out_dir, cwd, "
+                    "OS temp dir, or MCC_MCP_ALLOWED_OUTPUT_DIRS."
+                )
+        return resolved_folder, asked
+    return folder, asked
+
+
 def _local_file(state: ServerState, raw: object, argument: str) -> Path:
     if not isinstance(raw, str) or not raw.strip():
         raise ToolFailure(f"{argument} must be a path to a local file.")
     path = Path(os.path.expanduser(raw.strip()))
     if not path.is_absolute():
         path = state.cwd / path
-    if not path.is_file():
+    resolved = path.resolve()
+    reason = _sensitive_input_reason(state, resolved)
+    if reason is not None:
+        raise ToolFailure(
+            f"Refusing to read {argument}: path is in a protected secret/config "
+            f"location ({reason})."
+        )
+    if state.allowed_input_dirs and not any(
+        _is_under(resolved, root) for root in state.allowed_input_dirs
+    ):
+        raise ToolFailure(
+            f"Refusing to read {describe_folder(resolved)} ({argument}): "
+            "path is outside MCC_MCP_ALLOWED_INPUT_DIRS."
+        )
+    if not resolved.is_file():
         raise ToolFailure(f"There is no file at {describe_folder(path)} ({argument}).")
-    return path.resolve()
+    return resolved
 
 
 def _upload(path: Path, door_field: str) -> FilePart:
@@ -518,7 +706,7 @@ async def _images(
     if payload is None:
         raise ToolFailure("MCC's answer was not a JSON object.")
     items = payload.get("data")
-    folder, asked = resolve_target(save_to, default_dir=state.out_dir, cwd=state.cwd)
+    folder, asked = _check_save_target(state, save_to)
     saved: list[str] = []
     pictures: list[types.ImageContent] = []
     notes: list[str] = []
@@ -529,7 +717,7 @@ async def _images(
         if not isinstance(encoded, str) or not encoded:
             notes.append(f"Picture {index + 1} came back without its bytes.")
             continue
-        raw = base64.b64decode(encoded)
+        raw = _safe_b64decode(encoded, f"picture {index + 1}")
         mime = sniff_image_type(raw)
         path = save_new_file(
             raw, folder, named(asked, extension_for(mime), "image", len(saved))
@@ -589,7 +777,8 @@ async def _speech(
     response = await state.client.request("POST", tool.endpoint, json_body=body)
     if response.status != 200:
         raise _refused(state, tool, response, model=model_arg)
-    folder, asked = resolve_target(save_to, default_dir=state.out_dir, cwd=state.cwd)
+    _require_audio_response(response, tool.name)
+    folder, asked = _check_save_target(state, save_to)
     path = save_new_file(
         response.content,
         folder,
@@ -606,6 +795,37 @@ async def _speech(
     return Outcome(
         _text(f"Saved the speech: {path}", structured_content=structured),
         "speech",
+        (str(path),),
+    )
+
+
+async def _audio_gen(
+    state: ServerState, tool: MediaTool, arguments: Mapping[str, Any]
+) -> Outcome:
+    body, save_to = _split_arguments(tool, arguments)
+    model_arg = str(body.get(MODEL_ARGUMENT)) if body.get(MODEL_ARGUMENT) else None
+    response = await state.client.request("POST", tool.endpoint, json_body=body)
+    if response.status != 200:
+        raise _refused(state, tool, response, model=model_arg)
+    _require_audio_response(response, tool.name)
+    folder, asked = _check_save_target(state, save_to)
+    kind = "music" if tool.name == TOOL_GENERATE_MUSIC else "sfx"
+    path = save_new_file(
+        response.content,
+        folder,
+        named(asked, extension_for(response.content_type), kind, 0),
+    )
+    structured: dict[str, Any] = {
+        "operation": tool.operation,
+        "paths": [str(path)],
+        "saved_count": 1,
+    }
+    if model_arg:
+        structured["model"] = model_arg
+    label = "music" if kind == "music" else "sound effect"
+    return Outcome(
+        _text(f"Saved the {label}: {path}", structured_content=structured),
+        label,
         (str(path),),
     )
 
@@ -719,7 +939,7 @@ async def _download_video(
     content = await state.client.request("GET", content_path)
     if content.status != 200:
         raise _refused(state, tool, content)
-    folder, asked = resolve_target(save_to, default_dir=state.out_dir, cwd=state.cwd)
+    folder, asked = _check_save_target(state, save_to)
     path = save_new_file(
         content.content,
         folder,
@@ -818,7 +1038,7 @@ async def _create_video(
     if not isinstance(job_id, str) or not job_id:
         raise ToolFailure("MCC accepted the video but named no job id.")
     status = str(payload.get("status") or "unknown")
-    state.log.video_jobs[job_id] = tool.rail
+    state.log.record_video_job(job_id, tool.rail)
     if status == "completed":
         job_path = f"{_jobs_base(state, tool)}/{quote(job_id, safe='')}"
         return await _download_video(
@@ -952,16 +1172,32 @@ def _decode_base64_image(raw_value: str) -> bytes:
     encoded = raw_value.strip()
     if encoded.startswith("data:") and ";base64," in encoded:
         encoded = encoded.split(";base64,", 1)[1]
-    return base64.b64decode(encoded)
+    compact = "".join(encoded.split())
+    return base64.b64decode(compact, validate=True)
 
 
 def _ocr_image_filename(image_entry: Mapping[str, Any], mime: str, index: int) -> str:
     ext = extension_for(mime)
     raw_id = image_entry.get("id")
     if isinstance(raw_id, str) and raw_id.strip():
-        candidate = Path(raw_id.strip()).name
-        if candidate and not candidate.startswith("."):
-            return candidate if Path(candidate).suffix else f"{candidate}{ext}"
+        leaf = raw_id.strip().replace("\\", "/").rsplit("/", 1)[-1]
+        candidate = _INVALID_FILENAME_CHARS.sub("_", leaf).strip().lstrip(".")
+        candidate = candidate.rstrip(" .")
+        if candidate and candidate not in {".", ".."}:
+            if not Path(candidate).suffix:
+                candidate = f"{candidate}{ext}"
+            if _is_windows_reserved_name(candidate):
+                candidate = f"_{candidate}"
+            stem, dot, suffix = candidate.rpartition(".")
+            if dot:
+                clean_stem = stem.rstrip(" .") or "ocr-image"
+                clean_suffix = suffix.rstrip(" .")
+                candidate = (
+                    f"{clean_stem}.{clean_suffix}"
+                    if clean_suffix
+                    else f"{clean_stem}{ext}"
+                )
+            return candidate
     return default_name("ocr-image", ext, index)
 
 
@@ -1032,7 +1268,7 @@ async def _ocr_document(
         text = response.content.decode("utf-8", errors="replace")
 
     saved_paths: list[str] = []
-    folder, asked = resolve_target(save_to, default_dir=state.out_dir, cwd=state.cwd)
+    folder, asked = _check_save_target(state, save_to)
     if save_to and save_to.strip():
         md_path = save_new_file(
             text.encode("utf-8"),
@@ -1114,6 +1350,8 @@ _HANDLERS: Mapping[str, Handler] = {
     TOOL_LIST_VIDEOS: _list_videos,
     TOOL_DELETE_VIDEO: _delete_video,
     TOOL_OCR_DOCUMENT: _ocr_document,
+    TOOL_GENERATE_MUSIC: _audio_gen,
+    TOOL_GENERATE_SOUND_EFFECT: _audio_gen,
 }
 
 
@@ -1377,6 +1615,11 @@ async def run_tool(
             _text(f"Could not save the result: {exc}", error=True),
             "could not save the result",
         )
+    except ValueError as exc:
+        outcome = Outcome(
+            _text(f"Invalid response payload: {exc}", error=True),
+            "invalid response payload",
+        )
     state.log.add(
         tool.name,
         outcome.summary,
@@ -1513,6 +1756,18 @@ def _can_write_under(path: Path) -> bool:
     return _is_writable_dir(probe)
 
 
+def _allowed_dirs(environ: Mapping[str, str], env_key: str) -> tuple[Path, ...]:
+    raw = environ.get(env_key)
+    if raw is None:
+        settings = get_settings()
+        from_file = env_file_override(settings.model_config, env_key)
+        raw = from_file if from_file is not None else ""
+    return tuple(
+        Path(os.path.expanduser(entry)).resolve()
+        for entry in parse_mcp_allowed_dirs(raw)
+    )
+
+
 def build_state(
     *,
     app_id: str,
@@ -1544,6 +1799,10 @@ def build_state(
         cwd=here,
         out_dir=out,
         inline_images=_inline_images_enabled(environ),
+        allowed_input_dirs=_allowed_dirs(environ, MCC_MCP_ALLOWED_INPUT_DIRS_ENV),
+        allowed_output_dirs=_allowed_dirs(environ, MCC_MCP_ALLOWED_OUTPUT_DIRS_ENV),
+        config_dir=config_dir_path().resolve(),
+        home_dir=Path.home().resolve(),
     )
 
 
