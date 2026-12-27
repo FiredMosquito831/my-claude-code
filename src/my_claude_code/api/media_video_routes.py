@@ -98,6 +98,7 @@ from .media_routes import (
     OPENAI_WIRE,
     Complete,
     MediaWire,
+    _extract_idempotency_key,
     _failure_response,
     _invalid,
     _nothing_to_clean,
@@ -321,6 +322,16 @@ def _video_complete(
                 FailureKind.UPSTREAM,
             )
         capture.set_job(record.job_id)
+        capture.set_diagnostics_outputs(
+            MediaOutputs(
+                usage=upstream.usage,
+                not_forwarded=first.not_forwarded,
+                adaptations=first.adaptations,
+                media_surface=first.media_surface,
+                media_surface_source=first.media_surface_source,
+                adaptation=first.adaptation,
+            )
+        )
         # ``cancelled`` if the client already hung up (7.95.0); the job stays
         # recorded either way, so a later retrieve or download still finds it.
         await capture.finish_answered(MediaOutputs())
@@ -385,6 +396,10 @@ async def _submit_video(
     if not isinstance(prompt, str) or not prompt.strip():
         await cleanup()
         return _invalid("'prompt' is required and must be a string.")
+    idempotency_key, bad_key = _extract_idempotency_key(request)
+    if bad_key is not None:
+        await cleanup()
+        return bad_key
     media_request = MediaRequest(
         operation=operation,
         rail=MediaRail.VIDEO,
@@ -393,6 +408,7 @@ async def _submit_video(
         stream=False,
         uploads=uploads,
         multipart=multipart,
+        idempotency_key=idempotency_key,
     )
     return await _serve(
         request,

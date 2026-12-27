@@ -27,8 +27,10 @@ waiting. The provider bills it either way.
 
 import argparse
 import base64
+import contextvars
 import fnmatch
 import json
+import math
 import mimetypes
 import os
 import re
@@ -54,24 +56,35 @@ from my_claude_code.config.mcp_media import (
     MCC_MCP_ALLOWED_OUTPUT_DIRS_ENV,
     MCC_MCP_INLINE_IMAGES_ENV,
     MCC_MEDIA_OUTPUT_DIR_ENV,
+    MCP_MEDIA_DIAGNOSTICS_HEADER,
     MCP_MEDIA_INLINE_IMAGES_HEADER,
     MCP_MEDIA_SERVER_NAME,
     TOOL_CREATE_IMAGE_VARIATION,
     TOOL_CREATE_VIDEO,
     TOOL_DELETE_VIDEO,
+    TOOL_DESCRIBE_MEDIA_MODEL,
     TOOL_EDIT_IMAGE,
     TOOL_EDIT_VIDEO,
     TOOL_GENERATE_IMAGE,
     TOOL_GENERATE_MUSIC,
     TOOL_GENERATE_SOUND_EFFECT,
     TOOL_GET_VIDEO,
+    TOOL_LIST_MEDIA_MODELS,
     TOOL_LIST_VIDEOS,
     TOOL_LIST_VOICES,
     TOOL_MEDIA_STATUS,
     TOOL_OCR_DOCUMENT,
+    TOOL_PLAN_MEDIA_REQUEST,
     TOOL_SPEAK,
     TOOL_TRANSCRIBE,
     TOOL_TRANSLATE_AUDIO,
+    X_MCC_ADAPTATION_HEADER,
+    X_MCC_COST_SOURCE_HEADER,
+    X_MCC_COST_USD_HEADER,
+    X_MCC_ENDPOINT_USED_HEADER,
+    X_MCC_MODEL_USED_HEADER,
+    X_MCC_PROVIDER_USED_HEADER,
+    X_MCC_SURFACE_SOURCE_HEADER,
     parse_mcp_allowed_dirs,
 )
 from my_claude_code.config.paths import (
@@ -87,6 +100,7 @@ from .client import (
     DEFAULT_APP_ID,
     HEALTH_PATH,
     MEDIA_CATALOGUE_PATH,
+    MEDIA_PLAN_PATH,
     FilePart,
     MccAddress,
     MccClient,
@@ -108,15 +122,20 @@ from .outputs import (
 )
 from .tools import (
     AFTER_ARGUMENT,
+    CAPABILITY_ARGUMENT,
+    CATALOG_ONLY_ARGUMENT,
     LIMIT_ARGUMENT,
     MODEL_ARGUMENT,
     OPERATION_ARGUMENT,
     ORDER_ARGUMENT,
+    PARAMS_ARGUMENT,
     POLL_INTERVAL_SECONDS_ARGUMENT,
     PROVIDER_ARGUMENT,
+    RAIL_ARGUMENT,
     REQUIRED_FILE_ARGUMENTS,
     SAVE_IMAGES_ARGUMENT,
     SAVE_TO_ARGUMENT,
+    SOURCE_ARGUMENT,
     VARIANT_ARGUMENT,
     VIDEO_ID_ARGUMENT,
     WAIT_SECONDS_ARGUMENT,
@@ -279,6 +298,97 @@ _MAX_INLINE_IMAGES = 2
 _MAX_WAIT_SECONDS = 45
 _DEFAULT_POLL_INTERVAL_SECONDS = 5
 _MAX_POLL_INTERVAL_SECONDS = 15
+
+
+ProgressReporter = Callable[[float, float | None, str | None], Awaitable[None]]
+
+#: Fail-soft progress sink bound per inbound MCP tool call (F11).
+_PROGRESS_REPORTER: contextvars.ContextVar[ProgressReporter | None] = (
+    contextvars.ContextVar("mcc_mcp_progress_reporter", default=None)
+)
+
+
+async def _emit_progress(
+    progress: float, total: float | None = None, message: str | None = None
+) -> None:
+    """Emit an MCP progress notification, failing soft if absent or raising."""
+    reporter = _PROGRESS_REPORTER.get()
+    if reporter is None:
+        return
+    try:
+        await reporter(progress, total, message)
+    except Exception:
+        return
+
+
+def _diagnostics_from_response(
+    response: MccResponse | None,
+) -> tuple[dict[str, str | None], dict[str, Any] | None, dict[str, Any]]:
+    """Extract ``(routing, adaptation_report, cost)`` from ``x-mcc-*`` headers."""
+    hdrs = (
+        {k.lower(): v for k, v in response.headers.items()}
+        if response is not None and response.headers
+        else {}
+    )
+    routing: dict[str, str | None] = {
+        "model_used": hdrs.get(X_MCC_MODEL_USED_HEADER) or None,
+        "provider_used": hdrs.get(X_MCC_PROVIDER_USED_HEADER) or None,
+        "endpoint_used": hdrs.get(X_MCC_ENDPOINT_USED_HEADER) or None,
+        "surface_source": hdrs.get(X_MCC_SURFACE_SOURCE_HEADER) or None,
+    }
+    adaptation_report: dict[str, Any] | None = None
+    raw_adapt = hdrs.get(X_MCC_ADAPTATION_HEADER)
+    if raw_adapt:
+        try:
+            parsed = json.loads(raw_adapt)
+            if isinstance(parsed, Mapping):
+                adaptation_report = dict(parsed)
+        except ValueError:
+            adaptation_report = None
+    cost_source = (hdrs.get(X_MCC_COST_SOURCE_HEADER) or "").strip() or None
+    cost_usd: float | None = None
+    raw_cost = (hdrs.get(X_MCC_COST_USD_HEADER) or "").strip()
+    if raw_cost and cost_source != "unpriced":
+        try:
+            val = float(raw_cost)
+            if math.isfinite(val):
+                cost_usd = val
+        except ValueError:
+            cost_usd = None
+    # IV.16: never report 0 when unpriced.
+    if cost_usd is None and cost_source == "unpriced":
+        cost_usd = None
+    cost: dict[str, Any] = {"usd": cost_usd, "source": cost_source}
+    return routing, adaptation_report, cost
+
+
+def _envelope(
+    operation: str,
+    *,
+    ok: bool = True,
+    response: MccResponse | None = None,
+    outputs: Sequence[Mapping[str, Any]] = (),
+    usage: Mapping[str, Any] | None = None,
+    job: Mapping[str, Any] | None = None,
+    warnings: Sequence[str] = (),
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Unified ``structuredContent`` envelope matching ``outputSchema`` (F10)."""
+    routing, adaptation_report, cost = _diagnostics_from_response(response)
+    payload: dict[str, Any] = {
+        "ok": ok,
+        "operation": operation,
+        "outputs": [dict(item) for item in outputs],
+        "routing": routing,
+        "adaptation_report": adaptation_report,
+        "usage": dict(usage) if isinstance(usage, Mapping) else None,
+        "cost": cost,
+        "job": dict(job) if isinstance(job, Mapping) else None,
+        "warnings": [str(w) for w in warnings],
+    }
+    if extra:
+        payload.update(extra)
+    return payload
 
 
 def _text(
@@ -684,7 +794,10 @@ async def _images(
     # MCC hands every picture over as bytes; one the provider answered with
     # only a link to is downloaded by MCC through the provider's own client
     # (risk R8): this program never fetches a provider's address.
-    headers = {MCP_MEDIA_INLINE_IMAGES_HEADER: "1"}
+    headers = {
+        MCP_MEDIA_INLINE_IMAGES_HEADER: "1",
+        MCP_MEDIA_DIAGNOSTICS_HEADER: "1",
+    }
     body, save_to = _split_arguments(tool, arguments)
     model_arg = str(body.get(MODEL_ARGUMENT)) if body.get(MODEL_ARGUMENT) else None
     read: list[str] = []
@@ -748,13 +861,21 @@ async def _images(
     if read:
         lines.append("Read: " + ", ".join(read))
     lines.extend(notes)
-    structured: dict[str, Any] = {
-        "operation": tool.operation,
+    extra_env: dict[str, Any] = {
         "paths": saved,
         "saved_count": len(saved),
+        "text": None,
+        "model": model_arg,
     }
-    if model_arg:
-        structured["model"] = model_arg
+    usage = payload.get("usage") if isinstance(payload.get("usage"), Mapping) else None
+    structured = _envelope(
+        tool.operation,
+        response=response,
+        outputs=[{"kind": "image", "path": p} for p in saved],
+        usage=usage,
+        warnings=notes,
+        extra=extra_env,
+    )
     return Outcome(
         result=types.CallToolResult(
             content=[
@@ -774,7 +895,12 @@ async def _speech(
 ) -> Outcome:
     body, save_to = _split_arguments(tool, arguments)
     model_arg = str(body.get(MODEL_ARGUMENT)) if body.get(MODEL_ARGUMENT) else None
-    response = await state.client.request("POST", tool.endpoint, json_body=body)
+    response = await state.client.request(
+        "POST",
+        tool.endpoint,
+        json_body=body,
+        headers={MCP_MEDIA_DIAGNOSTICS_HEADER: "1"},
+    )
     if response.status != 200:
         raise _refused(state, tool, response, model=model_arg)
     _require_audio_response(response, tool.name)
@@ -784,13 +910,17 @@ async def _speech(
         folder,
         named(asked, extension_for(response.content_type), "speech", 0),
     )
-    structured: dict[str, Any] = {
-        "operation": tool.operation,
-        "paths": [str(path)],
-        "saved_count": 1,
-    }
-    if model_arg:
-        structured["model"] = model_arg
+    structured = _envelope(
+        tool.operation,
+        response=response,
+        outputs=[{"kind": "audio", "path": str(path)}],
+        extra={
+            "paths": [str(path)],
+            "saved_count": 1,
+            "text": None,
+            "model": model_arg,
+        },
+    )
     # Decision 6: audio is a file the user plays, never put in the conversation.
     return Outcome(
         _text(f"Saved the speech: {path}", structured_content=structured),
@@ -804,7 +934,12 @@ async def _audio_gen(
 ) -> Outcome:
     body, save_to = _split_arguments(tool, arguments)
     model_arg = str(body.get(MODEL_ARGUMENT)) if body.get(MODEL_ARGUMENT) else None
-    response = await state.client.request("POST", tool.endpoint, json_body=body)
+    response = await state.client.request(
+        "POST",
+        tool.endpoint,
+        json_body=body,
+        headers={MCP_MEDIA_DIAGNOSTICS_HEADER: "1"},
+    )
     if response.status != 200:
         raise _refused(state, tool, response, model=model_arg)
     _require_audio_response(response, tool.name)
@@ -815,13 +950,17 @@ async def _audio_gen(
         folder,
         named(asked, extension_for(response.content_type), kind, 0),
     )
-    structured: dict[str, Any] = {
-        "operation": tool.operation,
-        "paths": [str(path)],
-        "saved_count": 1,
-    }
-    if model_arg:
-        structured["model"] = model_arg
+    structured = _envelope(
+        tool.operation,
+        response=response,
+        outputs=[{"kind": kind, "path": str(path)}],
+        extra={
+            "paths": [str(path)],
+            "saved_count": 1,
+            "text": None,
+            "model": model_arg,
+        },
+    )
     label = "music" if kind == "music" else "sound effect"
     return Outcome(
         _text(f"Saved the {label}: {path}", structured_content=structured),
@@ -850,7 +989,11 @@ async def _list_voices(
     if not entries:
         return Outcome(
             _text(
-                "No voices configured or reported.", structured_content=dict(payload)
+                "No voices configured or reported.",
+                structured_content=_envelope(
+                    TOOL_LIST_VOICES,
+                    extra={"voices": [], "by_model": payload.get("by_model") or {}},
+                ),
             ),
             "0 voices",
         )
@@ -865,7 +1008,16 @@ async def _list_voices(
         src_note = f" ({source})" if source else ""
         lines.append(f"- {voice_id}{suffix}{src_note}")
     return Outcome(
-        _text("\n".join(lines), structured_content=dict(payload)),
+        _text(
+            "\n".join(lines),
+            structured_content=_envelope(
+                TOOL_LIST_VOICES,
+                extra={
+                    "voices": [e for e in entries if isinstance(e, Mapping)],
+                    "by_model": payload.get("by_model") or {},
+                },
+            ),
+        ),
         f"{len(entries)} voice(s)",
     )
 
@@ -877,19 +1029,33 @@ async def _transcript(
     if not files:
         raise ToolFailure(f"{tool.name} needs audio_path: the audio file to read.")
     model_arg = _first_field(data, MODEL_ARGUMENT)
-    response = await state.client.request("POST", tool.endpoint, data=data, files=files)
+    response = await state.client.request(
+        "POST",
+        tool.endpoint,
+        data=data,
+        files=files,
+        headers={MCP_MEDIA_DIAGNOSTICS_HEADER: "1"},
+    )
     if response.status != 200:
         raise _refused(state, tool, response, model=model_arg)
     text = response.content.decode("utf-8", errors="replace")
+    usage: Mapping[str, Any] | None = None
     if "json" in response.content_type:
         payload = _json_object(response)
-        if payload is not None and set(payload) <= {"text", "usage", "logprobs"}:
-            # The plain answer: just its text. A verbose one (segments,
-            # words) is returned whole, as JSON.
-            text = str(payload.get("text") or "")
-    structured: dict[str, Any] = {"operation": tool.operation, "text": text}
-    if model_arg:
-        structured["model"] = model_arg
+        if payload is not None:
+            if isinstance(payload.get("usage"), Mapping):
+                usage = payload["usage"]
+            if set(payload) <= {"text", "usage", "logprobs"}:
+                # The plain answer: just its text. A verbose one (segments,
+                # words) is returned whole, as JSON.
+                text = str(payload.get("text") or "")
+    structured = _envelope(
+        tool.operation,
+        response=response,
+        outputs=[{"kind": "text", "chars": len(text)}],
+        usage=usage,
+        extra={"paths": [], "saved_count": 0, "text": text, "model": model_arg},
+    )
     return Outcome(_text(text, structured_content=structured), f"text from {read[0]}")
 
 
@@ -932,6 +1098,7 @@ async def _download_video(
     *,
     save_to: str | None,
     variant: object,
+    submit_response: MccResponse | None = None,
 ) -> Outcome:
     content_path = f"{job_path}/content"
     if isinstance(variant, str) and variant.strip():
@@ -948,12 +1115,18 @@ async def _download_video(
     return Outcome(
         _text(
             f"Saved the video: {path}",
-            structured_content={
-                "job_id": job_id,
-                "status": "completed",
-                "paths": [str(path)],
-                "saved_count": 1,
-            },
+            structured_content=_envelope(
+                tool.operation or TOOL_GET_VIDEO,
+                response=submit_response,
+                outputs=[{"kind": "video", "path": str(path)}],
+                job={"id": job_id, "status": "completed"},
+                extra={
+                    "job_id": job_id,
+                    "status": "completed",
+                    "paths": [str(path)],
+                    "saved_count": 1,
+                },
+            ),
         ),
         f"video {job_id}",
         (str(path),),
@@ -970,9 +1143,11 @@ async def _poll_video_job(
     save_to: str | None,
     variant: object = None,
     initial_sleep: bool = False,
+    submit_response: MccResponse | None = None,
 ) -> Outcome:
     job_path = f"{_jobs_base(state, tool)}/{quote(job_id, safe='')}"
-    deadline = anyio.current_time() + wait_seconds
+    started = anyio.current_time()
+    deadline = started + wait_seconds
     if initial_sleep and wait_seconds > 0:
         await anyio.sleep(min(poll_interval, wait_seconds))
     while True:
@@ -983,6 +1158,21 @@ async def _poll_video_job(
         if payload is None:
             raise ToolFailure("MCC's answer about the job was not a JSON object.")
         status = str(payload.get("status") or "unknown")
+        progress = payload.get("progress")
+        if wait_seconds > 0:
+            elapsed = max(0.0, anyio.current_time() - started)
+            if isinstance(progress, int | float) and not isinstance(progress, bool):
+                await _emit_progress(
+                    float(progress),
+                    100.0,
+                    f"Video job {job_id}: {status} ({progress}%)",
+                )
+            else:
+                await _emit_progress(
+                    min(elapsed, float(wait_seconds)),
+                    float(wait_seconds),
+                    f"Video job {job_id}: {status}",
+                )
         if status == "failed":
             error = payload.get("error")
             message = error.get("message") if isinstance(error, Mapping) else error
@@ -991,26 +1181,42 @@ async def _poll_video_job(
             )
         if status == "completed":
             return await _download_video(
-                state, tool, job_path, job_id, save_to=save_to, variant=variant
+                state,
+                tool,
+                job_path,
+                job_id,
+                save_to=save_to,
+                variant=variant,
+                submit_response=submit_response,
             )
         remaining = deadline - anyio.current_time()
-        progress = payload.get("progress")
         shown = f", {progress}% done" if isinstance(progress, int | float) else ""
         if wait_seconds <= 0 or remaining <= 0:
-            structured: dict[str, Any] = {
+            numeric_progress = (
+                float(progress)
+                if isinstance(progress, int | float) and not isinstance(progress, bool)
+                else None
+            )
+            extra_env: dict[str, Any] = {
                 "job_id": job_id,
                 "status": status,
+                "paths": [],
+                "saved_count": 0,
+                "progress": numeric_progress,
                 "poll_after_seconds": poll_interval,
                 "next_tool": TOOL_GET_VIDEO,
             }
-            if isinstance(progress, int | float):
-                structured["progress"] = progress
             suffix = f" after waiting {wait_seconds}s" if wait_seconds > 0 else ""
             return Outcome(
                 _text(
                     f"Video job {job_id} is {status}{shown}{suffix}. "
                     f"Call get_video with video_id={job_id} again later.",
-                    structured_content=structured,
+                    structured_content=_envelope(
+                        tool.operation or TOOL_GET_VIDEO,
+                        response=submit_response,
+                        job=payload,
+                        extra=extra_env,
+                    ),
                 ),
                 f"video {job_id} {status}",
             )
@@ -1029,7 +1235,12 @@ async def _create_video(
     data, files, read = _multipart(state, tool, arguments)
     model_arg = _first_field(data, MODEL_ARGUMENT)
     response = await state.client.request(
-        "POST", tool.endpoint, data=data, files=files, multipart=True
+        "POST",
+        tool.endpoint,
+        data=data,
+        files=files,
+        multipart=True,
+        headers={MCP_MEDIA_DIAGNOSTICS_HEADER: "1"},
     )
     if response.status not in (200, 201, 202):
         raise _refused(state, tool, response, model=model_arg)
@@ -1042,7 +1253,13 @@ async def _create_video(
     if status == "completed":
         job_path = f"{_jobs_base(state, tool)}/{quote(job_id, safe='')}"
         return await _download_video(
-            state, tool, job_path, job_id, save_to=save_to, variant=None
+            state,
+            tool,
+            job_path,
+            job_id,
+            save_to=save_to,
+            variant=None,
+            submit_response=response,
         )
     if wait_seconds > 0:
         return await _poll_video_job(
@@ -1053,6 +1270,7 @@ async def _create_video(
             poll_interval=poll_interval,
             save_to=save_to,
             initial_sleep=True,
+            submit_response=response,
         )
     lines = [
         f"Video job started: {job_id} (status: {status}).",
@@ -1064,11 +1282,20 @@ async def _create_video(
     return Outcome(
         _text(
             "\n".join(lines),
-            structured_content={
-                "job_id": job_id,
-                "status": status,
-                "next_tool": TOOL_GET_VIDEO,
-            },
+            structured_content=_envelope(
+                tool.operation,
+                response=response,
+                job=payload,
+                extra={
+                    "job_id": job_id,
+                    "status": status,
+                    "paths": [],
+                    "saved_count": 0,
+                    "text": None,
+                    "model": model_arg,
+                    "next_tool": TOOL_GET_VIDEO,
+                },
+            ),
         ),
         f"video job {job_id} started",
     )
@@ -1126,7 +1353,10 @@ async def _list_videos(
     jobs = items if isinstance(items, list) else []
     if not jobs:
         return Outcome(
-            _text("No video jobs found.", structured_content=dict(payload)),
+            _text(
+                "No video jobs found.",
+                structured_content=_envelope(TOOL_LIST_VIDEOS, extra={"data": []}),
+            ),
             "0 videos",
         )
     lines = [f"Video jobs ({len(jobs)}):"]
@@ -1141,7 +1371,13 @@ async def _list_videos(
         model_note = f" [{model_id}]" if model_id else ""
         lines.append(f"- {vid}: {status}{prog}{model_note}")
     return Outcome(
-        _text("\n".join(lines), structured_content=dict(payload)),
+        _text(
+            "\n".join(lines),
+            structured_content=_envelope(
+                TOOL_LIST_VIDEOS,
+                extra={"data": [j for j in jobs if isinstance(j, Mapping)]},
+            ),
+        ),
         f"{len(jobs)} video(s)",
     )
 
@@ -1159,8 +1395,16 @@ async def _delete_video(
         raise _refused(state, tool, response)
     payload = _json_object(response)
     state.log.video_jobs.pop(job_id, None)
-    structured = (
-        dict(payload) if payload is not None else {"id": job_id, "deleted": True}
+    structured = _envelope(
+        TOOL_DELETE_VIDEO,
+        extra={
+            "id": str(payload.get("id"))
+            if isinstance(payload, Mapping) and payload.get("id")
+            else job_id,
+            "deleted": bool(payload.get("deleted", True))
+            if isinstance(payload, Mapping)
+            else True,
+        },
     )
     return Outcome(
         _text(f"Deleted video job: {job_id}.", structured_content=structured),
@@ -1239,14 +1483,23 @@ async def _ocr_document(
             for key in ("document", "document_url", "image_url")
         )
         if has_json_source:
-            response = await state.client.request("POST", tool.endpoint, json_body=body)
+            response = await state.client.request(
+                "POST",
+                tool.endpoint,
+                json_body=body,
+                headers={MCP_MEDIA_DIAGNOSTICS_HEADER: "1"},
+            )
         else:
             raise ToolFailure(
                 f"{tool.name} needs file_path (or document_url / image_url / document)."
             )
     else:
         response = await state.client.request(
-            "POST", tool.endpoint, data=data, files=files
+            "POST",
+            tool.endpoint,
+            data=data,
+            files=files,
+            headers={MCP_MEDIA_DIAGNOSTICS_HEADER: "1"},
         )
     if response.status != 200:
         raise _refused(state, tool, response, model=model_arg)
@@ -1309,16 +1562,27 @@ async def _ocr_document(
                 img_index += 1
 
     summary = f"ocr from {read[0]}" if read else "ocr"
-    structured: dict[str, Any] = {
-        "operation": tool.operation,
-        "text": text,
+    usage = (
+        payload.get("usage")
+        if isinstance(payload, Mapping) and isinstance(payload.get("usage"), Mapping)
+        else None
+    )
+    extra_ocr: dict[str, Any] = {
         "paths": saved_paths,
         "saved_count": len(saved_paths),
+        "text": text,
+        "model": model_arg,
     }
-    if model_arg:
-        structured["model"] = model_arg
     if warning:
-        structured["warning"] = warning
+        extra_ocr["warning"] = warning
+    structured = _envelope(
+        tool.operation,
+        response=response,
+        outputs=[{"kind": "file", "path": p} for p in saved_paths],
+        usage=usage,
+        warnings=[warning] if warning else (),
+        extra=extra_ocr,
+    )
     prefix_parts: list[str] = []
     if warning:
         prefix_parts.append(warning)
@@ -1331,6 +1595,346 @@ async def _ocr_document(
         _text(output_text, structured_content=structured),
         summary,
         tuple(saved_paths),
+    )
+
+
+def _entry_compact_model(entry: Mapping[str, Any]) -> dict[str, Any]:
+    ops_raw = entry.get("operations")
+    operations = ops_raw if isinstance(ops_raw, Mapping) else {}
+    rails_raw = entry.get("rails")
+    rails = [
+        {
+            "rail": r.get("rail"),
+            "position": r.get("position"),
+            "paused": bool(r.get("paused", False)),
+        }
+        for r in (rails_raw if isinstance(rails_raw, list) else ())
+        if isinstance(r, Mapping)
+    ]
+    voice_count = 0
+    cap_keys: set[str] = set()
+    sources: set[str] = set()
+    for op_info in operations.values():
+        if not isinstance(op_info, Mapping):
+            continue
+        caps = op_info.get("capabilities")
+        if isinstance(caps, Mapping):
+            for k, v in caps.items():
+                if v not in (None, False, [], {}):
+                    cap_keys.add(str(k))
+            voices = caps.get("accepted_voices")
+            if isinstance(voices, list):
+                voice_count = max(voice_count, len(voices))
+        prov = op_info.get("provenance")
+        if isinstance(prov, str) and prov:
+            sources.add(prov)
+        elif isinstance(prov, Mapping):
+            sources.update(str(v) for v in prov.values() if isinstance(v, str) and v)
+    provider_state = str(entry.get("provider_state") or "unknown")
+    catalog_only = bool(entry.get("catalog_only", provider_state != "known"))
+    record: dict[str, Any] = {
+        "id": str(entry.get("id") or ""),
+        "provider": str(entry.get("provider") or ""),
+        "provider_state": provider_state,
+        "rails": rails,
+        "operations": sorted(str(op) for op in operations),
+        "capabilities": sorted(cap_keys),
+        "catalog_only": catalog_only,
+    }
+    if sources:
+        record["sources"] = sorted(sources)
+    if voice_count > 0:
+        record["voice_count"] = voice_count
+    return record
+
+
+async def _list_media_models(
+    state: ServerState, _tool: MediaTool, arguments: Mapping[str, Any]
+) -> Outcome:
+    """Free (0 upstream calls): filterable compact media model listing."""
+    if state.catalogue is None:
+        msg = state.startup_problem or "No media catalogue is loaded in this session."
+        return Outcome(
+            _text(
+                msg,
+                structured_content=_envelope(
+                    TOOL_LIST_MEDIA_MODELS,
+                    warnings=[msg],
+                    extra={"models": [], "count": 0},
+                ),
+            ),
+            "0 models",
+        )
+    rail_filter = str(arguments.get(RAIL_ARGUMENT) or "").strip().lower()
+    op_filter = str(arguments.get(OPERATION_ARGUMENT) or "").strip().lower()
+    provider_filter = str(arguments.get(PROVIDER_ARGUMENT) or "").strip().lower()
+    cap_filter = str(arguments.get(CAPABILITY_ARGUMENT) or "").strip().lower()
+    source_filter = str(arguments.get(SOURCE_ARGUMENT) or "").strip().lower()
+    raw_catalog_only = arguments.get(CATALOG_ONLY_ARGUMENT)
+    catalog_only_filter = (
+        raw_catalog_only if isinstance(raw_catalog_only, bool) else None
+    )
+
+    matched: list[dict[str, Any]] = []
+    for entry in state.catalogue.get("data") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        compact = _entry_compact_model(entry)
+        if rail_filter and not any(
+            str(r.get("rail") or "").lower() == rail_filter for r in compact["rails"]
+        ):
+            continue
+        if op_filter and op_filter not in {op.lower() for op in compact["operations"]}:
+            continue
+        if provider_filter and compact["provider"].lower() != provider_filter:
+            continue
+        if cap_filter and cap_filter not in {
+            c.lower() for c in compact["capabilities"]
+        }:
+            continue
+        if source_filter:
+            hay = {s.lower() for s in compact.get("sources") or ()} | {
+                compact["provider_state"].lower()
+            }
+            if source_filter not in hay:
+                continue
+        if (
+            catalog_only_filter is not None
+            and compact["catalog_only"] is not catalog_only_filter
+        ):
+            continue
+        matched.append(compact)
+
+    if not matched:
+        return Outcome(
+            _text(
+                "No media models matched the requested filters.",
+                structured_content=_envelope(
+                    TOOL_LIST_MEDIA_MODELS,
+                    extra={"models": [], "count": 0},
+                ),
+            ),
+            "0 models",
+        )
+    lines = [f"Media models ({len(matched)}):"]
+    for item in matched:
+        ops = ", ".join(item["operations"]) or "none"
+        voice_note = (
+            f" ({item['voice_count']} voices; use describe_media_model or list_voices)"
+            if item.get("voice_count")
+            else ""
+        )
+        cat_note = " [catalog-only]" if item["catalog_only"] else ""
+        lines.append(f"- {item['id']} [{ops}]{voice_note}{cat_note}")
+    return Outcome(
+        _text(
+            "\n".join(lines),
+            structured_content=_envelope(
+                TOOL_LIST_MEDIA_MODELS,
+                extra={"models": matched, "count": len(matched)},
+            ),
+        ),
+        f"{len(matched)} model(s)",
+    )
+
+
+async def _describe_media_model(
+    state: ServerState, _tool: MediaTool, arguments: Mapping[str, Any]
+) -> Outcome:
+    """Free (0 upstream calls): full resolved description of one media model."""
+    raw_model = arguments.get(MODEL_ARGUMENT)
+    model_query = raw_model.strip() if isinstance(raw_model, str) else ""
+    if not model_query:
+        raise ToolFailure("describe_media_model requires 'model'.")
+    op_filter = str(arguments.get(OPERATION_ARGUMENT) or "").strip()
+    if state.catalogue is None:
+        raise ToolFailure(
+            state.startup_problem or "No media catalogue is loaded in this session."
+        )
+    target: Mapping[str, Any] | None = None
+    for entry in state.catalogue.get("data") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        ref = str(entry.get("id") or "")
+        if ref == model_query or ref.endswith(f"/{model_query}"):
+            target = entry
+            break
+    if target is None:
+        for entry in state.catalogue.get("data") or ():
+            if not isinstance(entry, Mapping):
+                continue
+            ref = str(entry.get("id") or "")
+            if model_query.lower() in ref.lower():
+                target = entry
+                break
+    if target is None:
+        raise ToolFailure(
+            f"Model {model_query!r} was not found in the media catalogue."
+        )
+
+    ref = str(target.get("id") or "")
+    operations = target.get("operations")
+    ops_map = operations if isinstance(operations, Mapping) else {}
+    described_ops: dict[str, Any] = {}
+    learned_refusals: list[str] = []
+    voice_count = 0
+    voices_sample: list[str] = []
+    input_modes: list[str] = []
+    for op_name, op_info in ops_map.items():
+        if op_filter and str(op_name) != op_filter:
+            continue
+        if not isinstance(op_info, Mapping):
+            continue
+        raw_caps = op_info.get("capabilities")
+        caps: dict[str, Any] = {}
+        if isinstance(raw_caps, Mapping):
+            for k, v in raw_caps.items():
+                if k == "accepted_voices" and isinstance(v, list):
+                    voice_count = max(voice_count, len(v))
+                    voices_sample = [str(item) for item in v[:10]]
+                    caps["voice_count"] = len(v)
+                    caps["voices_sample"] = voices_sample
+                else:
+                    caps[str(k)] = v
+            refused = raw_caps.get("refused_params")
+            if isinstance(refused, list):
+                learned_refusals.extend(str(p) for p in refused)
+            modes = raw_caps.get("input_modes")
+            if isinstance(modes, list):
+                input_modes.extend(str(m) for m in modes if str(m) not in input_modes)
+        params_summary: dict[str, Any] = {}
+        schema = op_info.get("request_schema")
+        if isinstance(schema, Mapping) and isinstance(
+            schema.get("properties"), Mapping
+        ):
+            required_fields = {
+                str(r) for r in (schema.get("required") or ()) if isinstance(r, str)
+            }
+            for fname, fprop in schema["properties"].items():
+                if fname == "model" or not isinstance(fprop, Mapping):
+                    continue
+                entry_meta: dict[str, Any] = {
+                    "required": str(fname) in required_fields,
+                }
+                for key in ("type", "enum", "minimum", "maximum", "default", "x-mcc"):
+                    if key in fprop:
+                        entry_meta[key] = fprop[key]
+                params_summary[str(fname)] = entry_meta
+        described_ops[str(op_name)] = {
+            "endpoint": op_info.get("endpoint"),
+            "capabilities": caps,
+            "parameters": params_summary,
+            "provenance": op_info.get("provenance"),
+            "confidence": op_info.get("confidence"),
+            "pricing": op_info.get("pricing"),
+        }
+    model_detail: dict[str, Any] = {
+        "id": ref,
+        "provider": target.get("provider"),
+        "provider_state": target.get("provider_state"),
+        "rails": target.get("rails") or [],
+        "operations": described_ops,
+        "learned_refusals": sorted(set(learned_refusals)),
+        "pricing": target.get("pricing"),
+        "input_modes": input_modes,
+        "voice_count": voice_count,
+        "voices_sample": voices_sample,
+    }
+    lines = [
+        f"Model: {ref} (provider: {target.get('provider') or 'unknown'}, "
+        f"state: {target.get('provider_state') or 'unknown'})",
+        f"Operations: {', '.join(described_ops) or 'none'}",
+    ]
+    if model_detail["learned_refusals"]:
+        lines.append("Learned refusals: " + ", ".join(model_detail["learned_refusals"]))
+    if voice_count:
+        lines.append(f"Voices: {voice_count} (sample: {', '.join(voices_sample)})")
+    lines.append(
+        "Pricing: "
+        + (
+            json.dumps(model_detail["pricing"])
+            if model_detail["pricing"]
+            else "null (unpriced)"
+        )
+    )
+    return Outcome(
+        _text(
+            "\n".join(lines),
+            structured_content=_envelope(
+                TOOL_DESCRIBE_MEDIA_MODEL,
+                extra={"model": model_detail},
+            ),
+        ),
+        f"described {ref}",
+    )
+
+
+async def _plan_media_request(
+    state: ServerState, _tool: MediaTool, arguments: Mapping[str, Any]
+) -> Outcome:
+    """Free dry-run (0 upstream calls): delegates to ``POST /v1/media/plan``."""
+    raw_op = arguments.get(OPERATION_ARGUMENT)
+    operation = raw_op.strip() if isinstance(raw_op, str) else ""
+    if not operation:
+        raise ToolFailure("plan_media_request requires 'operation'.")
+    body: dict[str, Any] = {"operation": operation}
+    raw_model = arguments.get(MODEL_ARGUMENT)
+    if isinstance(raw_model, str) and raw_model.strip():
+        body["model"] = raw_model.strip()
+    raw_rail = arguments.get(RAIL_ARGUMENT)
+    if isinstance(raw_rail, str) and raw_rail.strip():
+        body["rail"] = raw_rail.strip()
+    raw_params = arguments.get(PARAMS_ARGUMENT)
+    if isinstance(raw_params, Mapping):
+        body["params"] = dict(raw_params)
+    response = await state.client.request("POST", MEDIA_PLAN_PATH, json_body=body)
+    if response.status != 200:
+        raise ToolFailure(
+            f"MCC answered {response.status} for plan_media_request: "
+            f"{error_message(response)}"
+        )
+    payload = _json_object(response)
+    if payload is None:
+        raise ToolFailure("MCC's plan answer was not a JSON object.")
+    est = payload.get("estimated_cost")
+    est_usd = est.get("usd") if isinstance(est, Mapping) else None
+    est_source = est.get("source") if isinstance(est, Mapping) else "unpriced"
+    policy = payload.get("policy_check")
+    allowed = policy.get("allowed", True) if isinstance(policy, Mapping) else True
+    warnings = [str(w) for w in (payload.get("warnings") or ()) if isinstance(w, str)]
+    lines = [
+        f"Plan for {operation}: model={payload.get('model_selected') or 'none'}, "
+        f"surface={payload.get('surface') or 'none'} "
+        f"({payload.get('surface_source') or 'unknown'}), "
+        f"driver={payload.get('driver_id') or 'none'}, "
+        f"encoding={payload.get('encoding') or 'none'}.",
+        f"Policy: {'allowed' if allowed else 'BLOCKED'}"
+        + (
+            f" ({policy.get('reason')})"
+            if isinstance(policy, Mapping) and policy.get("reason")
+            else ""
+        ),
+        f"Estimated cost: {est_usd if est_usd is not None else 'null'} ({est_source}).",
+    ]
+    if warnings:
+        lines.append("Warnings: " + "; ".join(warnings))
+    structured = _envelope(
+        operation,
+        ok=bool(allowed),
+        warnings=warnings,
+        extra={"plan": dict(payload)},
+    )
+    structured["routing"] = {
+        "model_used": payload.get("model_selected"),
+        "provider_used": payload.get("provider"),
+        "endpoint_used": payload.get("surface"),
+        "surface_source": payload.get("surface_source"),
+    }
+    structured["adaptation_report"] = payload.get("adaptation_report")
+    structured["cost"] = {"usd": est_usd, "source": est_source}
+    return Outcome(
+        _text("\n".join(lines), structured_content=structured),
+        f"plan {operation}",
     )
 
 
@@ -1352,6 +1956,9 @@ _HANDLERS: Mapping[str, Handler] = {
     TOOL_OCR_DOCUMENT: _ocr_document,
     TOOL_GENERATE_MUSIC: _audio_gen,
     TOOL_GENERATE_SOUND_EFFECT: _audio_gen,
+    TOOL_LIST_MEDIA_MODELS: _list_media_models,
+    TOOL_DESCRIBE_MEDIA_MODEL: _describe_media_model,
+    TOOL_PLAN_MEDIA_REQUEST: _plan_media_request,
 }
 
 
@@ -1361,9 +1968,14 @@ def _inspect_catalogue(
     """Zero-spend inspection of ``state.catalogue`` for ``model`` / ``operation``."""
 
     if state.catalogue is None:
+        msg = state.startup_problem or "No media catalogue is loaded in this session."
         return _text(
-            state.startup_problem or "No media catalogue is loaded in this session.",
-            structured_content={"matched_models": [], "matched_operations": []},
+            msg,
+            structured_content=_envelope(
+                TOOL_MEDIA_STATUS,
+                warnings=[msg],
+                extra={"matched_models": [], "matched_operations": []},
+            ),
         )
     lines: list[str] = []
     matched_models: list[dict[str, Any]] = []
@@ -1506,10 +2118,13 @@ def _inspect_catalogue(
         )
     return _text(
         "\n".join(lines),
-        structured_content={
-            "matched_models": matched_models,
-            "matched_operations": matched_operations,
-        },
+        structured_content=_envelope(
+            TOOL_MEDIA_STATUS,
+            extra={
+                "matched_models": matched_models,
+                "matched_operations": matched_operations,
+            },
+        ),
     )
 
 
@@ -1589,7 +2204,13 @@ async def media_status(
             "Video jobs started this session (check with get_video): "
             + ", ".join(state.log.video_jobs)
         )
-    return _text("\n".join(lines))
+    return _text(
+        "\n".join(lines),
+        structured_content=_envelope(
+            TOOL_MEDIA_STATUS,
+            extra={"matched_models": [], "matched_operations": []},
+        ),
+    )
 
 
 async def run_tool(
@@ -1678,7 +2299,30 @@ def build_server(state: ServerState) -> Server[Any]:
     async def on_call_tool(
         _ctx: ServerRequestContext[Any], params: types.CallToolRequestParams
     ) -> types.CallToolResult:
-        return await call_tool(state, params.name, params.arguments)
+        async def _report(
+            progress: float, total: float | None = None, message: str | None = None
+        ) -> None:
+            session = getattr(_ctx, "session", None)
+            if session is None:
+                return
+            meta = getattr(_ctx, "meta", None)
+            progress_token = (
+                getattr(meta, "progress_token", None) if meta is not None else None
+            )
+            if hasattr(session, "report_progress"):
+                await session.report_progress(progress, total=total, message=message)
+            elif progress_token is not None and hasattr(
+                session, "send_progress_notification"
+            ):
+                await session.send_progress_notification(
+                    progress_token, progress, total=total, message=message
+                )
+
+        token = _PROGRESS_REPORTER.set(_report)
+        try:
+            return await call_tool(state, params.name, params.arguments)
+        finally:
+            _PROGRESS_REPORTER.reset(token)
 
     return Server(
         MCP_MEDIA_SERVER_NAME,

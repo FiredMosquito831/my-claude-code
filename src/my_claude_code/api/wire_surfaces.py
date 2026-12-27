@@ -64,6 +64,8 @@ OCR_ENDPOINT = "/v1/ocr"
 #: ``/v1/models``, and answered the way ``/v1/models`` is; deliberately not a
 #: member of the media paths above, whose refusals are OpenAI-shaped.
 MEDIA_MODELS_ENDPOINT = "/v1/media/models"
+#: 8.104.0: zero-spend dry-run media request planner (no upstream calls).
+MEDIA_PLAN_ENDPOINT = "/v1/media/plan"
 #: Standalone REST web search & web fetch endpoints.
 WEBSEARCH_ENDPOINT = "/v1/websearch"
 WEBFETCH_ENDPOINT = "/v1/webfetch"

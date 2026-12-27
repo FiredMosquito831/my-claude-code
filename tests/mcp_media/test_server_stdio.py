@@ -123,6 +123,9 @@ def test_both_protocol_eras_answer(fake_mcc: FakeMcc, tmp_path: Path) -> None:
             "speak",
             "create_video",
             "get_video",
+            "list_media_models",
+            "describe_media_model",
+            "plan_media_request",
         ]
     )
 

@@ -329,6 +329,9 @@ def test_derive_tools_full_parity_schemas_and_annotations() -> None:
         TOOL_GET_VIDEO,
         TOOL_LIST_VIDEOS,
         TOOL_DELETE_VIDEO,
+        "list_media_models",
+        "describe_media_model",
+        "plan_media_request",
     ]
     assert [t.name for t in derived] == expected_order
 

@@ -19,6 +19,8 @@ thread (``RequestRecord.pricer``), so no request waits for it.
 """
 
 import functools
+import json
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -41,6 +43,16 @@ from my_claude_code.application.media_cost import (
     normalize_video_resolution_tier,
     reported_audio_tokens,
     reported_image_tokens,
+)
+from my_claude_code.config.mcp_media import (
+    MAX_ADAPTATION_HEADER_BYTES,
+    X_MCC_ADAPTATION_HEADER,
+    X_MCC_COST_SOURCE_HEADER,
+    X_MCC_COST_USD_HEADER,
+    X_MCC_ENDPOINT_USED_HEADER,
+    X_MCC_MODEL_USED_HEADER,
+    X_MCC_PROVIDER_USED_HEADER,
+    X_MCC_SURFACE_SOURCE_HEADER,
 )
 from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_IMAGE_EDIT,
@@ -247,6 +259,10 @@ class MediaCapture:
         self._proxy = install_proxy_attribution()
         self._job_id: str | None = None
         self._finished = False
+        self._last_outputs: MediaOutputs | None = None
+        self._last_status: str = "success"
+        self._diagnostics_outputs: MediaOutputs | None = None
+        self._diagnostics_pixels_out: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -272,6 +288,129 @@ class MediaCapture:
     def set_job(self, job_id: str) -> None:
         """The video job this request's answer created (``media_jobs``)."""
         self._job_id = job_id
+
+    def set_diagnostics_outputs(self, outputs: MediaOutputs | None) -> None:
+        """Record outputs solely for opt-in ``x-mcc-diagnostics: 1`` headers."""
+        self._diagnostics_outputs = outputs
+
+    @staticmethod
+    def _ascii_header_value(raw: str) -> str:
+        return "".join(ch for ch in raw if 0x20 <= ord(ch) <= 0x7E)
+
+    @staticmethod
+    def _bounded_adaptation_header(report: Mapping[str, Any]) -> str:
+        encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
+        if len(encoded.encode("ascii")) <= MAX_ADAPTATION_HEADER_BYTES:
+            return encoded
+        summary: dict[str, Any] = {
+            "truncated": True,
+            "counts": {
+                bucket: len(report[bucket])
+                for bucket in ("mapped", "clamped", "dropped", "defaulted")
+                if isinstance(report.get(bucket), list)
+            },
+        }
+        if isinstance(report.get("provenance"), Mapping):
+            summary["provenance"] = {
+                str(k): v
+                for k, v in report["provenance"].items()
+                if isinstance(v, str | int | float | bool) or v is None
+            }
+        compact = json.dumps(summary, ensure_ascii=True, separators=(",", ":"))
+        if len(compact.encode("ascii")) <= MAX_ADAPTATION_HEADER_BYTES:
+            return compact
+        return '{"truncated":true}'
+
+    def diagnostic_headers(
+        self,
+        *,
+        outputs: MediaOutputs | None = None,
+        status: str | None = None,
+        price: bool = True,
+    ) -> dict[str, str]:
+        """Build safe bounded ASCII ``x-mcc-*`` headers for ``x-mcc-diagnostics: 1``.
+
+        NEVER called unless the inbound request explicitly carried
+        ``x-mcc-diagnostics: 1``. Omits ``x-mcc-cost-usd`` whenever unpriced
+        (never emits ``"0"`` for unknown cost).
+        """
+        eff_outputs = (
+            outputs
+            if outputs is not None
+            else (
+                self._diagnostics_outputs
+                if self._diagnostics_outputs is not None
+                else self._last_outputs
+            )
+        )
+        eff_status = status if status is not None else self._last_status
+        headers: dict[str, str] = {}
+        routed = self._routed
+        provider = None if routed is None else routed.resolved.provider_id
+        resolved_model = None if routed is None else routed.resolved.provider_model
+        model_ref = None if routed is None else routed.resolved.provider_model_ref
+        if model_ref:
+            cleaned = self._ascii_header_value(model_ref)
+            if cleaned:
+                headers[X_MCC_MODEL_USED_HEADER] = cleaned
+        if provider:
+            cleaned = self._ascii_header_value(provider)
+            if cleaned:
+                headers[X_MCC_PROVIDER_USED_HEADER] = cleaned
+        endpoint_used = (
+            eff_outputs.media_surface
+            if eff_outputs is not None and eff_outputs.media_surface
+            else self._endpoint
+        )
+        if endpoint_used:
+            cleaned = self._ascii_header_value(endpoint_used)
+            if cleaned:
+                headers[X_MCC_ENDPOINT_USED_HEADER] = cleaned
+        if eff_outputs is not None and eff_outputs.media_surface_source:
+            cleaned = self._ascii_header_value(eff_outputs.media_surface_source)
+            if cleaned:
+                headers[X_MCC_SURFACE_SOURCE_HEADER] = cleaned
+
+        cost_usd: float | None = None
+        cost_source = "unpriced"
+        if price and self._pricing.enabled and eff_outputs is not None:
+            usage = self._media_usage(
+                eff_status, eff_outputs, pixels_out=self._diagnostics_pixels_out
+            )
+            priced_usd, priced_source = price_media_row(
+                self._pricing,
+                provider,
+                resolved_model,
+                usage,
+                reported_usd(eff_outputs.usage),
+            )
+            if (
+                priced_usd is not None
+                and not isinstance(priced_usd, bool)
+                and math.isfinite(float(priced_usd))
+                and priced_source
+                and priced_source != "unpriced"
+            ):
+                cost_usd = float(priced_usd)
+                cost_source = str(priced_source)
+            else:
+                cost_source = "unpriced"
+        headers[X_MCC_COST_SOURCE_HEADER] = self._ascii_header_value(cost_source)
+        if cost_usd is not None:
+            rendered = f"{cost_usd:.10f}".rstrip("0").rstrip(".") or "0"
+            headers[X_MCC_COST_USD_HEADER] = rendered
+
+        media_params = self._params(eff_outputs).get("media")
+        adaptation_report = (
+            media_params.get("adaptation")
+            if isinstance(media_params, Mapping)
+            else None
+        )
+        if isinstance(adaptation_report, Mapping) and adaptation_report:
+            headers[X_MCC_ADAPTATION_HEADER] = self._bounded_adaptation_header(
+                adaptation_report
+            )
+        return headers
 
     def withheld(self, names: tuple[str, ...]) -> None:
         """Fields of the client's body deliberately not forwarded (7.95.0).
@@ -607,7 +746,11 @@ class MediaCapture:
         outputs: MediaOutputs | None = None,
     ) -> None:
         """Write the row. Idempotent: the first call wins."""
-        if self._finished or self._store is None:
+        if self._finished:
+            return
+        self._last_outputs = outputs
+        self._last_status = status
+        if self._store is None:
             return
         self._finished = True
         media_outputs: tuple[MediaOutputRecord, ...] = self._input_records()
@@ -617,6 +760,7 @@ class MediaCapture:
         if outputs is not None and outputs.items:
             written, pixels_out = await run_on_finalize_pool(self._write_files, outputs)
             media_outputs += written
+        self._diagnostics_pixels_out = pixels_out
         thumbnails: tuple[CapturedImage, ...] = ()
         if self._thumb_pixels > 0 and self._request.uploads:
             thumbnails = await run_on_finalize_pool(self._input_thumbnails)

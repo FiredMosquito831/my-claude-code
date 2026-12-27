@@ -731,6 +731,7 @@ class MediaLeaf:
         body: WireBody,
         stream: bool,
         auth_header: str | None = None,
+        idempotency_key: str | None = None,
     ) -> httpx.Response:
         """POST one body; a refusal is read whole and raised as HTTPStatusError.
 
@@ -745,6 +746,8 @@ class MediaLeaf:
                 headers["Authorization"] = f"Bearer {self._config.api_key}"
             else:
                 headers[auth_header] = self._config.api_key
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         if body.multipart is not None:
             headers["Content-Type"] = body.multipart.content_type
             headers["Content-Length"] = str(body.multipart.content_length)
@@ -1049,6 +1052,7 @@ class MediaLeaf:
                         body,
                         stream,
                         active_surface.auth_header,
+                        idempotency_key=current_attempt.request.idempotency_key,
                         provider_failure_override=post_retry_override,
                     )
             except Exception as error:

@@ -35,16 +35,19 @@ from my_claude_code.config.mcp_media import (
     TOOL_CREATE_IMAGE_VARIATION,
     TOOL_CREATE_VIDEO,
     TOOL_DELETE_VIDEO,
+    TOOL_DESCRIBE_MEDIA_MODEL,
     TOOL_EDIT_IMAGE,
     TOOL_EDIT_VIDEO,
     TOOL_GENERATE_IMAGE,
     TOOL_GENERATE_MUSIC,
     TOOL_GENERATE_SOUND_EFFECT,
     TOOL_GET_VIDEO,
+    TOOL_LIST_MEDIA_MODELS,
     TOOL_LIST_VIDEOS,
     TOOL_LIST_VOICES,
     TOOL_MEDIA_STATUS,
     TOOL_OCR_DOCUMENT,
+    TOOL_PLAN_MEDIA_REQUEST,
     TOOL_SPEAK,
     TOOL_TRANSCRIBE,
     TOOL_TRANSLATE_AUDIO,
@@ -267,6 +270,11 @@ SAVE_TO_ARGUMENT = "save_to"
 SAVE_IMAGES_ARGUMENT = "save_images"
 MODEL_ARGUMENT = "model"
 OPERATION_ARGUMENT = "operation"
+RAIL_ARGUMENT = "rail"
+CAPABILITY_ARGUMENT = "capability"
+SOURCE_ARGUMENT = "source"
+CATALOG_ONLY_ARGUMENT = "catalog_only"
+PARAMS_ARGUMENT = "params"
 VIDEO_ID_ARGUMENT = "video_id"
 WAIT_SECONDS_ARGUMENT = "wait_seconds"
 POLL_INTERVAL_SECONDS_ARGUMENT = "poll_interval_seconds"
@@ -323,6 +331,73 @@ _DELETE_VIDEO_ANNOTATIONS: Mapping[str, Any] = {
     "idempotentHint": False,
     "openWorldHint": True,
 }
+
+
+def _envelope_output_schema(
+    extra_properties: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Plain Draft 2020-12 ``outputSchema`` matching MCC's structuredContent envelope.
+
+    Strictly avoids ``x-mcc``, ``$schema``, ``not``, ``const``, and ``anyOf`` (F10).
+    """
+    properties: dict[str, Any] = {
+        "ok": {"type": "boolean", "description": "Whether the call succeeded."},
+        "operation": {"type": "string", "description": "Tool or media operation name."},
+        "outputs": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "Produced media items or saved file descriptors.",
+        },
+        "routing": {
+            "type": "object",
+            "properties": {
+                "model_used": {"type": ["string", "null"]},
+                "provider_used": {"type": ["string", "null"]},
+                "endpoint_used": {"type": ["string", "null"]},
+                "surface_source": {"type": ["string", "null"]},
+            },
+            "description": "Resolved routing metadata reported by MCC.",
+        },
+        "adaptation_report": {
+            "type": ["object", "null"],
+            "description": "Structured mapped/clamped/dropped/defaulted report.",
+        },
+        "usage": {
+            "type": ["object", "null"],
+            "description": "Reported usage counters when available.",
+        },
+        "cost": {
+            "type": "object",
+            "properties": {
+                "usd": {
+                    "type": ["number", "null"],
+                    "description": "USD cost, or null when unpriced (never 0 for unknown).",
+                },
+                "source": {
+                    "type": ["string", "null"],
+                    "description": "Pricing source or unpriced.",
+                },
+            },
+            "description": "Honest cost metadata.",
+        },
+        "job": {
+            "type": ["object", "null"],
+            "description": "Async job record for video operations.",
+        },
+        "warnings": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Non-fatal caveats or policy notes.",
+        },
+    }
+    if extra_properties:
+        properties.update(extra_properties)
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": ["ok", "operation", "outputs", "routing", "cost", "warnings"],
+    }
+
 
 _BUCKET_LABELS: tuple[tuple[str, str], ...] = (
     ("required_by", "required by"),
@@ -706,6 +781,15 @@ def _operation_tool(
             + ". A field not listed here is passed to the provider unchanged."
         ),
         "inputSchema": schema,
+        "outputSchema": _envelope_output_schema(
+            {
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "saved_count": {"type": "integer"},
+                "text": {"type": ["string", "null"]},
+                "model": {"type": ["string", "null"]},
+                "warning": {"type": ["string", "null"]},
+            }
+        ),
         "annotations": dict(SPENDING_ANNOTATIONS),
     }
     return MediaTool(
@@ -753,6 +837,15 @@ def _status_tool() -> MediaTool:
                     },
                 },
             },
+            "outputSchema": _envelope_output_schema(
+                {
+                    "matched_models": {"type": "array", "items": {"type": "object"}},
+                    "matched_operations": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                    },
+                }
+            ),
             "annotations": dict(_STATUS_ANNOTATIONS),
         },
     )
@@ -780,6 +873,12 @@ def _list_voices_tool(speech: MediaTool, endpoint: str) -> MediaTool:
                     },
                 },
             },
+            "outputSchema": _envelope_output_schema(
+                {
+                    "voices": {"type": "array", "items": {"type": "object"}},
+                    "by_model": {"type": "object"},
+                }
+            ),
             "annotations": dict(_STATUS_ANNOTATIONS),
         },
         endpoint=endpoint,
@@ -819,6 +918,17 @@ def _get_video_tool(create: MediaTool) -> MediaTool:
                 },
                 "required": [VIDEO_ID_ARGUMENT],
             },
+            "outputSchema": _envelope_output_schema(
+                {
+                    "job_id": {"type": ["string", "null"]},
+                    "status": {"type": ["string", "null"]},
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "saved_count": {"type": "integer"},
+                    "progress": {"type": ["number", "null"]},
+                    "poll_after_seconds": {"type": ["integer", "null"]},
+                    "next_tool": {"type": ["string", "null"]},
+                }
+            ),
             "annotations": dict(_GET_VIDEO_ANNOTATIONS),
         },
         endpoint=create.endpoint,
@@ -855,6 +965,11 @@ def _list_videos_tool(create: MediaTool, endpoint: str) -> MediaTool:
                     },
                 },
             },
+            "outputSchema": _envelope_output_schema(
+                {
+                    "data": {"type": "array", "items": {"type": "object"}},
+                }
+            ),
             "annotations": dict(_GET_VIDEO_ANNOTATIONS),
         },
         endpoint=endpoint,
@@ -883,12 +998,148 @@ def _delete_video_tool(create: MediaTool, endpoint: str) -> MediaTool:
                 },
                 "required": [VIDEO_ID_ARGUMENT],
             },
+            "outputSchema": _envelope_output_schema(
+                {
+                    "id": {"type": ["string", "null"]},
+                    "deleted": {"type": "boolean"},
+                }
+            ),
             "annotations": dict(_DELETE_VIDEO_ANNOTATIONS),
         },
         endpoint=endpoint,
         rail=create.rail,
         models=create.models,
         jobs_endpoint=endpoint,
+    )
+
+
+def _list_media_models_tool() -> MediaTool:
+    return MediaTool(
+        name=TOOL_LIST_MEDIA_MODELS,
+        definition={
+            "name": TOOL_LIST_MEDIA_MODELS,
+            "description": (
+                "Free (0 upstream calls). List configured media models with "
+                "optional filters by rail, operation, provider, capability, "
+                "source, or catalog_only. Returns compact entries; use "
+                "describe_media_model or list_voices for full details."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    RAIL_ARGUMENT: {
+                        "type": "string",
+                        "description": "Optional rail filter (image, tts, asr, video, ocr, audio_gen).",
+                    },
+                    OPERATION_ARGUMENT: {
+                        "type": "string",
+                        "description": "Optional operation filter (e.g. image_generate, speech, video_create).",
+                    },
+                    PROVIDER_ARGUMENT: {
+                        "type": "string",
+                        "description": "Optional provider id filter.",
+                    },
+                    CAPABILITY_ARGUMENT: {
+                        "type": "string",
+                        "description": "Optional capability key filter (e.g. supports_mask, supports_streaming).",
+                    },
+                    SOURCE_ARGUMENT: {
+                        "type": "string",
+                        "description": "Optional provenance/source filter.",
+                    },
+                    CATALOG_ONLY_ARGUMENT: {
+                        "type": "boolean",
+                        "description": "Optional. When true, show only catalog-only models; when false, exclude them.",
+                    },
+                },
+            },
+            "outputSchema": _envelope_output_schema(
+                {
+                    "models": {"type": "array", "items": {"type": "object"}},
+                    "count": {"type": "integer"},
+                }
+            ),
+            "annotations": dict(_STATUS_ANNOTATIONS),
+        },
+    )
+
+
+def _describe_media_model_tool() -> MediaTool:
+    return MediaTool(
+        name=TOOL_DESCRIBE_MEDIA_MODEL,
+        definition={
+            "name": TOOL_DESCRIBE_MEDIA_MODEL,
+            "description": (
+                "Free (0 upstream calls). Return one media model's resolved "
+                "capabilities, parameter constraints (enums, min, max, "
+                "defaults, overrides), provenance, learned refusals, pricing "
+                "(null when unpriced), supported input modes, and voice count/sample."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    MODEL_ARGUMENT: {
+                        "type": "string",
+                        "description": "Model ref (provider/model) or model id to describe.",
+                    },
+                    OPERATION_ARGUMENT: {
+                        "type": "string",
+                        "description": "Optional operation filter.",
+                    },
+                },
+                "required": [MODEL_ARGUMENT],
+            },
+            "outputSchema": _envelope_output_schema(
+                {
+                    "model": {"type": ["object", "null"]},
+                }
+            ),
+            "annotations": dict(_STATUS_ANNOTATIONS),
+        },
+    )
+
+
+def _plan_media_request_tool() -> MediaTool:
+    return MediaTool(
+        name=TOOL_PLAN_MEDIA_REQUEST,
+        definition={
+            "name": TOOL_PLAN_MEDIA_REQUEST,
+            "description": (
+                "Free dry-run (0 upstream calls). Calls POST /v1/media/plan to "
+                "preview model selection, endpoint, driver, encoding, "
+                "adaptation diff (mapped/clamped/dropped/defaulted), policy "
+                "verdict, estimated cost (null when unpriced), and warnings "
+                "before spending money."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    OPERATION_ARGUMENT: {
+                        "type": "string",
+                        "description": "Media operation (e.g. image_generate, speech, video_create, ocr).",
+                    },
+                    MODEL_ARGUMENT: {
+                        "type": "string",
+                        "description": "Optional model ref override.",
+                    },
+                    RAIL_ARGUMENT: {
+                        "type": "string",
+                        "description": "Optional rail override.",
+                    },
+                    PARAMS_ARGUMENT: {
+                        "type": "object",
+                        "description": "Optional request parameters to simulate.",
+                    },
+                },
+                "required": [OPERATION_ARGUMENT],
+            },
+            "outputSchema": _envelope_output_schema(
+                {
+                    "plan": {"type": ["object", "null"]},
+                }
+            ),
+            "annotations": dict(_STATUS_ANNOTATIONS),
+        },
     )
 
 
@@ -988,6 +1239,17 @@ def derive_tools(catalogue: Mapping[str, Any] | None) -> tuple[MediaTool, ...]:
             tools.append(_list_videos_tool(create_video, video_jobs_endpoint))
         if video_delete_endpoint:
             tools.append(_delete_video_tool(create_video, video_delete_endpoint))
+    if seen or any(
+        isinstance(rail, Mapping) and bool(_as_list(rail.get("models")))
+        for rail in (catalogue.get("rails") or ())
+    ):
+        tools.extend(
+            (
+                _list_media_models_tool(),
+                _describe_media_model_tool(),
+                _plan_media_request_tool(),
+            )
+        )
     return tuple(tools)
 
 
