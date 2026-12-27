@@ -1794,6 +1794,23 @@ async def _describe_media_model(
                     voices_sample = [str(item) for item in v[:10]]
                     caps["voice_count"] = len(v)
                     caps["voices_sample"] = voices_sample
+                elif k == "field_envelope" and isinstance(v, Mapping):
+                    bounded_env: dict[str, Any] = {}
+                    for fname, fmeta in v.items():
+                        if (
+                            fname == "accepted_voices"
+                            and isinstance(fmeta, Mapping)
+                            and isinstance(fmeta.get("value"), list)
+                        ):
+                            entry_copy = dict(fmeta)
+                            entry_copy["value"] = [
+                                str(item) for item in fmeta["value"][:10]
+                            ]
+                            entry_copy["voice_count"] = len(fmeta["value"])
+                            bounded_env[str(fname)] = entry_copy
+                        else:
+                            bounded_env[str(fname)] = fmeta
+                    caps["field_envelope"] = bounded_env
                 else:
                     caps[str(k)] = v
             refused = raw_caps.get("refused_params")

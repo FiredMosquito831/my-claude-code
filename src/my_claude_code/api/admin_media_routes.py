@@ -46,6 +46,7 @@ from my_claude_code.application.litellm_model_map import LiteLLMCatalogue
 from my_claude_code.application.media.capabilities import (
     MediaCapabilityInputs,
     MediaCapabilityProfile,
+    envelope_as_payload,
     resolve_media_capability_profile,
 )
 from my_claude_code.application.media.endpoint_ladder import (
@@ -354,6 +355,9 @@ def ref_capability_profile(
     else:
         doc = overrides_doc if overrides_doc is not None else current_media_overrides()
         cap_overrides = merged_capability_overrides(doc, model_ref)
+    model_facts = inputs.learned.get(model_ref, ())
+    provider_facts = inputs.learned.get(f"{provider_id}/*", ())
+    combined_facts = (*model_facts, *provider_facts) if provider_facts else model_facts
     return resolve_media_capability_profile(
         model_ref,
         MediaCapabilityInputs(
@@ -362,7 +366,7 @@ def ref_capability_profile(
             openrouter_live=live_entry,
             models_dev_entry=models_dev_entry,
             litellm_entry=litellm_entry,
-            learned_facts=inputs.learned.get(model_ref, ()),
+            learned_facts=combined_facts,
             operator_overrides=cap_overrides,
             provider_list_as_of=inputs.records_as_of,
             openrouter_live_as_of=(
@@ -411,10 +415,13 @@ def media_capability_summary(profile: MediaCapabilityProfile) -> dict[str, Any]:
         "supported_parameters": sorted(profile.supported_parameters),
         "required_params": sorted(profile.required_params),
         "refused_params": sorted(profile.refused_params),
+        "max_upload_bytes": profile.max_upload_bytes,
+        "refused_input_modes": sorted(profile.refused_input_modes),
         "field_provenance": {
             key: {"source": source, "as_of": as_of}
             for key, (source, as_of) in sorted(profile.field_provenance.items())
         },
+        "field_envelope": envelope_as_payload(profile.envelope),
     }
 
 
@@ -544,6 +551,17 @@ def _operation_capabilities(
         if value is None or value == []:
             continue
         filtered[key] = value
+    if profile.envelope:
+        env_keys = set(keys) | {
+            "max_upload_bytes",
+            "refused_input_modes",
+            "refused_encodings",
+        }
+        op_env = {
+            name: entry for name, entry in profile.envelope.items() if name in env_keys
+        }
+        if op_env:
+            filtered["field_envelope"] = envelope_as_payload(op_env)
     return filtered
 
 
@@ -575,6 +593,9 @@ MEDIA_FACT_KINDS: frozenset[str] = frozenset(
         "media_endpoint_refused",
         "media_param_enum",
         "media_encoding_refused",
+        "media_max_upload_bytes",
+        "media_input_mode_refused",
+        "media_voice_catalog",
     }
 )
 
@@ -1495,6 +1516,7 @@ class MediaProbePayload(BaseModel):
 
     model_ref: str = Field(alias="modelRef")
     operations: list[str] | None = None
+    probe_voices: bool = Field(default=False, alias="probeVoices")
 
 
 @router.post("/admin/api/media/probe")
@@ -1535,9 +1557,14 @@ async def probe_media_model(
         if op not in ops:
             ops.append(op)
 
-    probe = await services.admin.probe_media_model_dialects(
-        model_ref, operations=tuple(ops)
-    )
+    if payload.probe_voices:
+        probe = await services.admin.probe_media_model_dialects(
+            model_ref, operations=tuple(ops), probe_voices=True
+        )
+    else:
+        probe = await services.admin.probe_media_model_dialects(
+            model_ref, operations=tuple(ops)
+        )
     learned = services.admin.learned_facts_by_model()
     live = services.requests.openrouter_live_catalogue()
     litellm = services.requests.litellm_model_catalogue()

@@ -973,6 +973,11 @@ def _collect_audio_voices(
         cap_overrides = merged_capability_overrides(
             effective_overrides, ref, (MEDIA_OPERATION_SPEECH,)
         )
+        model_facts = learned_by_model.get(ref, ())
+        provider_facts = learned_by_model.get(f"{provider_id}/*", ())
+        combined_facts = (
+            (*model_facts, *provider_facts) if provider_facts else model_facts
+        )
         profile = resolve_media_capability_profile(
             ref,
             MediaCapabilityInputs(
@@ -981,7 +986,7 @@ def _collect_audio_voices(
                 openrouter_live=live_entry,
                 models_dev_entry=models_dev_entry,
                 litellm_entry=litellm_entry,
-                learned_facts=learned_by_model.get(ref, ()),
+                learned_facts=combined_facts,
                 operator_overrides=cap_overrides,
                 openrouter_live_as_of=(None if live is None else live.fetched_at),
                 models_dev_as_of=models_dev_as_of,
