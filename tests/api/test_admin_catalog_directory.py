@@ -179,6 +179,7 @@ def test_catalog_directory_lists_offline_with_media_counts_and_runs_off_loop(
     assert worker_threads and worker_threads[0] != caller_thread
     assert body["sources_available"] == {"models_dev": True, "litellm": True}
     assert body["total"] == 4
+    assert "hybrid" in body["available_discovery_modes"]
 
     by_key = {(row["source"], row["id"]): row for row in body["providers"]}
     acme = by_key[("models_dev", "acme")]

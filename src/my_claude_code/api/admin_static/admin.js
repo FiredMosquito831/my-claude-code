@@ -141,6 +141,7 @@ const state = {
   catalogDirectorySource: "all",
   catalogDirectoryLoadId: 0,
   catalogDirectorySearchTimer: null,
+  catalogDirectoryDiscoveryModes: null,
   // What the last Configure or Undo said, per app id. A write is followed by
   // a reload, which rebuilds the card and would otherwise discard the one
   // sentence telling the user what just happened to their file.
@@ -32018,10 +32019,29 @@ function buildCustomProviderSettingsForm(provider, prefill = null) {
   const discoveryMode = document.createElement("select");
   discoveryMode.id = "cpDiscoveryMode";
   discoveryMode.setAttribute("aria-describedby", "desc-cpCatalogFields");
-  const discoveryModeChoices =
-    provider && Array.isArray(provider.available_discovery_modes) && provider.available_discovery_modes.length
+  const knownCustomModes = Array.isArray(state.customProviders)
+    ? state.customProviders.find(
+        (entry) =>
+          entry &&
+          Array.isArray(entry.available_discovery_modes) &&
+          entry.available_discovery_modes.length,
+      )?.available_discovery_modes
+    : null;
+  const serverModes =
+    provider &&
+    Array.isArray(provider.available_discovery_modes) &&
+    provider.available_discovery_modes.length
       ? provider.available_discovery_modes
-      : ["live_listing", "models_dev", "litellm", "manual_only", "hybrid"];
+      : Array.isArray(state.catalogDirectoryDiscoveryModes) &&
+          state.catalogDirectoryDiscoveryModes.length
+        ? state.catalogDirectoryDiscoveryModes
+        : knownCustomModes || [
+            "live_listing",
+            "models_dev",
+            "litellm",
+            "manual_only",
+          ];
+  const discoveryModeChoices = [...serverModes];
   discoveryModeChoices.forEach((value) => {
     const option = document.createElement("option");
     option.value = value;
@@ -33145,6 +33165,13 @@ async function loadCatalogDirectory() {
       query ? `/admin/api/catalog-directory?${query}` : "/admin/api/catalog-directory",
     );
     if (loadId !== state.catalogDirectoryLoadId) return;
+    if (
+      payload &&
+      Array.isArray(payload.available_discovery_modes) &&
+      payload.available_discovery_modes.length
+    ) {
+      state.catalogDirectoryDiscoveryModes = payload.available_discovery_modes;
+    }
     renderCatalogDirectoryRows(payload);
   } catch (error) {
     if (loadId !== state.catalogDirectoryLoadId) return;

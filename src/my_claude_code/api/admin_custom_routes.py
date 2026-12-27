@@ -701,6 +701,7 @@ async def get_catalog_directory(
     return {
         "providers": entries,
         "sources_available": sources_available,
+        "available_discovery_modes": list(DISCOVERY_MODES),
         "total": len(entries),
     }
 
