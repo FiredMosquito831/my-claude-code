@@ -768,27 +768,46 @@ _PRICE_SOURCE_LABELS: Mapping[str, str] = {
 }
 
 
-def _first_card_rate(
+_PREFERRED_TIER_NAMES: tuple[str, ...] = ("standard", "default")
+
+
+def _select_tiered_rate(
+    mapping: Mapping[str, float] | None,
+    unit: str,
+) -> tuple[float | None, str | None, float | None, float | None]:
+    """Select default/standard tier (or lowest positive rate) with min/max range."""
+
+    if not mapping:
+        return None, None, None, None
+    positives = [
+        (tier, rate)
+        for tier, raw in mapping.items()
+        if (rate := _positive_rate(raw)) is not None
+    ]
+    if not positives:
+        return None, None, None, None
+    positives.sort(key=lambda pair: (pair[1], pair[0]))
+    chosen_tier, chosen_rate = positives[0]
+    for preferred in _PREFERRED_TIER_NAMES:
+        for tier, rate in positives:
+            if tier.strip().casefold() == preferred:
+                chosen_tier, chosen_rate = tier, rate
+                break
+        else:
+            continue
+        break
+    min_rate = positives[0][1]
+    max_rate = max(rate for _tier, rate in positives)
+    return chosen_rate, f"{unit} ({chosen_tier})", min_rate, max_rate
+
+
+def _first_card_rate_with_range(
     card: MediaRateCard,
     operations: Sequence[str],
-) -> tuple[float | None, str | None]:
-    """Pick the most honest published positive rate from one MediaRateCard."""
+) -> tuple[float | None, str | None, float | None, float | None]:
+    """Pick an op-scoped positive rate (plus optional tier min/max range)."""
 
-    def _from_mapping(mapping: Mapping[str, float] | None, unit: str):
-        if not mapping:
-            return None, None
-        positives = [
-            (tier, rate)
-            for tier, raw in sorted(mapping.items())
-            if (rate := _positive_rate(raw)) is not None
-        ]
-        if not positives:
-            return None, None
-        if len(positives) == 1:
-            return positives[0][1], f"{unit} ({positives[0][0]})"
-        return positives[0][1], f"{unit} ({positives[0][0]}+)"
-
-    candidates: list[tuple[float | None, str]] = []
+    candidates: list[tuple[float | None, str | None, float | None, float | None]] = []
     op_set = set(operations)
     if op_set & {
         MEDIA_OPERATION_IMAGE_GENERATE,
@@ -797,85 +816,106 @@ def _first_card_rate(
     }:
         candidates.extend(
             [
-                (_positive_rate(card.per_image), "image"),
-                (*_from_mapping(card.per_image_by_tier, "image"),),
-                (_positive_rate(card.per_pixel), "pixel"),
-                (_positive_rate(card.per_input_image), "input image"),
+                (_positive_rate(card.per_image), "image", None, None),
+                _select_tiered_rate(card.per_image_by_tier, "image"),
+                (_positive_rate(card.per_pixel), "pixel", None, None),
+                (_positive_rate(card.per_input_image), "input image", None, None),
             ]
         )
     if op_set & {MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT}:
         candidates.extend(
             [
-                (_positive_rate(card.per_output_video_second), "second"),
-                (_positive_rate(card.per_output_second), "second"),
-                (*_from_mapping(card.per_second_by_tier, "second"),),
-                (_positive_rate(card.per_video), "video"),
-                (_positive_rate(card.per_video_clip), "clip"),
+                (_positive_rate(card.per_output_video_second), "second", None, None),
+                (_positive_rate(card.per_output_second), "second", None, None),
+                _select_tiered_rate(card.per_second_by_tier, "second"),
+                (_positive_rate(card.per_video), "video", None, None),
+                (_positive_rate(card.per_video_clip), "clip", None, None),
             ]
         )
     if MEDIA_OPERATION_SPEECH in op_set:
         candidates.extend(
             [
-                (_positive_rate(card.per_character), "char"),
-                (_positive_rate(card.per_output_character), "output char"),
-                (_positive_rate(card.per_output_second), "second"),
+                (_positive_rate(card.per_character), "char", None, None),
+                (_positive_rate(card.per_output_character), "output char", None, None),
+                (_positive_rate(card.per_output_second), "second", None, None),
             ]
         )
     if op_set & {MEDIA_OPERATION_TRANSCRIBE, MEDIA_OPERATION_TRANSLATE}:
         audio_in_rate = _positive_rate(card.input_audio_price)
         candidates.extend(
             [
-                (_positive_rate(card.per_input_audio_second), "second"),
-                (_positive_rate(card.per_input_second), "second"),
+                (_positive_rate(card.per_input_audio_second), "second", None, None),
+                (_positive_rate(card.per_input_second), "second", None, None),
                 (
                     audio_in_rate * 1_000_000 if audio_in_rate is not None else None,
                     "1M audio tokens",
+                    None,
+                    None,
                 ),
             ]
         )
     if MEDIA_OPERATION_OCR in op_set:
         candidates.extend(
             [
-                (_positive_rate(card.per_page), "page"),
-                (_positive_rate(card.per_annotation_page), "annotation page"),
+                (_positive_rate(card.per_page), "page", None, None),
+                (
+                    _positive_rate(card.per_annotation_page),
+                    "annotation page",
+                    None,
+                    None,
+                ),
             ]
         )
     if op_set & {MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE}:
         candidates.extend(
             [
-                (_positive_rate(card.per_request), "request"),
-                (_positive_rate(card.per_output_second), "second"),
-                (_positive_rate(card.per_input_second), "second"),
+                (_positive_rate(card.per_request), "request", None, None),
+                (_positive_rate(card.per_output_second), "second", None, None),
+                (_positive_rate(card.per_input_second), "second", None, None),
             ]
         )
-    # Generic fallback across any unit the card explicitly published.
-    candidates.extend(
-        [
-            (_positive_rate(card.per_image), "image"),
-            (_positive_rate(card.per_request), "request"),
-            (_positive_rate(card.per_output_video_second), "second"),
-            (_positive_rate(card.per_output_second), "second"),
-            (_positive_rate(card.per_input_audio_second), "second"),
-            (_positive_rate(card.per_input_second), "second"),
-            (_positive_rate(card.per_page), "page"),
-            (_positive_rate(card.per_character), "char"),
-            (_positive_rate(card.per_video), "video"),
-            (_positive_rate(card.per_video_clip), "clip"),
-            (_positive_rate(card.per_pixel), "pixel"),
-            (_positive_rate(card.per_input_image), "input image"),
-        ]
-    )
+    # Generic unit fallback applies ONLY when no operations are declared, so
+    # e.g. per_image never bleeds onto a speech-only or audio-only row.
+    if not op_set:
+        candidates.extend(
+            [
+                (_positive_rate(card.per_image), "image", None, None),
+                _select_tiered_rate(card.per_image_by_tier, "image"),
+                (_positive_rate(card.per_request), "request", None, None),
+                (_positive_rate(card.per_output_video_second), "second", None, None),
+                (_positive_rate(card.per_output_second), "second", None, None),
+                _select_tiered_rate(card.per_second_by_tier, "second"),
+                (_positive_rate(card.per_input_audio_second), "second", None, None),
+                (_positive_rate(card.per_input_second), "second", None, None),
+                (_positive_rate(card.per_page), "page", None, None),
+                (_positive_rate(card.per_character), "char", None, None),
+                (_positive_rate(card.per_video), "video", None, None),
+                (_positive_rate(card.per_video_clip), "clip", None, None),
+                (_positive_rate(card.per_pixel), "pixel", None, None),
+                (_positive_rate(card.per_input_image), "input image", None, None),
+            ]
+        )
     if card.tokens is not None:
         in_rate = _positive_rate(card.tokens.input_price)
         if in_rate is not None:
-            candidates.append((in_rate * 1_000_000, "1M input tokens"))
+            candidates.append((in_rate * 1_000_000, "1M input tokens", None, None))
         out_rate = _positive_rate(card.tokens.output_price)
         if out_rate is not None:
-            candidates.append((out_rate * 1_000_000, "1M output tokens"))
-    for rate, unit in candidates:
+            candidates.append((out_rate * 1_000_000, "1M output tokens", None, None))
+    for rate, unit, min_rate, max_rate in candidates:
         if rate is not None and unit is not None:
-            return rate, unit
-    return None, None
+            return rate, unit, min_rate, max_rate
+    return None, None, None, None
+
+
+def _first_card_rate(
+    card: MediaRateCard,
+    operations: Sequence[str],
+) -> tuple[float | None, str | None]:
+    """Pick the most honest op-scoped published positive rate from one MediaRateCard."""
+
+    rate, unit, _min_rate, _max_rate = _first_card_rate_with_range(card, operations)
+    return rate, unit
 
 
 def _media_pricing_summary(
@@ -912,12 +952,18 @@ def _media_pricing_summary(
     for card in cards:
         if card.is_empty:
             continue
-        rate, unit = _first_card_rate(card, operations)
+        rate, unit, min_rate, max_rate = _first_card_rate_with_range(card, operations)
         if rate is not None and unit is not None:
             source_label = _PRICE_SOURCE_LABELS.get(card.source, card.source)
+            if min_rate is not None and max_rate is not None and max_rate > min_rate:
+                price_text = (
+                    f"{_format_usd_rate(min_rate)}-{_format_usd_rate(max_rate)}"
+                )
+            else:
+                price_text = _format_usd_rate(rate)
             return {
                 "state": "priced",
-                "label": f"{_format_usd_rate(rate)} / {unit} · {source_label}",
+                "label": f"{price_text} / {unit} · {source_label}",
                 "source": card.source,
                 "unit": unit,
                 "rate_usd": rate,

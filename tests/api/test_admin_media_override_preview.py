@@ -266,3 +266,49 @@ def test_preview_accepts_snake_case_draft_override_fields(
     assert "size" not in body["translated_params"]
     assert body["translated_params"]["aspect_ratio"] == "1:1"
     assert body["translated_params"]["quality"] == "high"
+
+
+def test_first_card_rate_scopes_to_operation_and_avoids_alphabetical_tier(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from my_claude_code.api import admin_media_routes as amr
+    from my_claude_code.application.media_cost import MediaRateCard
+
+    # Speech-only row must NEVER inherit per_image rate.
+    img_only = MediaRateCard(source="litellm", per_image=0.05)
+    assert amr._first_card_rate(img_only, ["speech"]) == (None, None)
+    assert amr._first_card_rate(img_only, ["transcribe"]) == (None, None)
+    assert amr._first_card_rate(img_only, ["video_create"]) == (None, None)
+    assert amr._first_card_rate(img_only, ["ocr"]) == (None, None)
+
+    # Alphabetical "hd" ($0.08) must NOT beat "standard" ($0.04).
+    tiered = MediaRateCard(
+        source="litellm", per_image_by_tier={"hd": 0.08, "standard": 0.04}
+    )
+    rate, unit = amr._first_card_rate(tiered, ["image_generate"])
+    assert rate == 0.04
+    assert unit is not None
+    assert "standard" in unit
+    assert "hd+" not in unit
+
+    # Non-standard tier names pick lowest rate, never alphabetical.
+    custom_tiers = MediaRateCard(
+        source="litellm", per_image_by_tier={"alpha_ultra": 0.12, "zeta_base": 0.03}
+    )
+    low_rate, low_unit = amr._first_card_rate(custom_tiers, ["image_generate"])
+    assert low_rate == 0.03
+    assert low_unit is not None
+    assert "zeta_base" in low_unit
+
+    # Summary badge shows range honestly when tiers differ, never "$0.00".
+    settings = _settings(monkeypatch, tmp_path, COST_SOURCE_LITELLM_ENABLED="true")
+    monkeypatch.setattr(amr, "media_rate_cards", lambda *_a, **_kw: (tiered,))
+    summary = amr._media_pricing_summary(
+        "openai", "dall-e-3", settings=settings, operations=["image_generate"]
+    )
+    assert summary["state"] == "priced"
+    assert summary["rate_usd"] == 0.04
+    assert "$0.04" in summary["label"]
+    assert "$0.08" in summary["label"]
+    assert "standard" in summary["label"]
+    assert "$0.00" not in summary["label"]
