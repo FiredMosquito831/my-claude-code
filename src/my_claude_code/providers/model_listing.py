@@ -1115,6 +1115,9 @@ _REASONING_EFFORT_LIST_FIELDS: tuple[str, ...] = ("effort_levels", "supported_ef
 #: the gateway parses a reasoning control -- the same two names
 #: ``_reasoning_from_supported_parameters`` reads for the OpenRouter dialect.
 _REASONING_PARAMETERS = frozenset({"reasoning", "reasoning_effort"})
+#: Broader control-parameter set used strictly to detect contradictions against
+#: a negative capability boolean (R-02).
+_CONFLICT_REASONING_PARAMETERS = _REASONING_PARAMETERS | {"include_reasoning"}
 
 # -- 7.85.0: what the row says beside its numbers, for the Models page only --
 #
@@ -1424,24 +1427,49 @@ def _finite(price: float) -> float | None:
     return price if math.isfinite(price) else None
 
 
+def _has_non_empty_think_efforts(item: Any) -> bool:
+    think_efforts = _field(item, "think_efforts")
+    if not isinstance(think_efforts, Mapping):
+        return False
+    valid_efforts = think_efforts.get("valid_efforts")
+    return _is_sequence(valid_efforts) and len(valid_efforts) > 0
+
+
 def _declared_reasoning(item: Any) -> bool | None:
+    has_reasoning_object = _reasoning_object_reasons(_field(item, "reasoning"))
+    options = _field(item, "reasoning_options")
+    has_reasoning_options = _is_sequence(options) and len(options) > 0
+    parameters = published_parameters_from_row(item)
+    has_reasoning_parameters = bool(
+        parameters is not None and parameters & _REASONING_PARAMETERS
+    )
+    has_positive_control = (
+        has_reasoning_object
+        or has_reasoning_options
+        or has_reasoning_parameters
+        or _has_non_empty_think_efforts(item)
+        or bool(parameters is not None and parameters & _CONFLICT_REASONING_PARAMETERS)
+    )
     stated = _first_stated(item, _REASONING_BOOLEAN_PATHS, _boolean)
     if stated is not None:
+        if stated is False and has_positive_control:
+            # Contradictory negative flag alongside an explicit positive
+            # reasoning control: treat as unknown (None) so downstream gating
+            # never suppresses requested reasoning (R-02).
+            return None
         return stated
     words = _capability_words(item)
     if words is not None:
         if words & _NON_REASONING_WORDS:
-            return False
+            return None if has_positive_control else False
         if words & _REASONING_WORDS:
             return True
-    if _reasoning_object_reasons(_field(item, "reasoning")):
+    if has_reasoning_object:
         return True
-    options = _field(item, "reasoning_options")
-    if _is_sequence(options) and len(options) > 0:
+    if has_reasoning_options:
         # Vercel's ``reasoning_options``: one entry per control the model takes.
         return True
-    parameters = published_parameters_from_row(item)
-    if parameters is not None and parameters & _REASONING_PARAMETERS:
+    if has_reasoning_parameters:
         return True
     return None
 
