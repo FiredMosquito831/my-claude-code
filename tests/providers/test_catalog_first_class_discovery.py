@@ -753,3 +753,161 @@ def test_models_status_exposes_per_source_coordinator_status(
         assert "in_flight" in src
         assert "consecutive_failures" in src
         assert "backed_off" in src
+
+
+def test_r01_na2_canonical_endpoint_matching_isolates_diff_port_path_and_scheme(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("MCC_CONFIG_DIR", str(tmp_path / ".mcc"))
+    reset_provider_registry()
+    md_path = tmp_path / ".mcc" / "cache" / "models-dev.json"
+    models_dev.write_models_dev_cache(
+        {
+            "fixture-gw": {
+                "name": "Fixture Gateway",
+                "api": "https://shared.example/v1",
+                "models": {
+                    "neg-model": {
+                        "reasoning": False,
+                        "limit": {"context": 32000, "output": 4096},
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                        "provider": {"npm": "@ai-sdk/openai"},
+                    },
+                    "empty-opts-model": {
+                        "reasoning": True,
+                        "reasoning_options": [],
+                        "limit": {"context": 32000, "output": 4096},
+                    },
+                },
+            },
+            "openrouter": {
+                "name": "OpenRouter",
+                "api": "https://openrouter.ai/api/v1",
+                "models": {
+                    "neg-model": {
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "medium", "high"]}
+                        ],
+                        "limit": {"context": 200000, "output": 64000},
+                    },
+                    "empty-opts-model": {
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "medium", "high"]}
+                        ],
+                        "limit": {"context": 200000, "output": 64000},
+                    },
+                    "or-only-model": {
+                        "reasoning": True,
+                        "limit": {"context": 128000, "output": 32000},
+                    },
+                },
+            },
+            "root-gw": {
+                "name": "Root Gateway",
+                "api": "https://root.example/",
+                "models": {
+                    "root-model": {
+                        "reasoning": True,
+                        "limit": {"context": 64000, "output": 8192},
+                    }
+                },
+            },
+        },
+        path=md_path,
+    )
+    monkeypatch.setattr(models_dev, "models_dev_cache_path", lambda: md_path)
+    cache = models_dev.read_models_dev_cache(md_path)
+    assert cache is not None
+
+    # Exact canonical matches (incl. default :443, trailing slash, redundant slash, empty vs "/").
+    assert (
+        models_dev.resolve_custom_catalog_bucket(
+            "custom_exact", "https://SHARED.EXAMPLE:443//v1/", path=md_path
+        )
+        == "fixture-gw"
+    )
+    assert (
+        models_dev.resolve_custom_catalog_bucket(
+            "custom_root", "https://root.example", path=md_path
+        )
+        == "root-gw"
+    )
+    # Different port, different path, different scheme, userinfo, query, host-only MUST NOT match.
+    for non_match in (
+        "https://shared.example:9443/v1",
+        "https://shared.example:9443/other/v1",
+        "https://shared.example/other/v1",
+        "https://shared.example/v2",
+        "http://shared.example/v1",
+        "https://user:pass@shared.example/v1",
+        "https://shared.example/v1?env=staging",
+        "shared.example",
+    ):
+        assert (
+            models_dev.resolve_custom_catalog_bucket(
+                "custom_mismatch", non_match, path=md_path
+            )
+            is None
+        ), non_match
+
+    # Host-only discovery hint stays available explicitly for browsing/Usage.
+    hint = models_dev.models_dev_provider_for_host(
+        "https://shared.example:9443/other/v1", path=md_path
+    )
+    assert hint is not None and hint[0] == "fixture-gw"
+
+    reg = get_provider_registry()
+    diff_entry = reg.add(
+        display_name="Diff Port Path",
+        base_url="https://shared.example:9443/other/v1",
+        api_keys=("sk-fake-1",),
+    )
+    # N-A2: must not leak bucket_id, npm_overrides, or models_dev_describes_provider.
+    assert models_dev.models_dev_bucket_id(cache.index, diff_entry.provider_id) is None
+    assert models_dev.models_dev_provider_npm_overrides(
+        diff_entry.provider_id, path=md_path
+    ) == {}
+    assert not models_dev.models_dev_describes_provider(
+        diff_entry.provider_id, path=md_path
+    )
+    # R-01: must NOT suppress reasoning or block OpenRouter reference enrichment.
+    cap_neg, tiers_neg = models_dev.model_reasoning_capability_tiered(
+        diff_entry.provider_id, "neg-model", path=md_path
+    )
+    assert cap_neg is not None and cap_neg.can_reason is True
+    assert tiers_neg["can_reason"] is ResolutionTier.OPENROUTER_EXACT
+    cap_empty, tiers_empty = models_dev.model_reasoning_capability_tiered(
+        diff_entry.provider_id, "empty-opts-model", path=md_path
+    )
+    assert cap_empty is not None and cap_empty.supports_effort_control is True
+    assert tiers_empty["can_reason"] is ResolutionTier.OPENROUTER_EXACT
+    # Absent-from-wrong-bucket model still enriches via OpenRouter reference.
+    out_limit, out_tier = models_dev.model_output_limit_tiered(
+        diff_entry.provider_id, "or-only-model", path=md_path
+    )
+    assert out_limit == 32000
+    assert out_tier is ResolutionTier.OPENROUTER_EXACT
+
+    # Explicit operator binding STILL wins even on a mismatched URL.
+    bound_entry = reg.add(
+        display_name="Explicitly Bound",
+        base_url="https://shared.example:9443/other/v1",
+        api_keys=("sk-fake-2",),
+        models_dev_bucket="fixture-gw",
+    )
+    assert (
+        models_dev.models_dev_bucket_id(cache.index, bound_entry.provider_id)
+        == "fixture-gw"
+    )
+    assert models_dev.models_dev_provider_npm_overrides(
+        bound_entry.provider_id, path=md_path
+    ) == {"neg-model": "@ai-sdk/openai"}
+    cap_bound, tiers_bound = models_dev.model_reasoning_capability_tiered(
+        bound_entry.provider_id, "neg-model", path=md_path
+    )
+    assert cap_bound is not None and cap_bound.can_reason is False
+    assert tiers_bound["can_reason"] is ResolutionTier.MODELS_DEV_BUCKET_EXACT
