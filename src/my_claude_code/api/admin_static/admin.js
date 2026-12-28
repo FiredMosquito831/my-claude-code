@@ -52412,6 +52412,347 @@ function mediaFieldCountChips(schemas) {
     );
 }
 
+const MEDIA_ENVELOPE_STATE_VARIANTS = {
+  known: "ok",
+  unknown: "muted",
+  unsupported: "muted",
+  refused: "warn",
+  override: "rail",
+};
+const MEDIA_INPUT_MODE_CHOICES = [
+  ["", "Input mode: Auto"],
+  ["auto", "Input mode: auto"],
+  ["data_uri", "Input mode: data_uri"],
+  ["signed_url", "Input mode: signed_url"],
+  ["file_id", "Input mode: file_id"],
+  ["raw_b64", "Input mode: raw_b64"],
+];
+const MEDIA_ASYNC_MODE_CHOICES = [
+  ["", "Async mode: Auto"],
+  ["auto", "Async mode: auto"],
+  ["sync", "Async mode: sync"],
+  ["async", "Async mode: async"],
+];
+const MEDIA_REF_FRAME_CHOICES = [
+  ["", "Ref frame mode: inherit"],
+  ["auto", "auto"],
+  ["keyframe", "keyframe"],
+  ["reference", "reference"],
+  ["text", "text"],
+];
+const MEDIA_STRUCTURED_DEFAULT_SPECS = [
+  { capKey: "accepted_voices", paramKey: "voice", label: "Voice", maxOptions: 120 },
+  { capKey: "accepted_formats", paramKey: "response_format", label: "Format", maxOptions: 60 },
+  { capKey: "accepted_sizes", paramKey: "size", label: "Size", maxOptions: 60 },
+  { capKey: "accepted_aspect_ratios", paramKey: "aspect_ratio", label: "Aspect ratio", maxOptions: 40 },
+  { capKey: "accepted_resolutions", paramKey: "resolution", label: "Resolution", maxOptions: 40 },
+  { capKey: "accepted_durations", paramKey: "seconds", label: "Duration (s)", maxOptions: 40 },
+];
+
+function mediaFormatEnvelopeValue(value) {
+  if (value === null || value === undefined) return "unknown";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return String(value);
+  if (typeof value === "string") return value === "" ? '""' : value;
+  if (Array.isArray(value)) {
+    if (!value.length) return "[]";
+    const shown = value.slice(0, 12).map((item) => String(item));
+    return value.length > 12 ? `${shown.join(", ")} … (${value.length})` : shown.join(", ");
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function mediaFormatShortAge(iso) {
+  if (!iso || typeof iso !== "string") return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+function mediaEnvelopeTtlText(iso) {
+  if (!iso || typeof iso !== "string") return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return `TTL ${iso}`;
+  const remSec = Math.floor((ms - Date.now()) / 1000);
+  if (remSec <= 0) return "expired";
+  if (remSec < 3600) return `TTL ${Math.max(1, Math.floor(remSec / 60))}m`;
+  if (remSec < 86400) return `TTL ${Math.floor(remSec / 3600)}h`;
+  return `TTL ${Math.floor(remSec / 86400)}d`;
+}
+
+function mediaEnvelopeList(cap, capKey) {
+  if (!cap || typeof cap !== "object") return [];
+  const envEntry = cap.field_envelope && cap.field_envelope[capKey];
+  const raw = envEntry && Array.isArray(envEntry.value)
+    ? envEntry.value
+    : Array.isArray(cap[capKey])
+      ? cap[capKey]
+      : [];
+  return raw.map((item) => String(item)).filter(Boolean);
+}
+
+function mediaFindMatchingFact(facts, fieldName) {
+  if (!Array.isArray(facts) || !fieldName) return null;
+  const needle = String(fieldName).toLowerCase();
+  for (const fact of facts) {
+    if (!fact || !fact.fact_kind) continue;
+    const detail = String(fact.detail || "").toLowerCase();
+    if (
+      detail === needle ||
+      detail.endsWith(`:${needle}`) ||
+      fact.fact_kind.toLowerCase().includes(needle)
+    ) {
+      return fact;
+    }
+  }
+  return null;
+}
+
+function mediaPricingBar(pricing) {
+  const bar = document.createElement("div");
+  bar.className = "media-pricing-bar";
+  const label = document.createElement("span");
+  label.className = "media-pricing-label";
+  label.textContent = "Pricing";
+  const isPriced = pricing && pricing.state === "priced" && pricing.label;
+  const text = isPriced
+    ? pricing.label
+    : (pricing && pricing.label) || "unpriced — no source";
+  const chip = mediaChip(
+    text,
+    isPriced ? "ok" : "muted",
+    pricing && pricing.tier_label ? `Tier: ${pricing.tier_label}` : "",
+  );
+  bar.append(label, chip);
+  return bar;
+}
+
+function mediaFieldEnvelopeTable(row, envelope, facts) {
+  const section = document.createElement("div");
+  section.className = "media-envelope-section";
+  const heading = document.createElement("p");
+  heading.className = "media-inspector-subhead";
+  heading.textContent = "Resolved capabilities (4-state provenance)";
+  section.appendChild(heading);
+
+  const scroll = document.createElement("div");
+  scroll.className = "media-envelope-scroll";
+  const table = document.createElement("table");
+  table.className = "media-envelope-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  ["Field", "Value MCC uses", "Source / Confidence / Age", "State"].forEach((col) => {
+    const th = document.createElement("th");
+    th.scope = "col";
+    th.textContent = col;
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  const tbody = document.createElement("tbody");
+
+  Object.entries(envelope).forEach(([fieldName, entry]) => {
+    if (!entry || typeof entry !== "object") return;
+    const tr = document.createElement("tr");
+
+    const fieldCell = document.createElement("td");
+    const code = document.createElement("code");
+    code.textContent = fieldName;
+    fieldCell.appendChild(code);
+
+    const valueCell = document.createElement("td");
+    const state = entry.state || "unknown";
+    const valueText =
+      state === "unknown"
+        ? "unknown"
+        : mediaFormatEnvelopeValue(entry.value);
+    const mainVal = document.createElement("span");
+    mainVal.textContent = valueText;
+    valueCell.appendChild(mainVal);
+    if (Array.isArray(entry.also) && entry.also.length) {
+      const alsoWrap = document.createElement("div");
+      alsoWrap.className = "media-envelope-also";
+      const alsoParts = entry.also.map((item) => {
+        const src = (item && item.source) || "lower rung";
+        const val = mediaFormatEnvelopeValue(item ? item.value : undefined);
+        return `${src}: ${val}`;
+      });
+      alsoWrap.textContent = `also: ${alsoParts.join(" · ")}`;
+      valueCell.appendChild(alsoWrap);
+    }
+
+    const metaCell = document.createElement("td");
+    metaCell.className = "media-envelope-meta";
+    const metaParts = [
+      entry.source || "none",
+      entry.confidence && entry.confidence !== "none" ? entry.confidence : "",
+      mediaFormatShortAge(entry.observed_at),
+      entry.expires_at ? mediaEnvelopeTtlText(entry.expires_at) : "",
+    ].filter(Boolean);
+    metaCell.textContent = metaParts.join(" · ") || "none";
+    if (entry.raw_key) {
+      metaCell.title = `Raw key: ${entry.raw_key}`;
+    }
+
+    const stateCell = document.createElement("td");
+    const chip = mediaChip(
+      state,
+      MEDIA_ENVELOPE_STATE_VARIANTS[state] || "muted",
+      entry.expires_at ? `Expires: ${entry.expires_at}` : "",
+    );
+    stateCell.appendChild(chip);
+    if (state === "refused") {
+      const matchFact = mediaFindMatchingFact(facts, fieldName);
+      if (matchFact) {
+        const forgetBtn = document.createElement("button");
+        forgetBtn.type = "button";
+        forgetBtn.className = "ghost-button media-learned-fact-forget";
+        forgetBtn.textContent = "Forget";
+        forgetBtn.title = "Forget this refused capability fact";
+        forgetBtn.addEventListener("click", () =>
+          forgetMediaFieldFact(
+            {
+              providerId: matchFact.provider_id || row.provider_id,
+              modelId: matchFact.model_id || row.model_id,
+              factKind: matchFact.fact_kind,
+              detail: matchFact.detail || "",
+            },
+            forgetBtn,
+          ),
+        );
+        stateCell.appendChild(document.createTextNode(" "));
+        stateCell.appendChild(forgetBtn);
+      }
+    }
+
+    tr.append(fieldCell, valueCell, metaCell, stateCell);
+    tbody.appendChild(tr);
+  });
+
+  table.append(thead, tbody);
+  scroll.appendChild(table);
+  section.appendChild(scroll);
+  return section;
+}
+
+function mediaRenderPreviewResult(host, result, errorMsg) {
+  host.textContent = "";
+  host.hidden = false;
+  if (errorMsg) {
+    const err = document.createElement("p");
+    err.className = "media-preview-error";
+    err.textContent = errorMsg;
+    host.appendChild(err);
+    return;
+  }
+  if (!result || typeof result !== "object") {
+    host.hidden = true;
+    return;
+  }
+  const grid = document.createElement("div");
+  grid.className = "media-preview-grid";
+  const addRow = (k, v, chipVariant) => {
+    const keyEl = document.createElement("span");
+    keyEl.className = "media-preview-key";
+    keyEl.textContent = k;
+    const valEl = document.createElement("span");
+    valEl.className = "media-preview-val";
+    if (chipVariant !== undefined) {
+      valEl.appendChild(mediaChip(v, chipVariant));
+    } else {
+      valEl.textContent = v;
+    }
+    grid.append(keyEl, valEl);
+  };
+  const surfText = [
+    result.surface || "none",
+    result.surface_source ? `(${result.surface_source})` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  addRow("Surface", surfText);
+  addRow("Driver", result.driver_id || "none");
+  addRow("Encoding / Transport", [result.encoding || "auto", result.input_media_transport || "auto"].join(" · "));
+
+  const policyCheck = result.policy_check || {};
+  addRow(
+    "Policy check",
+    policyCheck.allowed === false
+      ? `blocked: ${policyCheck.reason || "policy refused"}`
+      : "allowed",
+    policyCheck.allowed === false ? "warn" : "ok",
+  );
+
+  const est = result.estimated_cost || {};
+  const estText =
+    est.usd !== null && est.usd !== undefined
+      ? `$${Number(est.usd).toFixed(6).replace(/0+$/, "").replace(/\.$/, "")} · ${est.source || "estimated"} (${est.unit_basis || "request"})`
+      : `unpriced — no source (${est.unit_basis || "request"})`;
+  addRow("Estimated cost", estText, est.usd !== null && est.usd !== undefined ? "ok" : "muted");
+
+  const report = result.adaptation_report || {};
+  const mapped = Array.isArray(report.mapped) ? report.mapped : [];
+  const clamped = Array.isArray(report.clamped) ? report.clamped : [];
+  const dropped = Array.isArray(report.dropped) ? report.dropped : [];
+  const defaulted = Array.isArray(report.defaulted) ? report.defaulted : [];
+  if (mapped.length || clamped.length || dropped.length || defaulted.length) {
+    const parts = [];
+    if (mapped.length) {
+      parts.push(
+        `mapped: ${mapped
+          .map((item) =>
+            item.from === item.to
+              ? `${item.from} (${item.reason || "mapped"})`
+              : `${item.from}->${item.to}`,
+          )
+          .join(", ")}`,
+      );
+    }
+    if (clamped.length) {
+      parts.push(
+        `clamped: ${clamped
+          .map((item) => `${item.field || "?"} (${item.reason || "clamped"})`)
+          .join(", ")}`,
+      );
+    }
+    if (defaulted.length) {
+      parts.push(
+        `defaulted: ${defaulted
+          .map((item) => `${item.field || "?"} (${item.reason || "default"})`)
+          .join(", ")}`,
+      );
+    }
+    if (dropped.length) {
+      parts.push(
+        `dropped: ${dropped
+          .map((item) => `${item.field || "?"} (${item.reason || "dropped"})`)
+          .join(", ")}`,
+      );
+    }
+    addRow("Adaptations", parts.join(" · "));
+  }
+  host.appendChild(grid);
+
+  const warnings = Array.isArray(result.warnings) ? result.warnings.filter(Boolean) : [];
+  if (warnings.length) {
+    const warnList = document.createElement("ul");
+    warnList.className = "media-preview-warnings";
+    warnings.forEach((w) => {
+      const li = document.createElement("li");
+      li.textContent = String(w);
+      warnList.appendChild(li);
+    });
+    host.appendChild(warnList);
+  }
+}
+
 function mediaHasInspectorData(row) {
   if (!row || typeof row !== "object") return false;
   const hasLadders = Boolean(
@@ -52428,7 +52769,14 @@ function mediaHasInspectorData(row) {
         (overrides.model && Object.keys(overrides.model).length) ||
         (overrides.provider && Object.keys(overrides.provider).length)),
   );
-  return hasLadders || hasFacts || hasOverrides;
+  const hasEnvelope = Boolean(
+    row.capability &&
+      row.capability.field_envelope &&
+      typeof row.capability.field_envelope === "object" &&
+      Object.keys(row.capability.field_envelope).length > 0,
+  );
+  const hasPricing = Boolean(row.pricing && typeof row.pricing === "object");
+  return hasLadders || hasFacts || hasOverrides || hasEnvelope || hasPricing;
 }
 
 function mediaRequestFieldsRow(row, columns) {
@@ -52485,6 +52833,20 @@ function mediaRequestFieldsBlock(row, schemas) {
 function mediaInspectorPanel(row, schemaOperations) {
   const panel = document.createElement("div");
   panel.className = "media-inspector-panel";
+
+  if (row.pricing && typeof row.pricing === "object") {
+    panel.appendChild(mediaPricingBar(row.pricing));
+  }
+
+  const facts = Array.isArray(row.learned_facts) ? row.learned_facts : [];
+  const cap = row.capability && typeof row.capability === "object" ? row.capability : {};
+  const envelope =
+    cap.field_envelope && typeof cap.field_envelope === "object"
+      ? cap.field_envelope
+      : {};
+  if (Object.keys(envelope).length) {
+    panel.appendChild(mediaFieldEnvelopeTable(row, envelope, facts));
+  }
 
   const ladders =
     row.endpoint_ladders && typeof row.endpoint_ladders === "object"
@@ -52556,7 +52918,7 @@ function mediaInspectorPanel(row, schemaOperations) {
     form.className = "media-overrides-form media-override-editor";
     const heading = document.createElement("p");
     heading.className = "media-inspector-subhead";
-    heading.textContent = "Media overrides (media_overrides.json)";
+    heading.textContent = "Runtime override (media_overrides.json)";
     form.appendChild(heading);
 
     const opSelect = document.createElement("select");
@@ -52591,6 +52953,26 @@ function mediaInspectorPanel(row, schemaOperations) {
     pinCheck.setAttribute("aria-label", "Pin surface");
     pinWrap.append(pinCheck, document.createTextNode(" Pin surface"));
 
+    const makeLabeledSelect = (ariaLabel, choices) => {
+      const sel = document.createElement("select");
+      sel.setAttribute("aria-label", ariaLabel);
+      choices.forEach(([val, text]) => {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = text;
+        sel.appendChild(opt);
+      });
+      return sel;
+    };
+    const inputModeSelect = makeLabeledSelect(
+      "Preferred input mode",
+      MEDIA_INPUT_MODE_CHOICES,
+    );
+    const asyncModeSelect = makeLabeledSelect(
+      "Async mode",
+      MEDIA_ASYNC_MODE_CHOICES,
+    );
+
     const defaultsInput = document.createElement("input");
     defaultsInput.type = "text";
     defaultsInput.placeholder = 'param_defaults JSON (e.g. {"aspect_ratio":"1:1"})';
@@ -52600,6 +52982,135 @@ function mediaInspectorPanel(row, schemaOperations) {
     unsetInput.type = "text";
     unsetInput.placeholder = "unset_params, comma-separated";
     unsetInput.setAttribute("aria-label", "Unset params");
+
+    const forceDefaultsInput = document.createElement("input");
+    forceDefaultsInput.type = "text";
+    forceDefaultsInput.placeholder = 'force_params JSON (e.g. {"quality":"high"})';
+    forceDefaultsInput.setAttribute("aria-label", "Force params JSON");
+
+    const allowPaidSelect = makeLabeledSelect("Allow paid policy", [
+      ["", "Allow paid: inherit"],
+      ["true", "Allow paid: allow"],
+      ["false", "Allow paid: block (fail-closed)"],
+    ]);
+    const maxCostInput = document.createElement("input");
+    maxCostInput.type = "number";
+    maxCostInput.step = "0.001";
+    maxCostInput.min = "0";
+    maxCostInput.placeholder = "Max cost / call (USD)";
+    maxCostInput.setAttribute("aria-label", "Max cost per call USD");
+
+    const defaultVoiceInput = document.createElement("input");
+    defaultVoiceInput.type = "text";
+    defaultVoiceInput.placeholder = "Default voice (caller wins)";
+    defaultVoiceInput.setAttribute("aria-label", "Default voice policy");
+    const knownVoices = mediaEnvelopeList(cap, "accepted_voices");
+    let voiceDatalist = null;
+    if (knownVoices.length) {
+      voiceDatalist = document.createElement("datalist");
+      voiceDatalist.id = `mcc-voices-${String(row.model_ref).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+      knownVoices.slice(0, 120).forEach((v) => {
+        const opt = document.createElement("option");
+        opt.value = v;
+        voiceDatalist.appendChild(opt);
+      });
+      defaultVoiceInput.setAttribute("list", voiceDatalist.id);
+    }
+
+    const defaultLangInput = document.createElement("input");
+    defaultLangInput.type = "text";
+    defaultLangInput.placeholder = "Default language";
+    defaultLangInput.setAttribute("aria-label", "Default language policy");
+
+    const defaultStyleInput = document.createElement("input");
+    defaultStyleInput.type = "text";
+    defaultStyleInput.placeholder = "Default style";
+    defaultStyleInput.setAttribute("aria-label", "Default style policy");
+
+    const refFrameSelect = makeLabeledSelect(
+      "Reference frame mode",
+      MEDIA_REF_FRAME_CHOICES,
+    );
+
+    const structuredWrap = document.createElement("div");
+    structuredWrap.className = "media-override-structured";
+    const structuredSelects = [];
+    const readDefaultsJsonSilent = () => {
+      const raw = defaultsInput.value.trim();
+      if (!raw) return {};
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch {
+        // leave unparseable JSON untouched for explicit save validation
+      }
+      return null;
+    };
+    const buildStructuredControls = (currentDefaults) => {
+      structuredWrap.textContent = "";
+      structuredSelects.length = 0;
+      const available = MEDIA_STRUCTURED_DEFAULT_SPECS.map((spec) => ({
+        ...spec,
+        values: mediaEnvelopeList(cap, spec.capKey),
+      })).filter((item) => item.values.length > 0);
+      if (!available.length) return;
+      const lead = document.createElement("span");
+      lead.className = "media-override-structured-label";
+      lead.textContent = "Default (caller wins):";
+      structuredWrap.appendChild(lead);
+      available.forEach((spec) => {
+        const wrap = document.createElement("label");
+        wrap.className = "media-override-structured-field";
+        const span = document.createElement("span");
+        span.textContent = spec.label;
+        const sel = document.createElement("select");
+        sel.setAttribute("aria-label", `Default ${spec.paramKey}`);
+        const emptyOpt = document.createElement("option");
+        emptyOpt.value = "";
+        emptyOpt.textContent = "unset";
+        sel.appendChild(emptyOpt);
+        const limited = spec.values.slice(0, spec.maxOptions);
+        limited.forEach((val) => {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = val;
+          sel.appendChild(opt);
+        });
+        const curVal =
+          currentDefaults && currentDefaults[spec.paramKey] !== undefined
+            ? String(currentDefaults[spec.paramKey])
+            : "";
+        if (curVal && !limited.includes(curVal)) {
+          const curOpt = document.createElement("option");
+          curOpt.value = curVal;
+          curOpt.textContent = curVal;
+          sel.appendChild(curOpt);
+        }
+        sel.value = curVal;
+        sel.addEventListener("change", () => {
+          const obj = readDefaultsJsonSilent();
+          if (obj === null) return;
+          if (sel.value === "") {
+            delete obj[spec.paramKey];
+          } else {
+            obj[spec.paramKey] = sel.value;
+          }
+          defaultsInput.value = Object.keys(obj).length ? JSON.stringify(obj) : "";
+        });
+        structuredSelects.push({ paramKey: spec.paramKey, sel });
+        wrap.append(span, sel);
+        structuredWrap.appendChild(wrap);
+      });
+    };
+
+    let currentSavedExtra = {
+      inputMode: false,
+      asyncMode: false,
+      forceParams: false,
+      policy: false,
+    };
 
     const syncOverrideInputs = (op) => {
       prefSelect.replaceChildren();
@@ -52636,36 +53147,109 @@ function mediaInspectorPanel(row, schemaOperations) {
       encodingSelect.value =
         typeof currentOv.encoding === "string" ? currentOv.encoding : "";
       pinCheck.checked = Boolean(currentOv.pin_surface || currentOv.surface);
-      defaultsInput.value =
-        currentOv.param_defaults && Object.keys(currentOv.param_defaults).length
-          ? JSON.stringify(currentOv.param_defaults)
+      inputModeSelect.value =
+        typeof currentOv.preferred_input_mode === "string"
+          ? currentOv.preferred_input_mode
           : "";
+      asyncModeSelect.value =
+        typeof currentOv.async_mode === "string" ? currentOv.async_mode : "";
+      const savedDefaults =
+        currentOv.param_defaults && typeof currentOv.param_defaults === "object"
+          ? currentOv.param_defaults
+          : {};
+      defaultsInput.value = Object.keys(savedDefaults).length
+        ? JSON.stringify(savedDefaults)
+        : "";
       unsetInput.value = Array.isArray(currentOv.unset_params)
         ? currentOv.unset_params.join(", ")
         : "";
+      const savedForce =
+        currentOv.force_params && typeof currentOv.force_params === "object"
+          ? currentOv.force_params
+          : {};
+      forceDefaultsInput.value = Object.keys(savedForce).length
+        ? JSON.stringify(savedForce)
+        : "";
+      const savedPolicy =
+        currentOv.policy && typeof currentOv.policy === "object"
+          ? currentOv.policy
+          : {};
+      allowPaidSelect.value =
+        savedPolicy.allow_paid === true
+          ? "true"
+          : savedPolicy.allow_paid === false
+            ? "false"
+            : "";
+      maxCostInput.value =
+        savedPolicy.max_cost_per_call_usd !== undefined &&
+        savedPolicy.max_cost_per_call_usd !== null
+          ? String(savedPolicy.max_cost_per_call_usd)
+          : "";
+      defaultVoiceInput.value = savedPolicy.default_voice || "";
+      defaultLangInput.value = savedPolicy.default_language || "";
+      defaultStyleInput.value = savedPolicy.default_style || "";
+      refFrameSelect.value = savedPolicy.ref_frame_mode || "";
+
+      currentSavedExtra = {
+        inputMode: Boolean(currentOv.preferred_input_mode),
+        asyncMode: Boolean(currentOv.async_mode),
+        forceParams: Object.keys(savedForce).length > 0,
+        policy: Object.keys(savedPolicy).length > 0,
+      };
+      buildStructuredControls(savedDefaults);
     };
     syncOverrideInputs(opSelect.value);
     opSelect.addEventListener("change", () => syncOverrideInputs(opSelect.value));
 
-    const saveBtn = document.createElement("button");
-    saveBtn.type = "button";
-    saveBtn.className = "ghost-button media-override-save";
-    saveBtn.textContent = "Save override";
-    saveBtn.addEventListener("click", () => {
+    const collectOverrideDraft = () => {
       let paramDefaults = {};
       const rawDefaults = defaultsInput.value.trim();
       if (rawDefaults) {
         try {
           const parsed = JSON.parse(rawDefaults);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            showMessage("param_defaults must be a JSON object.", "error");
-            return;
+            return { error: "param_defaults must be a JSON object." };
           }
           paramDefaults = parsed;
         } catch (err) {
-          showMessage(`Invalid param_defaults JSON: ${err.message}`, "error");
-          return;
+          return { error: `Invalid param_defaults JSON: ${err.message}` };
         }
+      }
+      let forceParams = {};
+      const rawForce = forceDefaultsInput.value.trim();
+      if (rawForce) {
+        try {
+          const parsed = JSON.parse(rawForce);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return { error: "force_params must be a JSON object." };
+          }
+          forceParams = parsed;
+        } catch (err) {
+          return { error: `Invalid force_params JSON: ${err.message}` };
+        }
+      }
+      const policyObj = {};
+      if (allowPaidSelect.value === "true") policyObj.allow_paid = true;
+      else if (allowPaidSelect.value === "false") policyObj.allow_paid = false;
+      const rawMaxCost = maxCostInput.value.trim();
+      if (rawMaxCost !== "") {
+        const parsedCost = Number(rawMaxCost);
+        if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+          return { error: "max_cost_per_call_usd must be a non-negative number." };
+        }
+        policyObj.max_cost_per_call_usd = parsedCost;
+      }
+      if (defaultVoiceInput.value.trim()) {
+        policyObj.default_voice = defaultVoiceInput.value.trim();
+      }
+      if (defaultLangInput.value.trim()) {
+        policyObj.default_language = defaultLangInput.value.trim();
+      }
+      if (defaultStyleInput.value.trim()) {
+        policyObj.default_style = defaultStyleInput.value.trim();
+      }
+      if (refFrameSelect.value) {
+        policyObj.ref_frame_mode = refFrameSelect.value;
       }
       const unsetParams = unsetInput.value
         .split(",")
@@ -52682,9 +53266,77 @@ function mediaInspectorPanel(row, schemaOperations) {
       if (encodingSelect.value) {
         overrideBody.encoding = encodingSelect.value;
       }
+      if (inputModeSelect.value || currentSavedExtra.inputMode) {
+        overrideBody.preferredInputMode = inputModeSelect.value || null;
+      }
+      if (asyncModeSelect.value || currentSavedExtra.asyncMode) {
+        overrideBody.asyncMode = asyncModeSelect.value || null;
+      }
+      if (Object.keys(forceParams).length || currentSavedExtra.forceParams) {
+        overrideBody.forceParams = forceParams;
+      }
+      if (Object.keys(policyObj).length || currentSavedExtra.policy) {
+        overrideBody.policy = Object.keys(policyObj).length ? policyObj : null;
+      }
+      return { body: overrideBody };
+    };
+
+    const previewHost = document.createElement("div");
+    previewHost.className = "media-preview-result";
+    previewHost.hidden = true;
+
+    const previewBtn = document.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "ghost-button media-override-preview";
+    previewBtn.textContent = "Preview request";
+    previewBtn.title = "Zero-network dry-run plan using this draft override (never saved)";
+    previewBtn.addEventListener("click", async () => {
+      const collected = collectOverrideDraft();
+      if (collected.error) {
+        showMessage(collected.error, "error");
+        mediaRenderPreviewResult(previewHost, null, collected.error);
+        return;
+      }
+      const draft = { ...collected.body };
+      delete draft.modelRef;
+      delete draft.operation;
+      previewBtn.disabled = true;
+      const prevText = previewBtn.textContent;
+      previewBtn.textContent = "Previewing";
+      try {
+        const result = await api("/admin/api/media/overrides/preview", {
+          method: "POST",
+          body: JSON.stringify({
+            modelRef: row.model_ref,
+            operation: opSelect.value,
+            params: {},
+            override: draft,
+          }),
+        });
+        mediaRenderPreviewResult(previewHost, result, null);
+      } catch (err) {
+        const msg = `Preview failed: ${err.message}`;
+        showMessage(msg, "error");
+        mediaRenderPreviewResult(previewHost, null, msg);
+      } finally {
+        previewBtn.disabled = false;
+        previewBtn.textContent = prevText;
+      }
+    });
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "ghost-button media-override-save";
+    saveBtn.textContent = "Save override";
+    saveBtn.addEventListener("click", () => {
+      const collected = collectOverrideDraft();
+      if (collected.error) {
+        showMessage(collected.error, "error");
+        return;
+      }
       mediaFieldsWrite(
         "/admin/api/media/overrides",
-        overrideBody,
+        collected.body,
         saveBtn,
         () => `Saved media override for ${row.model_ref} (${opSelect.value}).`,
       );
@@ -52716,12 +53368,60 @@ function mediaInspectorPanel(row, schemaOperations) {
       prefSelect,
       encodingSelect,
       pinWrap,
-      defaultsInput,
-      unsetInput,
       saveBtn,
+      previewBtn,
       resetBtn,
     );
     form.appendChild(controls);
+
+    const modeRow = document.createElement("div");
+    modeRow.className = "media-override-mode-row";
+    modeRow.append(inputModeSelect, asyncModeSelect);
+    form.appendChild(modeRow);
+
+    if (structuredWrap.childNodes.length) {
+      form.appendChild(structuredWrap);
+    }
+
+    const advDetails = document.createElement("details");
+    advDetails.className = "media-override-details";
+    const advSummary = document.createElement("summary");
+    advSummary.textContent = "Advanced JSON — Default (caller wins) & unset params";
+    const advBody = document.createElement("div");
+    advBody.className = "media-override-details-body";
+    advBody.append(defaultsInput, unsetInput);
+    advDetails.append(advSummary, advBody);
+    form.appendChild(advDetails);
+
+    const forceDetails = document.createElement("details");
+    forceDetails.className = "media-override-details";
+    const forceSummary = document.createElement("summary");
+    forceSummary.textContent = "Force (overrides caller) — force_params";
+    const forceBody = document.createElement("div");
+    forceBody.className = "media-override-details-body";
+    forceBody.appendChild(forceDefaultsInput);
+    forceDetails.append(forceSummary, forceBody);
+    form.appendChild(forceDetails);
+
+    const policyDetails = document.createElement("details");
+    policyDetails.className = "media-override-details";
+    const policySummary = document.createElement("summary");
+    policySummary.textContent = "Policy controls (cost gate & modality defaults)";
+    const policyBody = document.createElement("div");
+    policyBody.className = "media-override-details-body";
+    policyBody.append(
+      allowPaidSelect,
+      maxCostInput,
+      defaultVoiceInput,
+      defaultLangInput,
+      defaultStyleInput,
+      refFrameSelect,
+    );
+    if (voiceDatalist) policyBody.appendChild(voiceDatalist);
+    policyDetails.append(policySummary, policyBody);
+    form.appendChild(policyDetails);
+
+    form.appendChild(previewHost);
     panel.appendChild(form);
   }
 
@@ -52732,6 +53432,8 @@ function mediaInspectorPanel(row, schemaOperations) {
   const factsHeading = document.createElement("p");
   factsHeading.className = "media-inspector-subhead";
   factsHeading.textContent = "Learned media facts";
+  const probeActions = document.createElement("div");
+  probeActions.className = "media-probe-actions";
   const mediaProbeBtn = document.createElement("button");
   mediaProbeBtn.type = "button";
   mediaProbeBtn.className = "ghost-button media-dialect-probe";
@@ -52739,11 +53441,20 @@ function mediaInspectorPanel(row, schemaOperations) {
   mediaProbeBtn.title =
     "Send validation-only requests to learn endpoint surface, encoding (JSON vs multipart), and parameter enums without billing";
   mediaProbeBtn.addEventListener("click", () =>
-    probeMediaModelDialects(row, mediaProbeBtn),
+    probeMediaModelDialects(row, mediaProbeBtn, false),
   );
-  factsHead.append(factsHeading, mediaProbeBtn);
+  const voicesProbeBtn = document.createElement("button");
+  voicesProbeBtn.type = "button";
+  voicesProbeBtn.className = "ghost-button media-voices-probe";
+  voicesProbeBtn.textContent = "Probe voices";
+  voicesProbeBtn.title =
+    "Query the provider voice-list endpoint to learn accepted voices for this model";
+  voicesProbeBtn.addEventListener("click", () =>
+    probeMediaModelDialects(row, voicesProbeBtn, true),
+  );
+  probeActions.append(mediaProbeBtn, voicesProbeBtn);
+  factsHead.append(factsHeading, probeActions);
   factsSection.appendChild(factsHead);
-  const facts = Array.isArray(row.learned_facts) ? row.learned_facts : [];
   if (!facts.length) {
     factsSection.appendChild(mediaEmpty("No learned media facts for this model."));
   } else {
@@ -52933,8 +53644,8 @@ function mediaRequestFieldsEditor(row, operations) {
   const form = document.createElement("div");
   form.className = "media-request-fields-editor";
   const lead = document.createElement("p");
-  lead.className = "media-request-fields-op-head";
-  lead.textContent = "State a field yourself (shown only — nothing sent changes)";
+  lead.className = "media-request-fields-op-head media-publish-only-note";
+  lead.textContent = "Publish-only schema note (never sent) — media_request_fields.json";
   form.appendChild(lead);
   const select = (label, options) => {
     const element = document.createElement("select");
@@ -53041,14 +53752,17 @@ function forgetMediaFieldFact(payload, button) {
   );
 }
 
-async function probeMediaModelDialects(row, button) {
+async function probeMediaModelDialects(row, button, probeVoices) {
   const original = button.textContent;
   button.disabled = true;
-  button.textContent = "Probing";
+  button.textContent = probeVoices ? "Probing voices" : "Probing";
   try {
+    const body = probeVoices
+      ? { modelRef: row.model_ref, probeVoices: true }
+      : { modelRef: row.model_ref };
     const result = await api("/admin/api/media/probe", {
       method: "POST",
-      body: JSON.stringify({ modelRef: row.model_ref }),
+      body: JSON.stringify(body),
     });
     const probe = result.probe || {};
     if (probe.status === "not_sent") {

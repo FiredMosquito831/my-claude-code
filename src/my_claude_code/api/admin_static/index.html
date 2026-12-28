@@ -1482,11 +1482,15 @@
                 models.dev output list is advisory, and the bench shown is the media
                 one, which is kept apart from the chat bench.
                 Under each row, <em>Request fields</em> lists what that model's request
-                takes and who said so: your own statement, a refusal its host gave
-                (with <em>Forget</em>), its provider's declared endpoint, MCC's adapter,
-                or its provider's model list; every other field is
-                <em>forwarded, not known</em>. Shown only &mdash; nothing a request sends
-                changes. Clients read the same list at <code>/v1/media/models</code>.
+                takes and who said so: your own statement (publish-only schema note in
+                <code>media_request_fields.json</code>, never sent), a refusal its host
+                gave (with <em>Forget</em>), its provider's declared endpoint, MCC's
+                adapter, or its provider's model list; every other field is
+                <em>forwarded, not known</em>. Runtime routing overrides
+                (<code>media_overrides.json</code>), resolved 4-state capabilities,
+                pricing badges, voice probing, and zero-network request preview live in
+                the same drawer. Clients read the request schemas at
+                <code>/v1/media/models</code>.
               </p>
               <p id="mediaModelsStatus" class="models-status" role="status"
                 aria-live="polite" hidden></p>

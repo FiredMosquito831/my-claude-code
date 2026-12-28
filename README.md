@@ -444,6 +444,7 @@ The web search system's research notes are under [research/](research/), and the
 
 ## Project links
 
+- [Media Routing, Inspector v2 & MCP (`8.96.22` → `8.109.0`)](docs/MEDIA.md#media-inspector-v2-and-the-89622--81090-media-discovery-and-mcp-arc) — security guards, `models.dev`/`litellm` discovery & Catalog Directory Browser, unit-exact media pricing & `MediaFieldValue` envelopes, `media_overrides.json` policy/`force_params`/14 capability overrides, 11 Wave 2–4 drivers, `MediaRail.AUDIO_GEN` (Music / SFX), Streamable HTTP `/v1/mcp/media` (`plan_media_request`, `x-mcc-diagnostics: 1`), and Models-page Media Inspector v2 with zero-network override preview.
 - [Report bugs or request features](https://github.com/FiredMosquito831/my-claude-code/issues) · [Report a vulnerability privately](https://github.com/FiredMosquito831/my-claude-code/security/advisories/new) ([policy](SECURITY.md))
 - [All documentation](docs/README.md) · [Usage Guide](docs/USAGE.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
 - Packages: [PyPI](https://pypi.org/project/my-claude-code/) · [npm](https://www.npmjs.com/package/@firedmosquito831/my-claude-code) · [releases](https://github.com/FiredMosquito831/my-claude-code/releases/latest)

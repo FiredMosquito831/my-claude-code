@@ -379,6 +379,7 @@ _ROW_KEYS_ADDITIVE = [
     "endpoint_ladders",
     "learned_facts",
     "overrides",
+    "pricing",
 ]
 
 
