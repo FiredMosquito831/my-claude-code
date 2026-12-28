@@ -437,9 +437,7 @@ def test_iv24_isolation_holds_for_extended_litellm_fields() -> None:
 def test_na3_litellm_false_preserves_openrouter_exact_true_and_tier() -> None:
     payload_in: dict[str, Any] = {
         "reasoning": {
-            "can_reason": _sourced(
-                True, "models_dev", ResolutionTier.OPENROUTER_EXACT
-            ),
+            "can_reason": _sourced(True, "models_dev", ResolutionTier.OPENROUTER_EXACT),
         }
     }
     lite = lp.litellm_model_facts(

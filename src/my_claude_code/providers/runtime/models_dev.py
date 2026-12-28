@@ -2728,7 +2728,9 @@ def _normalise_api_endpoint(url: str) -> tuple[str, str, int, str] | None:
     if "." not in host:
         return None
     effective_port = (
-        explicit_port if explicit_port is not None else (80 if scheme == "http" else 443)
+        explicit_port
+        if explicit_port is not None
+        else (80 if scheme == "http" else 443)
     )
     norm_path = re.sub(r"/+", "/", parsed.path or "").rstrip("/")
     return (scheme, host, effective_port, norm_path)

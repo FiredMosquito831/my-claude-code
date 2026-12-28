@@ -868,9 +868,12 @@ def test_r01_na2_canonical_endpoint_matching_isolates_diff_port_path_and_scheme(
     )
     # N-A2: must not leak bucket_id, npm_overrides, or models_dev_describes_provider.
     assert models_dev.models_dev_bucket_id(cache.index, diff_entry.provider_id) is None
-    assert models_dev.models_dev_provider_npm_overrides(
-        diff_entry.provider_id, path=md_path
-    ) == {}
+    assert (
+        models_dev.models_dev_provider_npm_overrides(
+            diff_entry.provider_id, path=md_path
+        )
+        == {}
+    )
     assert not models_dev.models_dev_describes_provider(
         diff_entry.provider_id, path=md_path
     )
