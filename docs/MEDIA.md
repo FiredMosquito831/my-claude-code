@@ -975,6 +975,17 @@ on 7.95.0; the last item on 7.98.0):
   `tool_search`, and the media tools appear after it -- from then on the tool list is the
   same from turn to turn.
 
+## Media Inspector v2 and the `8.96.22` → `8.109.0` media, discovery and MCP arc
+
+The Models page **Media models** drawer now includes the full v2 inspector and zero-network override preview alongside the earlier request-field editor:
+
+- **Security & redirect hardening (`8.96.22`–`8.97.0`):** manual `follow_redirects=False` media downloads strip credential headers cross-origin with per-hop SSRF/DNS checks, case-insensitive `multipart/form-data` parsing, and `MEDIA_RETRY_AMBIGUOUS_POST` defaulting off to avoid duplicate paid media POST retries.
+- **Discovery & metadata ladders (`8.96.23`–`8.100.0`, `8.106.0`, `8.108.0`):** exact LiteLLM provider-alias matching, `models.dev` disagreement withholding, 332-field `litellm-prices.json` parsing (with `COST_SOURCE_LITELLM_ENABLED` on), OpenRouter `supported_voices` (47 models, exact OpenRouter slug only), `MediaFieldValue` provenance envelopes, `MODEL_DISCOVERY_CATALOG_SUPPLEMENT`, and the Catalog Directory Browser.
+- **Extended media pricing (`8.98.1`):** unit-exact LiteLLM and OpenRouter media pricing keys (per pixel, resolution/quality tiers, per video/clip, per OCR page, per request), returning `null` / `unpriced` whenever no source prices a model (never `$0.00`).
+- **Runtime overrides & declarative drivers (`8.99.0`, `8.101.0`, `8.107.0`):** `media_overrides.json` carries 14 capability overrides, `force_params`, `preferred_input_mode`, `async_mode`, and opt-in `policy` gates (`allow_paid`, `max_cost_per_call_usd`, `default_voice`, `default_language`, `default_style`, `ref_frame_mode`), plus 11 Wave 2–4 declarative wire drivers and full `MediaRail.AUDIO_GEN` (`8.102.0`, `POST /v1/audio/generations` and `POST /v1/audio/sound-effects`).
+- **MCP media integration (`8.103.0`–`8.105.0`):** `plan_media_request` zero-network dry-run planning, `x-mcc-diagnostics: 1` response diagnostics, `mcp_allowed_dirs` security guards, and Streamable HTTP `/v1/mcp/media`.
+- **Media Inspector v2 & override preview (`8.109.0`):** inside each row's expandable *Request fields* drawer, MCC shows a pricing badge (`unpriced — no source` when unpriced), a 4-column `field_envelope` table (`Field · Value MCC uses · Source / Confidence / Age · State`) with `Forget` on refused facts and extracted lower-rung values beside overrides, structured modality-aware override controls with collapsed `<details>` fallbacks for Advanced JSON, `force_params`, and `policy`, a clear *"Publish-only schema note (never sent)"* label on `media_request_fields.json`, a **Probe voices** button (`POST /admin/api/media/probe` with `probeVoices: true`), and a **Preview request** button calling loopback-only, zero-network `POST /admin/api/media/overrides/preview`.
+
 ## Not yet
 
 Gemini's Interactions API (and the transcription model offered only there) is not used. Video on ZenMux, Agnes AI, xAI, Together, SiliconFlow, MiniMax and Alibaba

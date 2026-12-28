@@ -24,6 +24,7 @@ models.dev is read from its disk cache through ``api.model_admin``.
 """
 
 import asyncio
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ from my_claude_code.api.model_admin import (
     model_kind_payload,
     models_dev_entry_lookup,
 )
+from my_claude_code.application.cost import MODE_AUTO
 from my_claude_code.application.litellm_model_map import LiteLLMCatalogue
 from my_claude_code.application.media.capabilities import (
     MediaCapabilityInputs,
@@ -55,18 +57,27 @@ from my_claude_code.application.media.endpoint_ladder import (
     resolve_media_endpoint_ladder,
 )
 from my_claude_code.application.media.executor import media_route_health_registry
+from my_claude_code.application.media.planner import build_media_plan
 from my_claude_code.application.media.rails import rail_refs
 from my_claude_code.application.media.request import (
     OPERATION_RAILS,
     RAIL_OPERATIONS,
     RAIL_SETTINGS,
     MediaRail,
+    MediaRequest,
 )
 from my_claude_code.application.media.schemas import (
     MediaSchemaInputs,
     field_acceptance,
     rail_model_schemas,
     schema_inputs,
+)
+from my_claude_code.application.media_cost import (
+    MediaRateCard,
+    MediaUsage,
+    normalize_image_tier,
+    normalize_video_resolution_tier,
+    resolve_media_cost,
 )
 from my_claude_code.application.model_kinds import (
     KindWordsLookup,
@@ -146,6 +157,7 @@ from .admin_proxy_routes import _value_state
 from .admin_routes import require_loopback_admin
 from .dependencies import get_services, get_settings
 from .ports import ApiServices
+from .request_pricing import media_rate_cards
 
 router = APIRouter()
 
@@ -727,6 +739,315 @@ def ref_request_schemas(
     )
 
 
+def _positive_rate(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _format_usd_rate(rate: float) -> str:
+    if rate >= 0.01:
+        formatted = f"{rate:.4f}".rstrip("0").rstrip(".")
+        if "." not in formatted:
+            formatted = f"{formatted}.00"
+        elif len(formatted.split(".", 1)[1]) == 1:
+            formatted = f"{formatted}0"
+        return f"${formatted}"
+    return f"${rate:.6g}"
+
+
+_PRICE_SOURCE_LABELS: Mapping[str, str] = {
+    "litellm": "LiteLLM",
+    "openrouter_live": "OpenRouter",
+    "models_dev": "models.dev",
+    "cross_provider": "cross-provider",
+}
+
+
+def _first_card_rate(
+    card: MediaRateCard,
+    operations: Sequence[str],
+) -> tuple[float | None, str | None]:
+    """Pick the most honest published positive rate from one MediaRateCard."""
+
+    def _from_mapping(mapping: Mapping[str, float] | None, unit: str):
+        if not mapping:
+            return None, None
+        positives = [
+            (tier, rate)
+            for tier, raw in sorted(mapping.items())
+            if (rate := _positive_rate(raw)) is not None
+        ]
+        if not positives:
+            return None, None
+        if len(positives) == 1:
+            return positives[0][1], f"{unit} ({positives[0][0]})"
+        return positives[0][1], f"{unit} ({positives[0][0]}+)"
+
+    candidates: list[tuple[float | None, str]] = []
+    op_set = set(operations)
+    if op_set & {
+        MEDIA_OPERATION_IMAGE_GENERATE,
+        MEDIA_OPERATION_IMAGE_EDIT,
+        MEDIA_OPERATION_IMAGE_VARIATION,
+    }:
+        candidates.extend(
+            [
+                (_positive_rate(card.per_image), "image"),
+                (*_from_mapping(card.per_image_by_tier, "image"),),
+                (_positive_rate(card.per_pixel), "pixel"),
+                (_positive_rate(card.per_input_image), "input image"),
+            ]
+        )
+    if op_set & {MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT}:
+        candidates.extend(
+            [
+                (_positive_rate(card.per_output_video_second), "second"),
+                (_positive_rate(card.per_output_second), "second"),
+                (*_from_mapping(card.per_second_by_tier, "second"),),
+                (_positive_rate(card.per_video), "video"),
+                (_positive_rate(card.per_video_clip), "clip"),
+            ]
+        )
+    if MEDIA_OPERATION_SPEECH in op_set:
+        candidates.extend(
+            [
+                (_positive_rate(card.per_character), "char"),
+                (_positive_rate(card.per_output_character), "output char"),
+                (_positive_rate(card.per_output_second), "second"),
+            ]
+        )
+    if op_set & {MEDIA_OPERATION_TRANSCRIBE, MEDIA_OPERATION_TRANSLATE}:
+        audio_in_rate = _positive_rate(card.input_audio_price)
+        candidates.extend(
+            [
+                (_positive_rate(card.per_input_audio_second), "second"),
+                (_positive_rate(card.per_input_second), "second"),
+                (
+                    audio_in_rate * 1_000_000 if audio_in_rate is not None else None,
+                    "1M audio tokens",
+                ),
+            ]
+        )
+    if MEDIA_OPERATION_OCR in op_set:
+        candidates.extend(
+            [
+                (_positive_rate(card.per_page), "page"),
+                (_positive_rate(card.per_annotation_page), "annotation page"),
+            ]
+        )
+    if op_set & {MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE}:
+        candidates.extend(
+            [
+                (_positive_rate(card.per_request), "request"),
+                (_positive_rate(card.per_output_second), "second"),
+                (_positive_rate(card.per_input_second), "second"),
+            ]
+        )
+    # Generic fallback across any unit the card explicitly published.
+    candidates.extend(
+        [
+            (_positive_rate(card.per_image), "image"),
+            (_positive_rate(card.per_request), "request"),
+            (_positive_rate(card.per_output_video_second), "second"),
+            (_positive_rate(card.per_output_second), "second"),
+            (_positive_rate(card.per_input_audio_second), "second"),
+            (_positive_rate(card.per_input_second), "second"),
+            (_positive_rate(card.per_page), "page"),
+            (_positive_rate(card.per_character), "char"),
+            (_positive_rate(card.per_video), "video"),
+            (_positive_rate(card.per_video_clip), "clip"),
+            (_positive_rate(card.per_pixel), "pixel"),
+            (_positive_rate(card.per_input_image), "input image"),
+        ]
+    )
+    if card.tokens is not None:
+        in_rate = _positive_rate(card.tokens.input_price)
+        if in_rate is not None:
+            candidates.append((in_rate * 1_000_000, "1M input tokens"))
+        out_rate = _positive_rate(card.tokens.output_price)
+        if out_rate is not None:
+            candidates.append((out_rate * 1_000_000, "1M output tokens"))
+    for rate, unit in candidates:
+        if rate is not None and unit is not None:
+            return rate, unit
+    return None, None
+
+
+def _media_pricing_summary(
+    provider_id: str,
+    model_id: str,
+    *,
+    settings: Settings,
+    operations: Sequence[str],
+) -> dict[str, Any]:
+    """Honest pricing summary badge for one media model row (never $0.00)."""
+
+    if not bool(getattr(settings, "cost_estimation_enabled", True)):
+        return {
+            "state": "unpriced",
+            "label": "unpriced — estimation off",
+            "source": None,
+            "unit": None,
+            "rate_usd": None,
+            "tier_label": None,
+        }
+    litellm_enabled = bool(getattr(settings, "cost_source_litellm_enabled", False))
+    openrouter_live_enabled = bool(
+        getattr(settings, "model_metadata_openrouter_live", False)
+    )
+    try:
+        cards = media_rate_cards(
+            provider_id,
+            model_id,
+            litellm_enabled=litellm_enabled,
+            openrouter_live_enabled=openrouter_live_enabled,
+        )
+    except Exception:
+        cards = ()
+    for card in cards:
+        if card.is_empty:
+            continue
+        rate, unit = _first_card_rate(card, operations)
+        if rate is not None and unit is not None:
+            source_label = _PRICE_SOURCE_LABELS.get(card.source, card.source)
+            return {
+                "state": "priced",
+                "label": f"{_format_usd_rate(rate)} / {unit} · {source_label}",
+                "source": card.source,
+                "unit": unit,
+                "rate_usd": rate,
+                "tier_label": card.tier_label,
+            }
+    return {
+        "state": "unpriced",
+        "label": "unpriced — no source",
+        "source": None,
+        "unit": None,
+        "rate_usd": None,
+        "tier_label": None,
+    }
+
+
+def _plan_usage(media_request: MediaRequest) -> MediaUsage:
+    op = media_request.operation
+    body = media_request.body
+    images_out: int | None = None
+    input_chars: int | None = None
+    output_audio_seconds: float | None = None
+    output_video_seconds: float | None = None
+    pages: int | None = None
+    resolution_tier: str | None = None
+    if op.startswith("image"):
+        raw_n = body.get("n")
+        images_out = (
+            raw_n
+            if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0
+            else 1
+        )
+        for key in ("resolution_tier", "resolution", "size"):
+            tier = normalize_image_tier(body.get(key))
+            if tier is not None:
+                resolution_tier = tier
+                break
+    elif op == MEDIA_OPERATION_SPEECH:
+        text = body.get("input")
+        if isinstance(text, str) and text:
+            input_chars = len(text)
+    elif op in (MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT):
+        raw_sec = body.get("seconds") or body.get("duration")
+        if (
+            isinstance(raw_sec, int | float)
+            and not isinstance(raw_sec, bool)
+            and raw_sec > 0
+        ):
+            output_video_seconds = float(raw_sec)
+        for key in ("resolution_tier", "resolution", "size"):
+            tier = normalize_video_resolution_tier(body.get(key))
+            if tier is not None:
+                resolution_tier = tier
+                break
+    elif op == MEDIA_OPERATION_OCR:
+        raw_pages = body.get("pages")
+        pages = len(raw_pages) if isinstance(raw_pages, list) and raw_pages else 1
+    elif op in (MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE):
+        raw_dur = body.get("duration_seconds")
+        if (
+            isinstance(raw_dur, int | float)
+            and not isinstance(raw_dur, bool)
+            and raw_dur > 0
+        ):
+            output_audio_seconds = float(raw_dur)
+    return MediaUsage(
+        operation=op,
+        images_out=images_out,
+        input_chars=input_chars,
+        output_audio_seconds=output_audio_seconds,
+        output_video_seconds=output_video_seconds,
+        pages=pages,
+        resolution_tier=resolution_tier,
+        requests=1.0,
+    )
+
+
+def _plan_unit_basis(operation: str) -> str:
+    if operation.startswith("image"):
+        return "per_image"
+    if operation == MEDIA_OPERATION_SPEECH:
+        return "per_character"
+    if operation in (MEDIA_OPERATION_TRANSCRIBE, MEDIA_OPERATION_TRANSLATE):
+        return "per_audio_second"
+    if operation in (MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT):
+        return "per_video_second"
+    if operation == MEDIA_OPERATION_OCR:
+        return "per_page"
+    return "per_request"
+
+
+def make_plan_pricer(settings: Settings):
+    """Build the shared zero-network pricing callback for ``build_media_plan``."""
+
+    enabled = bool(getattr(settings, "cost_estimation_enabled", True))
+    mode = str(getattr(settings, "cost_estimation_mode", MODE_AUTO))
+    litellm_enabled = bool(getattr(settings, "cost_source_litellm_enabled", False))
+    openrouter_live_enabled = bool(
+        getattr(settings, "model_metadata_openrouter_live", False)
+    )
+
+    def price(
+        provider_id: str, model_id: str, media_request: MediaRequest
+    ) -> tuple[MediaRateCard | None, float | None, str, str]:
+        basis = _plan_unit_basis(media_request.operation)
+        if not enabled:
+            return None, None, "unpriced", basis
+        cards = media_rate_cards(
+            provider_id,
+            model_id,
+            litellm_enabled=litellm_enabled,
+            openrouter_live_enabled=openrouter_live_enabled,
+        )
+        if not cards:
+            return None, None, "unpriced", basis
+        result = resolve_media_cost(
+            reported_usd=None,
+            usage=_plan_usage(media_request),
+            cards=cards,
+            mode=mode,
+        )
+        if (
+            result.cost_usd is None
+            or not result.cost_source
+            or result.cost_source == "unpriced"
+        ):
+            return cards[0], None, "unpriced", basis
+        return cards[0], float(result.cost_usd), str(result.cost_source), basis
+
+    return price
+
+
 def _row_inspector_bundle(
     model_ref: str,
     provider_id: str,
@@ -939,6 +1260,7 @@ def media_models_payload(
             if rail not in placed:
                 placed.append(rail)
         descriptor = descriptors.get(row["provider_id"])
+        placed_ops = [op for rail in placed for op in RAIL_OPERATIONS[rail]]
         row.update(
             _row_inspector_bundle(
                 ref,
@@ -948,6 +1270,12 @@ def media_models_payload(
                 schema,
                 overrides_doc,
             )
+        )
+        row["pricing"] = _media_pricing_summary(
+            row["provider_id"],
+            row["model_id"],
+            settings=settings,
+            operations=placed_ops,
         )
 
     providers: list[dict[str, Any]] = []
@@ -1316,6 +1644,154 @@ def _resolve_override_target(
     return prov, prov, descriptor
 
 
+def _pick_override_field(
+    data: Mapping[str, Any], camel: str, snake: str, default: Any = None
+) -> Any:
+    if camel in data:
+        return data[camel]
+    if snake in data:
+        return data[snake]
+    return default
+
+
+def _build_validated_override(
+    *,
+    provider_id: str,
+    descriptor: ProviderDescriptor | None,
+    operation: str,
+    preferred_surface: str | None,
+    pin_surface: bool,
+    surface: str | None,
+    encoding: str | None,
+    param_defaults: Mapping[str, Any] | None,
+    unset_params: Sequence[str] | None,
+    capability_overrides: Mapping[str, Any] | None,
+    force_params: Mapping[str, Any] | None,
+    preferred_input_mode: str | None,
+    async_mode: str | None,
+    policy: Mapping[str, Any] | None,
+) -> MediaOperationOverride:
+    """Validate and construct a :class:`MediaOperationOverride` (shared by save & preview)."""
+
+    surfaces = () if descriptor is None else descriptor.media_surfaces
+    effective = effective_surfaces_for(surfaces, operation)
+    allowed_keys: set[str] = set()
+    for surf in effective:
+        allowed_keys.add(surface_key(surf))
+        allowed_keys.add(surf.shape)
+        if surf.surface_id:
+            allowed_keys.add(surf.surface_id)
+
+    clean_pref = (preferred_surface or "").strip() or None
+    clean_surface = (surface or "").strip() or None
+    for label, candidate_key in (
+        ("preferred_surface", clean_pref),
+        ("surface", clean_surface),
+    ):
+        if candidate_key is not None and candidate_key not in allowed_keys:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{provider_id} does not declare {label}={candidate_key!r} for "
+                    f"{operation}. Allowed: {sorted(allowed_keys)}"
+                ),
+            )
+
+    clean_pin = bool(pin_surface)
+    if clean_pin and clean_pref is None and clean_surface is None:
+        raise HTTPException(
+            status_code=400,
+            detail="pin_surface requires preferred_surface or surface",
+        )
+
+    clean_defaults: dict[str, Any] = {}
+    for raw_key, value in (param_defaults or {}).items():
+        key = str(raw_key).strip()
+        if not is_valid_media_override_field(key):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid param_defaults field name: {raw_key!r}",
+            )
+        try:
+            clean_defaults[key] = validate_media_param_value(
+                value, label=f"param_defaults.{key}"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    clean_force: dict[str, Any] = {}
+    for raw_key, value in (force_params or {}).items():
+        key = str(raw_key).strip()
+        if not is_valid_media_override_field(key):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid force_params field name: {raw_key!r}",
+            )
+        try:
+            clean_force[key] = validate_media_param_value(
+                value, label=f"force_params.{key}"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        clean_caps = validate_capability_overrides(capability_overrides)
+        clean_input_mode = validate_choice(
+            preferred_input_mode,
+            PREFERRED_INPUT_MODES,
+            field_label="preferred_input_mode",
+        )
+        clean_async_mode = validate_choice(
+            async_mode,
+            ASYNC_MODES,
+            field_label="async_mode",
+        )
+        clean_policy = validate_media_policy(policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    clean_unset: list[str] = []
+    for raw_name in unset_params or ():
+        name = str(raw_name).strip()
+        if not is_valid_media_override_field(name):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid unset_params field name: {raw_name!r}",
+            )
+        if name not in clean_unset:
+            clean_unset.append(name)
+
+    clean_encoding: MediaEncodingOverride | None = None
+    if encoding is not None:
+        raw_enc = encoding.strip().lower()
+        if raw_enc == MEDIA_ENCODING_JSON:
+            clean_encoding = "json"
+        elif raw_enc == MEDIA_ENCODING_MULTIPART:
+            clean_encoding = "multipart"
+        elif raw_enc and raw_enc != "auto":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid encoding {encoding!r}; "
+                    "must be 'auto', 'json', or 'multipart'"
+                ),
+            )
+
+    return MediaOperationOverride(
+        preferred_surface=clean_pref,
+        pin_surface=clean_pin,
+        surface=clean_surface,
+        encoding=clean_encoding,
+        param_defaults=clean_defaults,
+        unset_params=tuple(clean_unset),
+        capability_overrides=clean_caps,
+        force_params=clean_force,
+        preferred_input_mode=clean_input_mode,
+        async_mode=clean_async_mode,
+        policy=clean_policy,
+    )
+
+
 @router.post("/admin/api/media/overrides")
 async def set_media_override(
     payload: MediaOverridePayload,
@@ -1338,122 +1814,21 @@ async def set_media_override(
             status_code=400, detail=f"Unknown media operation: {operation!r}"
         )
 
-    surfaces = () if descriptor is None else descriptor.media_surfaces
-    effective = effective_surfaces_for(surfaces, operation)
-    allowed_keys: set[str] = set()
-    for surf in effective:
-        allowed_keys.add(surface_key(surf))
-        allowed_keys.add(surf.shape)
-        if surf.surface_id:
-            allowed_keys.add(surf.surface_id)
-
-    clean_pref = (payload.preferred_surface or "").strip() or None
-    clean_surface = (payload.surface or "").strip() or None
-    for label, candidate_key in (
-        ("preferred_surface", clean_pref),
-        ("surface", clean_surface),
-    ):
-        if candidate_key is not None and candidate_key not in allowed_keys:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"{provider_id} does not declare {label}={candidate_key!r} for "
-                    f"{operation}. Allowed: {sorted(allowed_keys)}"
-                ),
-            )
-
-    pin_surface = bool(payload.pin_surface)
-    if pin_surface and clean_pref is None and clean_surface is None:
-        raise HTTPException(
-            status_code=400,
-            detail="pin_surface requires preferred_surface or surface",
-        )
-
-    clean_defaults: dict[str, Any] = {}
-    for raw_key, value in (payload.param_defaults or {}).items():
-        key = str(raw_key).strip()
-        if not is_valid_media_override_field(key):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid param_defaults field name: {raw_key!r}",
-            )
-        try:
-            clean_defaults[key] = validate_media_param_value(
-                value, label=f"param_defaults.{key}"
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    clean_force: dict[str, Any] = {}
-    for raw_key, value in (payload.force_params or {}).items():
-        key = str(raw_key).strip()
-        if not is_valid_media_override_field(key):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid force_params field name: {raw_key!r}",
-            )
-        try:
-            clean_force[key] = validate_media_param_value(
-                value, label=f"force_params.{key}"
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    try:
-        clean_caps = validate_capability_overrides(payload.capability_overrides)
-        clean_input_mode = validate_choice(
-            payload.preferred_input_mode,
-            PREFERRED_INPUT_MODES,
-            field_label="preferred_input_mode",
-        )
-        clean_async_mode = validate_choice(
-            payload.async_mode,
-            ASYNC_MODES,
-            field_label="async_mode",
-        )
-        clean_policy = validate_media_policy(payload.policy)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    clean_unset: list[str] = []
-    for raw_name in payload.unset_params or ():
-        name = str(raw_name).strip()
-        if not is_valid_media_override_field(name):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid unset_params field name: {raw_name!r}",
-            )
-        if name not in clean_unset:
-            clean_unset.append(name)
-
-    clean_encoding: MediaEncodingOverride | None = None
-    if payload.encoding is not None:
-        raw_enc = payload.encoding.strip().lower()
-        if raw_enc == MEDIA_ENCODING_JSON:
-            clean_encoding = "json"
-        elif raw_enc == MEDIA_ENCODING_MULTIPART:
-            clean_encoding = "multipart"
-        elif raw_enc and raw_enc != "auto":
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Invalid encoding {payload.encoding!r}; "
-                    "must be 'auto', 'json', or 'multipart'"
-                ),
-            )
-
-    override = MediaOperationOverride(
-        preferred_surface=clean_pref,
-        pin_surface=pin_surface,
-        surface=clean_surface,
-        encoding=clean_encoding,
-        param_defaults=clean_defaults,
-        unset_params=tuple(clean_unset),
-        capability_overrides=clean_caps,
-        force_params=clean_force,
-        preferred_input_mode=clean_input_mode,
-        async_mode=clean_async_mode,
-        policy=clean_policy,
+    override = _build_validated_override(
+        provider_id=provider_id,
+        descriptor=descriptor,
+        operation=operation,
+        preferred_surface=payload.preferred_surface,
+        pin_surface=payload.pin_surface,
+        surface=payload.surface,
+        encoding=payload.encoding,
+        param_defaults=payload.param_defaults,
+        unset_params=payload.unset_params,
+        capability_overrides=payload.capability_overrides,
+        force_params=payload.force_params,
+        preferred_input_mode=payload.preferred_input_mode,
+        async_mode=payload.async_mode,
+        policy=payload.policy,
     )
 
     def save() -> None:
@@ -1470,6 +1845,99 @@ async def set_media_override(
         "operation": operation,
         "override": override.as_row(),
     }
+
+
+class MediaOverridePreviewPayload(BaseModel):
+    """Zero-network dry-run preview evaluating an optional unsaved draft override."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    model_ref: str = Field(alias="modelRef")
+    operation: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    override: dict[str, Any] | None = None
+
+
+@router.post("/admin/api/media/overrides/preview")
+async def preview_media_override(
+    payload: MediaOverridePreviewPayload,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    services: ApiServices = Depends(get_services),
+):
+    """Dry-run ``build_media_plan`` with an optional unsaved override (zero network)."""
+
+    require_loopback_admin(request)
+    model_ref = _rail_ref_or_404(settings, payload.model_ref)
+    operation = payload.operation.strip()
+    if operation not in MEDIA_OPERATIONS:
+        raise HTTPException(
+            status_code=400, detail=f"Unknown media operation: {operation!r}"
+        )
+
+    provider_id = parse_provider_type(model_ref)
+    descriptors, _disabled = _all_descriptors()
+    descriptor = descriptors.get(provider_id)
+
+    draft_override: MediaOperationOverride | None = None
+    if payload.override is not None:
+        raw_ov = payload.override
+        draft_override = _build_validated_override(
+            provider_id=provider_id,
+            descriptor=descriptor,
+            operation=operation,
+            preferred_surface=_pick_override_field(
+                raw_ov, "preferredSurface", "preferred_surface"
+            ),
+            pin_surface=bool(
+                _pick_override_field(raw_ov, "pinSurface", "pin_surface", False)
+            ),
+            surface=_pick_override_field(raw_ov, "surface", "surface"),
+            encoding=_pick_override_field(raw_ov, "encoding", "encoding"),
+            param_defaults=_pick_override_field(
+                raw_ov, "paramDefaults", "param_defaults"
+            ),
+            unset_params=_pick_override_field(raw_ov, "unsetParams", "unset_params"),
+            capability_overrides=_pick_override_field(
+                raw_ov, "capabilityOverrides", "capability_overrides"
+            ),
+            force_params=_pick_override_field(raw_ov, "forceParams", "force_params"),
+            preferred_input_mode=_pick_override_field(
+                raw_ov, "preferredInputMode", "preferred_input_mode"
+            ),
+            async_mode=_pick_override_field(raw_ov, "asyncMode", "async_mode"),
+            policy=_pick_override_field(raw_ov, "policy", "policy"),
+        )
+
+    learned = services.admin.learned_facts_by_model()
+    cached_infos = {
+        info.model_id: info for info in services.requests.cached_prefixed_model_infos()
+    }
+    pricer = make_plan_pricer(settings)
+
+    def build() -> dict[str, Any]:
+        saved_doc = load_media_overrides()
+        effective_doc = (
+            with_media_override(saved_doc, model_ref, operation, draft_override)
+            if draft_override is not None
+            else saved_doc
+        )
+        return build_media_plan(
+            settings,
+            operation=operation,
+            model=model_ref,
+            params=payload.params,
+            learned_by_model=learned,
+            descriptors=descriptors,
+            cached_infos=cached_infos,
+            overrides_doc=effective_doc,
+            price_fn=pricer,
+        )
+
+    try:
+        return await asyncio.to_thread(build)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/admin/api/media/overrides/remove")
