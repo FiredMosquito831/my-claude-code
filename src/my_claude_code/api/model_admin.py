@@ -1807,6 +1807,8 @@ def _live_field(
     field.update(extra)
     if base.get("value") is not None and base.get("value") != value:
         field["also_stated"] = _statement(base)
+    elif "also_stated" in base:
+        field["also_stated"] = base["also_stated"]
     if "learned" in base:
         field["learned"] = base["learned"]
     return field
@@ -1828,11 +1830,28 @@ def _live_intrinsic(
 
 
 def _litellm_place_field(
-    field: Mapping[str, Any], value: Any, statement: LiteLLMStatement[Any]
+    field: Mapping[str, Any],
+    value: Any,
+    statement: LiteLLMStatement[Any],
+    *,
+    preserve_positive: bool = False,
 ) -> Mapping[str, Any]:
     """Place a LiteLLM exact/alias answer between tiers 3-4 and tiers 5-10."""
 
     existing = field.get("value")
+    if preserve_positive and existing is True and value is False:
+        # Never let a disagreeing LiteLLM False overwrite positive reasoning
+        # evidence or wipe its tier (which locks out with_openrouter_live).
+        beside = dict(field)
+        if "also_stated" not in beside:
+            beside["also_stated"] = {
+                "value": value,
+                "source": LITELLM_SOURCE,
+                "source_label": LITELLM_SOURCE_LABEL,
+                "tier": None,
+                "tier_label": statement.tier_label,
+            }
+        return beside
     if litellm_wins_field(existing, field.get("tier"), value):
         placed = _litellm_field(value, statement, LITELLM_NOTE)
         if existing is not None and existing != value:
@@ -1914,6 +1933,7 @@ def with_litellm_metadata(
                 placed_reasoning["can_reason"],
                 can_reason,
                 answer.capability_flags,
+                preserve_positive=True,
             )
         if answer.reasoning is not None:
             r_stmt = answer.reasoning

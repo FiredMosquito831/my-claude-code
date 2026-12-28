@@ -432,3 +432,55 @@ def test_iv24_isolation_holds_for_extended_litellm_fields() -> None:
     assert lp.litellm_model_facts(index, "mistral_vibe", "shared-mistral") is None
     assert lp.litellm_model_facts(index, "anthropic", "claude-x") is None
     assert litellm_metadata_sidecar(LiteLLMModel()) is None
+
+
+def test_na3_litellm_false_preserves_openrouter_exact_true_and_tier() -> None:
+    payload_in: dict[str, Any] = {
+        "reasoning": {
+            "can_reason": _sourced(
+                True, "models_dev", ResolutionTier.OPENROUTER_EXACT
+            ),
+        }
+    }
+    lite = lp.litellm_model_facts(
+        {
+            "vendor/model": {
+                "litellm_provider": "vendor",
+                "supports_reasoning": False,
+            }
+        },
+        "vendor",
+        "model",
+    )
+    assert lite is not None
+    after_lite = with_litellm_metadata(payload_in, lite)
+    can_reason = after_lite["reasoning"]["can_reason"]
+    assert can_reason["value"] is True
+    assert can_reason["tier"] == int(ResolutionTier.OPENROUTER_EXACT)
+    assert can_reason["also_stated"]["value"] is False
+    assert can_reason["also_stated"]["source"] == LITELLM_SOURCE
+
+    # Because tier was preserved, with_openrouter_live() is NOT locked out and
+    # still records LiteLLM's disagreeing False in also_stated.
+    live = LiveModel(
+        slugs=("vendor/model",),
+        match=LIVE_MATCH_EXACT,
+        own_list=False,
+        can_reason=True,
+    )
+    after_live = with_openrouter_live(after_lite, live)
+    live_can_reason = after_live["reasoning"]["can_reason"]
+    assert live_can_reason["value"] is True
+    assert live_can_reason["source"] == "openrouter_live"
+    assert live_can_reason["also_stated"]["value"] is False
+    assert live_can_reason["also_stated"]["source"] == LITELLM_SOURCE
+
+    # Missing (None) field is still filled normally by LiteLLM.
+    missing_payload: dict[str, Any] = {
+        "reasoning": {
+            "can_reason": _sourced(None, "unknown", None),
+        }
+    }
+    filled = with_litellm_metadata(missing_payload, lite)
+    assert filled["reasoning"]["can_reason"]["value"] is False
+    assert filled["reasoning"]["can_reason"]["source"] == LITELLM_SOURCE
