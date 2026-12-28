@@ -1598,16 +1598,6 @@ def _resolve_override_target(
     return prov, prov, descriptor
 
 
-def _pick_override_field(
-    data: Mapping[str, Any], camel: str, snake: str, default: Any = None
-) -> Any:
-    if camel in data:
-        return data[camel]
-    if snake in data:
-        return data[snake]
-    return default
-
-
 def _build_validated_override(
     *,
     provider_id: str,
@@ -1801,6 +1791,26 @@ async def set_media_override(
     }
 
 
+class MediaOverrideDraftPayload(BaseModel):
+    """Strictly typed draft override accepted by ``POST /admin/api/media/overrides/preview``."""
+
+    model_config = ConfigDict(populate_by_name=True, strict=True)
+
+    preferred_surface: str | None = Field(default=None, alias="preferredSurface")
+    pin_surface: bool = Field(default=False, alias="pinSurface")
+    surface: str | None = None
+    encoding: str | None = None
+    param_defaults: dict[str, Any] | None = Field(default=None, alias="paramDefaults")
+    unset_params: list[str] | None = Field(default=None, alias="unsetParams")
+    capability_overrides: dict[str, Any] | None = Field(
+        default=None, alias="capabilityOverrides"
+    )
+    force_params: dict[str, Any] | None = Field(default=None, alias="forceParams")
+    preferred_input_mode: str | None = Field(default=None, alias="preferredInputMode")
+    async_mode: str | None = Field(default=None, alias="asyncMode")
+    policy: dict[str, Any] | None = None
+
+
 class MediaOverridePreviewPayload(BaseModel):
     """Zero-network dry-run preview evaluating an optional unsaved draft override."""
 
@@ -1809,7 +1819,7 @@ class MediaOverridePreviewPayload(BaseModel):
     model_ref: str = Field(alias="modelRef")
     operation: str
     params: dict[str, Any] = Field(default_factory=dict)
-    override: dict[str, Any] | None = None
+    override: MediaOverrideDraftPayload | None = None
 
 
 @router.post("/admin/api/media/overrides/preview")
@@ -1835,32 +1845,22 @@ async def preview_media_override(
 
     draft_override: MediaOperationOverride | None = None
     if payload.override is not None:
-        raw_ov = payload.override
+        ov = payload.override
         draft_override = _build_validated_override(
             provider_id=provider_id,
             descriptor=descriptor,
             operation=operation,
-            preferred_surface=_pick_override_field(
-                raw_ov, "preferredSurface", "preferred_surface"
-            ),
-            pin_surface=bool(
-                _pick_override_field(raw_ov, "pinSurface", "pin_surface", False)
-            ),
-            surface=_pick_override_field(raw_ov, "surface", "surface"),
-            encoding=_pick_override_field(raw_ov, "encoding", "encoding"),
-            param_defaults=_pick_override_field(
-                raw_ov, "paramDefaults", "param_defaults"
-            ),
-            unset_params=_pick_override_field(raw_ov, "unsetParams", "unset_params"),
-            capability_overrides=_pick_override_field(
-                raw_ov, "capabilityOverrides", "capability_overrides"
-            ),
-            force_params=_pick_override_field(raw_ov, "forceParams", "force_params"),
-            preferred_input_mode=_pick_override_field(
-                raw_ov, "preferredInputMode", "preferred_input_mode"
-            ),
-            async_mode=_pick_override_field(raw_ov, "asyncMode", "async_mode"),
-            policy=_pick_override_field(raw_ov, "policy", "policy"),
+            preferred_surface=ov.preferred_surface,
+            pin_surface=ov.pin_surface,
+            surface=ov.surface,
+            encoding=ov.encoding,
+            param_defaults=ov.param_defaults,
+            unset_params=ov.unset_params,
+            capability_overrides=ov.capability_overrides,
+            force_params=ov.force_params,
+            preferred_input_mode=ov.preferred_input_mode,
+            async_mode=ov.async_mode,
+            policy=ov.policy,
         )
 
     learned = services.admin.learned_facts_by_model()

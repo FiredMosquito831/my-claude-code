@@ -195,3 +195,74 @@ def test_admin_media_models_includes_honest_pricing_badge(
     assert "$0.00" not in pricing["label"]
     assert pricing["rate_usd"] is None
     assert json.dumps(pricing)
+
+
+@pytest.mark.parametrize(
+    "bad_override",
+    [
+        {"preferredSurface": 123},
+        {"surface": 789},
+        {"encoding": 456},
+        {"pinSurface": "yes"},
+        {"paramDefaults": "bad"},
+        {"forceParams": [1, 2]},
+        {"unsetParams": "size"},
+        {"capabilityOverrides": "bad"},
+        {"preferredInputMode": 42},
+        {"asyncMode": True},
+        {"policy": [1, 2]},
+    ],
+)
+def test_preview_rejects_malformed_override_field_types_with_4xx(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bad_override: dict[str, object],
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+    _forbid_outbound_http(monkeypatch)
+    client = TestClient(
+        create_test_app(settings),
+        client=("127.0.0.1", 50000),
+        raise_server_exceptions=False,
+    )
+
+    resp = client.post(
+        "/admin/api/media/overrides/preview",
+        json={
+            "modelRef": GEMINI_IMAGE,
+            "operation": "image_generate",
+            "override": bad_override,
+        },
+    )
+    assert resp.status_code in (400, 422), (bad_override, resp.status_code, resp.text)
+
+
+def test_preview_accepts_snake_case_draft_override_fields(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+    _forbid_outbound_http(monkeypatch)
+    client = _local_client(settings)
+
+    resp = client.post(
+        "/admin/api/media/overrides/preview",
+        json={
+            "modelRef": GEMINI_IMAGE,
+            "operation": "image_generate",
+            "params": {"prompt": "hi", "size": "1024x1024"},
+            "override": {
+                "preferred_surface": "gemini_generate_content_image",
+                "pin_surface": True,
+                "param_defaults": {"aspect_ratio": "1:1"},
+                "force_params": {"quality": "high"},
+                "unset_params": ["size"],
+                "policy": {"allow_paid": True},
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["surface"] == "gemini_generate_content_image"
+    assert "size" not in body["translated_params"]
+    assert body["translated_params"]["aspect_ratio"] == "1:1"
+    assert body["translated_params"]["quality"] == "high"
