@@ -1590,6 +1590,56 @@ def test_responses_builder_without_override_keeps_medium_byte_identical() -> Non
         assert body["reasoning"] == {"effort": "medium", "summary": "auto"}
 
 
+def test_f_rf1_suppressed_default_omits_reasoning_block_on_responses_doors() -> None:
+    """When gating suppresses reasoning to DEFAULT, omit reasoning instead of emitting medium."""
+    from my_claude_code.core.wire_capture import set_reasoning_suppressed
+    from my_claude_code.providers.openai_responses.conversion import (
+        build_responses_passthrough_body,
+        build_responses_request_body,
+    )
+
+    req_with_envelope = _reasoning_request().model_copy(
+        update={
+            "responses_envelope": {
+                "input": [{"role": "user", "content": "hi"}],
+                "reasoning": {"effort": "medium", "summary": "auto"},
+            }
+        }
+    )
+
+    set_reasoning_suppressed(True)
+    try:
+        responses_body = build_responses_request_body(
+            _reasoning_request(), reasoning=DEFAULT_REASONING_POLICY
+        )
+        passthrough_body = build_responses_passthrough_body(
+            req_with_envelope, reasoning=DEFAULT_REASONING_POLICY
+        )
+        oauth_body = build_chatgpt_oauth_request_body(
+            _reasoning_request(), reasoning=DEFAULT_REASONING_POLICY
+        )
+        # Explicit ON with effort still emits effort even if context flag were set.
+        explicit_body = build_responses_request_body(
+            _reasoning_request(),
+            reasoning=ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
+        )
+    finally:
+        set_reasoning_suppressed(False)
+
+    assert "reasoning" not in responses_body
+    assert "include" not in responses_body
+    assert "reasoning" not in passthrough_body
+    assert "reasoning" not in oauth_body
+    assert "include" not in oauth_body
+    assert explicit_body["reasoning"] == {"effort": "high", "summary": "auto"}
+
+    # Unrestricted historical DEFAULT stays 100% preserved.
+    unrestricted = build_responses_request_body(
+        _reasoning_request(), reasoning=DEFAULT_REASONING_POLICY
+    )
+    assert unrestricted["reasoning"] == {"effort": "medium", "summary": "auto"}
+
+
 @pytest.mark.asyncio
 async def test_provider_adaptive_and_unspecified_on_use_top_rung_and_clamp_via_capability_and_recovery(
     monkeypatch: pytest.MonkeyPatch,

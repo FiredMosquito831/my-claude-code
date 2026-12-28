@@ -621,7 +621,7 @@ def extract_openrouter_model_infos(
         supported_parameter_names = (
             {param for param in supported_parameters if isinstance(param, str)}
             if _is_sequence(supported_parameters)
-            else set()
+            else None
         )
         model_infos.add(
             _openrouter_dialect_model_info(
@@ -727,7 +727,7 @@ def _openrouter_dialect_model_info(
     item: Any,
     *,
     model_id: str,
-    supported_parameter_names: set[str],
+    supported_parameter_names: set[str] | None,
     read_vision: bool,
     published_row: str | None = None,
 ) -> _ProviderModelInfo:
@@ -747,9 +747,14 @@ def _openrouter_dialect_model_info(
     its own stored file and passes none.
     """
     top_provider = _field(item, "top_provider")
+    supports_thinking = (
+        ("reasoning" in supported_parameter_names)
+        if supported_parameter_names is not None
+        else None
+    )
     record = _ProviderModelInfo(
         model_id=model_id,
-        supports_thinking="reasoning" in supported_parameter_names,
+        supports_thinking=supports_thinking,
         supports_vision=_openrouter_accepts_images(item) if read_vision else None,
         # ``top_provider.context_length`` is the routed deployment's own window
         # and is the more specific of the two; the top-level value is the
@@ -761,11 +766,15 @@ def _openrouter_dialect_model_info(
         max_output_tokens=_positive_int_or_none(
             _field(top_provider, "max_completion_tokens")
         ),
-        supported_parameters=frozenset(supported_parameter_names),
+        supported_parameters=(
+            frozenset(supported_parameter_names)
+            if supported_parameter_names is not None
+            else None
+        ),
         default_parameters=_default_parameters(_field(item, "default_parameters")),
         reasoning_capability=_openrouter_reasoning(
             _field(item, "reasoning"),
-            supports_thinking="reasoning" in supported_parameter_names,
+            supports_thinking=supports_thinking,
             supported_parameter_names=supported_parameter_names,
         ),
         # No ``listing_date``: this dialect's ``created`` is the day OpenRouter
@@ -810,7 +819,7 @@ def _default_parameters(value: Any) -> ModelDefaultParameters | None:
 def _openrouter_reasoning(
     reasoning: Any,
     *,
-    supports_thinking: bool,
+    supports_thinking: bool | None,
     supported_parameter_names: set[str] | None = None,
 ) -> ModelReasoningCapability | None:
     """Map a gateway ``reasoning`` block onto the neutral capability record.
@@ -1115,6 +1124,9 @@ _REASONING_EFFORT_LIST_FIELDS: tuple[str, ...] = ("effort_levels", "supported_ef
 #: the gateway parses a reasoning control -- the same two names
 #: ``_reasoning_from_supported_parameters`` reads for the OpenRouter dialect.
 _REASONING_PARAMETERS = frozenset({"reasoning", "reasoning_effort"})
+#: Broader control-parameter set used strictly to detect contradictions against
+#: a negative capability boolean (R-02).
+_CONFLICT_REASONING_PARAMETERS = _REASONING_PARAMETERS | {"include_reasoning"}
 
 # -- 7.85.0: what the row says beside its numbers, for the Models page only --
 #
@@ -1424,24 +1436,49 @@ def _finite(price: float) -> float | None:
     return price if math.isfinite(price) else None
 
 
+def _has_non_empty_think_efforts(item: Any) -> bool:
+    think_efforts = _field(item, "think_efforts")
+    if not isinstance(think_efforts, Mapping):
+        return False
+    valid_efforts = think_efforts.get("valid_efforts")
+    return _is_sequence(valid_efforts) and len(valid_efforts) > 0
+
+
 def _declared_reasoning(item: Any) -> bool | None:
+    has_reasoning_object = _reasoning_object_reasons(_field(item, "reasoning"))
+    options = _field(item, "reasoning_options")
+    has_reasoning_options = _is_sequence(options) and len(options) > 0
+    parameters = published_parameters_from_row(item)
+    has_reasoning_parameters = bool(
+        parameters is not None and parameters & _REASONING_PARAMETERS
+    )
+    has_positive_control = (
+        has_reasoning_object
+        or has_reasoning_options
+        or has_reasoning_parameters
+        or _has_non_empty_think_efforts(item)
+        or bool(parameters is not None and parameters & _CONFLICT_REASONING_PARAMETERS)
+    )
     stated = _first_stated(item, _REASONING_BOOLEAN_PATHS, _boolean)
     if stated is not None:
+        if stated is False and has_positive_control:
+            # Contradictory negative flag alongside an explicit positive
+            # reasoning control: treat as unknown (None) so downstream gating
+            # never suppresses requested reasoning (R-02).
+            return None
         return stated
     words = _capability_words(item)
     if words is not None:
         if words & _NON_REASONING_WORDS:
-            return False
+            return None if has_positive_control else False
         if words & _REASONING_WORDS:
             return True
-    if _reasoning_object_reasons(_field(item, "reasoning")):
+    if has_reasoning_object:
         return True
-    options = _field(item, "reasoning_options")
-    if _is_sequence(options) and len(options) > 0:
+    if has_reasoning_options:
         # Vercel's ``reasoning_options``: one entry per control the model takes.
         return True
-    parameters = published_parameters_from_row(item)
-    if parameters is not None and parameters & _REASONING_PARAMETERS:
+    if has_reasoning_parameters:
         return True
     return None
 

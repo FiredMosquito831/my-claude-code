@@ -48,7 +48,10 @@ from my_claude_code.core.reasoning import (
     ReasoningControl,
     ReasoningPolicy,
 )
-from my_claude_code.core.wire_capture import record_reasoning_adaptation
+from my_claude_code.core.wire_capture import (
+    reasoning_suppressed,
+    record_reasoning_adaptation,
+)
 
 from .tool_schema_dialect import (
     RESPONSES_TOOL_SCHEMA_DIALECT,
@@ -765,6 +768,15 @@ def _reasoning_block(
     """
     adaptive_mode = configured_reasoning_adaptive()
     if policy.control is ReasoningControl.OFF:
+        return None
+    if (
+        policy.control is ReasoningControl.DEFAULT
+        and policy.effort is None
+        and reasoning_suppressed()
+    ):
+        # Gating suppressed/dropped reasoning to provider_default(); omit the
+        # block instead of fabricating an artificial medium effort (F-RF1).
+        # Unrestricted historical DEFAULT keeps medium unchanged.
         return None
     if policy.effort is not None:
         effort = policy.effort.value

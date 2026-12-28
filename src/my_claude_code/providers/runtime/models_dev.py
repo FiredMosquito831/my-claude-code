@@ -18,6 +18,7 @@ import contextlib
 import copy
 import json
 import os
+import re
 import sys
 import threading
 import uuid
@@ -28,6 +29,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from loguru import logger
@@ -350,6 +352,8 @@ def _forget_derived_caches(cache_path: Path, index: object) -> None:
         _raw_index_ids_cache.pop(cache_path, None)
     with _api_hosts_lock:
         _api_hosts_cache.pop(cache_path, None)
+    with _api_endpoints_lock:
+        _api_endpoints_cache.pop(cache_path, None)
     with _output_limit_index_lock:
         _output_limit_index_cache.pop(cache_path, None)
     with _rows_index_lock:
@@ -442,6 +446,8 @@ def reset_models_dev_payload_cache() -> None:
         _payload_sizes.clear()
     with _api_hosts_lock:
         _api_hosts_cache.clear()
+    with _api_endpoints_lock:
+        _api_endpoints_cache.clear()
     with _reasoning_index_lock:
         _reasoning_index_cache.clear()
     with _cross_provider_index_lock:
@@ -555,15 +561,18 @@ def _custom_models_dev_entry_hints(
     return (entry.base_url, entry.models_dev_bucket)
 
 
-def _unambiguous_bucket_for_host_in_index(
-    index: Mapping[str, Any], host: str
+def _unambiguous_bucket_for_endpoint_in_index(
+    index: Mapping[str, Any], base_url: str
 ) -> str | None:
-    """Return the sole bucket claiming ``host`` in ``index``, else ``None``."""
+    """Return the sole bucket matching canonical endpoint ``base_url``, else ``None``.
 
-    wanted = _normalise_api_host(host)
-    if wanted.startswith("www."):
-        wanted = wanted[len("www.") :]
-    if not wanted:
+    Requires exact ``(scheme, host, effective_port, normalized_path)`` equality
+    so a custom provider sharing a hostname on a different port or API base path
+    never auto-binds to another provider's bucket (R-01 / N-A2).
+    """
+
+    wanted = _normalise_api_endpoint(base_url)
+    if wanted is None:
         return None
     claimants: list[str] = []
     for bucket_id, bucket in index.items():
@@ -572,7 +581,7 @@ def _unambiguous_bucket_for_host_in_index(
         api = bucket.get("api")
         if not isinstance(api, str):
             continue
-        if _normalise_api_host(api) == wanted:
+        if _normalise_api_endpoint(api) == wanted:
             claimants.append(bucket_id)
             if len(claimants) > 1:
                 return None
@@ -595,9 +604,11 @@ def resolve_custom_catalog_bucket(
 
     1. Explicit ``explicit_models_dev_bucket`` wins if set and valid.
     2. Otherwise resolves ``base_url`` through
-       :func:`models_dev_provider_for_host` ONLY when exactly one models.dev
-       bucket claims that host (``len(claimants) == 1``). Ambiguous shared hosts
-       (e.g. ``opencode.ai``, ``api.mistral.ai``) return ``None`` (IV.24).
+       :func:`models_dev_provider_for_endpoint` ONLY when its canonical
+       ``(scheme, host, effective_port, normalized_path)`` matches exactly one
+       models.dev bucket (``len(claimants) == 1``). Host-only matches on a
+       different scheme/port/path and ambiguous shared endpoints return ``None``
+       (R-01 / N-A2 / IV.24).
     """
 
     del provider_id, explicit_litellm_provider
@@ -612,7 +623,7 @@ def resolve_custom_catalog_bucket(
             return cleaned
     if not isinstance(base_url, str) or not base_url.strip():
         return None
-    matched = models_dev_provider_for_host(base_url, path=path)
+    matched = models_dev_provider_for_endpoint(base_url, path=path)
     return matched[0] if matched is not None else None
 
 
@@ -863,7 +874,7 @@ def models_dev_bucket_id(
                 else None
             )
         if base_url is not None:
-            return _unambiguous_bucket_for_host_in_index(index, base_url)
+            return _unambiguous_bucket_for_endpoint_in_index(index, base_url)
     return None
 
 
@@ -932,6 +943,8 @@ def write_models_dev_cache(
     temp_path.replace(cache_path)
     with _api_hosts_lock:
         _api_hosts_cache.pop(cache_path, None)
+    with _api_endpoints_lock:
+        _api_endpoints_cache.pop(cache_path, None)
     return cache_path
 
 
@@ -1107,6 +1120,8 @@ def _touch_models_dev_cache(cache_path: Path) -> bool:
         return False
     with _api_hosts_lock:
         _api_hosts_cache.pop(cache_path, None)
+    with _api_endpoints_lock:
+        _api_endpoints_cache.pop(cache_path, None)
     return True
 
 
@@ -2669,6 +2684,117 @@ _api_hosts_lock = threading.Lock()
 #: ``(mtime, {host: frozenset(models.dev provider id)})`` per cache path.
 _api_hosts_cache: dict[Path, tuple[float, dict[str, frozenset[str]]]] = {}
 
+_api_endpoints_lock = threading.Lock()
+#: ``(mtime, {(scheme, host, port, path): frozenset(models.dev provider id)})``.
+_api_endpoints_cache: dict[
+    Path, tuple[float, dict[tuple[str, str, int, str], frozenset[str]]]
+] = {}
+
+
+def _normalise_api_endpoint(url: str) -> tuple[str, str, int, str] | None:
+    """Return canonical ``(scheme, host, effective_port, path)`` or ``None``.
+
+    Rejects URL templates (``$`` / ``{``), whitespace, missing scheme or host,
+    userinfo (``user:pass@host``), invalid/unknown ports, query strings,
+    fragments, and dotless local aliases. Normalizes scheme and hostname to
+    lowercase, resolves default ports (``80`` for ``http``, ``443`` for
+    ``https``), collapses redundant slashes in the path, and strips trailing
+    slashes so ``""`` and ``"/"`` are equal while ``"/v1"`` and ``"/other/v1"``
+    remain distinct endpoints (R-01 / N-A2).
+    """
+
+    text = url.strip()
+    if not text or "$" in text or "{" in text or any(ch.isspace() for ch in text):
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    try:
+        explicit_port = parsed.port
+    except ValueError:
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    host = hostname.rstrip(".").lower()
+    if "." not in host:
+        return None
+    effective_port = (
+        explicit_port
+        if explicit_port is not None
+        else (80 if scheme == "http" else 443)
+    )
+    norm_path = re.sub(r"/+", "/", parsed.path or "").rstrip("/")
+    return (scheme, host, effective_port, norm_path)
+
+
+def _build_api_endpoint_index(
+    index: Mapping[str, Any],
+) -> dict[tuple[str, str, int, str], frozenset[str]]:
+    """``{canonical endpoint: {models.dev provider ids}}``."""
+
+    built: dict[tuple[str, str, int, str], set[str]] = {}
+    for provider_id, bucket in index.items():
+        if not isinstance(provider_id, str) or not isinstance(bucket, Mapping):
+            continue
+        api = bucket.get("api")
+        if not isinstance(api, str):
+            continue
+        endpoint = _normalise_api_endpoint(api)
+        if endpoint is None:
+            continue
+        built.setdefault(endpoint, set()).add(provider_id)
+    return {endpoint: frozenset(ids) for endpoint, ids in built.items()}
+
+
+def models_dev_api_endpoints(
+    path: Path | None = None,
+) -> Mapping[tuple[str, str, int, str], frozenset[str]]:
+    """Every canonical ``api`` endpoint models.dev knows and its claimants."""
+
+    cache_path = path if path is not None else models_dev_cache_path()
+    mtime = _cache_mtime(cache_path)
+    if mtime is None:
+        return {}
+    with _api_endpoints_lock:
+        cached = _api_endpoints_cache.get(cache_path)
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
+    cache = read_models_dev_cache(cache_path)
+    built = _build_api_endpoint_index(cache.index) if cache is not None else {}
+    with _api_endpoints_lock:
+        _api_endpoints_cache.pop(cache_path, None)
+        _api_endpoints_cache[cache_path] = (mtime, built)
+        _trim_path_cache_locked(_api_endpoints_cache)
+    return built
+
+
+def models_dev_provider_for_endpoint(
+    base_url: str, path: Path | None = None
+) -> tuple[str, frozenset[str]] | None:
+    """Which models.dev provider owns canonical endpoint ``base_url``, or ``None``.
+
+    Returns ``(provider_id, claimants)`` only when canonical
+    ``(scheme, host, effective_port, normalized_path)`` matches exactly one
+    bucket. Different scheme, port, or API base path returns ``None``.
+    """
+
+    wanted = _normalise_api_endpoint(base_url)
+    if wanted is None:
+        return None
+    claimants = models_dev_api_endpoints(path).get(wanted)
+    if claimants is None:
+        return None
+    return (next(iter(claimants)), claimants) if len(claimants) == 1 else None
+
 
 def _normalise_api_host(url: str) -> str:
     """The bare lower-case host of one ``api`` value, or ``""``.
@@ -2736,6 +2862,8 @@ def models_dev_api_hosts(path: Path | None = None) -> Mapping[str, frozenset[str
     built = _build_api_host_index(cache.index) if cache is not None else {}
     with _api_hosts_lock:
         _api_hosts_cache.pop(cache_path, None)
+    with _api_endpoints_lock:
+        _api_endpoints_cache.pop(cache_path, None)
         _api_hosts_cache[cache_path] = (mtime, built)
         _trim_path_cache_locked(_api_hosts_cache)
     return built

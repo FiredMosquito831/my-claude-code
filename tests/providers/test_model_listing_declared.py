@@ -691,3 +691,66 @@ def test_mode_task_pipeline_tag_and_supported_generation_methods_are_read() -> N
     assert declared_from_row(
         {"id": "e", "supportedGenerationMethods": ["generateContent", "predict"]}
     ) == ProviderModelDeclaration(endpoints=("generatecontent",))
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {
+            "id": "c1",
+            "supports_thinking": False,
+            "supported_parameters": ["reasoning_effort"],
+        },
+        {
+            "id": "c2",
+            "thinking": False,
+            "supported_parameters": ["reasoning"],
+        },
+        {
+            "id": "c3",
+            "capabilities": {"reasoning": {"supported": False}},
+            "supported_parameters": ["include_reasoning"],
+        },
+        {
+            "id": "c4",
+            "think_efforts": {"support": False, "valid_efforts": ["low", "high"]},
+        },
+        {
+            "id": "c5",
+            "thinking": False,
+            "reasoning": {"effort_levels": ["low", "high"]},
+        },
+        {
+            "id": "c6",
+            "supports_thinking": False,
+            "reasoning_options": [{"type": "effort", "values": ["low", "high"]}],
+        },
+    ],
+)
+def test_r02_contradictory_negative_flag_with_positive_control_returns_none(
+    row: dict[str, Any],
+) -> None:
+    (info,) = extract_openai_model_infos({"data": [row]}, provider_name="CUSTOM")
+    assert info.supports_thinking is None
+    if "supported_parameters" in row:
+        assert info.supported_parameters == frozenset(row["supported_parameters"])
+
+
+def test_r02_uncontradicted_reasoning_flags_are_preserved() -> None:
+    rows = [
+        {"id": "neg-only", "supports_thinking": False},
+        {"id": "neg-think", "thinking": False},
+        {"id": "neg-cap", "capabilities": {"reasoning": {"supported": False}}},
+        {"id": "neg-te", "think_efforts": {"support": False, "valid_efforts": []}},
+        {"id": "pos-only", "supports_thinking": True},
+        {"id": "pos-param", "supported_parameters": ["reasoning_effort"]},
+        {"id": "absent"},
+    ]
+    infos = _by_id(extract_openai_model_infos({"data": rows}, provider_name="CUSTOM"))
+    assert infos["neg-only"].supports_thinking is False
+    assert infos["neg-think"].supports_thinking is False
+    assert infos["neg-cap"].supports_thinking is False
+    assert infos["neg-te"].supports_thinking is False
+    assert infos["pos-only"].supports_thinking is True
+    assert infos["pos-param"].supports_thinking is True
+    assert infos["absent"].supports_thinking is None
