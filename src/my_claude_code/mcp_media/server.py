@@ -584,6 +584,12 @@ def _check_save_target(
                 f"({describe_folder(resolved_folder)}). Allowed: out_dir, cwd, "
                 "OS temp dir, or MCC_MCP_ALLOWED_OUTPUT_DIRS."
             )
+        folder_reason = _sensitive_input_reason(state, resolved_folder)
+        if folder_reason is not None:
+            raise ToolFailure(
+                f"Refusing to save to save_to: path is in a protected secret/config "
+                f"location ({folder_reason})."
+            )
         if asked is not None:
             resolved_file = (resolved_folder / asked).resolve()
             if not any(_is_under(resolved_file, root) for root in allowed_roots):
@@ -591,6 +597,12 @@ def _check_save_target(
                     f"Refusing to save outside allowed output directories "
                     f"({describe_folder(resolved_file)}). Allowed: out_dir, cwd, "
                     "OS temp dir, or MCC_MCP_ALLOWED_OUTPUT_DIRS."
+                )
+            file_reason = _sensitive_input_reason(state, resolved_file)
+            if file_reason is not None:
+                raise ToolFailure(
+                    f"Refusing to save to save_to: path is in a protected secret/config "
+                    f"location ({file_reason})."
                 )
         return resolved_folder, asked
     return folder, asked

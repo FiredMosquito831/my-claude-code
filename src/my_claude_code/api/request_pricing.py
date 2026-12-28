@@ -40,6 +40,7 @@ from my_claude_code.application.media_cost import (
     MediaRateCard,
     MediaUsage,
     resolve_media_cost,
+    split_models_dev_media_cards,
 )
 from my_claude_code.core.model_ids import ResolutionTier
 from my_claude_code.core.request_log import CostBackfillPricer
@@ -54,6 +55,7 @@ from my_claude_code.providers.runtime.models_dev import (
 )
 from my_claude_code.providers.runtime.openrouter_catalogue import (
     listed_write_1h_per_million,
+    openrouter_live_is_confirmed_free,
     openrouter_live_media_card,
     openrouter_live_write_1h_price,
 )
@@ -473,29 +475,6 @@ def backfill_pricer(*, litellm_enabled: bool) -> CostBackfillPricer | None:
     return price
 
 
-def _audio_rates(
-    resolved: Mapping[str, tuple[float | None, ResolutionTier | None]],
-) -> tuple[dict[str, float], dict[str, float]]:
-    """Split the two audio-token rates the way the token rates are split.
-
-    A rate resolved on this provider's own bucket (or the curated reference)
-    belongs to the ``models_dev`` rung and is inherited by the vote rung below
-    it; a voted rate belongs to the vote rung only. Per million -> per token,
-    the same division the token rates get.
-    """
-    exact: dict[str, float] = {}
-    approximate: dict[str, float] = {}
-    for field in ("input_audio_price", "output_audio_price"):
-        value, tier = resolved.get(field, (None, None))
-        if value is None or tier is None:
-            continue
-        rate = value / _PER_MILLION
-        approximate[field] = rate
-        if not tier.is_approximate:
-            exact[field] = rate
-    return exact, approximate
-
-
 def media_rate_cards(
     provider_id: str | None,
     model_id: str | None,
@@ -518,19 +497,10 @@ def media_rate_cards(
         audio = model_audio_prices_tiered(provider_id, model_id)
     except Exception:
         prices, audio = {}, {}
-    exact, approximate = _cards_from_models_dev(prices)
-    audio_exact, audio_approximate = _audio_rates(audio)
+    exact, approximate = split_models_dev_media_cards(prices, audio)
     cards: list[MediaRateCard] = []
     if exact is not None:
-        cards.append(
-            MediaRateCard(
-                source=SOURCE_MODELS_DEV,
-                tokens=exact,
-                input_audio_price=audio_exact.get("input_audio_price"),
-                output_audio_price=audio_exact.get("output_audio_price"),
-                tier_label=exact.tier_label,
-            )
-        )
+        cards.append(exact)
     if litellm_enabled:
         try:
             litellm = litellm_media_card(provider_id, model_id)
@@ -546,15 +516,7 @@ def media_rate_cards(
         if live is not None:
             cards.append(live)
     if approximate is not None:
-        cards.append(
-            MediaRateCard(
-                source=SOURCE_CROSS_PROVIDER,
-                tokens=approximate,
-                input_audio_price=audio_approximate.get("input_audio_price"),
-                output_audio_price=audio_approximate.get("output_audio_price"),
-                tier_label=approximate.tier_label,
-            )
-        )
+        cards.append(approximate)
     return tuple(cards)
 
 
@@ -594,6 +556,7 @@ __all__ = [
     "RequestPrice",
     "backfill_pricer",
     "media_rate_cards",
+    "openrouter_live_is_confirmed_free",
     "openrouter_live_write_1h_rate",
     "price_media",
     "price_request",

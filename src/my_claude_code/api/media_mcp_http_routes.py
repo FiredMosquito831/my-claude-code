@@ -143,7 +143,11 @@ from .mcp_http_protocol import (
     wants_sse_stream,
 )
 from .media_capture import MediaCapture, MediaOutputs, media_pricing
-from .media_catalog_routes import OPERATION_ENDPOINTS, _make_plan_pricer
+from .media_catalog_routes import (
+    OPERATION_ENDPOINTS,
+    _make_plan_pricer,
+    _make_policy_pricer,
+)
 from .media_routes import (
     _check_upload_sizes,
     _collect_audio_voices,
@@ -1495,6 +1499,7 @@ async def _handle_free_tool(
         descriptors = get_provider_registry().all_descriptors()
         overrides = current_media_overrides()
         pricer = _make_plan_pricer(settings)
+        policy_pricer = _make_policy_pricer(settings)
         try:
             plan = await asyncio.to_thread(
                 build_media_plan,
@@ -1508,6 +1513,7 @@ async def _handle_free_tool(
                 cached_infos=cached_infos,
                 overrides_doc=overrides,
                 price_fn=pricer,
+                policy_price_fn=policy_pricer,
             )
         except ValueError as exc:
             raise _HttpToolError(str(exc)) from exc

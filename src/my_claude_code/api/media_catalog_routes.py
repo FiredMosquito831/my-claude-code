@@ -41,6 +41,7 @@ from my_claude_code.core.openai_common.errors import openai_error_payload
 
 from .admin_media_routes import (
     make_plan_pricer,
+    make_policy_pricer,
     media_request_catalogue,
     request_schema_inputs,
 )
@@ -120,6 +121,10 @@ def _make_plan_pricer(settings: Settings):
     return make_plan_pricer(settings)
 
 
+def _make_policy_pricer(settings: Settings):
+    return make_policy_pricer(settings)
+
+
 @router.api_route(MEDIA_PLAN_ENDPOINT, methods=["HEAD", "OPTIONS"])
 async def probe_media_plan(_auth=Depends(require_proxy_auth)):
     return Response(status_code=204, headers={"Allow": "POST, HEAD, OPTIONS"})
@@ -189,6 +194,7 @@ async def plan_media_request(
     descriptors = get_provider_registry().all_descriptors()
     overrides = current_media_overrides()
     pricer = _make_plan_pricer(settings)
+    policy_pricer = _make_policy_pricer(settings)
 
     def build() -> dict[str, Any]:
         return build_media_plan(
@@ -202,6 +208,7 @@ async def plan_media_request(
             cached_infos=cached_infos,
             overrides_doc=overrides,
             price_fn=pricer,
+            policy_price_fn=policy_pricer,
         )
 
     try:

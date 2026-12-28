@@ -70,6 +70,7 @@ from my_claude_code.application.openrouter_live import (
     LIVE_SOURCE,
     LiveCatalogue,
     LiveModel,
+    is_openrouter_confirmed_free,
 )
 from my_claude_code.config.paths import config_dir_path
 from my_claude_code.config.provider_catalog import (
@@ -506,6 +507,30 @@ def openrouter_live_enabled(settings: Settings) -> bool:
     """Whether the operator has the rung on (``MODEL_METADATA_OPENROUTER_LIVE``)."""
 
     return bool(getattr(settings, "model_metadata_openrouter_live", False))
+
+
+def openrouter_live_is_confirmed_free(
+    provider_id: str | None,
+    model_id: str | None,
+    *,
+    settings: Settings | None,
+) -> bool:
+    """Whether OpenRouter's live catalogue confirms ``(provider_id, model_id)`` is free."""
+
+    if (
+        settings is None
+        or not provider_id
+        or not model_id
+        or provider_id != OPENROUTER_PROVIDER_ID
+        or not openrouter_live_enabled(settings)
+    ):
+        return False
+    try:
+        live = openrouter_live_catalogue(settings)
+        entry = None if live is None else live(provider_id, model_id)
+    except Exception:
+        return False
+    return is_openrouter_confirmed_free(entry, model_id)
 
 
 def openrouter_live_catalogue(

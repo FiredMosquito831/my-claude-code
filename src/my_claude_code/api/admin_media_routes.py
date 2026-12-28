@@ -43,7 +43,7 @@ from my_claude_code.api.model_admin import (
     model_kind_payload,
     models_dev_entry_lookup,
 )
-from my_claude_code.application.cost import MODE_AUTO
+from my_claude_code.application.cost import MODE_AUTO, MODE_REPORTED_ONLY
 from my_claude_code.application.litellm_model_map import LiteLLMCatalogue
 from my_claude_code.application.media.capabilities import (
     MediaCapabilityInputs,
@@ -57,7 +57,11 @@ from my_claude_code.application.media.endpoint_ladder import (
     resolve_media_endpoint_ladder,
 )
 from my_claude_code.application.media.executor import media_route_health_registry
-from my_claude_code.application.media.planner import build_media_plan
+from my_claude_code.application.media.planner import (
+    build_media_plan,
+    evaluate_media_policy_cost,
+    precall_media_usage,
+)
 from my_claude_code.application.media.rails import rail_refs
 from my_claude_code.application.media.request import (
     OPERATION_RAILS,
@@ -75,9 +79,6 @@ from my_claude_code.application.media.schemas import (
 from my_claude_code.application.media_cost import (
     MediaRateCard,
     MediaUsage,
-    normalize_image_tier,
-    normalize_video_resolution_tier,
-    resolve_media_cost,
 )
 from my_claude_code.application.model_kinds import (
     KindWordsLookup,
@@ -157,7 +158,7 @@ from .admin_proxy_routes import _value_state
 from .admin_routes import require_loopback_admin
 from .dependencies import get_services, get_settings
 from .ports import ApiServices
-from .request_pricing import media_rate_cards
+from .request_pricing import media_rate_cards, openrouter_live_is_confirmed_free
 
 router = APIRouter()
 
@@ -767,27 +768,46 @@ _PRICE_SOURCE_LABELS: Mapping[str, str] = {
 }
 
 
-def _first_card_rate(
+_PREFERRED_TIER_NAMES: tuple[str, ...] = ("standard", "default")
+
+
+def _select_tiered_rate(
+    mapping: Mapping[str, float] | None,
+    unit: str,
+) -> tuple[float | None, str | None, float | None, float | None]:
+    """Select default/standard tier (or lowest positive rate) with min/max range."""
+
+    if not mapping:
+        return None, None, None, None
+    positives = [
+        (tier, rate)
+        for tier, raw in mapping.items()
+        if (rate := _positive_rate(raw)) is not None
+    ]
+    if not positives:
+        return None, None, None, None
+    positives.sort(key=lambda pair: (pair[1], pair[0]))
+    chosen_tier, chosen_rate = positives[0]
+    for preferred in _PREFERRED_TIER_NAMES:
+        for tier, rate in positives:
+            if tier.strip().casefold() == preferred:
+                chosen_tier, chosen_rate = tier, rate
+                break
+        else:
+            continue
+        break
+    min_rate = positives[0][1]
+    max_rate = max(rate for _tier, rate in positives)
+    return chosen_rate, f"{unit} ({chosen_tier})", min_rate, max_rate
+
+
+def _first_card_rate_with_range(
     card: MediaRateCard,
     operations: Sequence[str],
-) -> tuple[float | None, str | None]:
-    """Pick the most honest published positive rate from one MediaRateCard."""
+) -> tuple[float | None, str | None, float | None, float | None]:
+    """Pick an op-scoped positive rate (plus optional tier min/max range)."""
 
-    def _from_mapping(mapping: Mapping[str, float] | None, unit: str):
-        if not mapping:
-            return None, None
-        positives = [
-            (tier, rate)
-            for tier, raw in sorted(mapping.items())
-            if (rate := _positive_rate(raw)) is not None
-        ]
-        if not positives:
-            return None, None
-        if len(positives) == 1:
-            return positives[0][1], f"{unit} ({positives[0][0]})"
-        return positives[0][1], f"{unit} ({positives[0][0]}+)"
-
-    candidates: list[tuple[float | None, str]] = []
+    candidates: list[tuple[float | None, str | None, float | None, float | None]] = []
     op_set = set(operations)
     if op_set & {
         MEDIA_OPERATION_IMAGE_GENERATE,
@@ -796,85 +816,106 @@ def _first_card_rate(
     }:
         candidates.extend(
             [
-                (_positive_rate(card.per_image), "image"),
-                (*_from_mapping(card.per_image_by_tier, "image"),),
-                (_positive_rate(card.per_pixel), "pixel"),
-                (_positive_rate(card.per_input_image), "input image"),
+                (_positive_rate(card.per_image), "image", None, None),
+                _select_tiered_rate(card.per_image_by_tier, "image"),
+                (_positive_rate(card.per_pixel), "pixel", None, None),
+                (_positive_rate(card.per_input_image), "input image", None, None),
             ]
         )
     if op_set & {MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT}:
         candidates.extend(
             [
-                (_positive_rate(card.per_output_video_second), "second"),
-                (_positive_rate(card.per_output_second), "second"),
-                (*_from_mapping(card.per_second_by_tier, "second"),),
-                (_positive_rate(card.per_video), "video"),
-                (_positive_rate(card.per_video_clip), "clip"),
+                (_positive_rate(card.per_output_video_second), "second", None, None),
+                (_positive_rate(card.per_output_second), "second", None, None),
+                _select_tiered_rate(card.per_second_by_tier, "second"),
+                (_positive_rate(card.per_video), "video", None, None),
+                (_positive_rate(card.per_video_clip), "clip", None, None),
             ]
         )
     if MEDIA_OPERATION_SPEECH in op_set:
         candidates.extend(
             [
-                (_positive_rate(card.per_character), "char"),
-                (_positive_rate(card.per_output_character), "output char"),
-                (_positive_rate(card.per_output_second), "second"),
+                (_positive_rate(card.per_character), "char", None, None),
+                (_positive_rate(card.per_output_character), "output char", None, None),
+                (_positive_rate(card.per_output_second), "second", None, None),
             ]
         )
     if op_set & {MEDIA_OPERATION_TRANSCRIBE, MEDIA_OPERATION_TRANSLATE}:
         audio_in_rate = _positive_rate(card.input_audio_price)
         candidates.extend(
             [
-                (_positive_rate(card.per_input_audio_second), "second"),
-                (_positive_rate(card.per_input_second), "second"),
+                (_positive_rate(card.per_input_audio_second), "second", None, None),
+                (_positive_rate(card.per_input_second), "second", None, None),
                 (
                     audio_in_rate * 1_000_000 if audio_in_rate is not None else None,
                     "1M audio tokens",
+                    None,
+                    None,
                 ),
             ]
         )
     if MEDIA_OPERATION_OCR in op_set:
         candidates.extend(
             [
-                (_positive_rate(card.per_page), "page"),
-                (_positive_rate(card.per_annotation_page), "annotation page"),
+                (_positive_rate(card.per_page), "page", None, None),
+                (
+                    _positive_rate(card.per_annotation_page),
+                    "annotation page",
+                    None,
+                    None,
+                ),
             ]
         )
     if op_set & {MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE}:
         candidates.extend(
             [
-                (_positive_rate(card.per_request), "request"),
-                (_positive_rate(card.per_output_second), "second"),
-                (_positive_rate(card.per_input_second), "second"),
+                (_positive_rate(card.per_request), "request", None, None),
+                (_positive_rate(card.per_output_second), "second", None, None),
+                (_positive_rate(card.per_input_second), "second", None, None),
             ]
         )
-    # Generic fallback across any unit the card explicitly published.
-    candidates.extend(
-        [
-            (_positive_rate(card.per_image), "image"),
-            (_positive_rate(card.per_request), "request"),
-            (_positive_rate(card.per_output_video_second), "second"),
-            (_positive_rate(card.per_output_second), "second"),
-            (_positive_rate(card.per_input_audio_second), "second"),
-            (_positive_rate(card.per_input_second), "second"),
-            (_positive_rate(card.per_page), "page"),
-            (_positive_rate(card.per_character), "char"),
-            (_positive_rate(card.per_video), "video"),
-            (_positive_rate(card.per_video_clip), "clip"),
-            (_positive_rate(card.per_pixel), "pixel"),
-            (_positive_rate(card.per_input_image), "input image"),
-        ]
-    )
+    # Generic unit fallback applies ONLY when no operations are declared, so
+    # e.g. per_image never bleeds onto a speech-only or audio-only row.
+    if not op_set:
+        candidates.extend(
+            [
+                (_positive_rate(card.per_image), "image", None, None),
+                _select_tiered_rate(card.per_image_by_tier, "image"),
+                (_positive_rate(card.per_request), "request", None, None),
+                (_positive_rate(card.per_output_video_second), "second", None, None),
+                (_positive_rate(card.per_output_second), "second", None, None),
+                _select_tiered_rate(card.per_second_by_tier, "second"),
+                (_positive_rate(card.per_input_audio_second), "second", None, None),
+                (_positive_rate(card.per_input_second), "second", None, None),
+                (_positive_rate(card.per_page), "page", None, None),
+                (_positive_rate(card.per_character), "char", None, None),
+                (_positive_rate(card.per_video), "video", None, None),
+                (_positive_rate(card.per_video_clip), "clip", None, None),
+                (_positive_rate(card.per_pixel), "pixel", None, None),
+                (_positive_rate(card.per_input_image), "input image", None, None),
+            ]
+        )
     if card.tokens is not None:
         in_rate = _positive_rate(card.tokens.input_price)
         if in_rate is not None:
-            candidates.append((in_rate * 1_000_000, "1M input tokens"))
+            candidates.append((in_rate * 1_000_000, "1M input tokens", None, None))
         out_rate = _positive_rate(card.tokens.output_price)
         if out_rate is not None:
-            candidates.append((out_rate * 1_000_000, "1M output tokens"))
-    for rate, unit in candidates:
+            candidates.append((out_rate * 1_000_000, "1M output tokens", None, None))
+    for rate, unit, min_rate, max_rate in candidates:
         if rate is not None and unit is not None:
-            return rate, unit
-    return None, None
+            return rate, unit, min_rate, max_rate
+    return None, None, None, None
+
+
+def _first_card_rate(
+    card: MediaRateCard,
+    operations: Sequence[str],
+) -> tuple[float | None, str | None]:
+    """Pick the most honest op-scoped published positive rate from one MediaRateCard."""
+
+    rate, unit, _min_rate, _max_rate = _first_card_rate_with_range(card, operations)
+    return rate, unit
 
 
 def _media_pricing_summary(
@@ -911,12 +952,18 @@ def _media_pricing_summary(
     for card in cards:
         if card.is_empty:
             continue
-        rate, unit = _first_card_rate(card, operations)
+        rate, unit, min_rate, max_rate = _first_card_rate_with_range(card, operations)
         if rate is not None and unit is not None:
             source_label = _PRICE_SOURCE_LABELS.get(card.source, card.source)
+            if min_rate is not None and max_rate is not None and max_rate > min_rate:
+                price_text = (
+                    f"{_format_usd_rate(min_rate)}-{_format_usd_rate(max_rate)}"
+                )
+            else:
+                price_text = _format_usd_rate(rate)
             return {
                 "state": "priced",
-                "label": f"{_format_usd_rate(rate)} / {unit} · {source_label}",
+                "label": f"{price_text} / {unit} · {source_label}",
                 "source": card.source,
                 "unit": unit,
                 "rate_usd": rate,
@@ -933,64 +980,7 @@ def _media_pricing_summary(
 
 
 def _plan_usage(media_request: MediaRequest) -> MediaUsage:
-    op = media_request.operation
-    body = media_request.body
-    images_out: int | None = None
-    input_chars: int | None = None
-    output_audio_seconds: float | None = None
-    output_video_seconds: float | None = None
-    pages: int | None = None
-    resolution_tier: str | None = None
-    if op.startswith("image"):
-        raw_n = body.get("n")
-        images_out = (
-            raw_n
-            if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0
-            else 1
-        )
-        for key in ("resolution_tier", "resolution", "size"):
-            tier = normalize_image_tier(body.get(key))
-            if tier is not None:
-                resolution_tier = tier
-                break
-    elif op == MEDIA_OPERATION_SPEECH:
-        text = body.get("input")
-        if isinstance(text, str) and text:
-            input_chars = len(text)
-    elif op in (MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT):
-        raw_sec = body.get("seconds") or body.get("duration")
-        if (
-            isinstance(raw_sec, int | float)
-            and not isinstance(raw_sec, bool)
-            and raw_sec > 0
-        ):
-            output_video_seconds = float(raw_sec)
-        for key in ("resolution_tier", "resolution", "size"):
-            tier = normalize_video_resolution_tier(body.get(key))
-            if tier is not None:
-                resolution_tier = tier
-                break
-    elif op == MEDIA_OPERATION_OCR:
-        raw_pages = body.get("pages")
-        pages = len(raw_pages) if isinstance(raw_pages, list) and raw_pages else 1
-    elif op in (MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE):
-        raw_dur = body.get("duration_seconds")
-        if (
-            isinstance(raw_dur, int | float)
-            and not isinstance(raw_dur, bool)
-            and raw_dur > 0
-        ):
-            output_audio_seconds = float(raw_dur)
-    return MediaUsage(
-        operation=op,
-        images_out=images_out,
-        input_chars=input_chars,
-        output_audio_seconds=output_audio_seconds,
-        output_video_seconds=output_video_seconds,
-        pages=pages,
-        resolution_tier=resolution_tier,
-        requests=1.0,
-    )
+    return precall_media_usage(media_request)
 
 
 def _plan_unit_basis(operation: str) -> str:
@@ -1007,13 +997,21 @@ def _plan_unit_basis(operation: str) -> str:
     return "per_request"
 
 
-def make_plan_pricer(settings: Settings):
-    """Build the shared zero-network pricing callback for ``build_media_plan``."""
+def make_plan_pricer(settings: Settings, *, ignore_estimation_toggle: bool = False):
+    """Build the shared zero-network pricing callback for ``build_media_plan``.
 
-    enabled = bool(getattr(settings, "cost_estimation_enabled", True))
+    When ``ignore_estimation_toggle=True`` (used for explicit operator spending
+    policy enforcement), evaluates cost independently of
+    ``COST_ESTIMATION_ENABLED`` and ``COST_ESTIMATION_MODE`` so analytics flags
+    never bypass ``allow_paid=false`` or ``max_cost_per_call_usd``.
+    """
+
+    enabled = ignore_estimation_toggle or bool(
+        getattr(settings, "cost_estimation_enabled", True)
+    )
     mode = str(getattr(settings, "cost_estimation_mode", MODE_AUTO))
     litellm_enabled = bool(getattr(settings, "cost_source_litellm_enabled", False))
-    openrouter_live_enabled = bool(
+    openrouter_live_on = bool(
         getattr(settings, "model_metadata_openrouter_live", False)
     )
 
@@ -1023,29 +1021,31 @@ def make_plan_pricer(settings: Settings):
         basis = _plan_unit_basis(media_request.operation)
         if not enabled:
             return None, None, "unpriced", basis
+        if not ignore_estimation_toggle and mode == MODE_REPORTED_ONLY:
+            return None, None, "unpriced", basis
+        confirmed_free = openrouter_live_is_confirmed_free(
+            provider_id, model_id, settings=settings
+        )
         cards = media_rate_cards(
             provider_id,
             model_id,
             litellm_enabled=litellm_enabled,
-            openrouter_live_enabled=openrouter_live_enabled,
+            openrouter_live_enabled=openrouter_live_on,
         )
-        if not cards:
-            return None, None, "unpriced", basis
-        result = resolve_media_cost(
-            reported_usd=None,
-            usage=_plan_usage(media_request),
-            cards=cards,
-            mode=mode,
+        card, est_usd, source = evaluate_media_policy_cost(
+            precall_media_usage(media_request),
+            cards,
+            confirmed_free_openrouter=confirmed_free,
         )
-        if (
-            result.cost_usd is None
-            or not result.cost_source
-            or result.cost_source == "unpriced"
-        ):
-            return cards[0], None, "unpriced", basis
-        return cards[0], float(result.cost_usd), str(result.cost_source), basis
+        return card, est_usd, source, basis
 
     return price
+
+
+def make_policy_pricer(settings: Settings):
+    """Build the spending-policy pricing callback (ignores analytics toggles)."""
+
+    return make_plan_pricer(settings, ignore_estimation_toggle=True)
 
 
 def _row_inspector_bundle(
@@ -1644,16 +1644,6 @@ def _resolve_override_target(
     return prov, prov, descriptor
 
 
-def _pick_override_field(
-    data: Mapping[str, Any], camel: str, snake: str, default: Any = None
-) -> Any:
-    if camel in data:
-        return data[camel]
-    if snake in data:
-        return data[snake]
-    return default
-
-
 def _build_validated_override(
     *,
     provider_id: str,
@@ -1847,6 +1837,26 @@ async def set_media_override(
     }
 
 
+class MediaOverrideDraftPayload(BaseModel):
+    """Strictly typed draft override accepted by ``POST /admin/api/media/overrides/preview``."""
+
+    model_config = ConfigDict(populate_by_name=True, strict=True)
+
+    preferred_surface: str | None = Field(default=None, alias="preferredSurface")
+    pin_surface: bool = Field(default=False, alias="pinSurface")
+    surface: str | None = None
+    encoding: str | None = None
+    param_defaults: dict[str, Any] | None = Field(default=None, alias="paramDefaults")
+    unset_params: list[str] | None = Field(default=None, alias="unsetParams")
+    capability_overrides: dict[str, Any] | None = Field(
+        default=None, alias="capabilityOverrides"
+    )
+    force_params: dict[str, Any] | None = Field(default=None, alias="forceParams")
+    preferred_input_mode: str | None = Field(default=None, alias="preferredInputMode")
+    async_mode: str | None = Field(default=None, alias="asyncMode")
+    policy: dict[str, Any] | None = None
+
+
 class MediaOverridePreviewPayload(BaseModel):
     """Zero-network dry-run preview evaluating an optional unsaved draft override."""
 
@@ -1855,7 +1865,7 @@ class MediaOverridePreviewPayload(BaseModel):
     model_ref: str = Field(alias="modelRef")
     operation: str
     params: dict[str, Any] = Field(default_factory=dict)
-    override: dict[str, Any] | None = None
+    override: MediaOverrideDraftPayload | None = None
 
 
 @router.post("/admin/api/media/overrides/preview")
@@ -1881,32 +1891,22 @@ async def preview_media_override(
 
     draft_override: MediaOperationOverride | None = None
     if payload.override is not None:
-        raw_ov = payload.override
+        ov = payload.override
         draft_override = _build_validated_override(
             provider_id=provider_id,
             descriptor=descriptor,
             operation=operation,
-            preferred_surface=_pick_override_field(
-                raw_ov, "preferredSurface", "preferred_surface"
-            ),
-            pin_surface=bool(
-                _pick_override_field(raw_ov, "pinSurface", "pin_surface", False)
-            ),
-            surface=_pick_override_field(raw_ov, "surface", "surface"),
-            encoding=_pick_override_field(raw_ov, "encoding", "encoding"),
-            param_defaults=_pick_override_field(
-                raw_ov, "paramDefaults", "param_defaults"
-            ),
-            unset_params=_pick_override_field(raw_ov, "unsetParams", "unset_params"),
-            capability_overrides=_pick_override_field(
-                raw_ov, "capabilityOverrides", "capability_overrides"
-            ),
-            force_params=_pick_override_field(raw_ov, "forceParams", "force_params"),
-            preferred_input_mode=_pick_override_field(
-                raw_ov, "preferredInputMode", "preferred_input_mode"
-            ),
-            async_mode=_pick_override_field(raw_ov, "asyncMode", "async_mode"),
-            policy=_pick_override_field(raw_ov, "policy", "policy"),
+            preferred_surface=ov.preferred_surface,
+            pin_surface=ov.pin_surface,
+            surface=ov.surface,
+            encoding=ov.encoding,
+            param_defaults=ov.param_defaults,
+            unset_params=ov.unset_params,
+            capability_overrides=ov.capability_overrides,
+            force_params=ov.force_params,
+            preferred_input_mode=ov.preferred_input_mode,
+            async_mode=ov.async_mode,
+            policy=ov.policy,
         )
 
     learned = services.admin.learned_facts_by_model()
@@ -1914,6 +1914,7 @@ async def preview_media_override(
         info.model_id: info for info in services.requests.cached_prefixed_model_infos()
     }
     pricer = make_plan_pricer(settings)
+    policy_pricer = make_policy_pricer(settings)
 
     def build() -> dict[str, Any]:
         saved_doc = load_media_overrides()
@@ -1932,6 +1933,7 @@ async def preview_media_override(
             cached_infos=cached_infos,
             overrides_doc=effective_doc,
             price_fn=pricer,
+            policy_price_fn=policy_pricer,
         )
 
     try:

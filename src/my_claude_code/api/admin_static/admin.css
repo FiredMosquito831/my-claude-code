@@ -13282,6 +13282,28 @@ audio.req-media-preview {
   font-weight: 500;
 }
 
+.media-override-count-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-strong);
+  background: var(--line);
+}
+
+.media-preview-params-row {
+  display: flex;
+  margin-top: 6px;
+}
+
+.media-preview-params-input {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+}
+
 .media-override-details-body {
   display: flex;
   flex-wrap: wrap;

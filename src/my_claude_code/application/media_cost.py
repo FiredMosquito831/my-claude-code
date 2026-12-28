@@ -38,6 +38,8 @@ from my_claude_code.application.cost import (
     MODE_AUTO,
     MODE_COMPUTED_ONLY,
     MODE_REPORTED_ONLY,
+    SOURCE_CROSS_PROVIDER,
+    SOURCE_MODELS_DEV,
     SOURCE_PROVIDER,
     SOURCE_UNPRICED,
     CostResult,
@@ -58,6 +60,7 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_VIDEO_CREATE,
     MEDIA_OPERATION_VIDEO_EDIT,
 )
+from my_claude_code.core.model_ids import ResolutionTier
 
 _IMAGE_OPERATIONS = frozenset(
     {
@@ -498,6 +501,98 @@ def resolve_media_cost(
     return CostResult(cost_source=SOURCE_UNPRICED)
 
 
+_MODELS_DEV_PRICE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("input_price", "input_price"),
+    ("output_price", "output_price"),
+    ("cache_read_price", "cache_read_price"),
+    ("cache_write_price", "cache_write_price"),
+    ("reasoning_price", "reasoning_price"),
+)
+_MODELS_DEV_PER_MILLION = 1_000_000.0
+
+
+def split_models_dev_media_cards(
+    prices: Mapping[str, tuple[float | None, ResolutionTier | None]],
+    audio: Mapping[str, tuple[float | None, ResolutionTier | None]],
+) -> tuple[MediaRateCard | None, MediaRateCard | None]:
+    """Build authoritative ``models_dev`` and voted ``cross_provider`` cards.
+
+    Preserves audio-only ``models.dev`` cards when text token prices are absent
+    so runtime policy checks and dry-run previews share one card list.
+    """
+
+    exact_tokens: dict[str, float | None] = {}
+    approx_tokens: dict[str, float | None] = {}
+    exact_tier: ResolutionTier | None = None
+    approx_tier: ResolutionTier | None = None
+    for source_field, card_field in _MODELS_DEV_PRICE_FIELDS:
+        value, tier = prices.get(source_field, (None, None))
+        if value is None or tier is None:
+            exact_tokens[card_field] = None
+            approx_tokens[card_field] = None
+            continue
+        rate = value / _MODELS_DEV_PER_MILLION
+        if tier.is_approximate:
+            approx_tokens[card_field] = rate
+            exact_tokens[card_field] = None
+            if approx_tier is None or tier > approx_tier:
+                approx_tier = tier
+        else:
+            exact_tokens[card_field] = rate
+            approx_tokens[card_field] = rate
+            if exact_tier is None or tier > exact_tier:
+                exact_tier = tier
+            if approx_tier is None or tier > approx_tier:
+                approx_tier = tier
+
+    audio_exact: dict[str, float] = {}
+    audio_approx: dict[str, float] = {}
+    for field in ("input_audio_price", "output_audio_price"):
+        value, tier = audio.get(field, (None, None))
+        if value is None or tier is None:
+            continue
+        rate = value / _MODELS_DEV_PER_MILLION
+        audio_approx[field] = rate
+        if not tier.is_approximate:
+            audio_exact[field] = rate
+
+    exact_rate_card = RateCard(
+        source=SOURCE_MODELS_DEV,
+        tier_label=None if exact_tier is None else exact_tier.name.lower(),
+        cache_write_1h=None,
+        **exact_tokens,
+    )
+    approx_rate_card = RateCard(
+        source=SOURCE_CROSS_PROVIDER,
+        tier_label=None if approx_tier is None else approx_tier.name.lower(),
+        cache_write_1h=None,
+        **approx_tokens,
+    )
+    exact_media = (
+        MediaRateCard(
+            source=SOURCE_MODELS_DEV,
+            tokens=None if exact_rate_card.is_empty else exact_rate_card,
+            input_audio_price=audio_exact.get("input_audio_price"),
+            output_audio_price=audio_exact.get("output_audio_price"),
+            tier_label=exact_rate_card.tier_label,
+        )
+        if (not exact_rate_card.is_empty or audio_exact)
+        else None
+    )
+    approx_media = (
+        MediaRateCard(
+            source=SOURCE_CROSS_PROVIDER,
+            tokens=None if approx_rate_card.is_empty else approx_rate_card,
+            input_audio_price=audio_approx.get("input_audio_price"),
+            output_audio_price=audio_approx.get("output_audio_price"),
+            tier_label=approx_rate_card.tier_label,
+        )
+        if (not approx_rate_card.is_empty or audio_approx)
+        else None
+    )
+    return exact_media, approx_media
+
+
 __all__ = [
     "MediaRateCard",
     "MediaUsage",
@@ -507,6 +602,7 @@ __all__ = [
     "reported_audio_tokens",
     "reported_image_tokens",
     "resolve_media_cost",
+    "split_models_dev_media_cards",
     "token_cost",
     "unit_cost",
 ]

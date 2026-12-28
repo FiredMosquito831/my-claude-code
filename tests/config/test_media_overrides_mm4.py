@@ -494,8 +494,15 @@ def test_bounded_depth2_validator_and_choice_and_policy_validation(
 
     with pytest.raises(ValueError):
         validate_choice("ftp_upload", ("auto", "data_uri"), field_label="mode")
+    assert validate_media_policy({"max_cost_per_call_usd": 0}) == MediaPolicyOverride(
+        max_cost_per_call_usd=0.0
+    )
     with pytest.raises(ValueError):
-        validate_media_policy({"max_cost_per_call_usd": 0})
+        validate_media_policy({"max_cost_per_call_usd": -0.01})
+    with pytest.raises(ValueError):
+        validate_media_policy({"max_cost_per_call_usd": float("nan")})
+    with pytest.raises(ValueError):
+        validate_media_policy({"max_cost_per_call_usd": float("inf")})
     with pytest.raises(ValueError):
         validate_media_policy({"max_cost_per_call_usd": True})
     with pytest.raises(ValueError):

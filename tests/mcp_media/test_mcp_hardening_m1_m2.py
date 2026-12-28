@@ -665,6 +665,34 @@ def test_f6_save_to_guards_escape_reserved_names_and_allows_roots(
         _check_save_target(state_no_temp_escape, rel_escape)
 
 
+def test_f6_save_target_blocks_secret_and_config_paths_even_when_allowed(
+    tmp_path: Path,
+) -> None:
+    state = _make_state(tmp_path, lambda r: httpx.Response(200))
+    cfg_dir = state.config_dir.resolve()
+    ssh_dir = (state.home_dir / ".ssh").resolve()
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    permissive = _make_state(
+        tmp_path,
+        lambda r: httpx.Response(200),
+        allowed_output_dirs=(cfg_dir, ssh_dir),
+    )
+    for target in (
+        cfg_dir / ".env",
+        cfg_dir / "custom_providers.json",
+        cfg_dir / "openai_oauth.json",
+        cfg_dir / "requests.db",
+        ssh_dir / "id_rsa",
+        ssh_dir,
+    ):
+        with pytest.raises(ToolFailure, match="protected secret/config"):
+            _check_save_target(permissive, str(target))
+    # Also ensure non-secret path inside allowed output dir remains permitted.
+    ok_out = cfg_dir / "ok_art.png"
+    assert _check_save_target(permissive, str(ok_out)) == (cfg_dir, "ok_art.png")
+
+
 def test_f6_symlink_escape_blocked(tmp_path: Path) -> None:
     state = _make_state(tmp_path, lambda r: httpx.Response(200))
     secret = state.home_dir / ".ssh" / "id_rsa"
