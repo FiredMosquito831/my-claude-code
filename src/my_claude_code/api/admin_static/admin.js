@@ -52499,16 +52499,45 @@ function mediaEnvelopeList(cap, capKey) {
   return raw.map((item) => String(item)).filter(Boolean);
 }
 
-function mediaFindMatchingFact(facts, fieldName) {
+function mediaFindMatchingFact(facts, fieldName, context) {
   if (!Array.isArray(facts) || !fieldName) return null;
-  const needle = String(fieldName).toLowerCase();
+  const ctx = context && typeof context === "object" ? context : {};
+  const wantedProvider =
+    typeof ctx.providerId === "string" ? ctx.providerId.trim().toLowerCase() : "";
+  const wantedModel =
+    typeof ctx.modelId === "string" ? ctx.modelId.trim().toLowerCase() : "";
+  const wantedKind =
+    typeof ctx.factKind === "string" ? ctx.factKind.trim().toLowerCase() : "";
+  const wantedRawKey =
+    typeof ctx.rawKey === "string" ? ctx.rawKey.trim().toLowerCase() : "";
+  const needle = String(fieldName).trim().toLowerCase();
   for (const fact of facts) {
-    if (!fact || !fact.fact_kind) continue;
-    const detail = String(fact.detail || "").toLowerCase();
+    if (!fact || typeof fact !== "object" || !fact.fact_kind) continue;
+    const factProvider =
+      typeof fact.provider_id === "string"
+        ? fact.provider_id.trim().toLowerCase()
+        : "";
+    if (wantedProvider && factProvider && factProvider !== wantedProvider) {
+      continue;
+    }
+    const factModel =
+      typeof fact.model_id === "string" ? fact.model_id.trim().toLowerCase() : "";
+    if (
+      wantedModel &&
+      factModel &&
+      factModel !== wantedModel &&
+      factModel !== "*"
+    ) {
+      continue;
+    }
+    const factKind = String(fact.fact_kind).trim().toLowerCase();
+    if (wantedKind && factKind !== wantedKind) continue;
+    const detail = String(fact.detail || "").trim().toLowerCase();
+    if (!detail) continue;
     if (
       detail === needle ||
       detail.endsWith(`:${needle}`) ||
-      fact.fact_kind.toLowerCase().includes(needle)
+      (wantedRawKey && (detail === wantedRawKey || detail.endsWith(`:${wantedRawKey}`)))
     ) {
       return fact;
     }
@@ -52609,7 +52638,11 @@ function mediaFieldEnvelopeTable(row, envelope, facts) {
     );
     stateCell.appendChild(chip);
     if (state === "refused") {
-      const matchFact = mediaFindMatchingFact(facts, fieldName);
+      const matchFact = mediaFindMatchingFact(facts, fieldName, {
+        providerId: row.provider_id,
+        modelId: row.model_id,
+        rawKey: entry.raw_key || "",
+      });
       if (matchFact) {
         const forgetBtn = document.createElement("button");
         forgetBtn.type = "button";
@@ -53093,11 +53126,123 @@ function mediaInspectorPanel(row, schemaOperations) {
       });
     };
 
+    const MEDIA_RENDERED_POLICY_KEYS = new Set([
+      "allow_paid",
+      "max_cost_per_call_usd",
+      "default_voice",
+      "default_language",
+      "default_style",
+      "ref_frame_mode",
+    ]);
+
+    const cloneJsonObject = (val) => {
+      if (!val || typeof val !== "object" || Array.isArray(val)) return {};
+      try {
+        return JSON.parse(JSON.stringify(val));
+      } catch {
+        return { ...val };
+      }
+    };
+
+    const previewParamsInput = document.createElement("input");
+    previewParamsInput.type = "text";
+    previewParamsInput.className = "media-preview-params-input";
+    previewParamsInput.placeholder =
+      'Sample request params JSON (optional, e.g. {"prompt":"cat","size":"1024x1024"})';
+    previewParamsInput.setAttribute("aria-label", "Preview sample params JSON");
+
+    const buildSamplePreviewParams = (op) => {
+      if (op === "speech") return { input: "sample speech" };
+      if (op === "ocr") return { pages: [0] };
+      if (op === "video_create" || op === "video_edit") {
+        return { prompt: "sample video", seconds: 5 };
+      }
+      if (op === "music_generate" || op === "sfx_generate") {
+        return { prompt: "sample audio", duration_seconds: 5 };
+      }
+      if (op === "image_generate" || op === "image_edit" || op === "image_variation") {
+        return { prompt: "sample image" };
+      }
+      return {};
+    };
+
+    const advDetails = document.createElement("details");
+    advDetails.className = "media-override-details";
+    const advSummary = document.createElement("summary");
+    const advSummaryLabel = document.createElement("span");
+    advSummaryLabel.textContent = "Advanced JSON — Default (caller wins) & unset params";
+    const advSummaryBadge = document.createElement("span");
+    advSummaryBadge.className = "media-override-count-badge";
+    advSummaryBadge.hidden = true;
+    advSummary.append(advSummaryLabel, document.createTextNode(" "), advSummaryBadge);
+    const advBody = document.createElement("div");
+    advBody.className = "media-override-details-body";
+    advBody.append(defaultsInput, unsetInput);
+    advDetails.append(advSummary, advBody);
+
+    const forceDetails = document.createElement("details");
+    forceDetails.className = "media-override-details";
+    const forceSummary = document.createElement("summary");
+    const forceSummaryLabel = document.createElement("span");
+    forceSummaryLabel.textContent = "Force (overrides caller) — force_params";
+    const forceSummaryBadge = document.createElement("span");
+    forceSummaryBadge.className = "media-override-count-badge";
+    forceSummaryBadge.hidden = true;
+    forceSummary.append(
+      forceSummaryLabel,
+      document.createTextNode(" "),
+      forceSummaryBadge,
+    );
+    const forceBody = document.createElement("div");
+    forceBody.className = "media-override-details-body";
+    forceBody.appendChild(forceDefaultsInput);
+    forceDetails.append(forceSummary, forceBody);
+
+    const policyDetails = document.createElement("details");
+    policyDetails.className = "media-override-details";
+    const policySummary = document.createElement("summary");
+    const policySummaryLabel = document.createElement("span");
+    policySummaryLabel.textContent = "Policy controls (cost gate & modality defaults)";
+    const policySummaryBadge = document.createElement("span");
+    policySummaryBadge.className = "media-override-count-badge";
+    policySummaryBadge.hidden = true;
+    policySummary.append(
+      policySummaryLabel,
+      document.createTextNode(" "),
+      policySummaryBadge,
+    );
+    const policyBody = document.createElement("div");
+    policyBody.className = "media-override-details-body";
+    policyBody.append(
+      allowPaidSelect,
+      maxCostInput,
+      defaultVoiceInput,
+      defaultLangInput,
+      defaultStyleInput,
+      refFrameSelect,
+    );
+    policyDetails.append(policySummary, policyBody);
+
+    const setSectionBadge = (detailsEl, badgeEl, count) => {
+      if (count > 0) {
+        badgeEl.textContent = `${count} active`;
+        badgeEl.hidden = false;
+        detailsEl.open = true;
+      } else {
+        badgeEl.textContent = "";
+        badgeEl.hidden = true;
+        detailsEl.open = false;
+      }
+    };
+
     let currentSavedExtra = {
       inputMode: false,
       asyncMode: false,
       forceParams: false,
       policy: false,
+      capabilityOverrides: {},
+      policyExtra: {},
+      surface: "",
     };
 
     const syncOverrideInputs = (op) => {
@@ -53148,9 +53293,10 @@ function mediaInspectorPanel(row, schemaOperations) {
       defaultsInput.value = Object.keys(savedDefaults).length
         ? JSON.stringify(savedDefaults)
         : "";
-      unsetInput.value = Array.isArray(currentOv.unset_params)
-        ? currentOv.unset_params.join(", ")
-        : "";
+      const savedUnset = Array.isArray(currentOv.unset_params)
+        ? currentOv.unset_params
+        : [];
+      unsetInput.value = savedUnset.join(", ");
       const savedForce =
         currentOv.force_params && typeof currentOv.force_params === "object"
           ? currentOv.force_params
@@ -53162,6 +53308,13 @@ function mediaInspectorPanel(row, schemaOperations) {
         currentOv.policy && typeof currentOv.policy === "object"
           ? currentOv.policy
           : {};
+      const savedPolicyExtra = {};
+      Object.entries(savedPolicy).forEach(([k, v]) => {
+        if (!MEDIA_RENDERED_POLICY_KEYS.has(k) && v !== undefined) {
+          savedPolicyExtra[k] = v;
+        }
+      });
+      const savedCapabilities = cloneJsonObject(currentOv.capability_overrides);
       allowPaidSelect.value =
         savedPolicy.allow_paid === true
           ? "true"
@@ -53183,7 +53336,16 @@ function mediaInspectorPanel(row, schemaOperations) {
         asyncMode: Boolean(currentOv.async_mode),
         forceParams: Object.keys(savedForce).length > 0,
         policy: Object.keys(savedPolicy).length > 0,
+        capabilityOverrides: savedCapabilities,
+        policyExtra: cloneJsonObject(savedPolicyExtra),
+        surface: typeof currentOv.surface === "string" ? currentOv.surface : "",
       };
+      const advCount = Object.keys(savedDefaults).length + savedUnset.length;
+      const forceCount = Object.keys(savedForce).length;
+      const policyCount = Object.keys(savedPolicy).length;
+      setSectionBadge(advDetails, advSummaryBadge, advCount);
+      setSectionBadge(forceDetails, forceSummaryBadge, forceCount);
+      setSectionBadge(policyDetails, policySummaryBadge, policyCount);
       buildStructuredControls(savedDefaults);
     };
     syncOverrideInputs(opSelect.value);
@@ -53216,7 +53378,7 @@ function mediaInspectorPanel(row, schemaOperations) {
           return { error: `Invalid force_params JSON: ${err.message}` };
         }
       }
-      const policyObj = {};
+      const policyObj = cloneJsonObject(currentSavedExtra.policyExtra);
       if (allowPaidSelect.value === "true") policyObj.allow_paid = true;
       else if (allowPaidSelect.value === "false") policyObj.allow_paid = false;
       const rawMaxCost = maxCostInput.value.trim();
@@ -53251,6 +53413,12 @@ function mediaInspectorPanel(row, schemaOperations) {
         paramDefaults,
         unsetParams,
       };
+      if (
+        currentSavedExtra.surface &&
+        prefSelect.value === currentSavedExtra.surface
+      ) {
+        overrideBody.surface = currentSavedExtra.surface;
+      }
       if (encodingSelect.value) {
         overrideBody.encoding = encodingSelect.value;
       }
@@ -53259,6 +53427,11 @@ function mediaInspectorPanel(row, schemaOperations) {
       }
       if (asyncModeSelect.value || currentSavedExtra.asyncMode) {
         overrideBody.asyncMode = asyncModeSelect.value || null;
+      }
+      if (Object.keys(currentSavedExtra.capabilityOverrides).length) {
+        overrideBody.capabilityOverrides = cloneJsonObject(
+          currentSavedExtra.capabilityOverrides,
+        );
       }
       if (Object.keys(forceParams).length || currentSavedExtra.forceParams) {
         overrideBody.forceParams = forceParams;
@@ -53285,6 +53458,29 @@ function mediaInspectorPanel(row, schemaOperations) {
         mediaRenderPreviewResult(previewHost, null, collected.error);
         return;
       }
+      let sampleParams = buildSamplePreviewParams(opSelect.value);
+      const rawSample = previewParamsInput.value.trim();
+      if (rawSample) {
+        try {
+          const parsedSample = JSON.parse(rawSample);
+          if (
+            !parsedSample ||
+            typeof parsedSample !== "object" ||
+            Array.isArray(parsedSample)
+          ) {
+            const msg = "Preview sample params must be a JSON object.";
+            showMessage(msg, "error");
+            mediaRenderPreviewResult(previewHost, null, msg);
+            return;
+          }
+          sampleParams = parsedSample;
+        } catch (err) {
+          const msg = `Invalid preview sample params JSON: ${err.message}`;
+          showMessage(msg, "error");
+          mediaRenderPreviewResult(previewHost, null, msg);
+          return;
+        }
+      }
       const draft = { ...collected.body };
       delete draft.modelRef;
       delete draft.operation;
@@ -53297,7 +53493,7 @@ function mediaInspectorPanel(row, schemaOperations) {
           body: JSON.stringify({
             modelRef: row.model_ref,
             operation: opSelect.value,
-            params: {},
+            params: sampleParams,
             override: draft,
           }),
         });
@@ -53371,43 +53567,13 @@ function mediaInspectorPanel(row, schemaOperations) {
       form.appendChild(structuredWrap);
     }
 
-    const advDetails = document.createElement("details");
-    advDetails.className = "media-override-details";
-    const advSummary = document.createElement("summary");
-    advSummary.textContent = "Advanced JSON — Default (caller wins) & unset params";
-    const advBody = document.createElement("div");
-    advBody.className = "media-override-details-body";
-    advBody.append(defaultsInput, unsetInput);
-    advDetails.append(advSummary, advBody);
     form.appendChild(advDetails);
-
-    const forceDetails = document.createElement("details");
-    forceDetails.className = "media-override-details";
-    const forceSummary = document.createElement("summary");
-    forceSummary.textContent = "Force (overrides caller) — force_params";
-    const forceBody = document.createElement("div");
-    forceBody.className = "media-override-details-body";
-    forceBody.appendChild(forceDefaultsInput);
-    forceDetails.append(forceSummary, forceBody);
     form.appendChild(forceDetails);
-
-    const policyDetails = document.createElement("details");
-    policyDetails.className = "media-override-details";
-    const policySummary = document.createElement("summary");
-    policySummary.textContent = "Policy controls (cost gate & modality defaults)";
-    const policyBody = document.createElement("div");
-    policyBody.className = "media-override-details-body";
-    policyBody.append(
-      allowPaidSelect,
-      maxCostInput,
-      defaultVoiceInput,
-      defaultLangInput,
-      defaultStyleInput,
-      refFrameSelect,
-    );
-    policyDetails.append(policySummary, policyBody);
     form.appendChild(policyDetails);
-
+    const previewParamsRow = document.createElement("div");
+    previewParamsRow.className = "media-preview-params-row";
+    previewParamsRow.appendChild(previewParamsInput);
+    form.appendChild(previewParamsRow);
     form.appendChild(previewHost);
     panel.appendChild(form);
   }
