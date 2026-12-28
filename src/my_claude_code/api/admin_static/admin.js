@@ -53004,18 +53004,6 @@ function mediaInspectorPanel(row, schemaOperations) {
     defaultVoiceInput.type = "text";
     defaultVoiceInput.placeholder = "Default voice (caller wins)";
     defaultVoiceInput.setAttribute("aria-label", "Default voice policy");
-    const knownVoices = mediaEnvelopeList(cap, "accepted_voices");
-    let voiceDatalist = null;
-    if (knownVoices.length) {
-      voiceDatalist = document.createElement("datalist");
-      voiceDatalist.id = `mcc-voices-${String(row.model_ref).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-      knownVoices.slice(0, 120).forEach((v) => {
-        const opt = document.createElement("option");
-        opt.value = v;
-        voiceDatalist.appendChild(opt);
-      });
-      defaultVoiceInput.setAttribute("list", voiceDatalist.id);
-    }
 
     const defaultLangInput = document.createElement("input");
     defaultLangInput.type = "text";
@@ -53417,7 +53405,6 @@ function mediaInspectorPanel(row, schemaOperations) {
       defaultStyleInput,
       refFrameSelect,
     );
-    if (voiceDatalist) policyBody.appendChild(voiceDatalist);
     policyDetails.append(policySummary, policyBody);
     form.appendChild(policyDetails);
 
