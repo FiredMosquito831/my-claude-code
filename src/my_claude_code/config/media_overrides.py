@@ -639,10 +639,10 @@ def validate_media_policy(raw: object) -> MediaPolicyOverride | None:
             isinstance(raw_max_cost, bool)
             or not isinstance(raw_max_cost, int | float)
             or not math.isfinite(float(raw_max_cost))
-            or float(raw_max_cost) <= 0
+            or float(raw_max_cost) < 0
         ):
             raise ValueError(
-                "policy.max_cost_per_call_usd must be a positive finite number"
+                "policy.max_cost_per_call_usd must be a non-negative finite number"
             )
         max_cost = float(raw_max_cost)
 

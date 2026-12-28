@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from my_claude_code.application.cost import MODE_COMPUTED_ONLY
 from my_claude_code.application.media.capabilities import (
     MediaCapabilityInputs,
     resolve_media_capability_profile,
@@ -31,7 +32,13 @@ from my_claude_code.application.media.request import (
     MediaRail,
     MediaRequest,
 )
-from my_claude_code.application.media_cost import MediaRateCard
+from my_claude_code.application.media_cost import (
+    MediaRateCard,
+    MediaUsage,
+    normalize_image_tier,
+    normalize_video_resolution_tier,
+    resolve_media_cost,
+)
 from my_claude_code.config.media_drivers import driver_spec_for_shape
 from my_claude_code.config.media_overrides import (
     MediaOperationOverride,
@@ -43,6 +50,13 @@ from my_claude_code.config.media_overrides import (
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_ENCODING_MULTIPART,
+    MEDIA_OPERATION_IMAGE_EDIT,
+    MEDIA_OPERATION_IMAGE_GENERATE,
+    MEDIA_OPERATION_IMAGE_VARIATION,
+    MEDIA_OPERATION_MUSIC_GENERATE,
+    MEDIA_OPERATION_OCR,
+    MEDIA_OPERATION_SFX_GENERATE,
+    MEDIA_OPERATION_SPEECH,
     MEDIA_OPERATION_VIDEO_CREATE,
     MEDIA_OPERATION_VIDEO_EDIT,
     MEDIA_SHAPE_GEMINI_GENERATE_CONTENT_IMAGE,
@@ -127,6 +141,129 @@ PlanCostResult = tuple[MediaRateCard | None, float | None, str, str]
 PlanPriceFn = Callable[[str, str, MediaRequest], PlanCostResult]
 
 
+def _parse_positive_seconds(raw: Any) -> float | None:
+    if (
+        not isinstance(raw, bool)
+        and isinstance(raw, int | float)
+        and math.isfinite(float(raw))
+        and raw > 0
+    ):
+        return float(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = float(raw.strip())
+        except ValueError:
+            return None
+        if math.isfinite(parsed) and parsed > 0:
+            return parsed
+    return None
+
+
+def precall_media_usage(request: MediaRequest) -> MediaUsage:
+    """Single pure pre-call usage builder shared by runtime policy and dry-run plans."""
+
+    body = request.body
+    op = request.operation
+    images_out: int | None = None
+    input_chars: int | None = None
+    output_audio_seconds: float | None = None
+    output_video_seconds: float | None = None
+    pages: int | None = None
+    resolution_tier: str | None = None
+    if op in {
+        MEDIA_OPERATION_IMAGE_GENERATE,
+        MEDIA_OPERATION_IMAGE_EDIT,
+        MEDIA_OPERATION_IMAGE_VARIATION,
+    }:
+        raw_n = body.get("n")
+        images_out = (
+            raw_n
+            if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0
+            else 1
+        )
+        for key in ("resolution_tier", "resolution", "size"):
+            tier = normalize_image_tier(body.get(key))
+            if tier is not None:
+                resolution_tier = tier
+                break
+    elif op == MEDIA_OPERATION_SPEECH:
+        raw_input = body.get("input")
+        if isinstance(raw_input, str) and raw_input:
+            input_chars = len(raw_input)
+    elif op in {MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT}:
+        raw_seconds = (
+            body.get("seconds")
+            if body.get("seconds") is not None
+            else body.get("duration")
+        )
+        output_video_seconds = _parse_positive_seconds(raw_seconds)
+        for key in ("resolution_tier", "resolution", "size"):
+            tier = normalize_video_resolution_tier(body.get(key))
+            if tier is not None:
+                resolution_tier = tier
+                break
+    elif op == MEDIA_OPERATION_OCR:
+        raw_pages = body.get("pages")
+        pages = len(raw_pages) if isinstance(raw_pages, list) and raw_pages else 1
+    elif op in {MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE}:
+        output_audio_seconds = _parse_positive_seconds(body.get("duration_seconds"))
+    return MediaUsage(
+        operation=op,
+        images_out=images_out,
+        input_chars=input_chars,
+        output_audio_seconds=output_audio_seconds,
+        output_video_seconds=output_video_seconds,
+        pages=pages,
+        resolution_tier=resolution_tier,
+        requests=1.0,
+    )
+
+
+def evaluate_media_policy_cost(
+    usage: MediaUsage,
+    cards: Sequence[MediaRateCard],
+    *,
+    confirmed_free_openrouter: bool = False,
+) -> tuple[MediaRateCard | None, float | None, str]:
+    """Single shared spending-policy cost evaluator for runtime & preview/plan.
+
+    Returns ``(card, estimated_usd, cost_source)``. Returns
+    ``(MediaRateCard("openrouter_live"), 0.0, "openrouter_live")`` ONLY when
+    ``confirmed_free_openrouter`` is True; returns ``(None, None, "unpriced")``
+    when no card exists.
+    """
+
+    if confirmed_free_openrouter:
+        return MediaRateCard(source="openrouter_live"), 0.0, "openrouter_live"
+    if not cards:
+        return None, None, "unpriced"
+    result = resolve_media_cost(
+        reported_usd=None,
+        usage=usage,
+        cards=cards,
+        mode=MODE_COMPUTED_ONLY,
+    )
+    if (
+        result.cost_usd is None
+        or not result.cost_source
+        or result.cost_source == "unpriced"
+    ):
+        return cards[0], None, "unpriced"
+    matched = next(
+        (card for card in cards if card.source == result.cost_source), cards[0]
+    )
+    return matched, float(result.cost_usd), str(result.cost_source)
+
+
+def has_spending_restriction(override: MediaOperationOverride | None) -> bool:
+    """Whether ``override.policy`` states an explicit spending cap or free-only rule."""
+
+    if override is None or override.policy is None:
+        return False
+    policy = override.policy
+    return policy.allow_paid is False or policy.max_cost_per_call_usd is not None
+
+
 def check_media_policy(
     override: MediaOperationOverride | None,
     *,
@@ -137,12 +274,13 @@ def check_media_policy(
 
     Opt-in only: returns ``None`` whenever ``override`` or ``override.policy``
     is ``None`` (or neither ``allow_paid=False`` nor ``max_cost_per_call_usd``
-    is set). When ``allow_paid is False``, fails closed on BOTH confirmed-paid
-    AND unknown-price models (``card is None`` or ``estimated_usd is None``).
+    is set). Fails closed on BOTH unknown-price AND over-cap/paid models for
+    both ``allow_paid=False`` and ``max_cost_per_call_usd`` (including ``0.0``).
     """
 
-    if override is None or override.policy is None:
+    if not has_spending_restriction(override):
         return None
+    assert override is not None and override.policy is not None
     policy = override.policy
     if policy.allow_paid is False:
         if card is None or estimated_usd is None:
@@ -165,13 +303,24 @@ def check_media_policy(
                 f"Media policy blocks paid call: estimated ${float(estimated_usd):.6g} "
                 "> $0 with allow_paid=false."
             )
-    if policy.max_cost_per_call_usd is not None and estimated_usd is not None:
+    if policy.max_cost_per_call_usd is not None:
+        if card is None or estimated_usd is None:
+            return (
+                "Media policy blocks call: price is unknown and "
+                f"max_cost_per_call_usd=${policy.max_cost_per_call_usd:.6g} "
+                "(fail-closed). Remove policy.max_cost_per_call_usd or use a priced model."
+            )
         if (
             isinstance(estimated_usd, bool)
             or not isinstance(estimated_usd, int | float)
             or not math.isfinite(float(estimated_usd))
+            or float(estimated_usd) < 0
         ):
-            return None
+            return (
+                "Media policy blocks call: estimated cost is invalid and "
+                f"max_cost_per_call_usd=${policy.max_cost_per_call_usd:.6g} "
+                "(fail-closed)."
+            )
         if float(estimated_usd) > policy.max_cost_per_call_usd:
             return (
                 f"Media policy blocks call: estimated ${float(estimated_usd):.6g} "
@@ -593,6 +742,7 @@ def build_media_plan(
     cached_infos: Mapping[str, Any] | None = None,
     overrides_doc: MediaOverridesDocument | None = None,
     price_fn: PlanPriceFn | None = None,
+    policy_price_fn: PlanPriceFn | None = None,
 ) -> dict[str, Any]:
     """Build an honest zero-spend dry-run plan for a media request."""
 
@@ -772,8 +922,14 @@ def build_media_plan(
         )
 
     resolved_override = effective_media_override(overrides, model_ref, clean_op)
+    policy_card = card
+    policy_usd = estimated_usd
+    if policy_price_fn is not None and has_spending_restriction(resolved_override):
+        policy_card, policy_usd, _policy_src, _policy_basis = policy_price_fn(
+            provider_id, model_id, updated_req
+        )
     policy_reason = check_media_policy(
-        resolved_override, card=card, estimated_usd=estimated_usd
+        resolved_override, card=policy_card, estimated_usd=policy_usd
     )
     allowed = policy_reason is None
     if not allowed and policy_reason is not None:
@@ -815,5 +971,8 @@ __all__ = [
     "PlanPriceFn",
     "build_media_plan",
     "check_media_policy",
+    "evaluate_media_policy_cost",
+    "has_spending_restriction",
+    "precall_media_usage",
     "redact_plan_params",
 ]

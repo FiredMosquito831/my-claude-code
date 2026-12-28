@@ -44,8 +44,10 @@ of a :class:`LiveCatalogue` produces exactly what it produced before 7.84.0.
 """
 
 import copy
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from my_claude_code.application.model_metadata import DeclaredModalities
@@ -279,6 +281,80 @@ def openrouter_metadata_sidecar(model: LiveModel | None) -> dict[str, Any] | Non
     }
 
 
+def _is_zero_or_absent_number(value: object) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    number = float(value)
+    return math.isfinite(number) and number == 0.0
+
+
+def _is_zero_or_absent_raw_decimal(raw: str | None) -> bool:
+    if raw is None:
+        return True
+    stripped = raw.strip()
+    if not stripped:
+        return True
+    try:
+        dec = Decimal(stripped)
+    except InvalidOperation:
+        return False
+    return dec.is_finite() and dec == 0
+
+
+def is_openrouter_confirmed_free(entry: LiveModel | None, model_id: str) -> bool:
+    """Whether ``entry`` is an exact own-list OpenRouter model confirmed $0 everywhere.
+
+    Fails closed (returns ``False``) if ANY pricing component is positive,
+    negative, non-finite, unparseable, or carries ``pricing_overrides``.
+    """
+
+    if entry is None:
+        return False
+    if (
+        not entry.own_list
+        or entry.match != LIVE_MATCH_EXACT
+        or len(entry.slugs) != 1
+        or entry.slugs[0].strip().lower() != model_id.strip().lower()
+    ):
+        return False
+    if (
+        isinstance(entry.input_price, bool)
+        or not isinstance(entry.input_price, int | float)
+        or not math.isfinite(float(entry.input_price))
+        or float(entry.input_price) != 0.0
+    ):
+        return False
+    if (
+        isinstance(entry.output_price, bool)
+        or not isinstance(entry.output_price, int | float)
+        or not math.isfinite(float(entry.output_price))
+        or float(entry.output_price) != 0.0
+    ):
+        return False
+    if entry.pricing_overrides:
+        return False
+    if not _is_zero_or_absent_raw_decimal(entry.image_price_raw):
+        return False
+    if not _is_zero_or_absent_raw_decimal(entry.web_search_price):
+        return False
+    return all(
+        _is_zero_or_absent_number(rate)
+        for rate in (
+            entry.cache_read_price,
+            entry.cache_write_price,
+            entry.reasoning_price,
+            entry.input_audio_price,
+            entry.output_audio_price,
+            entry.input_audio_cache_price,
+            entry.image_token_price,
+            entry.image_output_token_price,
+            entry.request_price,
+        )
+    )
+
+
 __all__ = [
     "LIVE_MATCH_BARE",
     "LIVE_MATCH_BARE_TAGGED",
@@ -290,6 +366,7 @@ __all__ = [
     "LiveCatalogue",
     "LiveLookup",
     "LiveModel",
+    "is_openrouter_confirmed_free",
     "live_fills_gap",
     "live_wins_intrinsic",
     "openrouter_metadata_sidecar",

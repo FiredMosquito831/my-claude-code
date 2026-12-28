@@ -43,7 +43,7 @@ from my_claude_code.api.model_admin import (
     model_kind_payload,
     models_dev_entry_lookup,
 )
-from my_claude_code.application.cost import MODE_AUTO
+from my_claude_code.application.cost import MODE_AUTO, MODE_REPORTED_ONLY
 from my_claude_code.application.litellm_model_map import LiteLLMCatalogue
 from my_claude_code.application.media.capabilities import (
     MediaCapabilityInputs,
@@ -57,7 +57,11 @@ from my_claude_code.application.media.endpoint_ladder import (
     resolve_media_endpoint_ladder,
 )
 from my_claude_code.application.media.executor import media_route_health_registry
-from my_claude_code.application.media.planner import build_media_plan
+from my_claude_code.application.media.planner import (
+    build_media_plan,
+    evaluate_media_policy_cost,
+    precall_media_usage,
+)
 from my_claude_code.application.media.rails import rail_refs
 from my_claude_code.application.media.request import (
     OPERATION_RAILS,
@@ -75,9 +79,6 @@ from my_claude_code.application.media.schemas import (
 from my_claude_code.application.media_cost import (
     MediaRateCard,
     MediaUsage,
-    normalize_image_tier,
-    normalize_video_resolution_tier,
-    resolve_media_cost,
 )
 from my_claude_code.application.model_kinds import (
     KindWordsLookup,
@@ -157,7 +158,7 @@ from .admin_proxy_routes import _value_state
 from .admin_routes import require_loopback_admin
 from .dependencies import get_services, get_settings
 from .ports import ApiServices
-from .request_pricing import media_rate_cards
+from .request_pricing import media_rate_cards, openrouter_live_is_confirmed_free
 
 router = APIRouter()
 
@@ -933,64 +934,7 @@ def _media_pricing_summary(
 
 
 def _plan_usage(media_request: MediaRequest) -> MediaUsage:
-    op = media_request.operation
-    body = media_request.body
-    images_out: int | None = None
-    input_chars: int | None = None
-    output_audio_seconds: float | None = None
-    output_video_seconds: float | None = None
-    pages: int | None = None
-    resolution_tier: str | None = None
-    if op.startswith("image"):
-        raw_n = body.get("n")
-        images_out = (
-            raw_n
-            if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0
-            else 1
-        )
-        for key in ("resolution_tier", "resolution", "size"):
-            tier = normalize_image_tier(body.get(key))
-            if tier is not None:
-                resolution_tier = tier
-                break
-    elif op == MEDIA_OPERATION_SPEECH:
-        text = body.get("input")
-        if isinstance(text, str) and text:
-            input_chars = len(text)
-    elif op in (MEDIA_OPERATION_VIDEO_CREATE, MEDIA_OPERATION_VIDEO_EDIT):
-        raw_sec = body.get("seconds") or body.get("duration")
-        if (
-            isinstance(raw_sec, int | float)
-            and not isinstance(raw_sec, bool)
-            and raw_sec > 0
-        ):
-            output_video_seconds = float(raw_sec)
-        for key in ("resolution_tier", "resolution", "size"):
-            tier = normalize_video_resolution_tier(body.get(key))
-            if tier is not None:
-                resolution_tier = tier
-                break
-    elif op == MEDIA_OPERATION_OCR:
-        raw_pages = body.get("pages")
-        pages = len(raw_pages) if isinstance(raw_pages, list) and raw_pages else 1
-    elif op in (MEDIA_OPERATION_MUSIC_GENERATE, MEDIA_OPERATION_SFX_GENERATE):
-        raw_dur = body.get("duration_seconds")
-        if (
-            isinstance(raw_dur, int | float)
-            and not isinstance(raw_dur, bool)
-            and raw_dur > 0
-        ):
-            output_audio_seconds = float(raw_dur)
-    return MediaUsage(
-        operation=op,
-        images_out=images_out,
-        input_chars=input_chars,
-        output_audio_seconds=output_audio_seconds,
-        output_video_seconds=output_video_seconds,
-        pages=pages,
-        resolution_tier=resolution_tier,
-        requests=1.0,
-    )
+    return precall_media_usage(media_request)
 
 
 def _plan_unit_basis(operation: str) -> str:
@@ -1007,13 +951,21 @@ def _plan_unit_basis(operation: str) -> str:
     return "per_request"
 
 
-def make_plan_pricer(settings: Settings):
-    """Build the shared zero-network pricing callback for ``build_media_plan``."""
+def make_plan_pricer(settings: Settings, *, ignore_estimation_toggle: bool = False):
+    """Build the shared zero-network pricing callback for ``build_media_plan``.
 
-    enabled = bool(getattr(settings, "cost_estimation_enabled", True))
+    When ``ignore_estimation_toggle=True`` (used for explicit operator spending
+    policy enforcement), evaluates cost independently of
+    ``COST_ESTIMATION_ENABLED`` and ``COST_ESTIMATION_MODE`` so analytics flags
+    never bypass ``allow_paid=false`` or ``max_cost_per_call_usd``.
+    """
+
+    enabled = ignore_estimation_toggle or bool(
+        getattr(settings, "cost_estimation_enabled", True)
+    )
     mode = str(getattr(settings, "cost_estimation_mode", MODE_AUTO))
     litellm_enabled = bool(getattr(settings, "cost_source_litellm_enabled", False))
-    openrouter_live_enabled = bool(
+    openrouter_live_on = bool(
         getattr(settings, "model_metadata_openrouter_live", False)
     )
 
@@ -1023,29 +975,31 @@ def make_plan_pricer(settings: Settings):
         basis = _plan_unit_basis(media_request.operation)
         if not enabled:
             return None, None, "unpriced", basis
+        if not ignore_estimation_toggle and mode == MODE_REPORTED_ONLY:
+            return None, None, "unpriced", basis
+        confirmed_free = openrouter_live_is_confirmed_free(
+            provider_id, model_id, settings=settings
+        )
         cards = media_rate_cards(
             provider_id,
             model_id,
             litellm_enabled=litellm_enabled,
-            openrouter_live_enabled=openrouter_live_enabled,
+            openrouter_live_enabled=openrouter_live_on,
         )
-        if not cards:
-            return None, None, "unpriced", basis
-        result = resolve_media_cost(
-            reported_usd=None,
-            usage=_plan_usage(media_request),
-            cards=cards,
-            mode=mode,
+        card, est_usd, source = evaluate_media_policy_cost(
+            precall_media_usage(media_request),
+            cards,
+            confirmed_free_openrouter=confirmed_free,
         )
-        if (
-            result.cost_usd is None
-            or not result.cost_source
-            or result.cost_source == "unpriced"
-        ):
-            return cards[0], None, "unpriced", basis
-        return cards[0], float(result.cost_usd), str(result.cost_source), basis
+        return card, est_usd, source, basis
 
     return price
+
+
+def make_policy_pricer(settings: Settings):
+    """Build the spending-policy pricing callback (ignores analytics toggles)."""
+
+    return make_plan_pricer(settings, ignore_estimation_toggle=True)
 
 
 def _row_inspector_bundle(
@@ -1914,6 +1868,7 @@ async def preview_media_override(
         info.model_id: info for info in services.requests.cached_prefixed_model_infos()
     }
     pricer = make_plan_pricer(settings)
+    policy_pricer = make_policy_pricer(settings)
 
     def build() -> dict[str, Any]:
         saved_doc = load_media_overrides()
@@ -1932,6 +1887,7 @@ async def preview_media_override(
             cached_infos=cached_infos,
             overrides_doc=effective_doc,
             price_fn=pricer,
+            policy_price_fn=policy_pricer,
         )
 
     try:
