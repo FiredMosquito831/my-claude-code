@@ -621,7 +621,7 @@ def extract_openrouter_model_infos(
         supported_parameter_names = (
             {param for param in supported_parameters if isinstance(param, str)}
             if _is_sequence(supported_parameters)
-            else set()
+            else None
         )
         model_infos.add(
             _openrouter_dialect_model_info(
@@ -727,7 +727,7 @@ def _openrouter_dialect_model_info(
     item: Any,
     *,
     model_id: str,
-    supported_parameter_names: set[str],
+    supported_parameter_names: set[str] | None,
     read_vision: bool,
     published_row: str | None = None,
 ) -> _ProviderModelInfo:
@@ -747,9 +747,14 @@ def _openrouter_dialect_model_info(
     its own stored file and passes none.
     """
     top_provider = _field(item, "top_provider")
+    supports_thinking = (
+        ("reasoning" in supported_parameter_names)
+        if supported_parameter_names is not None
+        else None
+    )
     record = _ProviderModelInfo(
         model_id=model_id,
-        supports_thinking="reasoning" in supported_parameter_names,
+        supports_thinking=supports_thinking,
         supports_vision=_openrouter_accepts_images(item) if read_vision else None,
         # ``top_provider.context_length`` is the routed deployment's own window
         # and is the more specific of the two; the top-level value is the
@@ -761,11 +766,15 @@ def _openrouter_dialect_model_info(
         max_output_tokens=_positive_int_or_none(
             _field(top_provider, "max_completion_tokens")
         ),
-        supported_parameters=frozenset(supported_parameter_names),
+        supported_parameters=(
+            frozenset(supported_parameter_names)
+            if supported_parameter_names is not None
+            else None
+        ),
         default_parameters=_default_parameters(_field(item, "default_parameters")),
         reasoning_capability=_openrouter_reasoning(
             _field(item, "reasoning"),
-            supports_thinking="reasoning" in supported_parameter_names,
+            supports_thinking=supports_thinking,
             supported_parameter_names=supported_parameter_names,
         ),
         # No ``listing_date``: this dialect's ``created`` is the day OpenRouter
@@ -810,7 +819,7 @@ def _default_parameters(value: Any) -> ModelDefaultParameters | None:
 def _openrouter_reasoning(
     reasoning: Any,
     *,
-    supports_thinking: bool,
+    supports_thinking: bool | None,
     supported_parameter_names: set[str] | None = None,
 ) -> ModelReasoningCapability | None:
     """Map a gateway ``reasoning`` block onto the neutral capability record.

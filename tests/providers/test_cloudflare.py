@@ -338,3 +338,62 @@ async def test_stream_maps_openai_tool_calls_to_tool_use(
         and event.data.get("delta", {}).get("partial_json") == '{"value":"x"}'
         for event in parsed
     )
+
+
+@pytest.mark.asyncio
+async def test_na1_absent_supported_parameters_keeps_thinking_unknown_or_declared_true(
+    cloudflare_provider: CloudflareProvider,
+) -> None:
+    response = httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "data": [
+                {"id": "@cf/bare/model"},
+                {"id": "@cf/flagged/model", "supports_thinking": True},
+                {"id": "@cf/empty-params/model", "supported_parameters": []},
+                {
+                    "id": "@cf/temp-only/model",
+                    "supported_parameters": ["temperature"],
+                },
+                {
+                    "id": "@cf/reasoning-param/model",
+                    "supported_parameters": ["reasoning"],
+                },
+                {
+                    "id": "@cf/reasoning-block-only/model",
+                    "reasoning": {"mandatory": False},
+                },
+            ],
+        },
+        request=httpx.Request("GET", _MODEL_SEARCH_URL),
+    )
+    with patch.object(
+        cloudflare_provider._model_list_client,
+        "get",
+        new_callable=AsyncMock,
+        return_value=response,
+    ):
+        infos = {
+            info.model_id: info for info in await cloudflare_provider.list_model_infos()
+        }
+
+    # Absent supported_parameters MUST stay None (unknown), never False (N-A1).
+    assert infos["@cf/bare/model"].supported_parameters is None
+    assert infos["@cf/bare/model"].supports_thinking is None
+    # Explicit supports_thinking=True without supported_parameters survives record_with_declared.
+    assert infos["@cf/flagged/model"].supported_parameters is None
+    assert infos["@cf/flagged/model"].supports_thinking is True
+    # Block without supported_parameters must not fabricate can_reason=False.
+    block_only = infos["@cf/reasoning-block-only/model"]
+    assert block_only.supports_thinking is None
+    assert block_only.reasoning_capability is not None
+    assert block_only.reasoning_capability.can_reason is None
+    # Explicit list-present rows keep OpenRouter-dialect behavior untouched.
+    assert infos["@cf/empty-params/model"].supported_parameters == frozenset()
+    assert infos["@cf/empty-params/model"].supports_thinking is False
+    assert infos["@cf/temp-only/model"].supported_parameters == frozenset(
+        {"temperature"}
+    )
+    assert infos["@cf/temp-only/model"].supports_thinking is False
+    assert infos["@cf/reasoning-param/model"].supports_thinking is True
