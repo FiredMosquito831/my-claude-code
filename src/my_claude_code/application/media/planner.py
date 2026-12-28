@@ -117,6 +117,8 @@ _SECRET_KEY_PARTS: tuple[str, ...] = (
     "secret",
     "password",
     "credential",
+    "cookie",
+    "bearer",
 )
 _MAX_PLAN_STRING_CHARS = 512
 
@@ -179,8 +181,8 @@ def check_media_policy(
 
 
 def _is_secret_key(key: str) -> bool:
-    lower = key.casefold()
-    return any(part in lower for part in _SECRET_KEY_PARTS)
+    normalized = key.casefold().replace("-", "_")
+    return any(part in normalized for part in _SECRET_KEY_PARTS)
 
 
 def _redact_value(value: Any, *, key: str = "") -> Any:

@@ -188,6 +188,84 @@ def test_plan_endpoint_auth_and_zero_upstream_calls(
     assert any("catalog-only" in w for w in plan["warnings"])
 
 
+def test_redact_plan_params_normalizes_hyphens_case_and_nesting() -> None:
+    from my_claude_code.application.media.planner import redact_plan_params
+
+    payload = {
+        "prompt": "a quiet lighthouse",
+        "size": "1024x1024",
+        "voice": "nova",
+        "aspect_ratio": "16:9",
+        "response_format": "png",
+        "duration_seconds": 5,
+        "x-api-key": "sk-fake-1",
+        "x-goog-api-key": "AIzaFake2",
+        "xi-api-key": "xi-fake-3",
+        "X-Api-Key": "sk-fake-4",
+        "proxy-authorization": "Basic ZmFrZQ==",
+        "authorization": "Bearer fake-5",
+        "cookie": "sid=fake-6",
+        "set-cookie": "sid=fake-7; HttpOnly",
+        "api-key": "sk-fake-8",
+        "access-token": "tok-fake-9",
+        "bearer": "br-fake-10",
+        "headers": {
+            "X-Api-Key": "sk-nested-1",
+            "Proxy-Authorization": "Bearer nested-2",
+            "Set-Cookie": "a=b",
+        },
+        "nested_list": [
+            {"x-goog-api-key": "AIzaNested", "size": "512x512"},
+        ],
+    }
+    redacted = redact_plan_params(payload)
+    dumped = json.dumps(redacted)
+    for secret in (
+        "sk-fake-1",
+        "AIzaFake2",
+        "xi-fake-3",
+        "sk-fake-4",
+        "ZmFrZQ==",
+        "fake-5",
+        "fake-6",
+        "fake-7",
+        "sk-fake-8",
+        "tok-fake-9",
+        "br-fake-10",
+        "sk-nested-1",
+        "nested-2",
+        "a=b",
+        "AIzaNested",
+    ):
+        assert secret not in dumped, f"leaked {secret}"
+
+    for header_key in (
+        "x-api-key",
+        "x-goog-api-key",
+        "xi-api-key",
+        "X-Api-Key",
+        "proxy-authorization",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "api-key",
+        "access-token",
+        "bearer",
+    ):
+        assert redacted[header_key] == "[redacted]"
+    assert redacted["headers"]["X-Api-Key"] == "[redacted]"
+    assert redacted["headers"]["Proxy-Authorization"] == "[redacted]"
+    assert redacted["headers"]["Set-Cookie"] == "[redacted]"
+    assert redacted["nested_list"][0]["x-goog-api-key"] == "[redacted]"
+    assert redacted["nested_list"][0]["size"] == "512x512"
+    assert redacted["prompt"] == "a quiet lighthouse"
+    assert redacted["size"] == "1024x1024"
+    assert redacted["voice"] == "nova"
+    assert redacted["aspect_ratio"] == "16:9"
+    assert redacted["response_format"] == "png"
+    assert redacted["duration_seconds"] == 5
+
+
 def test_plan_endpoint_reports_adaptation_diff_and_learned_refusals(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
