@@ -141,6 +141,7 @@ const state = {
   catalogDirectorySource: "all",
   catalogDirectoryLoadId: 0,
   catalogDirectorySearchTimer: null,
+  catalogDirectoryAbortController: null,
   catalogDirectoryDiscoveryModes: null,
   // What the last Configure or Undo said, per app id. A write is followed by
   // a reload, which rebuilds the card and would otherwise discard the one
@@ -993,6 +994,12 @@ async function loadDashboardState({
   }
   applySavedDashboardControls(savedState);
   state.config = config;
+  if (
+    Array.isArray(config.available_discovery_modes) &&
+    config.available_discovery_modes.length
+  ) {
+    state.catalogDirectoryDiscoveryModes = config.available_discovery_modes;
+  }
   state.fields = adoptConfigFields(config.fields);
   // 8.1.0: the machine's appearance defaults were in that payload, so the
   // precedence can be resolved for real now — before this line the only
@@ -33027,12 +33034,33 @@ function closeCatalogDirectoryModal({ returnFocus = true } = {}) {
     window.clearTimeout(state.catalogDirectorySearchTimer);
     state.catalogDirectorySearchTimer = null;
   }
+  if (state.catalogDirectoryAbortController) {
+    state.catalogDirectoryAbortController.abort();
+    state.catalogDirectoryAbortController = null;
+  }
   modal.hidden = true;
   unlockBackgroundScroll();
   if (returnFocus) {
     const opener = byId("browseCatalogButton");
     if (opener) opener.focus();
   }
+}
+
+function catalogPrefillPayload(entry) {
+  const item = entry && typeof entry === "object" ? entry : {};
+  const baseUrl =
+    typeof item.base_url === "string" ? item.base_url.trim() : "";
+  return {
+    display_name: item.name || item.id || "",
+    base_url: baseUrl,
+    models_dev_bucket: item.models_dev_bucket || "",
+    litellm_provider: item.litellm_provider || "",
+    // R-09: default to live_listing when a real API base_url exists while
+    // preserving catalog associations for metadata enrichment.
+    discovery_mode: baseUrl
+      ? "live_listing"
+      : item.discovery_mode || item.source || "live_listing",
+  };
 }
 
 function catalogCountText(entry) {
@@ -33125,15 +33153,17 @@ function renderCatalogDirectoryRows(payload) {
     prefillBtn.className = "secondary-button catalog-dir-prefill";
     prefillBtn.type = "button";
     prefillBtn.textContent = "Prefill";
+    prefillBtn.title =
+      typeof entry.base_url === "string" && entry.base_url.trim()
+        ? "Prefill with live_listing discovery while keeping catalog metadata associations"
+        : "Offline-only catalog entry (no API base URL); prefills its catalog discovery mode";
     prefillBtn.addEventListener("click", () => {
       closeCatalogDirectoryModal({ returnFocus: false });
-      openCustomProviderOverlay(null, byId("addCustomProviderButton"), {
-        display_name: entry.name || entry.id || "",
-        base_url: entry.base_url || "",
-        models_dev_bucket: entry.models_dev_bucket || "",
-        litellm_provider: entry.litellm_provider || "",
-        discovery_mode: entry.discovery_mode || entry.source || "live_listing",
-      });
+      openCustomProviderOverlay(
+        null,
+        byId("addCustomProviderButton"),
+        catalogPrefillPayload(entry),
+      );
     });
 
     row.append(main, prefillBtn);
@@ -33149,6 +33179,12 @@ async function loadCatalogDirectory() {
   if (!status || !list) return;
 
   const loadId = ++state.catalogDirectoryLoadId;
+  if (state.catalogDirectoryAbortController) {
+    state.catalogDirectoryAbortController.abort();
+  }
+  const controller =
+    typeof AbortController === "function" ? new AbortController() : null;
+  state.catalogDirectoryAbortController = controller;
   const params = new URLSearchParams();
   const q = search ? search.value.trim() : "";
   if (q) params.set("q", q);
@@ -33163,6 +33199,7 @@ async function loadCatalogDirectory() {
     const query = params.toString();
     const payload = await api(
       query ? `/admin/api/catalog-directory?${query}` : "/admin/api/catalog-directory",
+      controller ? { signal: controller.signal } : {},
     );
     if (loadId !== state.catalogDirectoryLoadId) return;
     if (
@@ -33174,9 +33211,19 @@ async function loadCatalogDirectory() {
     }
     renderCatalogDirectoryRows(payload);
   } catch (error) {
+    if (
+      (controller && controller.signal.aborted) ||
+      (error && error.name === "AbortError")
+    ) {
+      return;
+    }
     if (loadId !== state.catalogDirectoryLoadId) return;
     list.textContent = "";
     status.textContent = `Could not load catalog directory: ${error.message}`;
+  } finally {
+    if (state.catalogDirectoryAbortController === controller) {
+      state.catalogDirectoryAbortController = null;
+    }
   }
 }
 

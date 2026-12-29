@@ -152,6 +152,7 @@ from my_claude_code.config.claude_settings import (
 from my_claude_code.config.constants import (
     ANTHROPIC_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
     CHATGPT_OAUTH_MANAGED_CREDENTIAL_REFERENCE,
+    DISCOVERY_MODES,
 )
 from my_claude_code.config.credential_names import (
     credential_fingerprint,
@@ -1237,6 +1238,10 @@ def _config_response_unattached() -> dict[str, Any]:
     affinity_validation["available_affinity_presets"] = affinity_presets_payload()
     affinity_validation["preset_support_labels"] = affinity_preset_support_labels()
     payload["cache_affinity_validation"] = affinity_validation
+    # N-A5: serve all server-defined discovery modes on initial dashboard load
+    # so Add Custom Provider shows every mode (including hybrid) before the
+    # Catalog Directory modal is ever opened, without hardcoding literals in JS.
+    payload["available_discovery_modes"] = list(DISCOVERY_MODES)
     return payload
 
 
