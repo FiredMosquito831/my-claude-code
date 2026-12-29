@@ -460,6 +460,13 @@ class ProviderRegistry:
         self._custom: dict[str, CustomProviderEntry] = {}
         self._on_change: list[Callable[[], None]] = []
         self._loaded = False
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        """Monotonic counter bumped on every custom-provider mutation or reload."""
+        with self._lock:
+            return self._revision
 
     # ------------------------------------------------------------------ path
 
@@ -792,6 +799,7 @@ class ProviderRegistry:
                 discovery_mode=declared_discovery_mode,
             )
             self._custom[provider_id] = entry
+            self._revision += 1
             self._persist_locked()
         self._notify_change()
         return entry
@@ -968,6 +976,7 @@ class ProviderRegistry:
                 ),
             )
             self._custom[provider_id] = updated
+            self._revision += 1
             self._persist_locked()
         self._notify_change()
         return updated
@@ -979,6 +988,7 @@ class ProviderRegistry:
             entry = self._custom.pop(provider_id, None)
             if entry is None:
                 raise KeyError(f"Unknown custom provider: {provider_id!r}")
+            self._revision += 1
             self._persist_locked()
         self._notify_change()
         return entry
@@ -1006,6 +1016,7 @@ class ProviderRegistry:
             self._custom.clear()
             self._on_change.clear()
             self._loaded = False
+            self._revision += 1
 
 
 _registry_lock = threading.Lock()

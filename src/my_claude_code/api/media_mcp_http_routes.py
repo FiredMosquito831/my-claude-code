@@ -29,7 +29,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -139,6 +139,7 @@ from .mcp_http_protocol import (
     jsonrpc_error_payload,
     jsonrpc_result_payload,
     negotiate_protocol_version,
+    parse_jsonrpc_request,
     render_mcp_response,
     wants_sse_stream,
 )
@@ -149,6 +150,7 @@ from .media_catalog_routes import (
     _make_policy_pricer,
 )
 from .media_routes import (
+    _BYTES_PER_MB,
     _check_upload_sizes,
     _collect_audio_voices,
     _commit_error_frames,
@@ -168,6 +170,7 @@ from .model_admin import models_dev_entry_lookup
 from .ports import ApiServices
 from .request_ids import get_request_id, new_request_id
 from .response_streams import ManagedStreamingResponse, bind_response_lifetime
+from .web_tools.constants import _REQUEST_TIMEOUT_S
 from .web_tools.egress import (
     WebFetchEgressPolicy,
     WebFetchEgressViolation,
@@ -187,6 +190,7 @@ except importlib.metadata.PackageNotFoundError:
 media_mcp_http_router = APIRouter()
 
 _MAX_INPUT_REDIRECTS = 2
+_DEFAULT_MCP_INPUT_MAX_BYTES = 128 * _BYTES_PER_MB
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _PUBLIC_EGRESS_POLICY = WebFetchEgressPolicy(
     allow_private_network_targets=False,
@@ -343,7 +347,45 @@ def _safe_b64decode(raw: str, label: str) -> bytes:
         raise _HttpToolError(f"Invalid base64 data for {label}: {exc}") from exc
 
 
-def _decode_data_uri(value: str, *, field: str, index: int) -> MediaUpload:
+def _mcp_input_max_bytes(settings: Settings | None) -> int:
+    """Effective byte cap for MCP HTTP ``data:`` and URL inputs.
+
+    Reuses ``MEDIA_UPLOAD_MAX_MB`` when configured (> 0); otherwise falls back
+    to ``128 MiB`` (matching ``providers/media/download.py``'s buffered cap) so
+    untrusted inline payloads cannot exhaust RAM before ``_check_upload_sizes``.
+    """
+    if settings is not None:
+        limit_mb = int(getattr(settings, "media_upload_max_mb", 0) or 0)
+        if limit_mb > 0:
+            return limit_mb * _BYTES_PER_MB
+    return _DEFAULT_MCP_INPUT_MAX_BYTES
+
+
+def _check_b64_payload_bound(body: str, *, field: str, max_bytes: int) -> None:
+    max_b64_chars = ((max_bytes + 2) // 3) * 4
+    if len(body) > max_b64_chars * 2:
+        raise _HttpToolError(
+            f"data: URI for '{field}' exceeds maximum allowed size ({max_bytes} bytes)."
+        )
+    if len(body) <= max_b64_chars:
+        return
+    non_ws = 0
+    for start in range(0, len(body), 65_536):
+        chunk = body[start : start + 65_536]
+        non_ws += sum(len(part) for part in chunk.split())
+        if non_ws > max_b64_chars:
+            raise _HttpToolError(
+                f"data: URI for '{field}' exceeds maximum allowed size ({max_bytes} bytes)."
+            )
+
+
+def _decode_data_uri(
+    value: str,
+    *,
+    field: str,
+    index: int,
+    settings: Settings | None = None,
+) -> MediaUpload:
     if "," not in value:
         raise _HttpToolError(f"Invalid data: URI for '{field}'.")
     header, body = value.split(",", 1)
@@ -351,9 +393,15 @@ def _decode_data_uri(value: str, *, field: str, index: int) -> MediaUpload:
         raise _HttpToolError(
             f"Unsupported data: URI for '{field}': only base64-encoded URIs are accepted."
         )
+    max_bytes = _mcp_input_max_bytes(settings)
+    _check_b64_payload_bound(body, field=field, max_bytes=max_bytes)
     mime_part = header[5:].split(";", 1)[0].strip().lower()
     mime = mime_part or "application/octet-stream"
     raw = _safe_b64decode(body, field)
+    if len(raw) > max_bytes:
+        raise _HttpToolError(
+            f"data: URI for '{field}' exceeds maximum allowed size ({max_bytes} bytes)."
+        )
     ext = mimetypes.guess_extension(mime) or ".bin"
     filename = f"{field}-{index}{ext}"
     return _bytes_to_upload(field, filename, mime, raw)
@@ -374,7 +422,15 @@ def _bytes_to_upload(
     )
 
 
-async def _fetch_public_url(url: str, *, field: str, index: int) -> MediaUpload:
+async def _fetch_public_url(
+    url: str,
+    *,
+    field: str,
+    index: int,
+    settings: Settings | None = None,
+) -> MediaUpload:
+    max_bytes = _mcp_input_max_bytes(settings)
+    timeout = httpx.Timeout(_REQUEST_TIMEOUT_S)
     current = url
     for hop in range(_MAX_INPUT_REDIRECTS + 1):
         parsed = urlsplit(current)
@@ -391,35 +447,59 @@ async def _fetch_public_url(url: str, *, field: str, index: int) -> MediaUpload:
                 f"Refusing URL for '{field}' (SSRF guard): {exc}"
             ) from exc
         try:
-            async with httpx.AsyncClient(follow_redirects=False) as client:
-                response = await client.get(current)
+            async with (
+                httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client,
+                client.stream("GET", current) as response,
+            ):
+                if response.status_code in _REDIRECT_STATUSES:
+                    if hop >= _MAX_INPUT_REDIRECTS:
+                        raise _HttpToolError(
+                            f"Refusing URL for '{field}': too many redirects."
+                        )
+                    location = response.headers.get("location", "").strip()
+                    if not location:
+                        raise _HttpToolError(
+                            f"Refusing URL for '{field}': redirect missing Location."
+                        )
+                    current = str(httpx.URL(current).join(location))
+                    continue
+                if response.status_code < 200 or response.status_code >= 300:
+                    raise _HttpToolError(
+                        f"Fetching URL for '{field}' returned HTTP {response.status_code}."
+                    )
+                raw_cl = response.headers.get("content-length")
+                if raw_cl is not None:
+                    try:
+                        cl_val = int(raw_cl.strip())
+                    except ValueError:
+                        cl_val = -1
+                    if cl_val > max_bytes:
+                        raise _HttpToolError(
+                            f"URL for '{field}' exceeds maximum allowed size ({max_bytes} bytes)."
+                        )
+                buf = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise _HttpToolError(
+                            f"URL for '{field}' exceeds maximum allowed size ({max_bytes} bytes)."
+                        )
+                    buf.extend(chunk)
+                content_type = (
+                    response.headers.get("content-type", "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                    or "application/octet-stream"
+                )
         except httpx.HTTPError as exc:
             raise _HttpToolError(
                 f"Failed to fetch URL for '{field}': {type(exc).__name__}"
             ) from exc
-        if response.status_code in _REDIRECT_STATUSES:
-            if hop >= _MAX_INPUT_REDIRECTS:
-                raise _HttpToolError(f"Refusing URL for '{field}': too many redirects.")
-            location = response.headers.get("location", "").strip()
-            if not location:
-                raise _HttpToolError(
-                    f"Refusing URL for '{field}': redirect missing Location."
-                )
-            current = str(httpx.URL(current).join(location))
-            continue
-        if response.status_code < 200 or response.status_code >= 300:
-            raise _HttpToolError(
-                f"Fetching URL for '{field}' returned HTTP {response.status_code}."
-            )
-        content_type = (
-            response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            or "application/octet-stream"
-        )
         name = Path(urlsplit(current).path).name or f"{field}-{index}"
         if "." not in name:
             ext = mimetypes.guess_extension(content_type) or ".bin"
             name = f"{name}{ext}"
-        return _bytes_to_upload(field, name, content_type, response.content)
+        return _bytes_to_upload(field, name, content_type, bytes(buf))
     raise _HttpToolError(f"Refusing URL for '{field}': redirect limit exceeded.")
 
 
@@ -435,9 +515,11 @@ async def _resolve_input_upload(
         raise _HttpToolError(f"'{argument}' must be an http(s):// URL or data: URI.")
     value = raw.strip()
     if _is_data_uri(value):
-        return _decode_data_uri(value, field=door_field, index=index)
+        return _decode_data_uri(value, field=door_field, index=index, settings=settings)
     if _is_http_url(value):
-        return await _fetch_public_url(value, field=door_field, index=index)
+        return await _fetch_public_url(
+            value, field=door_field, index=index, settings=settings
+        )
     if not settings.media_mcp_http_allow_local_files:
         raise _HttpToolError(
             f"Local file access is disabled on HTTP /v1/mcp/media for '{argument}' "
@@ -760,6 +842,14 @@ def _extract_idempotency_key(request: Request) -> str | None:
         raise _HttpToolError(str(exc)) from exc
 
 
+async def _close_stream(stream: AsyncIterator[Any] | None) -> None:
+    if stream is None:
+        return
+    aclose = getattr(stream, "aclose", None)
+    if aclose is not None:
+        await aclose()
+
+
 async def _execute_media_direct(
     request: Request,
     services: ApiServices,
@@ -768,17 +858,32 @@ async def _execute_media_direct(
     *,
     endpoint: str,
     inline_images: bool = False,
+    lease: RequestRuntimeLease | None = None,
+    mark_lease_released: Callable[[], None] | None = None,
 ) -> _DirectMediaAnswer:
     """Execute a media request in-process with ``request_id`` and diagnostics."""
     media = services.media
     if media is None:
         raise _HttpToolError("Media routing is not available in this server.")
     request_id = get_request_id(request) or new_request_id()
-    lease: RequestRuntimeLease | None = None
+    active_lease: RequestRuntimeLease | None = lease
+    lease_released = False
     capture: MediaCapture | None = None
+    stream: AsyncIterator[Any] | None = None
+    stream_handed_off = False
+
+    async def _release_once() -> None:
+        nonlocal lease_released
+        if active_lease is not None and not lease_released:
+            lease_released = True
+            if mark_lease_released is not None:
+                mark_lease_released()
+            await active_lease.release()
+
     try:
-        lease = await services.requests.acquire()
-        live_settings = lease.settings
+        if active_lease is None:
+            active_lease = await services.requests.acquire()
+        live_settings = active_lease.settings
         await store_from_settings_off_loop(live_settings)
         capture = MediaCapture(
             live_settings,
@@ -795,7 +900,7 @@ async def _execute_media_direct(
             probe_candidates=lambda: chat_probe_candidates(live_settings),
         ).plan(media_request)
         capture.set_plan(plan)
-        stream = _executor(lease, media.resolver(live_settings)).execute(
+        stream = _executor(active_lease, media.resolver(live_settings)).execute(
             plan,
             request_id=request_id,
             on_attempt=capture.on_attempt,
@@ -804,27 +909,37 @@ async def _execute_media_direct(
         )
         first = await anext(stream)
     except StopAsyncIteration as exc:
-        if lease is not None:
-            await lease.release()
+        await _close_stream(stream)
+        await _release_once()
         if capture is not None:
             await capture.finish("error", error=exc)
         raise _HttpToolError("The provider returned an empty answer.") from exc
     except Exception as exc:
-        if lease is not None:
-            await lease.release()
+        await _close_stream(stream)
+        await _release_once()
         if capture is not None:
             await capture.finish("error", error=exc)
         raise _HttpToolError(str(exc)) from exc
+    except BaseException:
+        await _close_stream(stream)
+        await _release_once()
+        if capture is not None:
+            await capture.finish("cancelled")
+        raise
 
-    assert lease is not None and capture is not None
+    assert active_lease is not None and capture is not None and stream is not None
     if inline_images and media_request.operation in (
         MEDIA_OPERATION_IMAGE_GENERATE,
         MEDIA_OPERATION_IMAGE_EDIT,
         MEDIA_OPERATION_IMAGE_VARIATION,
     ):
         complete_fn = _inlining_complete(media)
+        stream_handed_off = True
+        lease_released = True
+        if mark_lease_released is not None:
+            mark_lease_released()
         resp = await complete_fn(
-            first, stream, lease, capture, _parser_for(media_request)
+            first, stream, active_lease, capture, _parser_for(media_request)
         )
         raw_bytes = resp.body if isinstance(resp.body, bytes) else bytes(resp.body)
         content_type = resp.headers.get("content-type", "application/json")
@@ -840,8 +955,12 @@ async def _execute_media_direct(
     try:
         async for _extra in stream:
             pass
+    except BaseException:
+        if not stream_handed_off:
+            await _close_stream(stream)
+        raise
     finally:
-        await lease.release()
+        await _release_once()
     if not isinstance(first, MediaResponse):
         await capture.finish("error", error=RuntimeError("unexpected stream frame"))
         raise _HttpToolError("The provider streamed an unexpected response.")
@@ -865,18 +984,32 @@ async def _submit_video_direct(
     media_request: MediaRequest,
     *,
     endpoint: str,
+    lease: RequestRuntimeLease | None = None,
+    mark_lease_released: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], str]:
     media = services.media
     if media is None:
         raise _HttpToolError("Media routing is not available in this server.")
     request_id = get_request_id(request) or new_request_id()
-    lease = await services.requests.acquire()
+    active_lease: RequestRuntimeLease | None = lease
+    lease_released = False
     capture: MediaCapture | None = None
+    stream: AsyncIterator[Any] | None = None
+
+    async def _release_once() -> None:
+        nonlocal lease_released
+        if active_lease is not None and not lease_released:
+            lease_released = True
+            if mark_lease_released is not None:
+                mark_lease_released()
+            await active_lease.release()
+
     try:
-        settings = lease.settings
+        if active_lease is None:
+            active_lease = await services.requests.acquire()
+        settings = active_lease.settings
         store = await store_from_settings_off_loop(settings)
         if store is None:
-            await lease.release()
             raise _HttpToolError("The request log is disabled; video jobs require it.")
         capture = MediaCapture(
             settings,
@@ -893,7 +1026,7 @@ async def _submit_video_direct(
             probe_candidates=lambda: chat_probe_candidates(settings),
         ).plan(media_request)
         capture.set_plan(plan)
-        stream = _executor(lease, media.resolver(settings)).execute(
+        stream = _executor(active_lease, media.resolver(settings)).execute(
             plan,
             request_id=request_id,
             on_attempt=capture.on_attempt,
@@ -902,15 +1035,28 @@ async def _submit_video_direct(
         )
         first = await anext(stream)
     except Exception as exc:
+        await _close_stream(stream)
+        await _release_once()
         if capture is not None:
             await capture.finish("error", error=exc)
-        if not isinstance(exc, _HttpToolError):
-            await lease.release()
-            raise _HttpToolError(str(exc)) from exc
+        if isinstance(exc, _HttpToolError):
+            raise
+        raise _HttpToolError(str(exc)) from exc
+    except BaseException:
+        await _close_stream(stream)
+        await _release_once()
+        if capture is not None:
+            await capture.finish("cancelled")
         raise
 
+    assert active_lease is not None and capture is not None and stream is not None
     complete = _video_complete(media, media_request)
-    response = await complete(first, stream, lease, capture, _parser_for(media_request))
+    lease_released = True
+    if mark_lease_released is not None:
+        mark_lease_released()
+    response = await complete(
+        first, stream, active_lease, capture, _parser_for(media_request)
+    )
     diag = await asyncio.to_thread(capture.diagnostic_headers, price=True)
     resp_body = bytes(response.body)
     if response.status_code >= 400:
@@ -1137,6 +1283,9 @@ async def _handle_image_tool(
     settings: Settings,
     tool: MediaTool,
     arguments: Mapping[str, Any],
+    *,
+    lease: RequestRuntimeLease | None = None,
+    mark_lease_released: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     save_target = _check_http_save_to(settings, arguments.get(SAVE_TO_ARGUMENT))
     body, uploads = await _prepare_body_and_uploads(tool, arguments, settings)
@@ -1159,6 +1308,8 @@ async def _handle_image_tool(
         media_request,
         endpoint=tool.endpoint,
         inline_images=True,
+        lease=lease,
+        mark_lease_released=mark_lease_released,
     )
     if answer.status_code >= 400:
         raise _HttpToolError(answer.body.decode("utf-8", errors="replace")[:400])
@@ -1217,6 +1368,9 @@ async def _handle_audio_bytes_tool(
     settings: Settings,
     tool: MediaTool,
     arguments: Mapping[str, Any],
+    *,
+    lease: RequestRuntimeLease | None = None,
+    mark_lease_released: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     save_target = _check_http_save_to(settings, arguments.get(SAVE_TO_ARGUMENT))
     body, uploads = await _prepare_body_and_uploads(tool, arguments, settings)
@@ -1234,7 +1388,13 @@ async def _handle_audio_bytes_tool(
         idempotency_key=idem_key,
     )
     answer = await _execute_media_direct(
-        request, services, settings, media_request, endpoint=tool.endpoint
+        request,
+        services,
+        settings,
+        media_request,
+        endpoint=tool.endpoint,
+        lease=lease,
+        mark_lease_released=mark_lease_released,
     )
     if answer.status_code >= 400:
         raise _HttpToolError(answer.body.decode("utf-8", errors="replace")[:400])
@@ -1281,6 +1441,9 @@ async def _handle_transcript_tool(
     settings: Settings,
     tool: MediaTool,
     arguments: Mapping[str, Any],
+    *,
+    lease: RequestRuntimeLease | None = None,
+    mark_lease_released: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     body, uploads = await _prepare_body_and_uploads(tool, arguments, settings)
     model = str(arguments.get(MODEL_ARGUMENT) or "")
@@ -1296,7 +1459,13 @@ async def _handle_transcript_tool(
         idempotency_key=idem_key,
     )
     answer = await _execute_media_direct(
-        request, services, settings, media_request, endpoint=tool.endpoint
+        request,
+        services,
+        settings,
+        media_request,
+        endpoint=tool.endpoint,
+        lease=lease,
+        mark_lease_released=mark_lease_released,
     )
     if answer.status_code >= 400:
         raise _HttpToolError(answer.body.decode("utf-8", errors="replace")[:400])
@@ -1331,6 +1500,9 @@ async def _handle_ocr_tool(
     settings: Settings,
     tool: MediaTool,
     arguments: Mapping[str, Any],
+    *,
+    lease: RequestRuntimeLease | None = None,
+    mark_lease_released: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     _check_http_save_to(settings, arguments.get(SAVE_TO_ARGUMENT))
     body, uploads = await _prepare_body_and_uploads(tool, arguments, settings)
@@ -1347,7 +1519,13 @@ async def _handle_ocr_tool(
         idempotency_key=idem_key,
     )
     answer = await _execute_media_direct(
-        request, services, settings, media_request, endpoint=OCR_ENDPOINT
+        request,
+        services,
+        settings,
+        media_request,
+        endpoint=OCR_ENDPOINT,
+        lease=lease,
+        mark_lease_released=mark_lease_released,
     )
     if answer.status_code >= 400:
         raise _HttpToolError(answer.body.decode("utf-8", errors="replace")[:400])
@@ -1679,10 +1857,32 @@ async def handle_media_mcp(
     """Handle one Streamable HTTP JSON-RPC 2.0 request for ``POST /v1/mcp/media``."""
     lease = await services.requests.acquire()
     lease_transferred = False
+
+    def _mark_lease_released() -> None:
+        nonlocal lease_transferred
+        lease_transferred = True
+
     try:
         settings = lease.settings
         if not settings.media_mcp_http_enabled:
             return _disabled_response(request, None)
+
+        raw_body = await request.body()
+        peeked, _peek_err = parse_jsonrpc_request(request, raw_body)
+        if peeked is not None and (
+            peeked.is_notification or peeked.method in ("ping", "initialize")
+        ):
+
+            async def _unused_call_tool(_parsed: ParsedJsonRpcRequest) -> Response:
+                raise RuntimeError("unreachable for ping/notification/initialize")
+
+            return await dispatch_mcp_jsonrpc(
+                request,
+                server_name=MCP_MEDIA_SERVER_NAME,
+                server_version=_SERVER_VERSION,
+                list_tools=lambda: (),
+                call_tool=_unused_call_tool,
+            )
 
         learned = services.admin.learned_facts_by_model()
         catalogue = await asyncio.to_thread(
@@ -1761,7 +1961,13 @@ async def handle_media_mcp(
                     TOOL_CREATE_IMAGE_VARIATION,
                 ):
                     result = await _handle_image_tool(
-                        request, services, settings, tool, raw_args
+                        request,
+                        services,
+                        settings,
+                        tool,
+                        raw_args,
+                        lease=lease,
+                        mark_lease_released=_mark_lease_released,
                     )
                 elif tool_name in (
                     TOOL_SPEAK,
@@ -1769,15 +1975,33 @@ async def handle_media_mcp(
                     TOOL_GENERATE_SOUND_EFFECT,
                 ):
                     result = await _handle_audio_bytes_tool(
-                        request, services, settings, tool, raw_args
+                        request,
+                        services,
+                        settings,
+                        tool,
+                        raw_args,
+                        lease=lease,
+                        mark_lease_released=_mark_lease_released,
                     )
                 elif tool_name in (TOOL_TRANSCRIBE, TOOL_TRANSLATE_AUDIO):
                     result = await _handle_transcript_tool(
-                        request, services, settings, tool, raw_args
+                        request,
+                        services,
+                        settings,
+                        tool,
+                        raw_args,
+                        lease=lease,
+                        mark_lease_released=_mark_lease_released,
                     )
                 elif tool_name == TOOL_OCR_DOCUMENT:
                     result = await _handle_ocr_tool(
-                        request, services, settings, tool, raw_args
+                        request,
+                        services,
+                        settings,
+                        tool,
+                        raw_args,
+                        lease=lease,
+                        mark_lease_released=_mark_lease_released,
                     )
                 elif tool_name in (TOOL_CREATE_VIDEO, TOOL_EDIT_VIDEO):
                     wait_seconds = _parse_wait_seconds(raw_args)
@@ -1802,35 +2026,44 @@ async def handle_media_mcp(
                         services,
                         media_request,
                         endpoint=tool.endpoint or VIDEOS_ENDPOINT,
+                        lease=lease,
+                        mark_lease_released=_mark_lease_released,
                     )
                     if wait_seconds > 0 and wants_sse_stream(request):
-                        token = (
-                            parsed.progress_token
-                            if parsed.progress_token is not None
-                            else f"video-poll-{req_id}"
-                        )
-                        headers = {"Cache-Control": "no-cache"}
-                        if negotiated:
-                            headers["MCP-Protocol-Version"] = negotiated
-                        stream_resp = ManagedStreamingResponse(
-                            _run_video_wait_sse(
-                                services=services,
-                                settings=settings,
-                                req_id=req_id,
-                                progress_token=token,
-                                protocol_version=negotiated,
-                                operation=tool.operation,
-                                job=job,
-                                diagnostics=diag,
-                                request_id=rid,
-                                wait_seconds=wait_seconds,
-                                poll_interval=poll_interval,
-                            ),
-                            status_code=200,
-                            media_type="text/event-stream",
-                            headers=headers,
-                        )
-                        bound = await bind_response_lifetime(stream_resp, lease.release)
+                        sse_lease = await services.requests.acquire()
+                        try:
+                            token = (
+                                parsed.progress_token
+                                if parsed.progress_token is not None
+                                else f"video-poll-{req_id}"
+                            )
+                            headers = {"Cache-Control": "no-cache"}
+                            if negotiated:
+                                headers["MCP-Protocol-Version"] = negotiated
+                            stream_resp = ManagedStreamingResponse(
+                                _run_video_wait_sse(
+                                    services=services,
+                                    settings=sse_lease.settings,
+                                    req_id=req_id,
+                                    progress_token=token,
+                                    protocol_version=negotiated,
+                                    operation=tool.operation,
+                                    job=job,
+                                    diagnostics=diag,
+                                    request_id=rid,
+                                    wait_seconds=wait_seconds,
+                                    poll_interval=poll_interval,
+                                ),
+                                status_code=200,
+                                media_type="text/event-stream",
+                                headers=headers,
+                            )
+                            bound = await bind_response_lifetime(
+                                stream_resp, sse_lease.release
+                            )
+                        except BaseException:
+                            await sse_lease.release()
+                            raise
                         lease_transferred = True
                         assert isinstance(bound, Response)
                         return bound
