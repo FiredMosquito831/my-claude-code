@@ -28,6 +28,7 @@ from my_claude_code.core.reasoning import (
     ReasoningDialectOrigin,
     ReasoningEffort,
     ReasoningPolicy,
+    ReasoningPolicyOrigin,
     narrow_dialect_by_rejections,
 )
 from my_claude_code.core.wire_capture import set_reasoning_suppressed
@@ -1586,3 +1587,238 @@ def test_the_same_effort_costs_different_tokens_on_different_models() -> None:
     assert large > small
     # The flat table would have answered 2,048 for both.
     assert 2048 not in {large, small}
+
+
+# ---------------------------------------------------------------------------
+# Operator-forced provenance overrides & bare-ON learned refusal (PKG-2c)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+        ReasoningPolicyOrigin.ENV_OVERRIDE,
+    ],
+)
+def test_operator_forced_override_bypasses_catalog_cannot_reason(
+    origin: ReasoningPolicyOrigin,
+) -> None:
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        CANNOT_REASON,
+        dialect=GENERIC_OPENAI_PROFILE.reasoning.dialect,
+        model_ref="custom/m",
+        origin=origin,
+    )
+
+    # Conservative GENERIC_OPENAI_PROFILE still clamps max -> high.
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert adaptation.kind is ReasoningAdaptationKind.CLAMPED
+    body: dict[str, Any] = {"model": "m", "messages": []}
+    GENERIC_OPENAI_PROFILE.reasoning.encode(body, adapted)
+    assert body["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+        ReasoningPolicyOrigin.ENV_OVERRIDE,
+    ],
+)
+def test_operator_forced_override_bypasses_catalog_empty_reasoning_options(
+    origin: ReasoningPolicyOrigin,
+) -> None:
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
+        NO_CONTROL,
+        dialect=GENERIC_OPENAI_PROFILE.reasoning.dialect,
+        model_ref="custom/m",
+        origin=origin,
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+    body: dict[str, Any] = {"model": "m", "messages": []}
+    GENERIC_OPENAI_PROFILE.reasoning.encode(body, adapted)
+    assert body["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+    ],
+)
+def test_operator_forced_override_bypasses_narrower_catalog_supported_efforts(
+    origin: ReasoningPolicyOrigin,
+) -> None:
+    narrow_catalog = ModelReasoningCapability(
+        can_reason=True,
+        supports_effort_control=True,
+        supported_efforts=frozenset({ReasoningEffort.LOW, ReasoningEffort.MEDIUM}),
+    )
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        narrow_catalog,
+        dialect=EFFORT_ALL_HOST,
+        model_ref="custom/m",
+        origin=origin,
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.MAX)
+    assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+
+
+def test_env_override_keeps_positively_declared_catalog_supported_efforts_clamping() -> (
+    None
+):
+    narrow_catalog = ModelReasoningCapability(
+        can_reason=True,
+        supports_effort_control=True,
+        supported_efforts=frozenset(
+            {ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH}
+        ),
+    )
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        narrow_catalog,
+        dialect=EFFORT_ALL_HOST,
+        model_ref="custom/m",
+        origin=ReasoningPolicyOrigin.ENV_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert adaptation.kind is ReasoningAdaptationKind.CLAMPED
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        None,
+        ReasoningPolicyOrigin.CLIENT_REQUEST,
+        ReasoningPolicyOrigin.PROVIDER_DEFAULT,
+    ],
+)
+def test_non_forced_origin_still_suppresses_cannot_reason_and_empty_options(
+    origin: ReasoningPolicyOrigin | None,
+) -> None:
+    suppressed, sup_adapt = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        CANNOT_REASON,
+        dialect=GENERIC_OPENAI_PROFILE.reasoning.dialect,
+        model_ref="custom/m",
+        origin=origin,
+    )
+    assert suppressed == ReasoningPolicy.provider_default()
+    assert sup_adapt.kind is ReasoningAdaptationKind.SUPPRESSED
+
+    dropped, drop_adapt = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
+        NO_CONTROL,
+        dialect=GENERIC_OPENAI_PROFILE.reasoning.dialect,
+        model_ref="custom/m",
+        origin=origin,
+    )
+    assert dropped == ReasoningPolicy.provider_default()
+    assert drop_adapt.kind is ReasoningAdaptationKind.NOTHING_SENT
+
+
+def test_operator_forced_off_stays_off_when_not_mandatory() -> None:
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.off(),
+        EFFORT_ONLY_LOW_MEDIUM_HIGH,
+        dialect=GENERIC_OPENAI_PROFILE.reasoning.dialect,
+        model_ref="custom/m",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.off()
+    assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+
+
+def test_operator_forced_override_still_honors_learned_refusal() -> None:
+    dialect = _learned_refused_generic_dialect()
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        CANNOT_REASON,
+        dialect=dialect,
+        model_ref="custom/m",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.provider_default()
+    assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+    body: dict[str, Any] = {"model": "m", "messages": []}
+    GENERIC_OPENAI_PROFILE.reasoning.encode(body, adapted)
+    assert "reasoning_effort" not in body
+
+
+def test_operator_forced_override_still_honors_partial_learned_value_refusal() -> None:
+    dialect = narrow_dialect_by_rejections(
+        EFFORT_ALL_HOST,
+        {},
+        {"reasoning_effort": {"xhigh", "max"}},
+    )
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        CANNOT_REASON,
+        dialect=dialect,
+        model_ref="custom/m",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert adaptation.kind is ReasoningAdaptationKind.CLAMPED
+
+
+def test_bare_on_with_learned_fieldless_dialect_sends_nothing() -> None:
+    dialect = _learned_refused_generic_dialect()
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(),
+        None,
+        dialect=dialect,
+        model_ref="custom/m",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.provider_default()
+    assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+
+    body: dict[str, Any] = {"model": "m", "messages": []}
+    OPENAI_CHAT_PROFILES["groq"].reasoning.encode(body, adapted)
+    assert "reasoning_effort" not in body
+
+    set_reasoning_suppressed(True)
+    try:
+        assert _reasoning_block(adapted) is None
+    finally:
+        set_reasoning_suppressed(False)
+
+
+def test_bare_on_with_learned_dialect_keeping_toggle_stays_on() -> None:
+    base = ReasoningDialect(
+        effort_values=frozenset({ReasoningEffort.LOW, ReasoningEffort.HIGH}),
+        toggle=True,
+        effort_field="reasoning_effort",
+        toggle_field="thinking",
+    )
+    dialect = narrow_dialect_by_rejections(
+        base, {"reasoning_effort": "400 unknown parameter"}
+    )
+    assert dialect.origin is ReasoningDialectOrigin.LEARNED
+    assert dialect.toggle is True
+
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(),
+        None,
+        dialect=dialect,
+        model_ref="custom/m",
+    )
+
+    assert adapted == ReasoningPolicy.on()
+    assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED

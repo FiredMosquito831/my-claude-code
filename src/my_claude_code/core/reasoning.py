@@ -262,6 +262,25 @@ class ReasoningDialectOrigin(StrEnum):
     """Narrowed by a rejection the host itself sent."""
 
 
+class ReasoningPolicyOrigin(StrEnum):
+    """Side-car provenance for a resolved :class:`ReasoningPolicy`.
+
+    Deliberately NOT a dataclass field on :class:`ReasoningPolicy`: golden
+    contracts pin ``repr(ReasoningPolicy)`` verbatim and compare policies by
+    value. Passing this alongside the policy lets gating distinguish
+    operator-forced overrides from optional client hints without altering
+    ``ReasoningPolicy`` repr or equality.
+    """
+
+    MODEL_OVERRIDE = "model_override"
+    PROVIDER_OVERRIDE = "provider_override"
+    ENV_OVERRIDE = "env_override"
+    CLIENT_REQUEST = "client_request"
+    PROVIDER_DEFAULT = "provider_default"
+    ADAPTED = "adapted"
+    VERIFIED_RESTRICTION = "verified_restriction"
+
+
 @dataclass(frozen=True, slots=True)
 class ReasoningDialect:
     """Which reasoning fields one HOST parses for one request.
