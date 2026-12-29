@@ -1228,13 +1228,15 @@ def _reset_display_fact_memos():
     models.dev payload above, they are dropped between tests rather than
     trusted to notice two payloads written within one timestamp tick.
     """
-    from my_claude_code.providers.runtime import litellm_prices, models_dev
+    from my_claude_code.providers.runtime import discovery, litellm_prices, models_dev
 
     models_dev.reset_display_fact_cache()
     litellm_prices.reset_litellm_model_map_cache()
+    discovery.reset_catalog_directory_cache()
     yield
     models_dev.reset_display_fact_cache()
     litellm_prices.reset_litellm_model_map_cache()
+    discovery.reset_catalog_directory_cache()
 
 
 @pytest.fixture(autouse=True)

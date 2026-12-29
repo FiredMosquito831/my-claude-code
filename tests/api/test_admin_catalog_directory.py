@@ -289,3 +289,85 @@ def test_custom_provider_create_and_clear_catalog_fields(
     assert after["models_dev_bucket"] is None
     assert after["litellm_provider"] is None
     assert after["discovery_mode"] == "live_listing"
+
+
+def test_r09_catalog_directory_snapshot_caches_and_invalidates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+    from datetime import date
+
+    from my_claude_code.providers.runtime import discovery
+
+    md_path, ll_path = _seed_caches(monkeypatch, tmp_path)
+    discovery.reset_catalog_directory_cache()
+    md_calls = 0
+    ll_calls = 0
+    real_md = models_dev.list_models_dev_catalog_providers
+    real_ll = litellm_prices.list_litellm_catalog_providers
+
+    def _counting_md(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal md_calls
+        md_calls += 1
+        return real_md(*args, **kwargs)
+
+    def _counting_ll(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal ll_calls
+        ll_calls += 1
+        return real_ll(*args, **kwargs)
+
+    monkeypatch.setattr(models_dev, "list_models_dev_catalog_providers", _counting_md)
+    monkeypatch.setattr(
+        litellm_prices, "list_litellm_catalog_providers", _counting_ll
+    )
+
+    first = discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 29)
+    )
+    assert (md_calls, ll_calls) == (1, 1)
+
+    # Mutate returned snapshot to confirm callers cannot poison the cache.
+    first["models_dev"].clear()
+    first["counts"]["models_dev_providers"] = 999
+    first["sources_available"]["models_dev"] = False
+
+    second = discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 29)
+    )
+    assert (md_calls, ll_calls) == (1, 1)
+    assert second["counts"]["models_dev_providers"] == 2
+    assert second["sources_available"]["models_dev"] is True
+
+    # Changing date invalidates the memo (LiteLLM deprecation checks depend on today).
+    discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 30)
+    )
+    assert (md_calls, ll_calls) == (2, 2)
+
+    # Touching source mtime invalidates the memo cleanly.
+    st = md_path.stat()
+    os.utime(md_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 30)
+    )
+    assert (md_calls, ll_calls) == (3, 3)
+
+    # Replacing source file with different size invalidates even if same mtime.
+    _write_models_dev(
+        md_path,
+        {
+            "onlyone": {
+                "name": "Only One",
+                "api": "https://onlyone.example/v1",
+                "models": {"m1": {"type": "chat"}},
+            }
+        },
+    )
+    st_after = md_path.stat()
+    os.utime(md_path, ns=(st_after.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    fourth = discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 30)
+    )
+    assert (md_calls, ll_calls) == (4, 4)
+    assert fourth["counts"]["models_dev_providers"] == 1
+
