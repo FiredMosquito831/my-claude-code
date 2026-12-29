@@ -489,6 +489,39 @@ def _provider_discovery_mode(descriptor: ProviderDescriptor | None) -> str:
     return DEFAULT_DISCOVERY_MODE
 
 
+def _empty_catalog_reason(
+    provider_id: str,
+    descriptor: ProviderDescriptor | None,
+    *,
+    mode: str,
+    settings: Settings,
+) -> str:
+    """Return a concise diagnostic explaining why offline catalog discovery was empty."""
+
+    if mode == "litellm":
+        if not litellm_prices.litellm_metadata_enabled(settings):
+            return "MODEL_METADATA_LITELLM_ENABLED is false"
+        if not litellm_prices.litellm_cache_path().is_file():
+            return "litellm-prices.json cache file is missing"
+        if descriptor is None or not descriptor.litellm_provider:
+            return f"no LiteLLM entries matched provider {provider_id!r} (litellm_provider unset)"
+        return (
+            f"no non-deprecated LiteLLM entries matched provider {provider_id!r} "
+            f"(litellm_provider={descriptor.litellm_provider!r})"
+        )
+    if not models_dev.models_dev_cache_path().is_file():
+        return "models-dev.json cache file is missing"
+    if descriptor is None or not descriptor.models_dev_bucket:
+        return (
+            f"no models.dev bucket matched provider {provider_id!r} "
+            "(models_dev_bucket unset)"
+        )
+    return (
+        f"no non-deprecated models.dev entries matched provider {provider_id!r} "
+        f"(models_dev_bucket={descriptor.models_dev_bucket!r})"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderSweepOutcome:
     """One provider's place in a sweep: its listing, or why it has none."""
@@ -498,6 +531,8 @@ class ProviderSweepOutcome:
     failure: ProviderDiscoveryFailure | None = None
     skipped: bool = False
     supplement_from_catalog: bool = False
+    skip_reason: str | None = None
+    catalog_rows: tuple[ProviderModelInfo, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -635,7 +670,8 @@ class ProviderModelDiscovery:
                 )
                 continue
             if mode in {"models_dev", "litellm"}:
-                catalog_rows = _catalog_discovery_infos(
+                catalog_rows = await asyncio.to_thread(
+                    _catalog_discovery_infos,
                     provider_id,
                     descriptor,
                     settings=self._settings,
@@ -649,8 +685,24 @@ class ProviderModelDiscovery:
                         )
                     )
                 else:
+                    reason = _empty_catalog_reason(
+                        provider_id,
+                        descriptor,
+                        mode=mode,
+                        settings=self._settings,
+                    )
+                    logger.warning(
+                        "CATALOG DISCOVERY EMPTY: provider={} mode={} reason={}",
+                        provider_id,
+                        mode,
+                        reason,
+                    )
                     outcomes.append(
-                        ProviderSweepOutcome(provider_id=provider_id, skipped=True)
+                        ProviderSweepOutcome(
+                            provider_id=provider_id,
+                            skipped=True,
+                            skip_reason=reason,
+                        )
                     )
                 continue
             # Resolving a provider builds an SSL context and an HTTP client --
@@ -668,7 +720,8 @@ class ProviderModelDiscovery:
             except Exception as exc:
                 failure = self._record_discovery_failure(provider_id, exc)
                 if mode == "hybrid" or supplement_enabled:
-                    catalog_rows = _catalog_discovery_infos(
+                    catalog_rows = await asyncio.to_thread(
+                        _catalog_discovery_infos,
                         provider_id,
                         descriptor,
                         settings=self._settings,
@@ -704,7 +757,8 @@ class ProviderModelDiscovery:
                     if mode == "hybrid" or (
                         supplement_enabled and failure.status_code in {404, 405}
                     ):
-                        catalog_rows = _catalog_discovery_infos(
+                        catalog_rows = await asyncio.to_thread(
+                            _catalog_discovery_infos,
                             provider_id,
                             descriptor,
                             settings=self._settings,
@@ -724,11 +778,20 @@ class ProviderModelDiscovery:
                         )
                     )
                     continue
+                precomputed_catalog: tuple[ProviderModelInfo, ...] | None = None
+                if should_supplement:
+                    precomputed_catalog = await asyncio.to_thread(
+                        _catalog_discovery_infos,
+                        provider_id,
+                        descriptor,
+                        settings=self._settings,
+                    )
                 outcomes.append(
                     ProviderSweepOutcome(
                         provider_id=provider_id,
                         listing=result,
                         supplement_from_catalog=should_supplement,
+                        catalog_rows=precomputed_catalog,
                     )
                 )
         return FetchedModelLists(
@@ -776,11 +839,17 @@ class ProviderModelDiscovery:
                 continue
             listing: Iterable[ProviderModelInfo] = outcome.listing
             if outcome.supplement_from_catalog:
-                catalog_rows = _catalog_discovery_infos(
-                    provider_id,
-                    descriptors.get(provider_id),
-                    settings=self._settings,
-                )
+                if outcome.catalog_rows is not None:
+                    catalog_rows = outcome.catalog_rows
+                else:
+                    catalog_rows = await asyncio.to_thread(
+                        _catalog_discovery_infos,
+                        provider_id,
+                        descriptors.get(provider_id),
+                        settings=self._settings,
+                    )
+                    if accept_provider is not None and not accept_provider(provider_id):
+                        continue
                 if catalog_rows:
                     listing = merge_catalog_supplement(outcome.listing, catalog_rows)
             try:
