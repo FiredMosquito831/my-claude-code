@@ -1059,44 +1059,73 @@ def _litellm_words(value: Any) -> tuple[str, ...] | None:
     entirely states nothing -- and an empty list states nothing either.
     """
 
-    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
+    if (
+        type(value) is not list
+        and type(value) is not tuple
+        and (
+            not isinstance(value, Sequence)
+            or isinstance(value, str | bytes | bytearray)
+        )
+    ):
         return None
     words: set[str] = set()
     for entry in value:
-        if not isinstance(entry, str) or not entry.strip():
+        if type(entry) is not str and not isinstance(entry, str):
             return None
-        words.add(entry.strip().lower())
+        stripped = entry.strip()
+        if not stripped:
+            return None
+        words.add(stripped.lower())
     return tuple(sorted(words)) if words else None
 
 
 def _litellm_ordered_words(value: Any) -> tuple[str, ...] | None:
     """A published word list, lower-cased, de-duplicated in published order."""
 
-    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
+    if (
+        type(value) is not list
+        and type(value) is not tuple
+        and (
+            not isinstance(value, Sequence)
+            or isinstance(value, str | bytes | bytearray)
+        )
+    ):
         return None
     seen: dict[str, None] = {}
     for entry in value:
-        if not isinstance(entry, str) or not entry.strip():
+        if type(entry) is not str and not isinstance(entry, str):
             return None
-        seen[entry.strip().lower()] = None
+        stripped = entry.strip()
+        if not stripped:
+            return None
+        seen[stripped.lower()] = None
     return tuple(seen) if seen else None
 
 
 def _litellm_text(value: Any) -> str | None:
-    if not isinstance(value, str):
+    if type(value) is not str and not isinstance(value, str):
         return None
     text = value.strip()
     return text or None
 
 
 def _litellm_bool(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
+    return value if type(value) is bool else None
 
 
 def _litellm_positive_int(value: Any) -> int | None:
     """Return a positive integer from ``int`` or whole-number ``float``; ignore 0."""
 
-    if isinstance(value, bool):
+    vtype = type(value)
+    if vtype is int:
+        return value if value > 0 else None
+    if vtype is float:
+        return (
+            int(value)
+            if math.isfinite(value) and value > 0 and value.is_integer()
+            else None
+        )
+    if vtype is bool:
         return None
     if isinstance(value, int):
         return value if value > 0 else None
@@ -1113,7 +1142,12 @@ def _litellm_positive_int(value: Any) -> int | None:
 def _litellm_non_negative_number(value: Any) -> float | None:
     """Return a finite non-negative float verbatim (preserving literal ``0.0``)."""
 
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    vtype = type(value)
+    if vtype is float:
+        return value if math.isfinite(value) and value >= 0 else None
+    if vtype is int:
+        return float(value) if value >= 0 else None
+    if vtype is bool or not isinstance(value, int | float):
         return None
     number = float(value)
     if not math.isfinite(number) or number < 0:
@@ -1121,14 +1155,24 @@ def _litellm_non_negative_number(value: Any) -> float | None:
     return number
 
 
+_LITELLM_CAPABILITY_FLAG_KEYS = _LITELLM_CAPABILITY_FLAGS
+
+
 def _litellm_capability_flags(entry: Mapping[str, Any]) -> dict[str, bool] | None:
     """Extract all declared boolean ``supports_*`` flags without coercing absences."""
 
     flags: dict[str, bool] = {}
-    for source_key, normalized_key in _LITELLM_CAPABILITY_FLAGS.items():
-        value = entry.get(source_key)
-        if isinstance(value, bool):
-            flags[normalized_key] = value
+    if len(entry) < len(_LITELLM_CAPABILITY_FLAG_KEYS):
+        for source_key, value in entry.items():
+            if type(value) is bool:
+                normalized_key = _LITELLM_CAPABILITY_FLAG_KEYS.get(source_key)
+                if normalized_key is not None:
+                    flags[normalized_key] = value
+    else:
+        for source_key, normalized_key in _LITELLM_CAPABILITY_FLAG_KEYS.items():
+            value = entry.get(source_key)
+            if type(value) is bool:
+                flags[normalized_key] = value
     return flags or None
 
 
@@ -1211,99 +1255,127 @@ def _bucket_put(
     target[key] = value
 
 
-def _litellm_pricing_extended(entry: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Classify extended LiteLLM pricing fields verbatim (no ``1e6`` scaling)."""
+_SKIP_KEY: tuple[str, ...] = ("skip",)
+_PRICING_KEY_CLASS_MAX = 2048
+_pricing_key_class: dict[str, tuple[str, ...]] = {}
 
-    buckets: dict[str, dict[str, Any]] = {}
-    for key, raw in entry.items():
-        if key in _CORE_PRICING_FIELDS or key in _LITELLM_CAPABILITY_FLAGS:
-            continue
-        if key in _SCHEDULE_KEYS:
-            if isinstance(raw, dict | list) and raw:
-                _bucket_put(buckets, "schedules", key, raw)
-            continue
-        if key in _MULTIPLIER_KEYS:
-            num = _litellm_non_negative_number(raw)
-            if num is not None:
-                _bucket_put(buckets, "multipliers", key, num)
-            continue
-        if key in _TOOL_PRICING_KEYS:
-            if isinstance(raw, dict) and raw:
-                _bucket_put(buckets, "tools", key, raw)
-            else:
-                num = _litellm_non_negative_number(raw)
-                if num is not None:
-                    _bucket_put(buckets, "tools", key, num)
-            continue
-        if key.startswith(("ocr_cost_", "annotation_cost_")):
-            num = _litellm_non_negative_number(raw)
-            if num is not None:
-                _bucket_put(buckets, "document", key, num)
-            continue
-        if key.startswith(
-            (
-                "output_cost_per_image",
-                "input_cost_per_image",
-                "output_cost_per_pixel",
-                "input_cost_per_pixel",
-                "cache_read_input_image_token_cost",
-            )
-        ):
-            num = _litellm_non_negative_number(raw)
-            if num is not None:
-                _bucket_put(buckets, "image", key, num)
-            continue
-        if key.startswith(("output_cost_per_video", "input_cost_per_video")) or (
-            key.startswith("output_cost_per_second_")
-        ):
-            if key == "output_cost_per_video_clip" and isinstance(raw, dict) and raw:
-                _bucket_put(buckets, "video", key, raw)
-            else:
-                num = _litellm_non_negative_number(raw)
-                if num is not None:
-                    _bucket_put(buckets, "video", key, num)
-            continue
-        if key.startswith(
-            (
-                "input_cost_per_audio_per_second",
-                "output_cost_per_character",
-                "cache_read_input_audio_token_cost",
-                "cache_creation_input_audio_token_cost",
-                "input_cost_per_audio_token_",
-            )
-        ):
-            num = _litellm_non_negative_number(raw)
-            if num is not None:
-                _bucket_put(buckets, "audio", key, num)
-            continue
-        if "cost" not in key:
-            continue
-        num = _litellm_non_negative_number(raw)
-        if num is None:
-            continue
+_IMAGE_EXT_PREFIXES: tuple[str, ...] = (
+    "output_cost_per_image",
+    "input_cost_per_image",
+    "output_cost_per_pixel",
+    "input_cost_per_pixel",
+    "cache_read_input_image_token_cost",
+)
+_VIDEO_EXT_PREFIXES: tuple[str, ...] = (
+    "output_cost_per_video",
+    "input_cost_per_video",
+    "output_cost_per_second_",
+)
+_AUDIO_EXT_PREFIXES: tuple[str, ...] = (
+    "input_cost_per_audio_per_second",
+    "output_cost_per_character",
+    "cache_read_input_audio_token_cost",
+    "cache_creation_input_audio_token_cost",
+    "input_cost_per_audio_token_",
+)
+
+
+def _classify_pricing_key(key: str) -> tuple[str, ...]:
+    """Classify one LiteLLM entry key once (pure function of key string)."""
+
+    cached = _pricing_key_class.get(key)
+    if cached is not None:
+        return cached
+    spec: tuple[str, ...]
+    if key in _CORE_PRICING_FIELDS or key in _LITELLM_CAPABILITY_FLAGS:
+        spec = _SKIP_KEY
+    elif key in _SCHEDULE_KEYS:
+        spec = ("sched", key)
+    elif key in _MULTIPLIER_KEYS:
+        spec = ("num", "multipliers", key)
+    elif key in _TOOL_PRICING_KEYS:
+        spec = ("tool", key)
+    elif key.startswith(("ocr_cost_", "annotation_cost_")):
+        spec = ("num", "document", key)
+    elif key.startswith(_IMAGE_EXT_PREFIXES):
+        spec = ("num", "image", key)
+    elif key == "output_cost_per_video_clip":
+        spec = ("video_clip", key)
+    elif key.startswith(_VIDEO_EXT_PREFIXES):
+        spec = ("num", "video", key)
+    elif key.startswith(_AUDIO_EXT_PREFIXES):
+        spec = ("num", "audio", key)
+    elif "cost" not in key:
+        spec = _SKIP_KEY
+    else:
         match = _CONTEXT_TIER_RE.match(key)
         if match is not None:
             threshold = f"above_{match.group('threshold')}"
             tier = match.group("tier")
             inner_key = f"{match.group('base')}_{tier}" if tier else match.group("base")
-            context_tiers = buckets.setdefault("context_tiers", {})
-            tier_map = context_tiers.setdefault(threshold, {})
-            tier_map[inner_key] = num
+            spec = ("ctx", threshold, inner_key)
+        else:
+            spec = _SKIP_KEY
+            for suffix in _SERVICE_TIER_SUFFIXES:
+                if key.endswith(suffix):
+                    tier_name = suffix[1:]
+                    base_name = key[: -len(suffix)]
+                    spec = ("svc", tier_name, base_name)
+                    break
+            if spec is _SKIP_KEY and key.startswith(_OTHER_EXTENDED_PRICING_PREFIXES):
+                spec = ("num", "other", key)
+    if len(_pricing_key_class) < _PRICING_KEY_CLASS_MAX:
+        _pricing_key_class[key] = spec
+    return spec
+
+
+def _litellm_pricing_extended(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Classify extended LiteLLM pricing fields verbatim (no ``1e6`` scaling)."""
+
+    buckets: dict[str, dict[str, Any]] = {}
+    key_cache = _pricing_key_class
+    for key, raw in entry.items():
+        spec = key_cache.get(key)
+        if spec is None:
+            spec = _classify_pricing_key(key)
+        kind = spec[0]
+        if kind == "skip":
             continue
-        placed_tier = False
-        for suffix in _SERVICE_TIER_SUFFIXES:
-            if key.endswith(suffix):
-                tier_name = suffix[1:]
-                base_name = key[: -len(suffix)]
+        if kind == "num":
+            num = _litellm_non_negative_number(raw)
+            if num is not None:
+                _bucket_put(buckets, spec[1], spec[2], num)
+        elif kind == "sched":
+            if (
+                type(raw) is dict or type(raw) is list or isinstance(raw, dict | list)
+            ) and raw:
+                _bucket_put(buckets, "schedules", spec[1], raw)
+        elif kind == "tool":
+            if isinstance(raw, dict) and raw:
+                _bucket_put(buckets, "tools", spec[1], raw)
+            else:
+                num = _litellm_non_negative_number(raw)
+                if num is not None:
+                    _bucket_put(buckets, "tools", spec[1], num)
+        elif kind == "video_clip":
+            if isinstance(raw, dict) and raw:
+                _bucket_put(buckets, "video", spec[1], raw)
+            else:
+                num = _litellm_non_negative_number(raw)
+                if num is not None:
+                    _bucket_put(buckets, "video", spec[1], num)
+        elif kind == "ctx":
+            num = _litellm_non_negative_number(raw)
+            if num is not None:
+                context_tiers = buckets.setdefault("context_tiers", {})
+                tier_map = context_tiers.setdefault(spec[1], {})
+                tier_map[spec[2]] = num
+        elif kind == "svc":
+            num = _litellm_non_negative_number(raw)
+            if num is not None:
                 service_tiers = buckets.setdefault("service_tiers", {})
-                tier_map = service_tiers.setdefault(tier_name, {})
-                tier_map[base_name] = num
-                placed_tier = True
-                break
-        if placed_tier:
-            continue
-        if key.startswith(_OTHER_EXTENDED_PRICING_PREFIXES):
-            _bucket_put(buckets, "other", key, num)
+                tier_map = service_tiers.setdefault(spec[1], {})
+                tier_map[spec[2]] = num
     return buckets or None
 
 
@@ -1495,6 +1567,13 @@ _map_lock = threading.Lock()
 #: page asking about every model reads the 2.3 MB file once, not per row.
 _map_generations: dict[Path, tuple[str, Mapping[str, Any]]] = {}
 _MAP_MAX_PATHS = 4
+#: (path, file mark) -> {(provider_id, model_id): LiteLLMModel | None}
+#: Bounded immutable per-generation facts cache so repeated lookups share one
+#: extraction across pages/requests/sweeps and evict automatically on refresh.
+_map_facts_cache: dict[
+    tuple[Path, str], dict[tuple[str, str], LiteLLMModel | None]
+] = {}
+_MAP_FACTS_MAX_PER_GENERATION = 16_384
 #: path -> (file mark, ``fetched_at``) for the "Everything known" view (7.86.0).
 _map_fetched_at: dict[Path, tuple[str, str | None]] = {}
 
@@ -1504,6 +1583,7 @@ def reset_litellm_model_map_cache() -> None:
 
     with _map_lock:
         _map_generations.clear()
+        _map_facts_cache.clear()
         _map_fetched_at.clear()
 
 
@@ -1528,10 +1608,35 @@ def _stored_map(path: Path) -> tuple[str, Mapping[str, Any]] | None:
         return None
     stored = (mark, cache.index)
     with _map_lock:
+        previous = _map_generations.get(path)
+        if previous is not None and previous[0] != mark:
+            _map_facts_cache.pop((path, previous[0]), None)
         if path not in _map_generations and len(_map_generations) >= _MAP_MAX_PATHS:
-            _map_generations.pop(next(iter(_map_generations)))
+            evicted_path = next(iter(_map_generations))
+            evicted = _map_generations.pop(evicted_path)
+            _map_facts_cache.pop((evicted_path, evicted[0]), None)
         _map_generations[path] = stored
     return stored
+
+
+def _generation_facts_lookup(
+    path: Path, mark: str, index: Mapping[str, Any], provider_id: str, model_id: str
+) -> LiteLLMModel | None:
+    gen_key = (path, mark)
+    model_key = (provider_id, model_id)
+    with _map_lock:
+        bucket = _map_facts_cache.get(gen_key)
+        if bucket is not None and model_key in bucket:
+            return bucket[model_key]
+    facts = litellm_model_facts(index, provider_id, model_id)
+    with _map_lock:
+        bucket = _map_facts_cache.get(gen_key)
+        if bucket is None:
+            bucket = {}
+            _map_facts_cache[gen_key] = bucket
+        if len(bucket) < _MAP_FACTS_MAX_PER_GENERATION:
+            bucket[model_key] = facts
+    return facts
 
 
 def litellm_model_catalogue(
@@ -1547,17 +1652,14 @@ def litellm_model_catalogue(
 
     if not litellm_metadata_enabled(settings):
         return None
-    stored = _stored_map(path if path is not None else litellm_cache_path())
+    cache_path = path if path is not None else litellm_cache_path()
+    stored = _stored_map(cache_path)
     if stored is None:
         return None
     mark, index = stored
-    answers: dict[tuple[str, str], LiteLLMModel | None] = {}
 
     def lookup(provider_id: str, model_id: str) -> LiteLLMModel | None:
-        key = (provider_id, model_id)
-        if key not in answers:
-            answers[key] = litellm_model_facts(index, provider_id, model_id)
-        return answers[key]
+        return _generation_facts_lookup(cache_path, mark, index, provider_id, model_id)
 
     return LiteLLMCatalogue(mark=mark, lookup=lookup)
 

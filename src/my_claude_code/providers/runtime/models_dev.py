@@ -627,6 +627,58 @@ def resolve_custom_catalog_bucket(
     return matched[0] if matched is not None else None
 
 
+_custom_alias_lock = threading.Lock()
+#: Bounded memo keyed on ``(provider_id, registry_revision, cache_path, mtime)``
+#: including ``None`` misses so unmatched custom lookups never re-scan endpoints.
+_custom_alias_cache: dict[tuple[str, int, Path, float | None], str | None] = {}
+_CUSTOM_ALIAS_CACHE_MAX = 512
+
+
+def _provider_bucket_alias_at(
+    provider_id: str, cache_path: Path, mtime: float | None
+) -> str | None:
+    """Resolve alias bucket id reusing an already-fetched ``(cache_path, mtime)``."""
+
+    alias = PROVIDER_ID_ALIASES.get(provider_id)
+    if alias is not None:
+        return alias
+    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        return None
+    registry = get_provider_registry()
+    rev = registry.revision
+    memo_key = (provider_id, rev, cache_path, mtime)
+    with _custom_alias_lock:
+        if memo_key in _custom_alias_cache:
+            return _custom_alias_cache[memo_key]
+    base_url, explicit_bucket = _custom_models_dev_entry_hints(provider_id)
+    resolved: str | None
+    if explicit_bucket is not None:
+        resolved = resolve_custom_catalog_bucket(
+            provider_id,
+            base_url,
+            explicit_models_dev_bucket=explicit_bucket,
+            path=cache_path,
+        )
+    elif not isinstance(base_url, str) or not base_url.strip():
+        resolved = None
+    else:
+        wanted = _normalise_api_endpoint(base_url)
+        if wanted is None or mtime is None:
+            resolved = None
+        else:
+            claimants = _models_dev_api_endpoints_at(cache_path, mtime).get(wanted)
+            resolved = (
+                next(iter(claimants))
+                if claimants is not None and len(claimants) == 1
+                else None
+            )
+    with _custom_alias_lock:
+        if len(_custom_alias_cache) >= _CUSTOM_ALIAS_CACHE_MAX:
+            _custom_alias_cache.clear()
+        _custom_alias_cache[memo_key] = resolved
+    return resolved
+
+
 def _provider_bucket_alias(provider_id: str, path: Path | None = None) -> str | None:
     """Resolve the alias bucket id for ``provider_id``, incl. unambiguous customs."""
 
@@ -635,13 +687,8 @@ def _provider_bucket_alias(provider_id: str, path: Path | None = None) -> str | 
         return alias
     if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
         return None
-    base_url, explicit_bucket = _custom_models_dev_entry_hints(provider_id)
-    return resolve_custom_catalog_bucket(
-        provider_id,
-        base_url,
-        explicit_models_dev_bucket=explicit_bucket,
-        path=path,
-    )
+    cache_path = path if path is not None else models_dev_cache_path()
+    return _provider_bucket_alias_at(provider_id, cache_path, _cache_mtime(cache_path))
 
 
 def _memo_provider_key(provider_id: str, cache_path: Path | None) -> str:
@@ -1898,14 +1945,10 @@ _reasoning_index_lock = threading.Lock()
 _reasoning_index_cache: dict[Path, tuple[float, dict[str, dict[str, Any]]]] = {}
 
 
-def _cached_reasoning_index(
-    path: Path | None,
+def _cached_reasoning_index_at(
+    cache_path: Path, mtime: float | None
 ) -> dict[str, dict[str, ModelReasoningCapability]]:
-    cache_path = path if path is not None else models_dev_cache_path()
-    mtime = _cache_mtime(cache_path)
     if mtime is None:
-        # No on-disk cache yet (fresh install, offline): unknown, not an
-        # error. A background refresh (elsewhere) will populate it later.
         return {}
     with _reasoning_index_lock:
         cached = _reasoning_index_cache.get(cache_path)
@@ -1918,6 +1961,13 @@ def _cached_reasoning_index(
         _reasoning_index_cache[cache_path] = (mtime, built)
         _trim_path_cache_locked(_reasoning_index_cache)
     return built
+
+
+def _cached_reasoning_index(
+    path: Path | None,
+) -> dict[str, dict[str, ModelReasoningCapability]]:
+    cache_path = path if path is not None else models_dev_cache_path()
+    return _cached_reasoning_index_at(cache_path, _cache_mtime(cache_path))
 
 
 def model_reasoning_capability_from_models_dev(
@@ -1945,14 +1995,18 @@ def model_reasoning_capability_tiered(
     catalogue at tiers 5-6 and then the cross-provider vote at tiers 7-10, per
     field, when it does not.
     """
-    reasoning_index = _cached_reasoning_index(path)
-    bucket_alias = _provider_bucket_alias(provider_id, path)
+    cache_path = path if path is not None else models_dev_cache_path()
+    mtime = _cache_mtime(cache_path)
+    reasoning_index = _cached_reasoning_index_at(cache_path, mtime)
+    bucket_alias = _provider_bucket_alias_at(provider_id, cache_path, mtime)
     bucket = reasoning_index.get(provider_id)
     if bucket is None and bucket_alias is not None:
         bucket = reasoning_index.get(bucket_alias)
     if bucket is None:
         if _has_models_dev_bucket(
-            _cached_raw_index(path), provider_id, alias_override=bucket_alias
+            _cached_raw_index_at(cache_path, mtime),
+            provider_id,
+            alias_override=bucket_alias,
         ):
             return None, {}
         return _reference_then_vote_capability(
@@ -2604,10 +2658,7 @@ _raw_index_ids_lock = threading.Lock()
 _raw_index_ids_cache: dict[Path, tuple[float, frozenset[str]]] = {}
 
 
-def _cached_raw_index(path: Path | None) -> frozenset[str]:
-    """The models.dev provider ids present on disk, memoized per generation."""
-    cache_path = path if path is not None else models_dev_cache_path()
-    mtime = _cache_mtime(cache_path)
+def _cached_raw_index_at(cache_path: Path, mtime: float | None) -> frozenset[str]:
     if mtime is None:
         return frozenset()
     with _raw_index_ids_lock:
@@ -2621,6 +2672,12 @@ def _cached_raw_index(path: Path | None) -> frozenset[str]:
         _raw_index_ids_cache[cache_path] = (mtime, built)
         _trim_path_cache_locked(_raw_index_ids_cache)
     return built
+
+
+def _cached_raw_index(path: Path | None) -> frozenset[str]:
+    """The models.dev provider ids present on disk, memoized per generation."""
+    cache_path = path if path is not None else models_dev_cache_path()
+    return _cached_raw_index_at(cache_path, _cache_mtime(cache_path))
 
 
 def _has_models_dev_bucket(
@@ -2755,13 +2812,9 @@ def _build_api_endpoint_index(
     return {endpoint: frozenset(ids) for endpoint, ids in built.items()}
 
 
-def models_dev_api_endpoints(
-    path: Path | None = None,
+def _models_dev_api_endpoints_at(
+    cache_path: Path, mtime: float | None
 ) -> Mapping[tuple[str, str, int, str], frozenset[str]]:
-    """Every canonical ``api`` endpoint models.dev knows and its claimants."""
-
-    cache_path = path if path is not None else models_dev_cache_path()
-    mtime = _cache_mtime(cache_path)
     if mtime is None:
         return {}
     with _api_endpoints_lock:
@@ -2775,6 +2828,15 @@ def models_dev_api_endpoints(
         _api_endpoints_cache[cache_path] = (mtime, built)
         _trim_path_cache_locked(_api_endpoints_cache)
     return built
+
+
+def models_dev_api_endpoints(
+    path: Path | None = None,
+) -> Mapping[tuple[str, str, int, str], frozenset[str]]:
+    """Every canonical ``api`` endpoint models.dev knows and its claimants."""
+
+    cache_path = path if path is not None else models_dev_cache_path()
+    return _models_dev_api_endpoints_at(cache_path, _cache_mtime(cache_path))
 
 
 def models_dev_provider_for_endpoint(
