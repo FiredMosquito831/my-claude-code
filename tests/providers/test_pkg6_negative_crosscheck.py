@@ -1,7 +1,5 @@
 """PKG-6 Commit 2: conservative cross-check for negative reasoning claims."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from types import SimpleNamespace
 

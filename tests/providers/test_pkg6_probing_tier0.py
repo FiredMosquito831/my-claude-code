@@ -1,7 +1,5 @@
 """PKG-6 Commit 1: Tier-0 PROBED_DEPLOYMENT reasoning capability from FACT_EFFORT_ENUM."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 from pathlib import Path

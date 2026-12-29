@@ -1,7 +1,5 @@
 """PKG-6 Commit 3: unlisted models on auto-bound custom_* fall back to ref/vote."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 from my_claude_code.config.provider_registry import (
