@@ -72,7 +72,7 @@ from my_claude_code.providers.runtime.discovery import (
     model_cache_provider_ids_for_settings,
     model_list_provider_ids_for_settings,
 )
-from my_claude_code.providers.recovery.store import learned_fact_store
+from my_claude_code.providers.recovery import learned_fact_store
 from my_claude_code.providers.runtime.litellm_prices import (
     litellm_cache_path,
     litellm_model_catalogue,
