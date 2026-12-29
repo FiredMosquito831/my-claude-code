@@ -630,21 +630,31 @@ def resolve_custom_catalog_bucket(
 
 _custom_alias_lock = threading.Lock()
 #: Bounded memo keyed on ``(provider_id, registry_revision, cache_path, mtime)``
-#: including ``None`` misses so unmatched custom lookups never re-scan endpoints.
-_custom_alias_cache: dict[tuple[str, int, Path, float | None], str | None] = {}
+#: storing ``(bucket_id, is_auto_bound)`` including ``(None, False)`` misses so
+#: unmatched custom lookups never re-scan endpoints.
+_custom_alias_cache: dict[
+    tuple[str, int, Path, float | None], tuple[str | None, bool]
+] = {}
 _CUSTOM_ALIAS_CACHE_MAX = 512
 
 
-def _provider_bucket_alias_at(
+def _provider_bucket_binding_at(
     provider_id: str, cache_path: Path, mtime: float | None
-) -> str | None:
-    """Resolve alias bucket id reusing an already-fetched ``(cache_path, mtime)``."""
+) -> tuple[str | None, bool]:
+    """Return ``(bucket_id, is_auto_bound)`` reusing ``(cache_path, mtime)``.
+
+    Built-in providers and explicitly-bound ``custom_*`` entries always return
+    ``is_auto_bound=False`` (100% bucket-exclusive). Only ``custom_*`` entries
+    auto-matched by canonical exact endpoint return ``is_auto_bound=True`` so
+    model IDs *absent* from that auto-matched bucket can fall back to the
+    OpenRouter reference (tiers 5-6) and cross-provider vote (tiers 7-10).
+    """
 
     alias = PROVIDER_ID_ALIASES.get(provider_id)
     if alias is not None:
-        return alias
+        return alias, False
     if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
-        return None
+        return None, False
     registry = get_provider_registry()
     rev = registry.revision
     memo_key = (provider_id, rev, cache_path, mtime)
@@ -653,6 +663,7 @@ def _provider_bucket_alias_at(
             return _custom_alias_cache[memo_key]
     base_url, explicit_bucket = _custom_models_dev_entry_hints(provider_id)
     resolved: str | None
+    is_auto_bound = False
     if explicit_bucket is not None:
         resolved = resolve_custom_catalog_bucket(
             provider_id,
@@ -673,23 +684,41 @@ def _provider_bucket_alias_at(
                 if claimants is not None and len(claimants) == 1
                 else None
             )
+            is_auto_bound = resolved is not None
+    binding = (resolved, is_auto_bound)
     with _custom_alias_lock:
         if len(_custom_alias_cache) >= _CUSTOM_ALIAS_CACHE_MAX:
             _custom_alias_cache.clear()
-        _custom_alias_cache[memo_key] = resolved
-    return resolved
+        _custom_alias_cache[memo_key] = binding
+    return binding
+
+
+def _provider_bucket_alias_at(
+    provider_id: str, cache_path: Path, mtime: float | None
+) -> str | None:
+    """Resolve alias bucket id reusing an already-fetched ``(cache_path, mtime)``."""
+
+    return _provider_bucket_binding_at(provider_id, cache_path, mtime)[0]
+
+
+def _provider_bucket_binding(
+    provider_id: str, path: Path | None = None
+) -> tuple[str | None, bool]:
+    """Return ``(bucket_id, is_auto_bound)`` for ``provider_id``."""
+
+    alias = PROVIDER_ID_ALIASES.get(provider_id)
+    if alias is not None:
+        return alias, False
+    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        return None, False
+    cache_path = path if path is not None else models_dev_cache_path()
+    return _provider_bucket_binding_at(provider_id, cache_path, _cache_mtime(cache_path))
 
 
 def _provider_bucket_alias(provider_id: str, path: Path | None = None) -> str | None:
     """Resolve the alias bucket id for ``provider_id``, incl. unambiguous customs."""
 
-    alias = PROVIDER_ID_ALIASES.get(provider_id)
-    if alias is not None:
-        return alias
-    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
-        return None
-    cache_path = path if path is not None else models_dev_cache_path()
-    return _provider_bucket_alias_at(provider_id, cache_path, _cache_mtime(cache_path))
+    return _provider_bucket_binding(provider_id, path)[0]
 
 
 def _memo_provider_key(provider_id: str, cache_path: Path | None) -> str:
@@ -2245,12 +2274,14 @@ def model_reasoning_capability_tiered(
     cache_path = path if path is not None else models_dev_cache_path()
     mtime = _cache_mtime(cache_path)
     reasoning_index = _cached_reasoning_index_at(cache_path, mtime)
-    bucket_alias = _provider_bucket_alias_at(provider_id, cache_path, mtime)
+    bucket_alias, is_auto_bound = _provider_bucket_binding_at(
+        provider_id, cache_path, mtime
+    )
     bucket = reasoning_index.get(provider_id)
     if bucket is None and bucket_alias is not None:
         bucket = reasoning_index.get(bucket_alias)
     if bucket is None:
-        if _has_models_dev_bucket(
+        if not is_auto_bound and _has_models_dev_bucket(
             _cached_raw_index_at(cache_path, mtime),
             provider_id,
             alias_override=bucket_alias,
@@ -2264,6 +2295,13 @@ def model_reasoning_capability_tiered(
         )
     found = _lookup_in_bucket_tiered(bucket, model_id)
     if found is None:
+        if is_auto_bound:
+            ref_cap, ref_tiers = _reference_then_vote_capability(
+                reasoning_index, provider_id, model_id, path
+            )
+            return overlay_probed_reasoning_capability(
+                ref_cap, ref_tiers, probed_capability
+            )
         return overlay_probed_reasoning_capability(None, {}, probed_capability)
     capability, tier = found
     tiers = {
@@ -3296,29 +3334,30 @@ def model_output_limit_tiered(
     limit is unknown and the caller must fall through to its own default.
     """
     limit_index = _cached_output_limit_index(path)
-    bucket_alias = _provider_bucket_alias(provider_id, path)
+    bucket_alias, is_auto_bound = _provider_bucket_binding(provider_id, path)
     bucket = limit_index.get(provider_id)
     if bucket is None and bucket_alias is not None:
         bucket = limit_index.get(bucket_alias)
-    if bucket is None:
-        if _has_models_dev_bucket(
-            _cached_raw_index(path), provider_id, alias_override=bucket_alias
-        ):
-            return None, None
-        reference = _reference_bucket(limit_index, provider_id)
-        found = (
-            None
-            if reference is None
-            else _lookup_in_reference_bucket(reference, model_id)
-        )
-        if found is not None and found[0] is not None:
-            return found
-        match = cross_provider_match(provider_id, model_id, path)
-        if match is None:
-            return None, None
-        return match.output_limit, match.output_tier
-    found = _lookup_in_bucket_tiered(bucket, model_id)
-    return (None, None) if found is None else found
+    if bucket is not None:
+        found = _lookup_in_bucket_tiered(bucket, model_id)
+        if found is not None or not is_auto_bound:
+            return (None, None) if found is None else found
+    elif not is_auto_bound and _has_models_dev_bucket(
+        _cached_raw_index(path), provider_id, alias_override=bucket_alias
+    ):
+        return None, None
+    reference = _reference_bucket(limit_index, provider_id)
+    found = (
+        None
+        if reference is None
+        else _lookup_in_reference_bucket(reference, model_id)
+    )
+    if found is not None and found[0] is not None:
+        return found
+    match = cross_provider_match(provider_id, model_id, path)
+    if match is None:
+        return None, None
+    return match.output_limit, match.output_tier
 
 
 # --------------------------------------------------------------- field ladder
@@ -4016,27 +4055,28 @@ def _resolve_model_field_tiered[T: Hashable](
     """The ladder itself. See :func:`_model_field_tiered` for the memo."""
 
     field_index = _cached_field_index(field, path)
-    bucket_alias = _provider_bucket_alias(provider_id, path)
+    bucket_alias, is_auto_bound = _provider_bucket_binding(provider_id, path)
     bucket = field_index.get(provider_id)
     if bucket is None and bucket_alias is not None:
         bucket = field_index.get(bucket_alias)
-    if bucket is None:
-        if _has_models_dev_bucket(
-            _cached_raw_index(path), provider_id, alias_override=bucket_alias
-        ):
-            return None, None
-        reference = _reference_bucket(field_index, provider_id)
-        found = (
-            None
-            if reference is None
-            else _lookup_in_reference_bucket(reference, model_id)
-        )
-        if found is not None:
-            return found
-        vote = _field_cross_vote(field, model_id, path)
-        return (None, None) if vote is None else vote
-    found = _lookup_in_bucket_tiered(bucket, model_id)
-    return (None, None) if found is None else found
+    if bucket is not None:
+        found = _lookup_in_bucket_tiered(bucket, model_id)
+        if found is not None or not is_auto_bound:
+            return (None, None) if found is None else found
+    elif not is_auto_bound and _has_models_dev_bucket(
+        _cached_raw_index(path), provider_id, alias_override=bucket_alias
+    ):
+        return None, None
+    reference = _reference_bucket(field_index, provider_id)
+    found = (
+        None
+        if reference is None
+        else _lookup_in_reference_bucket(reference, model_id)
+    )
+    if found is not None:
+        return found
+    vote = _field_cross_vote(field, model_id, path)
+    return (None, None) if vote is None else vote
 
 
 def model_context_length_tiered(
