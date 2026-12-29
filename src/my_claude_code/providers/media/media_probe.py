@@ -29,6 +29,7 @@ from typing import Any, Literal
 import httpx
 from loguru import logger
 
+from my_claude_code.config.media_drivers import MediaDriverSpec, driver_spec_for_shape
 from my_claude_code.config.media_surfaces import (
     MEDIA_ENCODING_JSON,
     MEDIA_ENCODING_MULTIPART,
@@ -72,6 +73,7 @@ from my_claude_code.providers.recovery import (
 )
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
+from .auth_signers import auth_headers_for_driver
 from .download import MediaDownloadBlockedError, ResolveHost, send_media_get
 from .multipart import MultipartBody
 from .param_refusal import (
@@ -231,12 +233,17 @@ class MediaProbeOutcome:
         }
 
 
-def _auth_headers(api_key: str, auth_header: str | None) -> dict[str, str]:
-    if not api_key:
-        return {}
-    if auth_header is None:
-        return {"Authorization": f"Bearer {api_key}"}
-    return {auth_header: api_key}
+def _auth_headers(
+    api_key: str,
+    auth_header: str | None,
+    *,
+    driver_spec: MediaDriverSpec | None = None,
+) -> dict[str, str]:
+    return auth_headers_for_driver(
+        driver_spec,
+        api_key,
+        auth_header_override=auth_header,
+    )
 
 
 def _non_passthrough_probe_body(surface: MediaSurface, model_id: str) -> dict[str, Any]:
@@ -458,7 +465,11 @@ async def probe_media_operation_dialect(
                 continue
             skey = surface_key(surface)
             url = media_url(base_url, model_path(surface.path, model_id))
-            headers = _auth_headers(api_key, surface.auth_header)
+            headers = _auth_headers(
+                api_key,
+                surface.auth_header,
+                driver_spec=driver_spec_for_shape(surface.shape),
+            )
             renames_back = {wire: client_k for client_k, wire in surface.renames}
 
             if surface.shape in PASSTHROUGH_SHAPES:
@@ -902,6 +913,7 @@ async def probe_voice_catalog(
     api_key: str,
     *,
     auth_header: str | None = None,
+    driver_spec: MediaDriverSpec | None = None,
     proxy: str | None = None,
     client: httpx.AsyncClient | None = None,
     resolve_host: ResolveHost | None = None,
@@ -922,7 +934,7 @@ async def probe_voice_catalog(
         )
 
     url = media_url(base_url, "/voices")
-    headers = _auth_headers(api_key, auth_header)
+    headers = _auth_headers(api_key, auth_header, driver_spec=driver_spec)
     extra_auth = (auth_header,) if auth_header else ()
     owned = client is None
     http = client or bound_socks_handshake(
