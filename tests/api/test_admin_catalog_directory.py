@@ -289,3 +289,231 @@ def test_custom_provider_create_and_clear_catalog_fields(
     assert after["models_dev_bucket"] is None
     assert after["litellm_provider"] is None
     assert after["discovery_mode"] == "live_listing"
+
+
+def test_r09_catalog_directory_snapshot_caches_and_invalidates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+    from datetime import date
+
+    from my_claude_code.providers.runtime import discovery
+
+    md_path, ll_path = _seed_caches(monkeypatch, tmp_path)
+    discovery.reset_catalog_directory_cache()
+    md_calls = 0
+    ll_calls = 0
+    real_md = models_dev.list_models_dev_catalog_providers
+    real_ll = litellm_prices.list_litellm_catalog_providers
+
+    def _counting_md(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal md_calls
+        md_calls += 1
+        return real_md(*args, **kwargs)
+
+    def _counting_ll(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal ll_calls
+        ll_calls += 1
+        return real_ll(*args, **kwargs)
+
+    monkeypatch.setattr(models_dev, "list_models_dev_catalog_providers", _counting_md)
+    monkeypatch.setattr(litellm_prices, "list_litellm_catalog_providers", _counting_ll)
+
+    first = discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 29)
+    )
+    assert (md_calls, ll_calls) == (1, 1)
+
+    # Mutate returned snapshot to confirm callers cannot poison the cache.
+    first["models_dev"].clear()
+    first["counts"]["models_dev_providers"] = 999
+    first["sources_available"]["models_dev"] = False
+
+    second = discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 29)
+    )
+    assert (md_calls, ll_calls) == (1, 1)
+    assert second["counts"]["models_dev_providers"] == 2
+    assert second["sources_available"]["models_dev"] is True
+
+    # Changing date invalidates the memo (LiteLLM deprecation checks depend on today).
+    discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 30)
+    )
+    assert (md_calls, ll_calls) == (2, 2)
+
+    # Touching source mtime invalidates the memo cleanly.
+    st = md_path.stat()
+    os.utime(md_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 30)
+    )
+    assert (md_calls, ll_calls) == (3, 3)
+
+    # Replacing source file with different size invalidates even if same mtime.
+    _write_models_dev(
+        md_path,
+        {
+            "onlyone": {
+                "name": "Only One",
+                "api": "https://onlyone.example/v1",
+                "models": {"m1": {"type": "chat"}},
+            }
+        },
+    )
+    st_after = md_path.stat()
+    os.utime(md_path, ns=(st_after.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    fourth = discovery.catalog_directory_snapshot(
+        models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 30)
+    )
+    assert (md_calls, ll_calls) == (4, 4)
+    assert fourth["counts"]["models_dev_providers"] == 1
+
+
+def test_na5_config_bootstrap_serves_all_discovery_modes_without_js_literal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from my_claude_code.config.constants import DISCOVERY_MODES
+
+    _seed_caches(monkeypatch, tmp_path)
+    app, _ = _make_app(monkeypatch, tmp_path)
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    resp = client.get("/admin/api/config")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["available_discovery_modes"] == list(DISCOVERY_MODES)
+    assert "hybrid" in body["available_discovery_modes"]
+    assert len(body["available_discovery_modes"]) == 5
+
+    admin_js = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "my_claude_code"
+        / "api"
+        / "admin_static"
+        / "admin.js"
+    ).read_text(encoding="utf-8")
+    assert '"hybrid"' not in admin_js
+    assert "'hybrid'" not in admin_js
+    assert (
+        "state.catalogDirectoryDiscoveryModes = config.available_discovery_modes;"
+        in admin_js
+    )
+
+
+def test_r09_prefill_defaults_to_live_listing_and_load_uses_abort_controller() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    assert node is not None
+    admin_js = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "my_claude_code"
+        / "api"
+        / "admin_static"
+        / "admin.js"
+    ).read_text(encoding="utf-8")
+
+    def extract(name: str) -> str:
+        for prefix in (f"async function {name}(", f"function {name}("):
+            start = admin_js.find(prefix)
+            if start != -1:
+                break
+        else:
+            raise AssertionError(f"{name} not found")
+        brace = admin_js.find("{", start)
+        depth = 0
+        for idx in range(brace, len(admin_js)):
+            if admin_js[idx] == "{":
+                depth += 1
+            elif admin_js[idx] == "}":
+                depth -= 1
+                if depth == 0:
+                    return admin_js[start : idx + 1]
+        raise AssertionError(f"Unclosed {name}")
+
+    script = f"""
+{extract("catalogPrefillPayload")}
+{extract("loadCatalogDirectory")}
+const withUrl = catalogPrefillPayload({{
+  source: "models_dev",
+  id: "fireworks",
+  name: "Fireworks AI",
+  base_url: "https://api.fireworks.ai/inference/v1",
+  models_dev_bucket: "fireworks",
+  litellm_provider: "fireworks_ai",
+  discovery_mode: "models_dev",
+}});
+const offlineOnly = catalogPrefillPayload({{
+  source: "litellm",
+  id: "fal_ai",
+  name: "fal_ai",
+  base_url: null,
+  models_dev_bucket: null,
+  litellm_provider: "fal_ai",
+  discovery_mode: "litellm",
+}});
+const statusEl = {{ textContent: "" }};
+const listEl = {{ textContent: "" }};
+const byId = (id) => {{
+  if (id === "catalogDirectoryStatus") return statusEl;
+  if (id === "catalogDirectoryList") return listEl;
+  if (id === "catalogDirectorySearch") return {{ value: "fire" }};
+  if (id === "catalogDirectoryMediaOnly") return {{ checked: false }};
+  return null;
+}};
+const state = {{
+  catalogDirectoryLoadId: 0,
+  catalogDirectorySource: "all",
+  catalogDirectoryAbortController: null,
+  catalogDirectoryDiscoveryModes: null,
+}};
+const signals = [];
+let resolveSecond;
+const api = (url, opts) => {{
+  signals.push(opts && opts.signal);
+  if (signals.length === 1) {{
+    return new Promise((_, reject) => {{
+      opts.signal.addEventListener("abort", () => {{
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      }});
+    }});
+  }}
+  return new Promise((resolve) => {{ resolveSecond = resolve; }});
+}};
+let rendered = null;
+const renderCatalogDirectoryRows = (p) => {{ rendered = p; }};
+(async () => {{
+  const p1 = loadCatalogDirectory();
+  const p2 = loadCatalogDirectory();
+  const firstAborted = signals[0] ? signals[0].aborted : false;
+  const secondAbortedBefore = signals[1] ? signals[1].aborted : false;
+  resolveSecond({{ providers: [], total: 0, available_discovery_modes: ["live_listing", "models_dev", "litellm", "manual_only", "hybrid"] }});
+  await Promise.all([p1, p2]);
+  process.stdout.write(JSON.stringify({{
+    withUrl,
+    offlineOnly,
+    firstAborted,
+    secondAbortedBefore,
+    statusAfterAbort: statusEl.textContent,
+    modeCount: state.catalogDirectoryDiscoveryModes ? state.catalogDirectoryDiscoveryModes.length : 0,
+  }}));
+}})();
+"""
+    proc = subprocess.run(
+        [node, "-e", script], check=True, capture_output=True, text=True
+    )
+    out = json.loads(proc.stdout)
+    assert out["withUrl"]["discovery_mode"] == "live_listing"
+    assert out["withUrl"]["models_dev_bucket"] == "fireworks"
+    assert out["withUrl"]["litellm_provider"] == "fireworks_ai"
+    assert out["offlineOnly"]["discovery_mode"] == "litellm"
+    assert out["firstAborted"] is True
+    assert out["secondAbortedBefore"] is False
+    assert "Could not load" not in out["statusAfterAbort"]
+    assert out["modeCount"] == 5

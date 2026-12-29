@@ -1500,6 +1500,101 @@
             </section>
           </section>
 
+          <section id="view-media_models" class="admin-view" data-view="media_models" hidden>
+            <section class="settings-section media-tab-header-card">
+              <div class="media-tab-head">
+                <div>
+                  <h3 id="mediaTabHeading">Media Models</h3>
+                  <p class="section-help">
+                    Manage every configured image, video, speech, transcription, OCR, music,
+                    and sound-effect model using the same metadata ladder, overrides
+                    (<code>media_overrides.json</code>), pricing, dry-run planner, and rail
+                    chains as Model Config and Models.
+                  </p>
+                </div>
+                <div class="media-tab-head-actions">
+                  <button
+                    id="mediaTabReloadButton"
+                    type="button"
+                    class="secondary-button"
+                  >
+                    Reload
+                  </button>
+                  <button
+                    id="mediaTabJumpRoutingButton"
+                    type="button"
+                    class="ghost-button"
+                  >
+                    Edit rail chains
+                  </button>
+                </div>
+              </div>
+              <div id="mediaTabSummary" class="media-tab-summary"></div>
+              <div id="mediaTabModalityStrip" class="media-tab-modality-strip" role="group" aria-label="Filter media models by modality"></div>
+              <div class="media-tab-filter-bar">
+                <input
+                  id="mediaTabSearch"
+                  type="search"
+                  class="media-tab-search"
+                  placeholder="Search model ref, provider, or endpoint…"
+                  aria-label="Search media models"
+                />
+                <select
+                  id="mediaTabProviderFilter"
+                  class="media-tab-provider-select"
+                  aria-label="Filter by provider"
+                >
+                  <option value="">All providers</option>
+                </select>
+                <div id="mediaTabToggleFilters" class="media-tab-toggle-filters" role="group" aria-label="Attribute filters"></div>
+              </div>
+              <p id="mediaTabStatus" class="models-status" role="status" aria-live="polite" hidden></p>
+            </section>
+
+            <div class="media-tab-workspace">
+              <aside class="media-tab-list-pane" aria-label="Configured media models">
+                <div id="mediaTabModelList" class="media-tab-model-list"></div>
+              </aside>
+
+              <div class="media-tab-detail-pane">
+                <section class="settings-section media-tab-section" id="mediaTabDiscovery">
+                  <h4>1. Discovery &amp; Catalogue</h4>
+                  <div id="mediaTabDiscoveryBody" class="media-tab-section-body"></div>
+                </section>
+
+                <section class="settings-section media-tab-section" id="mediaTabCapabilities">
+                  <h4>2. Capabilities &amp; Modalities</h4>
+                  <div id="mediaTabCapabilitiesBody" class="media-tab-section-body"></div>
+                </section>
+
+                <section class="settings-section media-tab-section" id="mediaTabProtocol">
+                  <h4>3. Protocol &amp; Driver Configuration</h4>
+                  <div id="mediaTabProtocolBody" class="media-tab-section-body"></div>
+                </section>
+
+                <section class="settings-section media-tab-section" id="mediaTabOverrides">
+                  <h4>4. Model Overrides</h4>
+                  <div id="mediaTabOverridesBody" class="media-tab-section-body"></div>
+                </section>
+
+                <section class="settings-section media-tab-section" id="mediaTabPricing">
+                  <h4>5. Pricing &amp; Policy</h4>
+                  <div id="mediaTabPricingBody" class="media-tab-section-body"></div>
+                </section>
+
+                <section class="settings-section media-tab-section" id="mediaTabDiagnostics">
+                  <h4>6. Diagnostics, Preview &amp; Learned Facts</h4>
+                  <div id="mediaTabDiagnosticsBody" class="media-tab-section-body"></div>
+                </section>
+
+                <section class="settings-section media-tab-section" id="mediaTabRouting">
+                  <h4>7. Media Routing</h4>
+                  <div id="mediaTabRoutingBody" class="media-tab-section-body"></div>
+                </section>
+              </div>
+            </div>
+          </section>
+
           <section id="view-messaging" class="admin-view" data-view="messaging" hidden>
             <div
               id="messagingSections"

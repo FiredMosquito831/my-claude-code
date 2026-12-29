@@ -1,8 +1,10 @@
 """Provider model-list discovery and background refresh."""
 
 import asyncio
+import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -392,35 +394,104 @@ def list_available_catalog_providers(
     }
 
 
+_CATALOG_DIR_CACHE_LOCK = threading.Lock()
+_catalog_directory_cache: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+
+
+def reset_catalog_directory_cache() -> None:
+    """Clear the cached offline catalog directory snapshot (tests/reloads)."""
+
+    global _catalog_directory_cache
+    with _CATALOG_DIR_CACHE_LOCK:
+        _catalog_directory_cache = None
+
+
+def _file_stat_key(path: Path) -> tuple[str, int | None, int | None]:
+    resolved = str(path.resolve(strict=False))
+    try:
+        st = path.stat()
+    except OSError:
+        return (resolved, None, None)
+    return (resolved, st.st_mtime_ns, st.st_size)
+
+
+def _clone_catalog_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    cloned = dict(entry)
+    for key, val in entry.items():
+        if isinstance(val, list):
+            cloned[key] = list(val)
+    return cloned
+
+
+def _clone_catalog_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "models_dev": [_clone_catalog_entry(row) for row in snapshot["models_dev"]],
+        "litellm": [_clone_catalog_entry(row) for row in snapshot["litellm"]],
+        "counts": dict(snapshot["counts"]),
+        "sources_available": dict(snapshot["sources_available"]),
+    }
+
+
 def catalog_directory_snapshot(
     *,
     models_dev_path: Path | None = None,
     litellm_path: Path | None = None,
+    today: date | None = None,
 ) -> dict[str, Any]:
     """Return offline directory summaries plus honest cache-availability flags.
 
     Uses the exact same local cache readers as ``list_available_catalog_providers``
     so callers never confuse a missing cache file with a valid empty catalog.
-    Zero outbound network calls.
+    Cached per ``(md_path, md_mtime_ns, md_size, ll_path, ll_mtime_ns, ll_size, today_iso)``
+    and cloned on return so search/filter queries perform zero full-catalog rebuilds
+    and callers can never mutate cached state. Zero outbound network calls.
     """
 
-    md_available = models_dev.read_models_dev_cache(models_dev_path) is not None
+    global _catalog_directory_cache
+    md_target = (
+        models_dev_path
+        if models_dev_path is not None
+        else models_dev.models_dev_cache_path()
+    )
     ll_target = (
         litellm_path
         if litellm_path is not None
         else litellm_prices.litellm_cache_path()
     )
-    ll_available = litellm_prices._stored_map(ll_target) is not None
-    directory = list_available_catalog_providers(
-        models_dev_path=models_dev_path, litellm_path=litellm_path
+    today_val = today if today is not None else date.today()
+    cache_key = (
+        *_file_stat_key(md_target),
+        *_file_stat_key(ll_target),
+        today_val.isoformat(),
     )
-    return {
-        **directory,
+    with _CATALOG_DIR_CACHE_LOCK:
+        if (
+            _catalog_directory_cache is not None
+            and _catalog_directory_cache[0] == cache_key
+        ):
+            return _clone_catalog_snapshot(_catalog_directory_cache[1])
+
+    md_available = models_dev.read_models_dev_cache(md_target) is not None
+    ll_available = litellm_prices._stored_map(ll_target) is not None
+    md_providers = models_dev.list_models_dev_catalog_providers(path=md_target)
+    ll_providers = litellm_prices.list_litellm_catalog_providers(
+        path=ll_target, today=today_val
+    )
+    snapshot: dict[str, Any] = {
+        "models_dev": md_providers,
+        "litellm": ll_providers,
+        "counts": {
+            "models_dev_providers": len(md_providers),
+            "litellm_providers": len(ll_providers),
+        },
         "sources_available": {
             "models_dev": md_available,
             "litellm": ll_available,
         },
     }
+    with _CATALOG_DIR_CACHE_LOCK:
+        _catalog_directory_cache = (cache_key, _clone_catalog_snapshot(snapshot))
+    return snapshot
 
 
 def merge_catalog_supplement(

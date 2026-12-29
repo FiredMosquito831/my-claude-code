@@ -141,6 +141,7 @@ const state = {
   catalogDirectorySource: "all",
   catalogDirectoryLoadId: 0,
   catalogDirectorySearchTimer: null,
+  catalogDirectoryAbortController: null,
   catalogDirectoryDiscoveryModes: null,
   // What the last Configure or Undo said, per app id. A write is followed by
   // a reload, which rebuilds the card and would otherwise discard the one
@@ -304,6 +305,16 @@ const VIEW_GROUPS = [
     id: "models",
     label: "Models",
     title: "Models",
+    sections: [],
+    containerId: null,
+  },
+  {
+    // Q-R3 Option A: dedicated top-level Media Models management tab sharing
+    // the exact same backend stores, APIs, metadata ladder, pricing, planner,
+    // and rail chains as Models and Model Config.
+    id: "media_models",
+    label: "Media Models",
+    title: "Media Models",
     sections: [],
     containerId: null,
   },
@@ -972,7 +983,16 @@ async function loadDashboardState({
   onboardingPromise = null,
   savedState: initialSavedState = null,
 } = {}) {
-  const configPromise = api("/admin/api/config");
+  const configPromise = api("/admin/api/config").then((loadedConfig) => {
+    if (
+      loadedConfig &&
+      Array.isArray(loadedConfig.available_discovery_modes) &&
+      loadedConfig.available_discovery_modes.length
+    ) {
+      state.catalogDirectoryDiscoveryModes = loadedConfig.available_discovery_modes;
+    }
+    return loadedConfig;
+  });
   const [config] = await Promise.all(
     onboardingPromise ? [configPromise, onboardingPromise] : [configPromise],
   );
@@ -993,6 +1013,12 @@ async function loadDashboardState({
   }
   applySavedDashboardControls(savedState);
   state.config = config;
+  if (
+    Array.isArray(config.available_discovery_modes) &&
+    config.available_discovery_modes.length
+  ) {
+    state.catalogDirectoryDiscoveryModes = config.available_discovery_modes;
+  }
   state.fields = adoptConfigFields(config.fields);
   // 8.1.0: the machine's appearance defaults were in that payload, so the
   // precedence can be resolved for real now — before this line the only
@@ -1286,6 +1312,10 @@ function setActiveView(
   if (activeView.id === "models") {
     loadModelsView().catch((error) => showMessage(error.message, "error"));
     // Its own request, so a failure here leaves the chat tree intact.
+    loadMediaModels().catch((error) => showMessage(error.message, "error"));
+  }
+
+  if (activeView.id === "media_models") {
     loadMediaModels().catch((error) => showMessage(error.message, "error"));
   }
 
@@ -32035,7 +32065,11 @@ function buildCustomProviderSettingsForm(provider, prefill = null) {
       : Array.isArray(state.catalogDirectoryDiscoveryModes) &&
           state.catalogDirectoryDiscoveryModes.length
         ? state.catalogDirectoryDiscoveryModes
-        : knownCustomModes || [
+        : state.config &&
+            Array.isArray(state.config.available_discovery_modes) &&
+            state.config.available_discovery_modes.length
+          ? state.config.available_discovery_modes
+          : knownCustomModes || [
             "live_listing",
             "models_dev",
             "litellm",
@@ -33027,12 +33061,33 @@ function closeCatalogDirectoryModal({ returnFocus = true } = {}) {
     window.clearTimeout(state.catalogDirectorySearchTimer);
     state.catalogDirectorySearchTimer = null;
   }
+  if (state.catalogDirectoryAbortController) {
+    state.catalogDirectoryAbortController.abort();
+    state.catalogDirectoryAbortController = null;
+  }
   modal.hidden = true;
   unlockBackgroundScroll();
   if (returnFocus) {
     const opener = byId("browseCatalogButton");
     if (opener) opener.focus();
   }
+}
+
+function catalogPrefillPayload(entry) {
+  const item = entry && typeof entry === "object" ? entry : {};
+  const baseUrl =
+    typeof item.base_url === "string" ? item.base_url.trim() : "";
+  return {
+    display_name: item.name || item.id || "",
+    base_url: baseUrl,
+    models_dev_bucket: item.models_dev_bucket || "",
+    litellm_provider: item.litellm_provider || "",
+    // R-09: default to live_listing when a real API base_url exists while
+    // preserving catalog associations for metadata enrichment.
+    discovery_mode: baseUrl
+      ? "live_listing"
+      : item.discovery_mode || item.source || "live_listing",
+  };
 }
 
 function catalogCountText(entry) {
@@ -33125,15 +33180,17 @@ function renderCatalogDirectoryRows(payload) {
     prefillBtn.className = "secondary-button catalog-dir-prefill";
     prefillBtn.type = "button";
     prefillBtn.textContent = "Prefill";
+    prefillBtn.title =
+      typeof entry.base_url === "string" && entry.base_url.trim()
+        ? "Prefill with live_listing discovery while keeping catalog metadata associations"
+        : "Offline-only catalog entry (no API base URL); prefills its catalog discovery mode";
     prefillBtn.addEventListener("click", () => {
       closeCatalogDirectoryModal({ returnFocus: false });
-      openCustomProviderOverlay(null, byId("addCustomProviderButton"), {
-        display_name: entry.name || entry.id || "",
-        base_url: entry.base_url || "",
-        models_dev_bucket: entry.models_dev_bucket || "",
-        litellm_provider: entry.litellm_provider || "",
-        discovery_mode: entry.discovery_mode || entry.source || "live_listing",
-      });
+      openCustomProviderOverlay(
+        null,
+        byId("addCustomProviderButton"),
+        catalogPrefillPayload(entry),
+      );
     });
 
     row.append(main, prefillBtn);
@@ -33149,6 +33206,12 @@ async function loadCatalogDirectory() {
   if (!status || !list) return;
 
   const loadId = ++state.catalogDirectoryLoadId;
+  if (state.catalogDirectoryAbortController) {
+    state.catalogDirectoryAbortController.abort();
+  }
+  const controller =
+    typeof AbortController === "function" ? new AbortController() : null;
+  state.catalogDirectoryAbortController = controller;
   const params = new URLSearchParams();
   const q = search ? search.value.trim() : "";
   if (q) params.set("q", q);
@@ -33163,6 +33226,7 @@ async function loadCatalogDirectory() {
     const query = params.toString();
     const payload = await api(
       query ? `/admin/api/catalog-directory?${query}` : "/admin/api/catalog-directory",
+      controller ? { signal: controller.signal } : {},
     );
     if (loadId !== state.catalogDirectoryLoadId) return;
     if (
@@ -33174,9 +33238,19 @@ async function loadCatalogDirectory() {
     }
     renderCatalogDirectoryRows(payload);
   } catch (error) {
+    if (
+      (controller && controller.signal.aborted) ||
+      (error && error.name === "AbortError")
+    ) {
+      return;
+    }
     if (loadId !== state.catalogDirectoryLoadId) return;
     list.textContent = "";
     status.textContent = `Could not load catalog directory: ${error.message}`;
+  } finally {
+    if (state.catalogDirectoryAbortController === controller) {
+      state.catalogDirectoryAbortController = null;
+    }
   }
 }
 
@@ -52164,7 +52238,291 @@ function setModelsVisibilityStatus(text, kind = "") {
    output list is shown as advice; the router never reads it. */
 // ``openFields``: the rows whose request fields are open, kept across a
 // reload so a save does not fold the block the operator is working in.
-const mediaModelsState = { data: null, loading: false, openFields: new Set() };
+const mediaModelsState = {
+  data: null,
+  loading: false,
+  openFields: new Set(),
+  selectedRef: "",
+  modality: "all",
+  query: "",
+  providerFilter: "",
+  freeOnly: false,
+  overriddenOnly: false,
+  probedOnly: false,
+};
+
+const MEDIA_TAB_MODALITIES = [
+  ["all", "All models"],
+  ["image", "Image"],
+  ["video", "Video"],
+  ["tts", "TTS"],
+  ["asr", "STT/ASR"],
+  ["ocr", "OCR"],
+  ["music", "Music"],
+  ["sfx", "SFX"],
+];
+
+const MEDIA_CAPABILITY_OVERRIDE_KEYS = [
+  "operations",
+  "sync_mode",
+  "accepts_encodings",
+  "supports_streaming",
+  "accepted_formats",
+  "accepted_voices",
+  "accepted_sizes",
+  "accepted_aspect_ratios",
+  "accepted_resolutions",
+  "accepted_durations",
+  "supports_mask",
+  "max_input_images",
+  "required_params",
+  "refused_params",
+];
+
+const MEDIA_CAPABILITY_SYNC_MODES = [
+  ["", "inherit"],
+  ["sync", "sync"],
+  ["async_job", "async_job"],
+  ["async", "async"],
+  ["async_poll", "async_poll"],
+  ["unknown", "unknown"],
+];
+
+const MEDIA_CAPABILITY_TRISTATE_CHOICES = [
+  ["", "inherit"],
+  ["true", "true"],
+  ["false", "false"],
+];
+
+const MEDIA_CAPABILITY_LIST_SPECS = [
+  { key: "operations", label: "Operations", placeholder: "image_generate, image_edit" },
+  { key: "accepted_formats", label: "Accepted formats", placeholder: "png, webp, mp3" },
+  { key: "accepted_voices", label: "Accepted voices", placeholder: "alloy, nova" },
+  { key: "accepted_sizes", label: "Accepted sizes", placeholder: "1024x1024, 1536x1024" },
+  { key: "accepted_aspect_ratios", label: "Aspect ratios", placeholder: "1:1, 16:9" },
+  { key: "accepted_resolutions", label: "Resolutions", placeholder: "720p, 1080p" },
+  { key: "required_params", label: "Required params", placeholder: "prompt, voice" },
+  { key: "refused_params", label: "Refused params", placeholder: "seed, response_format" },
+];
+
+function mediaParseCsvList(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function mediaParsePositiveNumberList(raw, label) {
+  const parts = mediaParseCsvList(raw);
+  if (!parts.length) return { value: null };
+  const nums = [];
+  for (const part of parts) {
+    const parsed = Number(part);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { error: `${label} entries must be positive finite numbers.` };
+    }
+    nums.push(parsed);
+  }
+  return { value: nums };
+}
+
+function mediaCollectCapabilityOverrides(inputs, existingExtra) {
+  const out = {};
+  if (existingExtra && typeof existingExtra === "object" && !Array.isArray(existingExtra)) {
+    Object.entries(existingExtra).forEach(([k, v]) => {
+      if (!MEDIA_CAPABILITY_OVERRIDE_KEYS.includes(k) && v !== undefined) {
+        out[k] = v;
+      }
+    });
+  }
+  const syncVal = inputs.sync_mode ? String(inputs.sync_mode).trim() : "";
+  if (syncVal) out.sync_mode = syncVal;
+
+  const encs = [];
+  if (inputs.enc_json) encs.push("json");
+  if (inputs.enc_multipart) encs.push("multipart");
+  if (encs.length) out.accepts_encodings = encs;
+
+  for (const boolKey of ["supports_streaming", "supports_mask"]) {
+    const val = inputs[boolKey];
+    if (val === "true" || val === true) out[boolKey] = true;
+    else if (val === "false" || val === false) out[boolKey] = false;
+  }
+
+  const rawMaxImages =
+    inputs.max_input_images === null || inputs.max_input_images === undefined
+      ? ""
+      : String(inputs.max_input_images).trim();
+  if (rawMaxImages !== "") {
+    const parsedMax = Number(rawMaxImages);
+    if (!Number.isInteger(parsedMax) || parsedMax <= 0) {
+      return { error: "capability_overrides.max_input_images must be a positive integer." };
+    }
+    out.max_input_images = parsedMax;
+  }
+
+  const durRes = mediaParsePositiveNumberList(
+    inputs.accepted_durations,
+    "capability_overrides.accepted_durations",
+  );
+  if (durRes.error) return durRes;
+  if (durRes.value) out.accepted_durations = durRes.value;
+
+  for (const spec of MEDIA_CAPABILITY_LIST_SPECS) {
+    const items = mediaParseCsvList(inputs[spec.key]);
+    if (items.length) out[spec.key] = items;
+  }
+  return { value: out };
+}
+
+function mediaRowOperations(row) {
+  const ops = new Set();
+  if (!row || typeof row !== "object") return ops;
+  if (Array.isArray(row.declared)) {
+    row.declared.forEach((d) => {
+      if (d && d.operation) ops.add(String(d.operation));
+    });
+  }
+  if (row.request_schema && typeof row.request_schema === "object") {
+    Object.keys(row.request_schema).forEach((op) => ops.add(op));
+  }
+  if (row.endpoint_ladders && typeof row.endpoint_ladders === "object") {
+    Object.keys(row.endpoint_ladders).forEach((op) => ops.add(op));
+  }
+  return ops;
+}
+
+function mediaRowMatchesModality(row, modality) {
+  if (!modality || modality === "all") return true;
+  if (!row || typeof row !== "object") return false;
+  const placements = Array.isArray(row.placements) ? row.placements : [];
+  const rails = new Set(placements.map((p) => String(p.rail || "").toLowerCase()));
+  const ops = mediaRowOperations(row);
+  const outMods = new Set(
+    row.modalities && Array.isArray(row.modalities.output)
+      ? row.modalities.output.map((m) => String(m).toLowerCase())
+      : [],
+  );
+  if (modality === "image") {
+    return (
+      rails.has("image") ||
+      ops.has("image_generate") ||
+      ops.has("image_edit") ||
+      ops.has("image_variation") ||
+      outMods.has("image")
+    );
+  }
+  if (modality === "video") {
+    return (
+      rails.has("video") ||
+      ops.has("video_create") ||
+      ops.has("video_edit") ||
+      outMods.has("video")
+    );
+  }
+  if (modality === "tts") {
+    return (
+      rails.has("tts") ||
+      ops.has("speech") ||
+      outMods.has("speech") ||
+      outMods.has("audio")
+    );
+  }
+  if (modality === "asr") {
+    return (
+      rails.has("asr") ||
+      ops.has("transcribe") ||
+      ops.has("translate") ||
+      outMods.has("transcription")
+    );
+  }
+  if (modality === "ocr") {
+    return rails.has("ocr") || ops.has("ocr");
+  }
+  if (modality === "music") {
+    return ops.has("music_generate") || outMods.has("music");
+  }
+  if (modality === "sfx") {
+    return ops.has("sfx_generate") || outMods.has("sfx");
+  }
+  return true;
+}
+
+function mediaRowIsFree(row) {
+  if (!row || typeof row !== "object") return false;
+  const ref = String(row.model_ref || "").toLowerCase();
+  if (ref.endsWith(":free")) return true;
+  const pricing = row.pricing;
+  if (!pricing || typeof pricing !== "object" || pricing.state !== "priced") {
+    return false;
+  }
+  const label = String(pricing.label || "").toLowerCase();
+  return label.includes("free") || pricing.usd === 0;
+}
+
+function mediaRowOverrideCount(row) {
+  if (!row || typeof row !== "object" || !row.overrides) return 0;
+  const modelMap = row.overrides.model;
+  if (!modelMap || typeof modelMap !== "object") return 0;
+  let count = 0;
+  Object.values(modelMap).forEach((ov) => {
+    if (!ov || typeof ov !== "object") return;
+    if (ov.preferred_surface || ov.surface) count += 1;
+    if (ov.pin_surface) count += 1;
+    if (ov.encoding) count += 1;
+    if (ov.preferred_input_mode) count += 1;
+    if (ov.async_mode) count += 1;
+    if (ov.param_defaults && typeof ov.param_defaults === "object") {
+      count += Object.keys(ov.param_defaults).length;
+    }
+    if (Array.isArray(ov.unset_params)) count += ov.unset_params.length;
+    if (ov.force_params && typeof ov.force_params === "object") {
+      count += Object.keys(ov.force_params).length;
+    }
+    if (ov.capability_overrides && typeof ov.capability_overrides === "object") {
+      count += Object.keys(ov.capability_overrides).length;
+    }
+    if (ov.policy && typeof ov.policy === "object") {
+      count += Object.keys(ov.policy).length;
+    }
+  });
+  return count;
+}
+
+function mediaFilterRows(rows, filters) {
+  const f = filters && typeof filters === "object" ? filters : {};
+  const q = String(f.query || "").trim().toLowerCase();
+  const providerId = String(f.providerFilter || "").trim().toLowerCase();
+  return (Array.isArray(rows) ? rows : []).filter((row) => {
+    if (!mediaRowMatchesModality(row, f.modality || "all")) return false;
+    if (providerId && String(row.provider_id || "").toLowerCase() !== providerId) {
+      return false;
+    }
+    if (f.freeOnly && !mediaRowIsFree(row)) return false;
+    if (f.overriddenOnly && mediaRowOverrideCount(row) === 0) return false;
+    if (
+      f.probedOnly &&
+      !(Array.isArray(row.learned_facts) && row.learned_facts.length > 0)
+    ) {
+      return false;
+    }
+    if (q) {
+      const hay = [
+        row.model_ref || "",
+        row.provider_id || "",
+        row.provider_name || "",
+        row.model_id || "",
+        ...(Array.isArray(row.declared)
+          ? row.declared.map((d) => `${d.operation || ""} ${d.path || ""}`)
+          : []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
 
 async function loadMediaModels(force = false) {
   if (mediaModelsState.loading) return;
@@ -52183,11 +52541,13 @@ async function loadMediaModels(force = false) {
 }
 
 function setMediaModelsStatus(text, kind = "") {
-  const status = byId("mediaModelsStatus");
-  if (!status) return;
-  status.textContent = text || "";
-  status.className = `models-status${kind ? ` ${kind}` : ""}`;
-  status.hidden = !text;
+  ["mediaModelsStatus", "mediaTabStatus"].forEach((id) => {
+    const status = byId(id);
+    if (!status) return;
+    status.textContent = text || "";
+    status.className = `models-status${kind ? ` ${kind}` : ""}`;
+    status.hidden = !text;
+  });
 }
 
 function mediaChip(text, variant = "", title = "") {
@@ -53026,6 +53386,11 @@ function mediaInspectorPanel(row, schemaOperations) {
       ["true", "Allow paid: allow"],
       ["false", "Allow paid: block (fail-closed)"],
     ]);
+    const preferFreeSelect = makeLabeledSelect("Prefer free first policy", [
+      ["", "Prefer free first: inherit"],
+      ["true", "Prefer free first: yes"],
+      ["false", "Prefer free first: no"],
+    ]);
     const maxCostInput = document.createElement("input");
     maxCostInput.type = "number";
     maxCostInput.step = "0.001";
@@ -53128,6 +53493,7 @@ function mediaInspectorPanel(row, schemaOperations) {
 
     const MEDIA_RENDERED_POLICY_KEYS = new Set([
       "allow_paid",
+      "prefer_free_first",
       "max_cost_per_call_usd",
       "default_voice",
       "default_language",
@@ -53198,6 +53564,94 @@ function mediaInspectorPanel(row, schemaOperations) {
     forceBody.appendChild(forceDefaultsInput);
     forceDetails.append(forceSummary, forceBody);
 
+    const capSyncSelect = makeLabeledSelect(
+      "Capability sync_mode",
+      MEDIA_CAPABILITY_SYNC_MODES,
+    );
+    const capEncJsonCheck = document.createElement("input");
+    capEncJsonCheck.type = "checkbox";
+    capEncJsonCheck.setAttribute("aria-label", "Capability accepts json");
+    const capEncJsonWrap = document.createElement("label");
+    capEncJsonWrap.className = "media-override-pin-label";
+    capEncJsonWrap.append(capEncJsonCheck, document.createTextNode(" json"));
+
+    const capEncMultiCheck = document.createElement("input");
+    capEncMultiCheck.type = "checkbox";
+    capEncMultiCheck.setAttribute("aria-label", "Capability accepts multipart");
+    const capEncMultiWrap = document.createElement("label");
+    capEncMultiWrap.className = "media-override-pin-label";
+    capEncMultiWrap.append(capEncMultiCheck, document.createTextNode(" multipart"));
+
+    const capEncGroup = document.createElement("div");
+    capEncGroup.className = "media-cap-encodings";
+    const capEncLabel = document.createElement("span");
+    capEncLabel.className = "media-cap-field-label";
+    capEncLabel.textContent = "accepts_encodings:";
+    capEncGroup.append(capEncLabel, capEncJsonWrap, capEncMultiWrap);
+
+    const capStreamingSelect = makeLabeledSelect(
+      "Capability supports_streaming",
+      MEDIA_CAPABILITY_TRISTATE_CHOICES,
+    );
+    const capMaskSelect = makeLabeledSelect(
+      "Capability supports_mask",
+      MEDIA_CAPABILITY_TRISTATE_CHOICES,
+    );
+    const capMaxImagesInput = document.createElement("input");
+    capMaxImagesInput.type = "number";
+    capMaxImagesInput.step = "1";
+    capMaxImagesInput.min = "1";
+    capMaxImagesInput.placeholder = "e.g. 4";
+    capMaxImagesInput.setAttribute("aria-label", "Capability max_input_images");
+
+    const capDurationsInput = document.createElement("input");
+    capDurationsInput.type = "text";
+    capDurationsInput.placeholder = "e.g. 5, 10";
+    capDurationsInput.setAttribute("aria-label", "Capability accepted_durations");
+
+    const capListInputs = {};
+    MEDIA_CAPABILITY_LIST_SPECS.forEach((spec) => {
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.placeholder = spec.placeholder;
+      inp.setAttribute("aria-label", `Capability ${spec.key}`);
+      capListInputs[spec.key] = inp;
+    });
+
+    const wrapCapField = (labelText, control) => {
+      const fieldWrap = document.createElement("label");
+      fieldWrap.className = "media-cap-field";
+      const lbl = document.createElement("span");
+      lbl.className = "media-cap-field-label";
+      lbl.textContent = labelText;
+      fieldWrap.append(lbl, control);
+      return fieldWrap;
+    };
+
+    const capDetails = document.createElement("details");
+    capDetails.className = "media-override-details";
+    const capSummary = document.createElement("summary");
+    const capSummaryLabel = document.createElement("span");
+    capSummaryLabel.textContent = "Capability overrides (all 14 keys)";
+    const capSummaryBadge = document.createElement("span");
+    capSummaryBadge.className = "media-override-count-badge";
+    capSummaryBadge.hidden = true;
+    capSummary.append(capSummaryLabel, document.createTextNode(" "), capSummaryBadge);
+    const capBody = document.createElement("div");
+    capBody.className = "media-cap-grid";
+    capBody.append(
+      wrapCapField("sync_mode", capSyncSelect),
+      capEncGroup,
+      wrapCapField("supports_streaming", capStreamingSelect),
+      wrapCapField("supports_mask", capMaskSelect),
+      wrapCapField("max_input_images", capMaxImagesInput),
+      wrapCapField("accepted_durations", capDurationsInput),
+      ...MEDIA_CAPABILITY_LIST_SPECS.map((spec) =>
+        wrapCapField(spec.key, capListInputs[spec.key]),
+      ),
+    );
+    capDetails.append(capSummary, capBody);
+
     const policyDetails = document.createElement("details");
     policyDetails.className = "media-override-details";
     const policySummary = document.createElement("summary");
@@ -53215,6 +53669,7 @@ function mediaInspectorPanel(row, schemaOperations) {
     policyBody.className = "media-override-details-body";
     policyBody.append(
       allowPaidSelect,
+      preferFreeSelect,
       maxCostInput,
       defaultVoiceInput,
       defaultLangInput,
@@ -53315,10 +53770,55 @@ function mediaInspectorPanel(row, schemaOperations) {
         }
       });
       const savedCapabilities = cloneJsonObject(currentOv.capability_overrides);
+      const capExtra = {};
+      Object.entries(savedCapabilities).forEach(([k, v]) => {
+        if (!MEDIA_CAPABILITY_OVERRIDE_KEYS.includes(k) && v !== undefined) {
+          capExtra[k] = v;
+        }
+      });
+      capSyncSelect.value =
+        typeof savedCapabilities.sync_mode === "string"
+          ? savedCapabilities.sync_mode
+          : "";
+      const savedEncs = Array.isArray(savedCapabilities.accepts_encodings)
+        ? savedCapabilities.accepts_encodings.map((v) => String(v).toLowerCase())
+        : [];
+      capEncJsonCheck.checked = savedEncs.includes("json");
+      capEncMultiCheck.checked = savedEncs.includes("multipart");
+      capStreamingSelect.value =
+        savedCapabilities.supports_streaming === true
+          ? "true"
+          : savedCapabilities.supports_streaming === false
+            ? "false"
+            : "";
+      capMaskSelect.value =
+        savedCapabilities.supports_mask === true
+          ? "true"
+          : savedCapabilities.supports_mask === false
+            ? "false"
+            : "";
+      capMaxImagesInput.value =
+        savedCapabilities.max_input_images !== undefined &&
+        savedCapabilities.max_input_images !== null
+          ? String(savedCapabilities.max_input_images)
+          : "";
+      capDurationsInput.value = Array.isArray(savedCapabilities.accepted_durations)
+        ? savedCapabilities.accepted_durations.join(", ")
+        : "";
+      MEDIA_CAPABILITY_LIST_SPECS.forEach((spec) => {
+        const arr = savedCapabilities[spec.key];
+        capListInputs[spec.key].value = Array.isArray(arr) ? arr.join(", ") : "";
+      });
       allowPaidSelect.value =
         savedPolicy.allow_paid === true
           ? "true"
           : savedPolicy.allow_paid === false
+            ? "false"
+            : "";
+      preferFreeSelect.value =
+        savedPolicy.prefer_free_first === true
+          ? "true"
+          : savedPolicy.prefer_free_first === false
             ? "false"
             : "";
       maxCostInput.value =
@@ -53337,14 +53837,17 @@ function mediaInspectorPanel(row, schemaOperations) {
         forceParams: Object.keys(savedForce).length > 0,
         policy: Object.keys(savedPolicy).length > 0,
         capabilityOverrides: savedCapabilities,
+        capabilityExtra: cloneJsonObject(capExtra),
         policyExtra: cloneJsonObject(savedPolicyExtra),
         surface: typeof currentOv.surface === "string" ? currentOv.surface : "",
       };
       const advCount = Object.keys(savedDefaults).length + savedUnset.length;
       const forceCount = Object.keys(savedForce).length;
+      const capCount = Object.keys(savedCapabilities).length;
       const policyCount = Object.keys(savedPolicy).length;
       setSectionBadge(advDetails, advSummaryBadge, advCount);
       setSectionBadge(forceDetails, forceSummaryBadge, forceCount);
+      setSectionBadge(capDetails, capSummaryBadge, capCount);
       setSectionBadge(policyDetails, policySummaryBadge, policyCount);
       buildStructuredControls(savedDefaults);
     };
@@ -53381,6 +53884,8 @@ function mediaInspectorPanel(row, schemaOperations) {
       const policyObj = cloneJsonObject(currentSavedExtra.policyExtra);
       if (allowPaidSelect.value === "true") policyObj.allow_paid = true;
       else if (allowPaidSelect.value === "false") policyObj.allow_paid = false;
+      if (preferFreeSelect.value === "true") policyObj.prefer_free_first = true;
+      else if (preferFreeSelect.value === "false") policyObj.prefer_free_first = false;
       const rawMaxCost = maxCostInput.value.trim();
       if (rawMaxCost !== "") {
         const parsedCost = Number(rawMaxCost);
@@ -53428,10 +53933,30 @@ function mediaInspectorPanel(row, schemaOperations) {
       if (asyncModeSelect.value || currentSavedExtra.asyncMode) {
         overrideBody.asyncMode = asyncModeSelect.value || null;
       }
-      if (Object.keys(currentSavedExtra.capabilityOverrides).length) {
-        overrideBody.capabilityOverrides = cloneJsonObject(
-          currentSavedExtra.capabilityOverrides,
-        );
+      const capDraftInput = {
+        sync_mode: capSyncSelect.value,
+        enc_json: capEncJsonCheck.checked,
+        enc_multipart: capEncMultiCheck.checked,
+        supports_streaming: capStreamingSelect.value,
+        supports_mask: capMaskSelect.value,
+        max_input_images: capMaxImagesInput.value,
+        accepted_durations: capDurationsInput.value,
+      };
+      MEDIA_CAPABILITY_LIST_SPECS.forEach((spec) => {
+        capDraftInput[spec.key] = capListInputs[spec.key].value;
+      });
+      const capCollected = mediaCollectCapabilityOverrides(
+        capDraftInput,
+        currentSavedExtra.capabilityExtra,
+      );
+      if (capCollected.error) {
+        return { error: capCollected.error };
+      }
+      if (
+        Object.keys(capCollected.value).length ||
+        Object.keys(currentSavedExtra.capabilityOverrides).length
+      ) {
+        overrideBody.capabilityOverrides = capCollected.value;
       }
       if (Object.keys(forceParams).length || currentSavedExtra.forceParams) {
         overrideBody.forceParams = forceParams;
@@ -53569,6 +54094,7 @@ function mediaInspectorPanel(row, schemaOperations) {
 
     form.appendChild(advDetails);
     form.appendChild(forceDetails);
+    form.appendChild(capDetails);
     form.appendChild(policyDetails);
     const previewParamsRow = document.createElement("div");
     previewParamsRow.className = "media-preview-params-row";
@@ -54015,6 +54541,471 @@ function renderMediaModels(data) {
       }),
     ),
   );
+  renderMediaModelsTab(data);
+}
+
+/* ------------------------------------------- Media Models top-level tab (PKG-5)
+   Reuses the exact same /admin/api/media/models payload, inspector builders,
+   override/preview/remove endpoints, probe endpoint, and request-field editors
+   with zero duplicate stores or routing engines. */
+let mediaTabControlsWired = false;
+
+function initMediaModelsTabControls() {
+  if (mediaTabControlsWired) return;
+  const search = byId("mediaTabSearch");
+  const providerSelect = byId("mediaTabProviderFilter");
+  const reloadBtn = byId("mediaTabReloadButton");
+  const jumpBtn = byId("mediaTabJumpRoutingButton");
+  const modStrip = byId("mediaTabModalityStrip");
+  const toggles = byId("mediaTabToggleFilters");
+  if (!modStrip && !search) return;
+  mediaTabControlsWired = true;
+
+  if (reloadBtn) {
+    reloadBtn.addEventListener("click", () => {
+      loadMediaModels(true).catch((error) => showMessage(error.message, "error"));
+    });
+  }
+  if (jumpBtn) {
+    jumpBtn.addEventListener("click", () => {
+      state.userNavigated = true;
+      setActiveView("model_config", { scroll: true });
+      const target = document.querySelector("#section-models");
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+  if (search) {
+    search.addEventListener("input", () => {
+      mediaModelsState.query = search.value;
+      if (mediaModelsState.data) renderMediaModelsTab(mediaModelsState.data);
+    });
+  }
+  if (providerSelect) {
+    providerSelect.addEventListener("change", () => {
+      mediaModelsState.providerFilter = providerSelect.value;
+      if (mediaModelsState.data) renderMediaModelsTab(mediaModelsState.data);
+    });
+  }
+  if (modStrip) {
+    modStrip.textContent = "";
+    MEDIA_TAB_MODALITIES.forEach(([key, label]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "media-tab-pill";
+      btn.dataset.modality = key;
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        mediaModelsState.modality = key;
+        if (mediaModelsState.data) renderMediaModelsTab(mediaModelsState.data);
+      });
+      modStrip.appendChild(btn);
+    });
+  }
+  if (toggles) {
+    toggles.textContent = "";
+    [
+      ["freeOnly", "Free only"],
+      ["overriddenOnly", "Overridden"],
+      ["probedOnly", "Probed / learned"],
+    ].forEach(([stateKey, label]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "media-tab-toggle";
+      btn.dataset.filterFlag = stateKey;
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        mediaModelsState[stateKey] = !mediaModelsState[stateKey];
+        if (mediaModelsState.data) renderMediaModelsTab(mediaModelsState.data);
+      });
+      toggles.appendChild(btn);
+    });
+  }
+}
+
+function mediaTabKeyValList(pairs) {
+  const grid = document.createElement("div");
+  grid.className = "media-tab-kv-grid";
+  pairs.forEach(([k, v]) => {
+    const keyEl = document.createElement("span");
+    keyEl.className = "media-tab-kv-key";
+    keyEl.textContent = k;
+    const valEl = document.createElement("span");
+    valEl.className = "media-tab-kv-val";
+    if (v instanceof Node) valEl.appendChild(v);
+    else valEl.textContent = v;
+    grid.append(keyEl, valEl);
+  });
+  return grid;
+}
+
+function renderMediaModelsTab(data) {
+  initMediaModelsTabControls();
+  const listHost = byId("mediaTabModelList");
+  const summaryHost = byId("mediaTabSummary");
+  const providerSelect = byId("mediaTabProviderFilter");
+  const modStrip = byId("mediaTabModalityStrip");
+  const toggles = byId("mediaTabToggleFilters");
+  if (!listHost || !summaryHost) return;
+
+  const allRows = Array.isArray(data && data.models) ? data.models : [];
+  const providers = Array.isArray(data && data.providers) ? data.providers : [];
+  const rails = Array.isArray(data && data.rails) ? data.rails : [];
+  const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
+
+  if (providerSelect) {
+    const prev = mediaModelsState.providerFilter;
+    const ids = Array.from(
+      new Set(allRows.map((r) => r.provider_id).filter(Boolean)),
+    ).sort();
+    providerSelect.replaceChildren();
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = "All providers";
+    providerSelect.appendChild(allOpt);
+    ids.forEach((pid) => {
+      const opt = document.createElement("option");
+      opt.value = pid;
+      const pInfo = providerMap.get(pid);
+      opt.textContent = pInfo ? `${pInfo.display_name} (${pid})` : pid;
+      providerSelect.appendChild(opt);
+    });
+    providerSelect.value = ids.includes(prev) ? prev : "";
+    mediaModelsState.providerFilter = providerSelect.value;
+  }
+
+  if (modStrip) {
+    modStrip.querySelectorAll("[data-modality]").forEach((btn) => {
+      const active = btn.dataset.modality === mediaModelsState.modality;
+      btn.classList.toggle("media-tab-pill-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+  if (toggles) {
+    toggles.querySelectorAll("[data-filter-flag]").forEach((btn) => {
+      const active = Boolean(mediaModelsState[btn.dataset.filterFlag]);
+      btn.classList.toggle("media-tab-toggle-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  const filtered = mediaFilterRows(allRows, mediaModelsState);
+  const overriddenTotal = allRows.filter((r) => mediaRowOverrideCount(r) > 0).length;
+  const freeTotal = allRows.filter((r) => mediaRowIsFree(r)).length;
+  const probedTotal = allRows.filter(
+    (r) => Array.isArray(r.learned_facts) && r.learned_facts.length > 0,
+  ).length;
+  summaryHost.textContent = "";
+  summaryHost.append(
+    mediaChip(`${allRows.length} models`, "rail"),
+    mediaChip(`${filtered.length} shown`, ""),
+    mediaChip(`${providers.length} media providers`, ""),
+    mediaChip(`${overriddenTotal} overridden`, overriddenTotal ? "ok" : "muted"),
+    mediaChip(`${freeTotal} free`, freeTotal ? "ok" : "muted"),
+    mediaChip(`${probedTotal} probed`, probedTotal ? "rail" : "muted"),
+  );
+
+  listHost.textContent = "";
+  if (!filtered.length) {
+    listHost.appendChild(
+      mediaEmpty(
+        allRows.length
+          ? "No media models match your current filters."
+          : "No model is on a media rail yet. Configure MODEL_IMAGE, MODEL_VIDEO, MODEL_TTS, MODEL_ASR, MODEL_OCR, or MODEL_AUDIO_GEN on Model Config.",
+      ),
+    );
+    mediaModelsState.selectedRef = "";
+  } else {
+    const stillVisible = filtered.some(
+      (r) => r.model_ref === mediaModelsState.selectedRef,
+    );
+    if (!stillVisible) {
+      mediaModelsState.selectedRef = filtered[0].model_ref;
+    }
+    filtered.forEach((row) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      const active = row.model_ref === mediaModelsState.selectedRef;
+      item.className = active
+        ? "media-tab-model-item media-tab-model-item-active"
+        : "media-tab-model-item";
+      item.dataset.modelRef = row.model_ref;
+      item.setAttribute("aria-current", active ? "true" : "false");
+
+      const title = document.createElement("span");
+      title.className = "media-tab-model-ref";
+      title.textContent = row.model_ref;
+      const meta = document.createElement("span");
+      meta.className = "media-tab-model-meta";
+      const ovCount = mediaRowOverrideCount(row);
+      const chips = [mediaChip(row.provider_name || row.provider_id, "muted")];
+      (row.placements || []).slice(0, 2).forEach((p) => {
+        chips.push(mediaChip(p.label, p.paused ? "paused" : "rail"));
+      });
+      if (row.pricing && row.pricing.state === "priced" && row.pricing.label) {
+        chips.push(mediaChip(row.pricing.label, "ok"));
+      }
+      if (ovCount > 0) {
+        chips.push(mediaChip(`${ovCount} override${ovCount === 1 ? "" : "s"}`, "ok"));
+      }
+      meta.appendChild(mediaChipRow(chips));
+      item.append(title, meta);
+      item.addEventListener("click", () => {
+        mediaModelsState.selectedRef = row.model_ref;
+        renderMediaModelsTab(data);
+      });
+      listHost.appendChild(item);
+    });
+  }
+
+  const selected =
+    filtered.find((r) => r.model_ref === mediaModelsState.selectedRef) || null;
+  const discoveryBody = byId("mediaTabDiscoveryBody");
+  const capsBody = byId("mediaTabCapabilitiesBody");
+  const protoBody = byId("mediaTabProtocolBody");
+  const overridesBody = byId("mediaTabOverridesBody");
+  const pricingBody = byId("mediaTabPricingBody");
+  const diagBody = byId("mediaTabDiagnosticsBody");
+  const routingBody = byId("mediaTabRoutingBody");
+  if (
+    !discoveryBody ||
+    !capsBody ||
+    !protoBody ||
+    !overridesBody ||
+    !pricingBody ||
+    !diagBody ||
+    !routingBody
+  ) {
+    return;
+  }
+  [
+    discoveryBody,
+    capsBody,
+    protoBody,
+    overridesBody,
+    pricingBody,
+    diagBody,
+    routingBody,
+  ].forEach((el) => {
+    el.textContent = "";
+  });
+
+  // Section 7 (Media Routing) always shows the full rail chains overview.
+  const railGrid = document.createElement("div");
+  railGrid.className = "media-tab-rails-grid";
+  rails.forEach((rail) => {
+    const card = document.createElement("div");
+    card.className = "media-tab-rail-card";
+    const head = document.createElement("div");
+    head.className = "media-tab-rail-head";
+    const name = document.createElement("strong");
+    name.textContent = `${rail.label} (${rail.model_env})`;
+    head.appendChild(name);
+    const refs = Array.isArray(rail.refs) ? rail.refs : [];
+    const pausedSet = new Set(Array.isArray(rail.paused_refs) ? rail.paused_refs : []);
+    card.appendChild(head);
+    if (!refs.length) {
+      card.appendChild(mediaEmpty("Empty rail — configure on Model Config."));
+    } else {
+      const chainWrap = document.createElement("div");
+      chainWrap.className = "media-chip-row";
+      refs.forEach((ref, idx) => {
+        const isPaused = pausedSet.has(ref);
+        const isSelected = Boolean(selected && selected.model_ref === ref);
+        const role = idx === 0 ? "primary" : `fb ${idx}`;
+        const label = isPaused ? `${role}: ${ref} (paused)` : `${role}: ${ref}`;
+        chainWrap.appendChild(
+          mediaChip(label, isPaused ? "paused" : isSelected ? "ok" : "rail"),
+        );
+      });
+      card.appendChild(chainWrap);
+    }
+    railGrid.appendChild(card);
+  });
+  routingBody.appendChild(railGrid);
+
+  if (!selected) {
+    const emptyMsg = allRows.length
+      ? "Select a media model from the list to inspect its settings."
+      : "No media model configured yet.";
+    [discoveryBody, capsBody, protoBody, overridesBody, pricingBody, diagBody].forEach(
+      (el) => el.appendChild(mediaEmpty(emptyMsg)),
+    );
+    return;
+  }
+
+  const pInfo = providerMap.get(selected.provider_id) || {};
+  const schemas =
+    selected.request_schema && typeof selected.request_schema === "object"
+      ? selected.request_schema
+      : {};
+  const schemaOps = Object.keys(schemas);
+  const ladders =
+    selected.endpoint_ladders && typeof selected.endpoint_ladders === "object"
+      ? selected.endpoint_ladders
+      : {};
+  const cap =
+    selected.capability && typeof selected.capability === "object"
+      ? selected.capability
+      : {};
+  const envelope =
+    cap.field_envelope && typeof cap.field_envelope === "object"
+      ? cap.field_envelope
+      : {};
+  const facts = Array.isArray(selected.learned_facts) ? selected.learned_facts : [];
+
+  // 1. Discovery & Catalogue
+  const identityBadges = mediaChipRow([
+    mediaChip(
+      selected.custom ? "custom provider" : "built-in provider",
+      selected.custom ? "rail" : "",
+    ),
+    mediaChip(
+      pInfo.discovery_mode || "live_listing",
+      "ok",
+      "Live discovery and offline metadata enrichment stay strictly separated.",
+    ),
+    mediaKeyChip(selected.key),
+  ]);
+  discoveryBody.appendChild(
+    mediaTabKeyValList([
+      ["Model ref", selected.model_ref],
+      ["Provider / Model ID", `${selected.provider_id} / ${selected.model_id}`],
+      ["Identity & mode", identityBadges],
+      ["models.dev bucket", pInfo.models_dev_bucket || "automatic (exact endpoint or unset)"],
+      ["LiteLLM provider", pInfo.litellm_provider || "automatic (or unset)"],
+      ["Declared endpoints", mediaChipRow(mediaDeclaredChips(selected.declared))],
+    ]),
+  );
+
+  // 2. Capabilities & Modalities
+  const modRow = mediaChipRow(mediaModalityChips(selected.modalities));
+  capsBody.appendChild(
+    mediaTabKeyValList([
+      ["Output modalities", modRow],
+      ["Supported operations", Array.isArray(cap.operations) && cap.operations.length ? cap.operations.join(", ") : "unknown"],
+      ["Sync mode", cap.sync_mode || "unknown"],
+      ["Formats", Array.isArray(cap.accepted_formats) ? cap.accepted_formats.join(", ") : "unknown"],
+      ["Sizes / Ratios", `${Array.isArray(cap.accepted_sizes) ? cap.accepted_sizes.join(", ") : "unknown"} · ${Array.isArray(cap.accepted_aspect_ratios) ? cap.accepted_aspect_ratios.join(", ") : "unknown"}`],
+      ["Resolutions / Durations", `${Array.isArray(cap.accepted_resolutions) ? cap.accepted_resolutions.join(", ") : "unknown"} · ${Array.isArray(cap.accepted_durations) ? cap.accepted_durations.join(", ") : "unknown"}`],
+      ["Voices", Array.isArray(cap.accepted_voices) ? `${cap.accepted_voices.slice(0, 12).join(", ")}${cap.accepted_voices.length > 12 ? ` (+${cap.accepted_voices.length - 12})` : ""}` : "unknown"],
+    ]),
+  );
+  if (Object.keys(envelope).length) {
+    capsBody.appendChild(mediaFieldEnvelopeTable(selected, envelope, facts));
+  }
+
+  // 3. Protocol & Driver Configuration
+  const ladderOps = Object.entries(ladders).filter(
+    ([_op, ladder]) =>
+      ladder && Array.isArray(ladder.candidates) && ladder.candidates.length > 0,
+  );
+  if (!ladderOps.length) {
+    protoBody.appendChild(
+      mediaEmpty("No declared media endpoint ladder for this model's placed operations."),
+    );
+  } else {
+    ladderOps.forEach(([op, ladder]) => {
+      const opWrap = document.createElement("div");
+      opWrap.className = "media-ladder-op";
+      const opTitle = document.createElement("p");
+      opTitle.className = "media-ladder-op-title";
+      opTitle.textContent = mediaOperationWords(op);
+      opWrap.appendChild(opTitle);
+      const winnerKey =
+        ladder.winner && ladder.winner.surface_key ? ladder.winner.surface_key : null;
+      ladder.candidates.forEach((cand, idx) => {
+        const line = document.createElement("div");
+        line.className = "media-ladder-row";
+        const keyEl = document.createElement("code");
+        keyEl.textContent = cand.surface_key || cand.shape || "";
+        const metaParts = [
+          cand.path,
+          cand.driver_id ? `driver: ${cand.driver_id}` : "",
+          cand.protocol_mode ? `mode: ${cand.protocol_mode}` : "",
+          cand.auth_mode ? `auth: ${cand.auth_mode}` : "",
+          cand.encoding ? `enc: ${cand.encoding}` : "",
+          cand.input_media_transport
+            ? `transport: ${cand.input_media_transport}`
+            : "",
+        ].filter(Boolean);
+        const metaEl = document.createElement("span");
+        metaEl.className = "media-ladder-meta";
+        metaEl.textContent = metaParts.join(" · ");
+        line.append(
+          keyEl,
+          metaEl,
+          mediaChip(cand.source || "provider_default", cand.source === "operator" ? "rail" : ""),
+        );
+        if (cand.refused) {
+          line.appendChild(mediaChip("Refused", "warn", cand.detail || ""));
+        } else if (idx === 0 || (winnerKey && cand.surface_key === winnerKey)) {
+          line.appendChild(mediaChip("Winner", "ok", cand.detail || ""));
+        }
+        opWrap.appendChild(line);
+      });
+      protoBody.appendChild(opWrap);
+    });
+  }
+
+  // 4. Model Overrides (reuses the exact shared inspector editor with ALL 14 capability_overrides & prefer_free_first!)
+  const sharedInspector = mediaInspectorPanel(selected, schemaOps);
+  const ovForm = sharedInspector.querySelector(".media-override-editor");
+  if (ovForm) {
+    overridesBody.appendChild(ovForm);
+  } else {
+    overridesBody.appendChild(
+      mediaEmpty("No editable media operations declared for this model."),
+    );
+  }
+
+  // 5. Pricing & Policy Summary
+  if (selected.pricing && typeof selected.pricing === "object") {
+    pricingBody.appendChild(mediaPricingBar(selected.pricing));
+  } else {
+    pricingBody.appendChild(mediaEmpty("unpriced — no source"));
+  }
+  const activePolicies = [];
+  const modelOvMap = (selected.overrides && selected.overrides.model) || {};
+  Object.entries(modelOvMap).forEach(([op, ov]) => {
+    if (ov && ov.policy && typeof ov.policy === "object") {
+      Object.entries(ov.policy).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== "") {
+          activePolicies.push([`${mediaOperationWords(op)} · ${k}`, String(v)]);
+        }
+      });
+    }
+  });
+  pricingBody.appendChild(
+    mediaTabKeyValList(
+      activePolicies.length
+        ? activePolicies
+        : [["Saved policy overrides", "none (inherits global defaults)"]],
+    ),
+  );
+
+  // 6. Diagnostics, Preview & Learned Facts (reuses shared learned facts & probe buttons + publish-only request fields editor!)
+  if (ovForm) {
+    const jumpPreviewBtn = document.createElement("button");
+    jumpPreviewBtn.type = "button";
+    jumpPreviewBtn.className = "ghost-button media-tab-jump-preview";
+    jumpPreviewBtn.textContent = "Edit sample params & run dry-run preview";
+    jumpPreviewBtn.addEventListener("click", () => {
+      const sampleInp = ovForm.querySelector(".media-preview-params-input");
+      ovForm.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (sampleInp) sampleInp.focus();
+    });
+    const previewJumpWrap = document.createElement("div");
+    previewJumpWrap.className = "media-probe-actions";
+    previewJumpWrap.appendChild(jumpPreviewBtn);
+    diagBody.appendChild(previewJumpWrap);
+  }
+  const factsBlock = sharedInspector.querySelector(".media-learned-facts");
+  if (factsBlock) {
+    diagBody.appendChild(factsBlock);
+  }
+  if (schemaOps.length) {
+    diagBody.appendChild(mediaRequestFieldsEditor(selected, schemaOps));
+  }
 }
 
 function renderModelsPage() {
@@ -59313,6 +60304,15 @@ const SECTION_NAVIGATOR = {
     ["Visibility", "#section-model-visibility"],
     ["Catalogue", "#section-model-tree"],
     ["Media", "#section-media-models"],
+  ],
+  media_models: [
+    ["Discovery", "#mediaTabDiscovery"],
+    ["Capabilities", "#mediaTabCapabilities"],
+    ["Protocol", "#mediaTabProtocol"],
+    ["Overrides", "#mediaTabOverrides"],
+    ["Pricing & Policy", "#mediaTabPricing"],
+    ["Diagnostics", "#mediaTabDiagnostics"],
+    ["Routing", "#mediaTabRouting"],
   ],
   /* 8.7.0: the Usage page's strip. Five layouts draw five different DOMs, so
      the two entries name the ELEMENT every layout shares (the page's own root)
