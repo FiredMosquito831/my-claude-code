@@ -1822,3 +1822,245 @@ def test_bare_on_with_learned_dialect_keeping_toggle_stays_on() -> None:
 
     assert adapted == ReasoningPolicy.on()
     assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+
+
+# ---------------------------------------------------------------------------
+# Operator-forced effort overrides catalog TOGGLE_ONLY (PKG-2d)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+    ],
+)
+def test_operator_forced_override_bypasses_catalog_toggle_only_on_agnes_profile(
+    origin: ReasoningPolicyOrigin,
+) -> None:
+    profile = OPENAI_CHAT_PROFILES["agnes"]
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        TOGGLE_ONLY,
+        dialect=profile.reasoning.dialect,
+        max_tokens=64000,
+        output_limit=65536,
+        model_ref="custom_agnes/agnes-3.0-flash",
+        origin=origin,
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.MAX)
+    assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+    body: dict[str, Any] = {"model": "agnes-3.0-flash", "messages": []}
+    profile.reasoning.encode(body, adapted)
+    assert body["reasoning_effort"] == "max"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+    ],
+)
+def test_operator_forced_override_bypasses_catalog_toggle_only_on_generic_profile(
+    origin: ReasoningPolicyOrigin,
+) -> None:
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        TOGGLE_ONLY,
+        dialect=GENERIC_OPENAI_PROFILE.reasoning.dialect,
+        max_tokens=64000,
+        output_limit=65536,
+        model_ref="custom_agnes/agnes-3.0-flash",
+        origin=origin,
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert adaptation.kind is ReasoningAdaptationKind.CLAMPED
+    body: dict[str, Any] = {"model": "agnes-3.0-flash", "messages": []}
+    GENERIC_OPENAI_PROFILE.reasoning.encode(body, adapted)
+    assert body["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+    ],
+)
+def test_operator_forced_override_bypasses_catalog_toggle_only_on_anthropic_gateway(
+    origin: ReasoningPolicyOrigin,
+) -> None:
+    from my_claude_code.providers.anthropic_messages.provider import (
+        ANTHROPIC_GATEWAY_REASONING_DIALECT,
+    )
+
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        TOGGLE_ONLY,
+        dialect=ANTHROPIC_GATEWAY_REASONING_DIALECT,
+        max_tokens=64000,
+        output_limit=65536,
+        model_ref="custom_agnes/agnes-3.0-flash",
+        origin=origin,
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.MAX)
+    assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        None,
+        ReasoningPolicyOrigin.CLIENT_REQUEST,
+        ReasoningPolicyOrigin.PROVIDER_DEFAULT,
+        ReasoningPolicyOrigin.ENV_OVERRIDE,
+    ],
+)
+def test_non_scoped_origin_preserves_catalog_toggle_only_on_agnes_profile(
+    origin: ReasoningPolicyOrigin | None,
+) -> None:
+    profile = OPENAI_CHAT_PROFILES["agnes"]
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        TOGGLE_ONLY,
+        dialect=profile.reasoning.dialect,
+        max_tokens=64000,
+        output_limit=65536,
+        model_ref="custom_agnes/agnes-3.0-flash",
+        origin=origin,
+    )
+
+    assert adapted == ReasoningPolicy.provider_default()
+    assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+    body: dict[str, Any] = {"model": "agnes-3.0-flash", "messages": []}
+    profile.reasoning.encode(body, adapted)
+    assert "reasoning_effort" not in body
+
+
+def test_operator_forced_override_on_toggle_only_still_honors_learned_fieldless_refusal() -> (
+    None
+):
+    dialect = _learned_refused_generic_dialect()
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        TOGGLE_ONLY,
+        dialect=dialect,
+        model_ref="custom_agnes/agnes-3.0-flash",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.provider_default()
+    assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+    body: dict[str, Any] = {"model": "agnes-3.0-flash", "messages": []}
+    GENERIC_OPENAI_PROFILE.reasoning.encode(body, adapted)
+    assert "reasoning_effort" not in body
+
+
+def test_operator_forced_override_on_toggle_only_still_honors_partial_learned_refusal() -> (
+    None
+):
+    dialect = narrow_dialect_by_rejections(
+        OPENAI_CHAT_PROFILES["agnes"].reasoning.dialect,
+        {},
+        {"reasoning_effort": {"max"}},
+    )
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        TOGGLE_ONLY,
+        dialect=dialect,
+        model_ref="custom_agnes/agnes-3.0-flash",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert adaptation.kind is ReasoningAdaptationKind.CLAMPED
+
+
+def test_operator_forced_override_on_toggle_only_still_uses_true_toggle_only_host() -> (
+    None
+):
+    true_toggle_host = ReasoningDialect(
+        effort_values=None,
+        toggle=True,
+        toggle_field="thinking.type",
+    )
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        TOGGLE_ONLY,
+        dialect=true_toggle_host,
+        model_ref="custom/toggle-only",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.on()
+    assert adaptation.kind is ReasoningAdaptationKind.DROPPED
+
+
+def test_operator_forced_override_on_toggle_only_with_zai_profile_stays_toggle() -> (
+    None
+):
+    profile = OPENAI_CHAT_PROFILES["zai"]
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        TOGGLE_ONLY,
+        dialect=profile.reasoning.dialect,
+        model_ref="zai/glm-4.5",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.on()
+    assert adaptation.kind is ReasoningAdaptationKind.DROPPED
+    body: dict[str, Any] = {"model": "glm-4.5", "messages": []}
+    profile.reasoning.encode(body, adapted)
+    assert (
+        body["extra_body"]["thinking"]
+        == encode("zai", ReasoningPolicy.on())["extra_body"]["thinking"]
+    )
+
+
+def test_operator_forced_override_on_budget_only_still_synthesizes_budget() -> None:
+    from my_claude_code.providers.anthropic_messages.provider import (
+        ANTHROPIC_GATEWAY_REASONING_DIALECT,
+    )
+
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        BUDGET_ONLY,
+        dialect=ANTHROPIC_GATEWAY_REASONING_DIALECT,
+        max_tokens=64000,
+        output_limit=65536,
+        model_ref="custom/budget-only",
+        origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+    )
+
+    assert adapted == ReasoningPolicy.on(
+        effort=ReasoningEffort.MAX,
+        budget_tokens=47616,
+    )
+    assert adaptation.kind is ReasoningAdaptationKind.SUBSTITUTED
+
+
+def test_operator_forced_override_logs_warning_when_bypassing_toggle_only() -> None:
+    from loguru import logger
+
+    messages: list[str] = []
+    sink_id = logger.add(messages.append, level="WARNING")
+    try:
+        adapt_reasoning_policy(
+            ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+            TOGGLE_ONLY,
+            dialect=OPENAI_CHAT_PROFILES["agnes"].reasoning.dialect,
+            model_ref="custom_agnes/agnes-3.0-flash",
+            origin=ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert any(
+        "OPERATOR REASONING OVERRIDE" in m and "toggle-only" in m for m in messages
+    )

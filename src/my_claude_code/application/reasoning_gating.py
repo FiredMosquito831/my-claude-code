@@ -79,6 +79,7 @@ def _effective_capability_for_forced(
     capability: ModelReasoningCapability | None,
     *,
     bypass_supported_efforts: bool,
+    bypass_toggle_only: bool = False,
 ) -> ModelReasoningCapability | None:
     """Strip unverified catalog blocks while preserving positive control shapes.
 
@@ -87,14 +88,27 @@ def _effective_capability_for_forced(
     verified ``LEARNED`` 400/422 refusal) governs instead. Positive control
     shapes such as ``BUDGET_ONLY`` stay intact so budget synthesis still runs.
     Only explicit per-model / per-provider overrides additionally drop catalog
-    ``supported_efforts``; global ``ENV_OVERRIDE`` preserves positively-declared
-    catalog effort clamping.
+    ``supported_efforts`` and clear unverified catalog toggle-only effort
+    blocks (``supports_effort_control=False`` without budget control) when the
+    host dialect still accepts an effort field; global ``ENV_OVERRIDE``
+    preserves positively-declared catalog effort clamping and toggle-only
+    gating.
     """
 
     if capability is None:
         return None
     if capability.can_reason is False or _publishes_no_control(capability):
         return None
+    if (
+        bypass_toggle_only
+        and capability.supports_effort_control is False
+        and capability.supports_budget_control is not True
+    ):
+        return replace(
+            capability,
+            supports_effort_control=None,
+            supported_efforts=None,
+        )
     if bypass_supported_efforts and capability.supported_efforts is not None:
         return replace(capability, supported_efforts=None)
     return capability
@@ -159,10 +173,28 @@ def adapt_reasoning_policy(
             f" '{model_ref}' despite catalog publishing no reasoning controls"
         )
 
+    explicit_scoped_override = origin in _EXPLICIT_SCOPED_OVERRIDE_ORIGINS
+    bypass_toggle_only = (
+        explicit_scoped_override
+        and policy.effort is not None
+        and capability is not None
+        and capability.can_reason is not False
+        and not _publishes_no_control(capability)
+        and capability.supports_effort_control is False
+        and capability.supports_budget_control is not True
+        and (dialect is None or dialect.effort_values is not None)
+    )
+    if bypass_toggle_only:
+        logger.warning(
+            f"OPERATOR REASONING OVERRIDE: sending requested effort for"
+            f" '{model_ref}' despite catalog claiming toggle-only"
+            f" (supports_effort_control=False)"
+        )
     effective_capability = (
         _effective_capability_for_forced(
             capability,
-            bypass_supported_efforts=origin in _EXPLICIT_SCOPED_OVERRIDE_ORIGINS,
+            bypass_supported_efforts=explicit_scoped_override,
+            bypass_toggle_only=bypass_toggle_only,
         )
         if forced
         else capability
