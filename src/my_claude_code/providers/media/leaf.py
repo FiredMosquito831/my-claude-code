@@ -1227,6 +1227,7 @@ class MediaLeaf:
 
             validated_poll_url: str | None = None
             validated_content_url: str | None = None
+            canonical_job: UpstreamJob | None = None
             if current_attempt.request.operation in (
                 MEDIA_OPERATION_VIDEO_CREATE,
                 MEDIA_OPERATION_VIDEO_EDIT,
@@ -1250,6 +1251,11 @@ class MediaLeaf:
                     provider_id=self._provider_id,
                     field="content_url",
                     driver_spec=active_driver_spec,
+                )
+                canonical_job = dataclasses.replace(
+                    accepted_job,
+                    poll_url=validated_poll_url,
+                    content_url=validated_content_url,
                 )
             persist_media_recovery_facts(
                 provider_id=self._provider_id,
@@ -1290,6 +1296,7 @@ class MediaLeaf:
                 poll_url=validated_poll_url,
                 content_url=validated_content_url,
                 adaptation=adaptation_report,
+                job=canonical_job,
             )
             if active_surface.shape in (
                 MEDIA_SHAPE_GEMINI_TTS,

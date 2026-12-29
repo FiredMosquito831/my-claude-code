@@ -17,7 +17,9 @@ media route-health books; a success clears them. What differs, by design:
   choice this call made (documented residual).
 """
 
+import asyncio
 import contextlib
+import dataclasses
 import threading
 from collections.abc import Callable, Mapping
 from urllib.parse import urlsplit
@@ -47,6 +49,7 @@ from my_claude_code.core.failures import (
     failure_kind,
     find_execution_failure,
 )
+from my_claude_code.core.openai_videos import UpstreamJob
 from my_claude_code.providers.credential_rotation import CredentialRotationState
 from my_claude_code.providers.failure_policy import classify_provider_failure
 from my_claude_code.providers.http import maybe_await_aclose
@@ -173,6 +176,14 @@ class PinnedMediaClient:
             ):
                 if candidate.surface_id == job_dialect:
                     return driver_spec_for_shape(candidate.shape)
+            # Fall back across all declared surfaces (e.g. when create surface_id
+            # differs from retrieve surface_id, N-B12d).
+            for candidate in self._leaf.surfaces:
+                if (
+                    candidate.surface_id == job_dialect
+                    or candidate.shape == job_dialect
+                ):
+                    return driver_spec_for_shape(candidate.shape)
         surface = surface_for(self._leaf.surfaces, MEDIA_OPERATION_VIDEO_RETRIEVE)
         return None if surface is None else driver_spec_for_shape(surface.shape)
 
@@ -245,8 +256,11 @@ class PinnedMediaClient:
             )
         validated_poll_url: str | None = None
         validated_content_url: str | None = None
+        canonical_job: UpstreamJob | None = None
         if operation == MEDIA_OPERATION_VIDEO_RETRIEVE:
-            parsed = parse_driver_job(response.content, driver_spec)
+            parsed = await asyncio.to_thread(
+                parse_driver_job, response.content, driver_spec
+            )
             if parsed is not None:
                 validated_poll_url = await validate_optional_job_url(
                     parsed.poll_url,
@@ -264,6 +278,11 @@ class PinnedMediaClient:
                     field="content_url",
                     driver_spec=driver_spec,
                 )
+                canonical_job = dataclasses.replace(
+                    parsed,
+                    poll_url=validated_poll_url,
+                    content_url=validated_content_url,
+                )
         return MediaResponse(
             status_code=response.status_code,
             content_type=response.headers.get("content-type", "application/json"),
@@ -275,6 +294,7 @@ class PinnedMediaClient:
             },
             poll_url=validated_poll_url,
             content_url=validated_content_url,
+            job=canonical_job,
         )
 
     async def download(

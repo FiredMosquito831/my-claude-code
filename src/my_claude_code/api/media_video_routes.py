@@ -266,7 +266,11 @@ def _video_complete(
                 "The provider streamed an answer that was not asked for.",
                 FailureKind.UPSTREAM,
             )
-        upstream = await asyncio.to_thread(parse_job, first.body)
+        upstream = (
+            first.job
+            if first.job is not None
+            else await asyncio.to_thread(parse_job, first.body)
+        )
         routed = capture.routed
         store = await store_from_settings_off_loop(settings)
         if upstream is None or upstream.id is None or routed is None or store is None:
@@ -310,8 +314,11 @@ def _video_complete(
             await asyncio.to_thread(store.insert_media_job, record)
         except Exception as exc:
             logger.error(
-                "MEDIA JOB: {} accepted a video job that could not be recorded: {}",
+                "MEDIA JOB: {} accepted a video job (job_id={}, upstream_id={}) "
+                "that could not be recorded: {}",
                 provider_id,
+                record.job_id,
+                record.upstream_id,
                 type(exc).__name__,
             )
             await capture.finish("error", error=exc)
@@ -603,7 +610,11 @@ async def _poll(
         job_dialect=_job_dialect(job),
         poll_url=stored_poll if isinstance(stored_poll, str) and stored_poll else None,
     )
-    upstream = await asyncio.to_thread(parse_job, answer.body)
+    upstream = (
+        answer.job
+        if answer.job is not None
+        else await asyncio.to_thread(parse_job, answer.body)
+    )
     if upstream is None:
         raise ExecutionFailure(
             kind=FailureKind.UPSTREAM,
