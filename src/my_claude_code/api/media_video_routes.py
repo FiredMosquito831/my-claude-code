@@ -48,6 +48,7 @@ from my_claude_code.application.media_cost import (
     reported_image_tokens,
 )
 from my_claude_code.application.ports import RequestRuntimeLease
+from my_claude_code.config.media_drivers import driver_spec_for_shape
 from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_VIDEO_CONTENT,
     MEDIA_OPERATION_VIDEO_CREATE,
@@ -1000,11 +1001,16 @@ async def _open_download(
             if failure is not None and failure.status_code in {404, 410}:
                 return _conflict(no_address, wire)
             return wire.failure(exc)
+    driver_spec = driver_spec_for_shape(dialect) if dialect else None
+    prefer_url = bool(
+        driver_spec is not None and driver_spec.content_is_result_envelope and url
+    )
+    use_content_op = content is not None and not prefer_url
     try:
         return await client.download(
-            operation=None if content is None else MEDIA_OPERATION_VIDEO_CONTENT,
+            operation=MEDIA_OPERATION_VIDEO_CONTENT if use_content_op else None,
             upstream_id=str(job["upstream_id"]),
-            url=None if content is not None else url,
+            url=None if use_content_op else url,
             model=str(job["model"]),
             request_id=request_id,
             query=query,

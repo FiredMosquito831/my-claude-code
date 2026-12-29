@@ -116,6 +116,8 @@ class MediaDriverSpec:
     progress_unit: ProgressUnit = "percent"
     error_requires_failure: bool = False
     error_code_path: str | None = None
+    content_is_result_envelope: bool = False
+    result_envelope_url_paths: tuple[str, ...] = ()
 
 
 MEDIA_DRIVERS: Mapping[str, MediaDriverSpec] = MappingProxyType(
@@ -502,6 +504,14 @@ MEDIA_DRIVERS: Mapping[str, MediaDriverSpec] = MappingProxyType(
             max_redirect_hops=2,
             supports_poll_url=True,
             allowed_poll_host_suffixes=("fal.run", "fal.ai"),
+            content_is_result_envelope=True,
+            result_envelope_url_paths=(
+                "video.url",
+                "data.video.url",
+                "output.url",
+                "audio.url",
+                "images.0.url",
+            ),
         ),
         MEDIA_SHAPE_REPLICATE_PREDICTIONS: MediaDriverSpec(
             driver_id=MEDIA_SHAPE_REPLICATE_PREDICTIONS,

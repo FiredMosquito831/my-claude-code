@@ -21,7 +21,7 @@ hop of a media ``GET``:
 import asyncio
 import ipaddress
 import socket
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -29,6 +29,11 @@ import httpx
 
 #: Maximum number of redirect hops followed for a media GET download.
 MAX_MEDIA_REDIRECTS = 2
+
+#: Bounded response size caps to prevent unbounded RAM buffering.
+MAX_RESULT_ENVELOPE_BYTES = 2 * 1024 * 1024
+MAX_BUFFERED_DOWNLOAD_BYTES = 128 * 1024 * 1024
+MAX_STREAM_DOWNLOAD_BYTES = 512 * 1024 * 1024
 
 #: Lowercase header names stripped whenever a media GET crosses origin.
 CREDENTIAL_HEADER_NAMES: frozenset[str] = frozenset(
@@ -131,8 +136,66 @@ def _assert_public_ip(
         )
 
 
+def redact_url_for_log(url: str) -> str:
+    """Return ``scheme://host[:port]/path`` with userinfo, query, and fragment removed."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    if not parsed.scheme or not parsed.hostname:
+        return "<redacted-url>"
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return f"{parsed.scheme.lower()}://{netloc}{parsed.path}"
+
+
+async def read_bounded_bytes(
+    response: httpx.Response, *, max_bytes: int = MAX_BUFFERED_DOWNLOAD_BYTES
+) -> bytes:
+    """Stream ``response`` into memory, aborting if it exceeds ``max_bytes``."""
+    declared = response.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared.strip()) > max_bytes:
+                raise MediaDownloadBlockedError(
+                    f"media download exceeds size limit ({max_bytes} bytes)"
+                )
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise MediaDownloadBlockedError(
+                f"media download exceeds size limit ({max_bytes} bytes)"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def iter_bounded_bytes(
+    chunks: AsyncIterator[bytes], *, max_bytes: int = MAX_STREAM_DOWNLOAD_BYTES
+) -> AsyncIterator[bytes]:
+    """Yield streamed chunks while enforcing a hard ``max_bytes`` ceiling."""
+    total = 0
+    async for chunk in chunks:
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise MediaDownloadBlockedError(
+                f"media download exceeds size limit ({max_bytes} bytes)"
+            )
+        yield chunk
+
+
 def _check_static_url(
-    url: str, *, trusted_origin: str | None
+    url: str, *, trusted_origin: str | None, require_https: bool = False
 ) -> tuple[bool, str, int] | None:
     """Validate URL syntax and handle trusted-origin / literal-IP fast paths.
 
@@ -171,9 +234,15 @@ def _check_static_url(
     try:
         literal = ipaddress.ip_address(_strip_zone_id(host_norm))
     except ValueError:
+        if require_https and scheme != "https":
+            raise MediaDownloadBlockedError(
+                "cross-origin media download requires https"
+            ) from None
         return (True, hostname, port)
 
     _assert_public_ip(literal, hostname)
+    if require_https and scheme != "https":
+        raise MediaDownloadBlockedError("cross-origin media download requires https")
     return None
 
 
@@ -201,9 +270,12 @@ def validate_media_download_url(
     *,
     trusted_origin: str | None = None,
     resolve_host: ResolveHost | None = None,
+    require_https: bool = False,
 ) -> str:
     """Validate a media download URL synchronously; raise on block."""
-    needs_dns = _check_static_url(url, trusted_origin=trusted_origin)
+    needs_dns = _check_static_url(
+        url, trusted_origin=trusted_origin, require_https=require_https
+    )
     if needs_dns is None:
         return url
     _, hostname, port = needs_dns
@@ -221,9 +293,12 @@ async def validate_media_download_url_async(
     *,
     trusted_origin: str | None = None,
     resolve_host: ResolveHost | None = None,
+    require_https: bool = False,
 ) -> str:
     """Validate a media download URL, running DNS resolution off the event loop."""
-    needs_dns = _check_static_url(url, trusted_origin=trusted_origin)
+    needs_dns = _check_static_url(
+        url, trusted_origin=trusted_origin, require_https=require_https
+    )
     if needs_dns is None:
         return url
     _, hostname, port = needs_dns
@@ -247,10 +322,14 @@ async def send_media_get(
     extra_auth_headers: Collection[str] = (),
     resolve_host: ResolveHost | None = None,
     max_redirects: int = MAX_MEDIA_REDIRECTS,
+    require_https: bool = False,
 ) -> tuple[httpx.Request, httpx.Response]:
     """Send a GET with per-hop SSRF validation and cross-origin auth stripping."""
     await validate_media_download_url_async(
-        url, trusted_origin=trusted_origin, resolve_host=resolve_host
+        url,
+        trusted_origin=trusted_origin,
+        resolve_host=resolve_host,
+        require_https=require_https,
     )
     current_headers = (
         strip_credential_headers(headers, extra_auth_headers)
@@ -282,7 +361,10 @@ async def send_media_get(
             raise MediaDownloadBlockedError("invalid redirect target") from exc
         try:
             await validate_media_download_url_async(
-                next_url, trusted_origin=trusted_origin, resolve_host=resolve_host
+                next_url,
+                trusted_origin=trusted_origin,
+                resolve_host=resolve_host,
+                require_https=require_https,
             )
         except BaseException:
             await response.aclose()

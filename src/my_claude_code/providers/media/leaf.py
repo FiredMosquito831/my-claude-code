@@ -376,8 +376,14 @@ async def validate_optional_job_url(
 
     if not url:
         return None
+    # Q-R2 Option A: poll_url stays strictly limited to allowed_poll_host_suffixes
+    # (provider API creds may be attached same-origin); content_url accepts any
+    # verified public HTTPS CDN URL (or exact trusted_origin) and is fetched with
+    # full SSRF checks and all auth headers stripped cross-origin.
+    is_content = field == "content_url"
     if (
-        driver_spec is not None
+        not is_content
+        and driver_spec is not None
         and driver_spec.allowed_poll_host_suffixes
         and not poll_host_allowed(url, driver_spec, trusted_origin)
     ):
@@ -392,6 +398,7 @@ async def validate_optional_job_url(
             url,
             trusted_origin=trusted_origin,
             resolve_host=resolve_host,
+            require_https=is_content,
         )
     except MediaDownloadBlockedError as error:
         logger.warning(
@@ -878,6 +885,7 @@ class MediaLeaf:
         auth_header: str | None = None,
         driver_spec: MediaDriverSpec | None = None,
         max_redirects: int = MAX_MEDIA_REDIRECTS,
+        require_https: bool = False,
     ) -> httpx.Response:
         """A body-less call (GET, DELETE) on a job; refusals read like ``_send``'s.
 
@@ -918,6 +926,7 @@ class MediaLeaf:
                     extra_auth_headers=extra_auth,
                     resolve_host=self._resolve_host,
                     max_redirects=max_redirects,
+                    require_https=require_https,
                 )
             except MediaDownloadBlockedError as error:
                 raise ExecutionFailure(

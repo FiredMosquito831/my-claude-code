@@ -711,3 +711,269 @@ def test_pinned_client_populates_job_off_loop_and_resolves_create_surface_id() -
         assert resp.job.progress == 75
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------- Commit 3: N-B7, N-B8
+
+
+def _public_resolve(host: str, port: int):
+    import socket
+
+    return [
+        (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("93.184.216.34", port),
+        )
+    ]
+
+
+def _private_resolve(host: str, port: int):
+    import socket
+
+    return [
+        (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("10.0.0.5", port),
+        )
+    ]
+
+
+def _metadata_resolve(host: str, port: int):
+    import socket
+
+    return [
+        (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("169.254.169.254", port),
+        )
+    ]
+
+
+def test_nb7_cdn_content_urls_accepted_poll_url_stays_strict_and_ssrf_blocked() -> None:
+    """N-B7 (Q-R2 Option A): dynamic HTTPS CDN content_url accepted; poll_url strict."""
+
+    from my_claude_code.providers.media.download import (
+        MediaDownloadBlockedError,
+        read_bounded_bytes,
+        redact_url_for_log,
+    )
+    from my_claude_code.providers.media.leaf import validate_optional_job_url
+
+    async def run() -> None:
+        cases = [
+            (
+                MEDIA_SHAPE_RUNWAY_TASKS,
+                "https://api.dev.runwayml.com",
+                "https://dnznrvs05pmza.cloudfront.net/rw.mp4?sig=SECRET123",
+            ),
+            (
+                MEDIA_SHAPE_LUMA_GENERATIONS,
+                "https://api.lumalabs.ai",
+                "https://storage.cdn-luma.com/out.mp4?token=SECRET456",
+            ),
+            (
+                MEDIA_SHAPE_AGNES_ASYNC,
+                "https://apihub.agnes-ai.com",
+                "https://cdn.agnes-cdn.com/out.mp4?X-Amz-Signature=SECRET789",
+            ),
+        ]
+        for shape, base, cdn_url in cases:
+            spec = driver_spec_for_shape(shape)
+            accepted = await validate_optional_job_url(
+                cdn_url,
+                trusted_origin=base,
+                resolve_host=_public_resolve,
+                provider_id="prov",
+                field="content_url",
+                driver_spec=spec,
+            )
+            assert accepted == cdn_url, (shape, cdn_url)
+
+            # poll_url MUST stay strictly limited to allowed_poll_host_suffixes!
+            dropped_poll = await validate_optional_job_url(
+                cdn_url,
+                trusted_origin=base,
+                resolve_host=_public_resolve,
+                provider_id="prov",
+                field="poll_url",
+                driver_spec=spec,
+            )
+            assert dropped_poll is None, (shape, cdn_url)
+
+            # Non-https cross-origin content_url blocked!
+            http_url = cdn_url.replace("https://", "http://")
+            dropped_http = await validate_optional_job_url(
+                http_url,
+                trusted_origin=base,
+                resolve_host=_public_resolve,
+                provider_id="prov",
+                field="content_url",
+                driver_spec=spec,
+            )
+            assert dropped_http is None, (shape, http_url)
+
+            # Private & metadata IPs blocked even for content_url!
+            for resolver in (_private_resolve, _metadata_resolve):
+                blocked = await validate_optional_job_url(
+                    cdn_url,
+                    trusted_origin=base,
+                    resolve_host=resolver,
+                    provider_id="prov",
+                    field="content_url",
+                    driver_spec=spec,
+                )
+                assert blocked is None, shape
+
+        # Signed-URL query redaction
+        redacted = redact_url_for_log(
+            "https://user:pw@cdn.example.com:8443/a/b.mp4?sig=TOPSECRET#frag"
+        )
+        assert redacted == "https://cdn.example.com:8443/a/b.mp4"
+        assert "TOPSECRET" not in redacted
+        assert "pw" not in redacted
+        assert "frag" not in redacted
+
+        # Streaming size cap
+        big = httpx.Response(
+            200,
+            content=b"x" * 1024,
+            request=httpx.Request("GET", "https://cdn.example.com/big.mp4"),
+        )
+        try:
+            await read_bounded_bytes(big, max_bytes=256)
+            raise AssertionError(
+                "expected MediaDownloadBlockedError for oversized body"
+            )
+        except MediaDownloadBlockedError as exc:
+            assert "size limit" in str(exc).lower()
+
+    asyncio.run(run())
+
+
+def test_nb8_fal_queue_two_step_json_result_fetch_and_security() -> None:
+    """N-B8: fal_queue response_url fetches JSON envelope then streams video.url bare."""
+
+    seen: list[tuple[str, dict[str, str]]] = []
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42" + b"\xaa" * 64
+    result_url = "https://queue.fal.run/fal-ai/kling/requests/fal-42"
+    cdn_url = "https://v3.fal.media/files/rabbit/out.mp4?sig=SECRET"
+
+    def make_handler(step2_url: str, *, step2_redirect: str | None = None):
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen.append((str(req.url), {k.lower(): v for k, v in req.headers.items()}))
+            if str(req.url) == result_url:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    json={"video": {"url": step2_url, "content_type": "video/mp4"}},
+                )
+            if step2_redirect and str(req.url) == step2_url:
+                return httpx.Response(302, headers={"Location": step2_redirect})
+            return httpx.Response(
+                200,
+                headers={"content-type": "video/mp4"},
+                content=mp4_bytes,
+            )
+
+        return handler
+
+    surfaces = (
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_CREATE,
+            shape=MEDIA_SHAPE_FAL_QUEUE,
+            path="{model}",
+            auth_header="Authorization",
+        ),
+        MediaSurface(
+            operation=MEDIA_OPERATION_VIDEO_RETRIEVE,
+            shape=MEDIA_SHAPE_FAL_QUEUE,
+            path="requests/{id}/status",
+            auth_header="Authorization",
+        ),
+    )
+
+    def make_pinned(handler, resolve_host=_public_resolve):
+        leaf = MediaLeaf(
+            provider_id="fal_test",
+            config=ProviderConfig(
+                api_key="fal-secret-key",
+                base_url="https://queue.fal.run",
+                http_connect_timeout=5.0,
+                http_read_timeout=5.0,
+                http_write_timeout=5.0,
+            ),
+            surfaces=surfaces,
+            rate_limiter=ProviderRateLimiter(
+                rate_limit=0,
+                rate_window=1.0,
+                max_concurrency=2,
+                max_retries=0,
+                backoff_base_seconds=0.01,
+                backoff_max_seconds=0.01,
+                backoff_jitter_seconds=0.0,
+            ),
+            transport=httpx.MockTransport(handler),
+            resolve_host=resolve_host,
+        )
+        return leaf, PinnedMediaClient(
+            leaf, key_index=0, state=None, health=RouteHealthRegistry()
+        )
+
+    async def run() -> None:
+        # Happy path: step 1 sends Key auth to queue.fal.run, step 2 strips ALL auth to fal.media
+        seen.clear()
+        leaf, pinned = make_pinned(make_handler(cdn_url))
+        try:
+            dl = await pinned.download(
+                operation=None,
+                upstream_id="fal-42",
+                url=result_url,
+                model="fal-ai/kling",
+                request_id="req-fal-1",
+                job_dialect=MEDIA_SHAPE_FAL_QUEUE,
+            )
+            chunks = [c async for c in dl.chunks]
+            await dl.close()
+        finally:
+            await leaf.cleanup()
+        assert b"".join(chunks) == mp4_bytes
+        assert dl.content_type == "video/mp4"
+        assert len(seen) == 2
+        assert seen[0][1].get("authorization") == "Key fal-secret-key"
+        assert "authorization" not in seen[1][1]
+        assert "x-api-key" not in seen[1][1]
+
+        # Security: step 2 pointing to metadata IP or http:// must be blocked without dialing!
+        for bad_url in (
+            "https://169.254.169.254/latest/meta-data",
+            "http://v3.fal.media/files/insecure.mp4",
+        ):
+            seen.clear()
+            leaf, pinned = make_pinned(make_handler(bad_url))
+            try:
+                try:
+                    await pinned.download(
+                        operation=None,
+                        upstream_id="fal-42",
+                        url=result_url,
+                        model="fal-ai/kling",
+                        request_id="req-fal-bad",
+                        job_dialect=MEDIA_SHAPE_FAL_QUEUE,
+                    )
+                    raise AssertionError(f"expected block for {bad_url}")
+                except Exception as exc:
+                    assert "blocked" in str(exc).lower() or "https" in str(exc).lower()
+            finally:
+                await leaf.cleanup()
+            assert len(seen) == 1, f"step 2 should not have dialed {bad_url}"
+
+    asyncio.run(run())
