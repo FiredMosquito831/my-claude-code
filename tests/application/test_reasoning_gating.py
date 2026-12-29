@@ -25,13 +25,20 @@ from my_claude_code.core.reasoning import (
     ReasoningAdaptationKind,
     ReasoningControl,
     ReasoningDialect,
+    ReasoningDialectOrigin,
     ReasoningEffort,
     ReasoningPolicy,
+    narrow_dialect_by_rejections,
 )
+from my_claude_code.core.wire_capture import set_reasoning_suppressed
 from my_claude_code.providers.commandcode.client import (
     _PROFILE as COMMANDCODE_PROFILE,
 )
-from my_claude_code.providers.openai_chat.profiles import OPENAI_CHAT_PROFILES
+from my_claude_code.providers.openai_chat.profiles import (
+    GENERIC_OPENAI_PROFILE,
+    OPENAI_CHAT_PROFILES,
+)
+from my_claude_code.providers.openai_responses.conversion import _reasoning_block
 
 # One profile per distinct encoder shape in the codebase. If a new encoder
 # shape appears, add it here: this tuple is what the R0 guarantee is proved
@@ -796,6 +803,182 @@ def test_tier_one_supported_parameters_lets_a_toggle_model_take_an_effort() -> N
 
     assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
     assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+
+
+# ---------------------------------------------------------------------------
+# F-RF2 -- learned host refusals leaving no open reasoning channel.
+# ---------------------------------------------------------------------------
+
+
+def _learned_refused_generic_dialect() -> ReasoningDialect:
+    return narrow_dialect_by_rejections(
+        GENERIC_OPENAI_PROFILE.reasoning.dialect,
+        {"reasoning_effort": "400 unknown parameter"},
+    )
+
+
+@pytest.mark.parametrize("effort", [ReasoningEffort.HIGH, ReasoningEffort.MAX])
+def test_learned_refusal_on_unknown_capability_sends_nothing(
+    effort: ReasoningEffort,
+) -> None:
+    dialect = _learned_refused_generic_dialect()
+    assert dialect.origin is ReasoningDialectOrigin.LEARNED
+    assert dialect.effort_values is None
+    assert dialect.toggle is False
+    assert dialect.budget is False
+
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=effort),
+        None,
+        dialect=dialect,
+        model_ref="custom/a-model",
+    )
+
+    assert adapted == ReasoningPolicy.provider_default()
+    assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+    assert adaptation.message is not None
+    assert "sending no reasoning instruction" in adaptation.message
+
+    body: dict[str, Any] = {"model": "a-model", "messages": []}
+    GENERIC_OPENAI_PROFILE.reasoning.encode(body, adapted)
+    assert "reasoning_effort" not in body
+
+    set_reasoning_suppressed(
+        adaptation.kind
+        in {
+            ReasoningAdaptationKind.SUPPRESSED,
+            ReasoningAdaptationKind.NOTHING_SENT,
+        }
+    )
+    try:
+        assert _reasoning_block(adapted) is None
+    finally:
+        set_reasoning_suppressed(False)
+
+
+def test_learned_refusal_with_toggle_control_false_sends_nothing() -> None:
+    capability = ModelReasoningCapability(
+        can_reason=True,
+        supports_toggle_control=False,
+    )
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
+        capability,
+        dialect=_learned_refused_generic_dialect(),
+        model_ref="custom/a-model",
+    )
+
+    assert adapted == ReasoningPolicy.provider_default()
+    assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+
+
+def test_learned_value_rejection_removing_all_efforts_sends_nothing() -> None:
+    base = GENERIC_OPENAI_PROFILE.reasoning.dialect
+    assert base.effort_values is not None
+    all_words = {effort.value for effort in base.effort_values}
+    dialect = narrow_dialect_by_rejections(
+        base,
+        {},
+        {"reasoning_effort": all_words},
+    )
+    assert dialect.origin is ReasoningDialectOrigin.LEARNED
+    assert dialect.effort_values is None
+    assert dialect.learned_rejections == ()
+
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
+        None,
+        dialect=dialect,
+        model_ref="custom/a-model",
+    )
+
+    assert adapted == ReasoningPolicy.provider_default()
+    assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+
+
+@pytest.mark.parametrize(
+    "origin", [ReasoningDialectOrigin.DECLARED, ReasoningDialectOrigin.DEFAULT]
+)
+def test_non_learned_fieldless_dialect_with_unknown_capability_stays_unchanged(
+    origin: ReasoningDialectOrigin,
+) -> None:
+    dialect = ReasoningDialect(origin=origin)
+    policy = ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+
+    adapted, adaptation = adapt_reasoning_policy(
+        policy,
+        None,
+        dialect=dialect,
+        model_ref="custom/a-model",
+    )
+
+    assert adapted == policy
+    assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+    assert adaptation.message is None
+
+
+def test_no_control_host_with_unknown_capability_stays_unchanged() -> None:
+    policy = ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert NO_CONTROL_HOST.origin is ReasoningDialectOrigin.DECLARED
+
+    adapted, adaptation = adapt_reasoning_policy(
+        policy,
+        None,
+        dialect=NO_CONTROL_HOST,
+        model_ref="custom/a-model",
+    )
+
+    assert adapted == policy
+    assert adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+
+
+def test_learned_partial_value_rejection_still_clamps_to_remaining_rungs() -> None:
+    dialect = narrow_dialect_by_rejections(
+        EFFORT_ALL_HOST,
+        {},
+        {"reasoning_effort": {"xhigh", "max"}},
+    )
+    assert dialect.origin is ReasoningDialectOrigin.LEARNED
+    assert dialect.effort_values is not None
+
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+        None,
+        dialect=dialect,
+        model_ref="custom/a-model",
+    )
+
+    assert adapted == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert adaptation.kind is ReasoningAdaptationKind.CLAMPED
+    assert encode("groq", adapted)["reasoning_effort"] == "high"
+
+
+def test_learned_effort_refusal_with_budget_open_still_substitutes_budget() -> None:
+    base = ReasoningDialect(
+        effort_values=frozenset(
+            {ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH}
+        ),
+        budget=True,
+        effort_field="reasoning_effort",
+        budget_field="thinking.budget_tokens",
+    )
+    dialect = narrow_dialect_by_rejections(
+        base,
+        {"reasoning_effort": "400 unknown parameter"},
+    )
+    assert dialect.origin is ReasoningDialectOrigin.LEARNED
+    assert dialect.effort_values is None
+    assert dialect.budget is True
+
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
+        None,
+        dialect=dialect,
+        model_ref="custom/a-model",
+    )
+
+    assert adaptation.kind is ReasoningAdaptationKind.SUBSTITUTED
+    assert adapted.effort is ReasoningEffort.HIGH
 
 
 def test_mandatory_off_floor_comes_from_the_intersection() -> None:

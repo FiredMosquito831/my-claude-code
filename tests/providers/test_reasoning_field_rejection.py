@@ -23,10 +23,14 @@ from my_claude_code.core.reasoning import (
     ReasoningEffort,
     ReasoningPolicy,
 )
-from my_claude_code.core.wire_capture import install_wire_trace
+from my_claude_code.core.wire_capture import (
+    install_wire_trace,
+    set_reasoning_suppressed,
+)
 from my_claude_code.providers.base import ProviderConfig
 from my_claude_code.providers.openai_chat import OpenAIChatProvider
 from my_claude_code.providers.openai_chat.profiles import OPENAI_CHAT_PROFILES
+from my_claude_code.providers.openai_responses.conversion import _reasoning_block
 from my_claude_code.providers.rate_limit import ProviderRateLimiter
 
 _MODEL = "m"
@@ -338,3 +342,55 @@ async def test_a_rung_forwarded_for_a_toggle_only_model_stops_being_sent():
 
     assert adapted == ReasoningPolicy.provider_default()
     assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+
+
+@pytest.mark.asyncio
+async def test_unknown_capability_model_stops_sending_refused_effort_on_second_request():
+    """F-RF2 end-to-end: after one 400 learns the refusal, request 2 omits it."""
+
+    provider = _provider()
+    create = _FakeCreate([_named_field_error()])
+    _install(provider, create)
+
+    # First request sends reasoning_effort, takes one 400, retries without it,
+    # succeeds, and remembers the refusal.
+    await provider._create_stream(_body(reasoning_effort="high"))
+    assert len(create.bodies) == 2
+    assert create.bodies[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in create.bodies[1]
+
+    dialect = provider.reasoning_dialect(_MODEL)
+    assert dialect.origin is ReasoningDialectOrigin.LEARNED
+    assert dialect.effort_values is None
+    assert dialect.toggle is False
+    assert dialect.budget is False
+
+    # Second request gates with capability=None against the learned dialect.
+    adapted, adaptation = adapt_reasoning_policy(
+        ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
+        None,
+        dialect=dialect,
+        model_ref=f"xai/{_MODEL}",
+    )
+    assert adapted == ReasoningPolicy.provider_default()
+    assert adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+
+    body2: dict[str, Any] = {"model": _MODEL, "messages": []}
+    provider._profile.reasoning.encode(body2, adapted)
+    assert "reasoning_effort" not in body2
+
+    await provider._create_stream(body2)
+    assert len(create.bodies) == 3
+    assert "reasoning_effort" not in create.bodies[2]
+
+    set_reasoning_suppressed(
+        adaptation.kind
+        in {
+            ReasoningAdaptationKind.SUPPRESSED,
+            ReasoningAdaptationKind.NOTHING_SENT,
+        }
+    )
+    try:
+        assert _reasoning_block(adapted) is None
+    finally:
+        set_reasoning_suppressed(False)
