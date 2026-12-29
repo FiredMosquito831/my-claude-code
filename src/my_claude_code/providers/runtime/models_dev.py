@@ -63,6 +63,7 @@ from my_claude_code.core.version import package_version
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .catalogue_refresh import CatalogueRefreshCoordinator
+from .litellm_prices import litellm_model_supports_reasoning_hint
 
 MODELS_DEV_URL = "https://models.dev/api.json"
 #: A refresh may not shrink the cached index past this fraction of its bucket
@@ -629,21 +630,31 @@ def resolve_custom_catalog_bucket(
 
 _custom_alias_lock = threading.Lock()
 #: Bounded memo keyed on ``(provider_id, registry_revision, cache_path, mtime)``
-#: including ``None`` misses so unmatched custom lookups never re-scan endpoints.
-_custom_alias_cache: dict[tuple[str, int, Path, float | None], str | None] = {}
+#: storing ``(bucket_id, is_auto_bound)`` including ``(None, False)`` misses so
+#: unmatched custom lookups never re-scan endpoints.
+_custom_alias_cache: dict[
+    tuple[str, int, Path, float | None], tuple[str | None, bool]
+] = {}
 _CUSTOM_ALIAS_CACHE_MAX = 512
 
 
-def _provider_bucket_alias_at(
+def _provider_bucket_binding_at(
     provider_id: str, cache_path: Path, mtime: float | None
-) -> str | None:
-    """Resolve alias bucket id reusing an already-fetched ``(cache_path, mtime)``."""
+) -> tuple[str | None, bool]:
+    """Return ``(bucket_id, is_auto_bound)`` reusing ``(cache_path, mtime)``.
+
+    Built-in providers and explicitly-bound ``custom_*`` entries always return
+    ``is_auto_bound=False`` (100% bucket-exclusive). Only ``custom_*`` entries
+    auto-matched by canonical exact endpoint return ``is_auto_bound=True`` so
+    model IDs *absent* from that auto-matched bucket can fall back to the
+    OpenRouter reference (tiers 5-6) and cross-provider vote (tiers 7-10).
+    """
 
     alias = PROVIDER_ID_ALIASES.get(provider_id)
     if alias is not None:
-        return alias
+        return alias, False
     if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
-        return None
+        return None, False
     registry = get_provider_registry()
     rev = registry.revision
     memo_key = (provider_id, rev, cache_path, mtime)
@@ -652,6 +663,7 @@ def _provider_bucket_alias_at(
             return _custom_alias_cache[memo_key]
     base_url, explicit_bucket = _custom_models_dev_entry_hints(provider_id)
     resolved: str | None
+    is_auto_bound = False
     if explicit_bucket is not None:
         resolved = resolve_custom_catalog_bucket(
             provider_id,
@@ -672,23 +684,43 @@ def _provider_bucket_alias_at(
                 if claimants is not None and len(claimants) == 1
                 else None
             )
+            is_auto_bound = resolved is not None
+    binding = (resolved, is_auto_bound)
     with _custom_alias_lock:
         if len(_custom_alias_cache) >= _CUSTOM_ALIAS_CACHE_MAX:
             _custom_alias_cache.clear()
-        _custom_alias_cache[memo_key] = resolved
-    return resolved
+        _custom_alias_cache[memo_key] = binding
+    return binding
+
+
+def _provider_bucket_alias_at(
+    provider_id: str, cache_path: Path, mtime: float | None
+) -> str | None:
+    """Resolve alias bucket id reusing an already-fetched ``(cache_path, mtime)``."""
+
+    return _provider_bucket_binding_at(provider_id, cache_path, mtime)[0]
+
+
+def _provider_bucket_binding(
+    provider_id: str, path: Path | None = None
+) -> tuple[str | None, bool]:
+    """Return ``(bucket_id, is_auto_bound)`` for ``provider_id``."""
+
+    alias = PROVIDER_ID_ALIASES.get(provider_id)
+    if alias is not None:
+        return alias, False
+    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
+        return None, False
+    cache_path = path if path is not None else models_dev_cache_path()
+    return _provider_bucket_binding_at(
+        provider_id, cache_path, _cache_mtime(cache_path)
+    )
 
 
 def _provider_bucket_alias(provider_id: str, path: Path | None = None) -> str | None:
     """Resolve the alias bucket id for ``provider_id``, incl. unambiguous customs."""
 
-    alias = PROVIDER_ID_ALIASES.get(provider_id)
-    if alias is not None:
-        return alias
-    if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
-        return None
-    cache_path = path if path is not None else models_dev_cache_path()
-    return _provider_bucket_alias_at(provider_id, cache_path, _cache_mtime(cache_path))
+    return _provider_bucket_binding(provider_id, path)[0]
 
 
 def _memo_provider_key(provider_id: str, cache_path: Path | None) -> str:
@@ -1985,42 +2017,311 @@ def model_reasoning_capability_from_models_dev(
     return model_reasoning_capability_tiered(provider_id, model_id, path)[0]
 
 
+def probed_capability_from_effort_enum(
+    effort_enum: Sequence[str] | None,
+) -> ModelReasoningCapability | None:
+    """Build a Tier-0 capability override from a probed ``FACT_EFFORT_ENUM``.
+
+    Maps valid :class:`ReasoningEffort` words (dropping non-rung tokens such as
+    ``"none"``/``"off"``) into a positive effort-capable statement. Returns
+    ``None`` when empty or when no token maps to a :class:`ReasoningEffort`.
+    """
+    if not effort_enum:
+        return None
+    efforts: set[ReasoningEffort] = set()
+    for word in effort_enum:
+        if not isinstance(word, str):
+            continue
+        member = EFFORT_BY_VALUE.get(word.strip().lower())
+        if member is not None:
+            efforts.add(member)
+    if not efforts:
+        return None
+    return ModelReasoningCapability(
+        can_reason=True,
+        supports_effort_control=True,
+        supported_efforts=frozenset(efforts),
+    )
+
+
+def overlay_probed_reasoning_capability(
+    base_capability: ModelReasoningCapability | None,
+    base_tiers: Mapping[str, ResolutionTier],
+    probed_capability: ModelReasoningCapability | None,
+) -> tuple[ModelReasoningCapability | None, dict[str, ResolutionTier]]:
+    """Overlay a Tier-0 ``PROBED_DEPLOYMENT`` capability over catalog answers.
+
+    Only non-``None`` fields on ``probed_capability`` replace the base values,
+    and each overridden field is stamped with
+    :attr:`ResolutionTier.PROBED_DEPLOYMENT`. Verified ``LEARNED`` 400/422
+    refusals still narrow the host dialect downstream in ``reasoning_gating``.
+    """
+    tiers = dict(base_tiers)
+    if probed_capability is None:
+        return base_capability, tiers
+    if base_capability is None:
+        merged = probed_capability
+    else:
+        merged = merge_reasoning_capabilities(probed_capability, base_capability)
+    for name in (*_BOOLEAN_CAPABILITY_FIELDS, "supported_efforts"):
+        if getattr(probed_capability, name) is not None:
+            tiers[name] = ResolutionTier.PROBED_DEPLOYMENT
+    return merged, tiers
+
+
+def _is_toggle_only(capability: ModelReasoningCapability) -> bool:
+    return (
+        capability.can_reason is True
+        and capability.supports_effort_control is False
+        and capability.supports_toggle_control is True
+        and capability.supports_budget_control is False
+    )
+
+
+def _is_empty_reasoning_options(capability: ModelReasoningCapability) -> bool:
+    return (
+        capability.can_reason is True
+        and capability.supports_effort_control is False
+        and capability.supports_toggle_control is False
+        and capability.supports_budget_control is False
+    )
+
+
+_peer_reasoning_index_lock = threading.Lock()
+_peer_reasoning_index_cache: OrderedDict[
+    Path,
+    tuple[float | None, dict[str, tuple[tuple[str, ModelReasoningCapability], ...]]],
+] = OrderedDict()
+
+
+def _cached_peer_reasoning_index_at(
+    cache_path: Path, mtime: float | None
+) -> dict[str, tuple[tuple[str, ModelReasoningCapability], ...]]:
+    with _peer_reasoning_index_lock:
+        cached = _peer_reasoning_index_cache.get(cache_path)
+        if cached is not None and cached[0] == mtime:
+            _peer_reasoning_index_cache.move_to_end(cache_path)
+            return cached[1]
+    reasoning_index = _cached_reasoning_index_at(cache_path, mtime)
+    grouped: dict[str, list[tuple[str, ModelReasoningCapability]]] = {}
+    for bucket_id, bucket in reasoning_index.items():
+        for model_key, capability in bucket.items():
+            grouped.setdefault(model_key, []).append((bucket_id, capability))
+    built = {key: tuple(rows) for key, rows in grouped.items()}
+    with _peer_reasoning_index_lock:
+        _peer_reasoning_index_cache.pop(cache_path, None)
+        _peer_reasoning_index_cache[cache_path] = (mtime, built)
+        _trim_path_cache_locked(_peer_reasoning_index_cache)
+    return built
+
+
+def _peer_negative_contradiction(
+    peer_index: Mapping[str, tuple[tuple[str, ModelReasoningCapability], ...]],
+    model_id: str,
+    own_bucket_ids: frozenset[str],
+    *,
+    check_can_reason: bool,
+) -> tuple[bool, frozenset[ReasoningEffort] | None, ResolutionTier | None]:
+    """Check whether >=3 OTHER buckets contradict a negative claim.
+
+    Deduplicates per peer bucket and strictly excludes ``own_bucket_ids`` so
+    2 peers plus the target bucket itself can never fabricate a quorum of 3.
+    """
+    candidates_by_tier: dict[ResolutionTier, list[str]] = {}
+    for tier, candidate in candidate_ladder(model_id):
+        candidates_by_tier.setdefault(tier, []).append(candidate)
+    for tier in sorted(candidates_by_tier, key=lambda t: t.value):
+        seen_buckets: dict[str, ModelReasoningCapability] = {}
+        for candidate in candidates_by_tier[tier]:
+            for bucket_id, cap in peer_index.get(candidate, ()):
+                if bucket_id in own_bucket_ids or bucket_id in seen_buckets:
+                    continue
+                seen_buckets[bucket_id] = cap
+        if not seen_buckets:
+            continue
+        if check_can_reason:
+            true_n = sum(1 for c in seen_buckets.values() if c.can_reason is True)
+            false_n = sum(1 for c in seen_buckets.values() if c.can_reason is False)
+            if true_n >= MIN_APPROXIMATE_BOOLEAN_REPORTERS and true_n > false_n:
+                return True, None, tier
+            continue
+        eff_true = sum(
+            1
+            for c in seen_buckets.values()
+            if c.supports_effort_control is True or bool(c.supported_efforts)
+        )
+        eff_false = sum(
+            1
+            for c in seen_buckets.values()
+            if c.supports_effort_control is False and not c.supported_efforts
+        )
+        if eff_true >= MIN_APPROXIMATE_BOOLEAN_REPORTERS and eff_true > eff_false:
+            vocabs = [
+                c.supported_efforts
+                for c in seen_buckets.values()
+                if c.supported_efforts
+            ]
+            vote = _modal(vocabs, _vocabulary_rank, MIN_APPROXIMATE_BOOLEAN_REPORTERS)
+            efforts = vote.value if vote is not None else None
+            return True, efforts, tier
+    return False, None, None
+
+
+def _reconcile_negative_reasoning_claim(
+    reasoning_index: Mapping[str, Mapping[str, ModelReasoningCapability]],
+    cache_path: Path,
+    mtime: float | None,
+    provider_id: str,
+    model_id: str,
+    capability: ModelReasoningCapability,
+    tiers: dict[str, ResolutionTier],
+    *,
+    bucket_alias: str | None,
+) -> tuple[ModelReasoningCapability, dict[str, ResolutionTier]]:
+    """Turn contradicted own-bucket negative claims back to unknown (``None``).
+
+    Never invents capabilities and never overrides uncontradicted negatives.
+    Only checks when an own bucket (not OpenRouter itself) states:
+
+    - ``can_reason is False`` -> contradicted by OpenRouter
+      ``can_reason=True``, >=3 OTHER buckets consensus ``can_reason=True``, OR
+      cached LiteLLM ``supports_reasoning=True`` -> ``can_reason=None``.
+    - ``TOGGLE_ONLY`` or ``reasoning_options=[]`` -> contradicted by OpenRouter
+      or >=3 OTHER buckets reporting ``supports_effort_control=True`` /
+      non-empty ``supported_efforts`` -> ``supports_effort_control=None``
+      (carrying positive ``supported_efforts`` when absent on the own bucket).
+    """
+    if provider_id == REFERENCE_BUCKET_ID or bucket_alias == REFERENCE_BUCKET_ID:
+        return capability, tiers
+    is_neg_reason = capability.can_reason is False
+    is_neg_effort = _is_toggle_only(capability) or _is_empty_reasoning_options(
+        capability
+    )
+    if not (is_neg_reason or is_neg_effort):
+        return capability, tiers
+
+    reference = _reference_bucket(reasoning_index, provider_id)
+    ref_found = (
+        None if reference is None else _lookup_in_reference_bucket(reference, model_id)
+    )
+    ref_cap, ref_tier = (None, None) if ref_found is None else ref_found
+    own_bucket_ids = frozenset(
+        bid for bid in (provider_id, bucket_alias) if bid is not None
+    )
+
+    if is_neg_reason:
+        contradicted = (
+            ref_cap is not None and ref_cap.can_reason is True
+        ) or litellm_model_supports_reasoning_hint(model_id)
+        if not contradicted:
+            peer_index = _cached_peer_reasoning_index_at(cache_path, mtime)
+            contradicted, _, _ = _peer_negative_contradiction(
+                peer_index, model_id, own_bucket_ids, check_can_reason=True
+            )
+        if not contradicted:
+            return capability, tiers
+        updated_tiers = dict(tiers)
+        updated_tiers.pop("can_reason", None)
+        return replace(capability, can_reason=None), updated_tiers
+
+    efforts = capability.supported_efforts
+    efforts_tier: ResolutionTier | None = None
+    contradicted = False
+    if ref_cap is not None and (
+        ref_cap.supports_effort_control is True or bool(ref_cap.supported_efforts)
+    ):
+        contradicted = True
+        if efforts is None and ref_cap.supported_efforts:
+            efforts = ref_cap.supported_efforts
+            efforts_tier = ref_tier
+    else:
+        peer_index = _cached_peer_reasoning_index_at(cache_path, mtime)
+        contradicted, peer_efforts, peer_tier = _peer_negative_contradiction(
+            peer_index, model_id, own_bucket_ids, check_can_reason=False
+        )
+        if contradicted and efforts is None and peer_efforts:
+            efforts = peer_efforts
+            efforts_tier = peer_tier
+    if not contradicted:
+        return capability, tiers
+    updated_tiers = dict(tiers)
+    updated_tiers.pop("supports_effort_control", None)
+    if efforts is not None and efforts_tier is not None:
+        updated_tiers["supported_efforts"] = efforts_tier
+    return (
+        replace(
+            capability,
+            supports_effort_control=None,
+            supported_efforts=efforts,
+        ),
+        updated_tiers,
+    )
+
+
 def model_reasoning_capability_tiered(
-    provider_id: str, model_id: str, path: Path | None = None
+    provider_id: str,
+    model_id: str,
+    path: Path | None = None,
+    *,
+    probed_capability: ModelReasoningCapability | None = None,
 ) -> tuple[ModelReasoningCapability | None, Mapping[str, ResolutionTier]]:
     """As above, plus the ladder rung that stated each field.
 
-    Tiers 3-4 when models.dev describes this provider (the whole record comes
-    off one row, so every stated field shares that rung); the reference
-    catalogue at tiers 5-6 and then the cross-provider vote at tiers 7-10, per
-    field, when it does not.
+    Tier 0 (``PROBED_DEPLOYMENT``) when ``probed_capability`` is supplied from a
+    fresh ``FACT_EFFORT_ENUM`` row; tiers 3-4 when models.dev describes this
+    provider (the whole record comes off one row, so every stated field shares
+    that rung); the reference catalogue at tiers 5-6 and then the
+    cross-provider vote at tiers 7-10, per field, when it does not.
     """
     cache_path = path if path is not None else models_dev_cache_path()
     mtime = _cache_mtime(cache_path)
     reasoning_index = _cached_reasoning_index_at(cache_path, mtime)
-    bucket_alias = _provider_bucket_alias_at(provider_id, cache_path, mtime)
+    bucket_alias, is_auto_bound = _provider_bucket_binding_at(
+        provider_id, cache_path, mtime
+    )
     bucket = reasoning_index.get(provider_id)
     if bucket is None and bucket_alias is not None:
         bucket = reasoning_index.get(bucket_alias)
     if bucket is None:
-        if _has_models_dev_bucket(
+        if not is_auto_bound and _has_models_dev_bucket(
             _cached_raw_index_at(cache_path, mtime),
             provider_id,
             alias_override=bucket_alias,
         ):
-            return None, {}
-        return _reference_then_vote_capability(
+            return overlay_probed_reasoning_capability(None, {}, probed_capability)
+        ref_cap, ref_tiers = _reference_then_vote_capability(
             reasoning_index, provider_id, model_id, path
+        )
+        return overlay_probed_reasoning_capability(
+            ref_cap, ref_tiers, probed_capability
         )
     found = _lookup_in_bucket_tiered(bucket, model_id)
     if found is None:
-        return None, {}
+        if is_auto_bound:
+            ref_cap, ref_tiers = _reference_then_vote_capability(
+                reasoning_index, provider_id, model_id, path
+            )
+            return overlay_probed_reasoning_capability(
+                ref_cap, ref_tiers, probed_capability
+            )
+        return overlay_probed_reasoning_capability(None, {}, probed_capability)
     capability, tier = found
-    return capability, {
+    tiers = {
         name: tier
         for name in (*_BOOLEAN_CAPABILITY_FIELDS, "supported_efforts")
         if getattr(capability, name) is not None
     }
+    capability, tiers = _reconcile_negative_reasoning_claim(
+        reasoning_index,
+        cache_path,
+        mtime,
+        provider_id,
+        model_id,
+        capability,
+        tiers,
+        bucket_alias=bucket_alias,
+    )
+    return overlay_probed_reasoning_capability(capability, tiers, probed_capability)
 
 
 def _reference_then_vote_capability(
@@ -3035,29 +3336,28 @@ def model_output_limit_tiered(
     limit is unknown and the caller must fall through to its own default.
     """
     limit_index = _cached_output_limit_index(path)
-    bucket_alias = _provider_bucket_alias(provider_id, path)
+    bucket_alias, is_auto_bound = _provider_bucket_binding(provider_id, path)
     bucket = limit_index.get(provider_id)
     if bucket is None and bucket_alias is not None:
         bucket = limit_index.get(bucket_alias)
-    if bucket is None:
-        if _has_models_dev_bucket(
-            _cached_raw_index(path), provider_id, alias_override=bucket_alias
-        ):
-            return None, None
-        reference = _reference_bucket(limit_index, provider_id)
-        found = (
-            None
-            if reference is None
-            else _lookup_in_reference_bucket(reference, model_id)
-        )
-        if found is not None and found[0] is not None:
-            return found
-        match = cross_provider_match(provider_id, model_id, path)
-        if match is None:
-            return None, None
-        return match.output_limit, match.output_tier
-    found = _lookup_in_bucket_tiered(bucket, model_id)
-    return (None, None) if found is None else found
+    if bucket is not None:
+        found = _lookup_in_bucket_tiered(bucket, model_id)
+        if found is not None or not is_auto_bound:
+            return (None, None) if found is None else found
+    elif not is_auto_bound and _has_models_dev_bucket(
+        _cached_raw_index(path), provider_id, alias_override=bucket_alias
+    ):
+        return None, None
+    reference = _reference_bucket(limit_index, provider_id)
+    found = (
+        None if reference is None else _lookup_in_reference_bucket(reference, model_id)
+    )
+    if found is not None and found[0] is not None:
+        return found
+    match = cross_provider_match(provider_id, model_id, path)
+    if match is None:
+        return None, None
+    return match.output_limit, match.output_tier
 
 
 # --------------------------------------------------------------- field ladder
@@ -3755,27 +4055,26 @@ def _resolve_model_field_tiered[T: Hashable](
     """The ladder itself. See :func:`_model_field_tiered` for the memo."""
 
     field_index = _cached_field_index(field, path)
-    bucket_alias = _provider_bucket_alias(provider_id, path)
+    bucket_alias, is_auto_bound = _provider_bucket_binding(provider_id, path)
     bucket = field_index.get(provider_id)
     if bucket is None and bucket_alias is not None:
         bucket = field_index.get(bucket_alias)
-    if bucket is None:
-        if _has_models_dev_bucket(
-            _cached_raw_index(path), provider_id, alias_override=bucket_alias
-        ):
-            return None, None
-        reference = _reference_bucket(field_index, provider_id)
-        found = (
-            None
-            if reference is None
-            else _lookup_in_reference_bucket(reference, model_id)
-        )
-        if found is not None:
-            return found
-        vote = _field_cross_vote(field, model_id, path)
-        return (None, None) if vote is None else vote
-    found = _lookup_in_bucket_tiered(bucket, model_id)
-    return (None, None) if found is None else found
+    if bucket is not None:
+        found = _lookup_in_bucket_tiered(bucket, model_id)
+        if found is not None or not is_auto_bound:
+            return (None, None) if found is None else found
+    elif not is_auto_bound and _has_models_dev_bucket(
+        _cached_raw_index(path), provider_id, alias_override=bucket_alias
+    ):
+        return None, None
+    reference = _reference_bucket(field_index, provider_id)
+    found = (
+        None if reference is None else _lookup_in_reference_bucket(reference, model_id)
+    )
+    if found is not None:
+        return found
+    vote = _field_cross_vote(field, model_id, path)
+    return (None, None) if vote is None else vote
 
 
 def model_context_length_tiered(
@@ -4165,29 +4464,24 @@ def resolve_model_reasoning_capability(
     model_id: str,
     provider_capability: ModelReasoningCapability | None,
     path: Path | None = None,
+    *,
+    probed_capability: ModelReasoningCapability | None = None,
 ) -> ModelReasoningCapability | None:
-    """Layer the provider's own reported capability over the models.dev one.
+    """Layer probed Tier-0, provider ``/models``, and models.dev capabilities.
 
-    Gateway first, field by field: whatever the provider's ``/models`` payload
-    stated about this model wins, and models.dev fills only the fields it left
-    unstated. models.dev's own answer may itself come from the approximate
-    cross-provider tier, which therefore can never outrank the gateway -- the
-    ordering that matters, since for ``tencent/hy3:free`` the cross-provider
-    modal output limit is 64,000 while the gateway reports 128,000.
-
-    There used to be a third and lowest layer -- a hardcoded table of the
-    effort vocabularies two endpoints (Mistral, Cohere) document for every
-    model behind them. That was a statement about the *host*, not the model,
-    and it now lives where host statements belong: those providers' own
-    ``reasoning_dialect``, which gating intersects with whatever the model
-    turns out to support. One fact, one owner.
-
-    Returns ``None`` only when no layer has any data at all.
+    Order: Tier-0 ``PROBED_DEPLOYMENT`` (when a fresh ``FACT_EFFORT_ENUM`` was
+    measured on this deployment via the operator dialect probe), then the
+    provider's ``/models`` payload field by field, then models.dev (bucket,
+    OpenRouter reference, cross-provider vote). Returns ``None`` only when no
+    layer has any data at all.
     """
-    return merge_reasoning_capabilities(
+    resolved = merge_reasoning_capabilities(
         provider_capability,
         model_reasoning_capability_from_models_dev(provider_id, model_id, path),
     )
+    if probed_capability is not None:
+        return merge_reasoning_capabilities(probed_capability, resolved)
+    return resolved
 
 
 # -- 7.86.0: every rung's own statement, for "Everything known" ---------------

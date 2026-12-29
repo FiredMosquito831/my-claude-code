@@ -204,6 +204,8 @@ from my_claude_code.providers.runtime.models_dev import (
     models_dev_knowledge,
     models_dev_metadata_sidecar,
     models_dev_type_lookup,
+    overlay_probed_reasoning_capability,
+    probed_capability_from_effort_enum,
 )
 from my_claude_code.providers.runtime.models_dev import (
     models_dev_entry_lookup as models_dev_entry_lookup,
@@ -1049,6 +1051,12 @@ def _reasoning_source(
     tightest rung.
     """
 
+    if (
+        from_models_dev is not None
+        and getattr(from_models_dev, name) is not None
+        and models_dev_tiers.get(name) is ResolutionTier.PROBED_DEPLOYMENT
+    ):
+        return SOURCE_LEARNED, ResolutionTier.PROBED_DEPLOYMENT
     if provider is not None and getattr(provider, name) is not None:
         return SOURCE_PROVIDER, provider_tier
     if from_models_dev is not None and getattr(from_models_dev, name) is not None:
@@ -1526,6 +1534,23 @@ def capability_payload(
     )
 
 
+def _probed_capability_from_learned_rows(
+    facts: Sequence[Mapping[str, Any]],
+) -> ModelReasoningCapability | None:
+    """Build a Tier-0 override from fresh ``effort_enum`` learned rows."""
+    for fact in facts:
+        if (
+            fact.get("fact_kind") == "effort_enum"
+            and not fact.get("stale")
+            and not fact.get("retired")
+            and isinstance(fact.get("value"), list | tuple)
+        ):
+            probed = probed_capability_from_effort_enum(fact["value"])
+            if probed is not None:
+                return probed
+    return None
+
+
 def _capability_payload(
     provider_id: str,
     model_id: str,
@@ -1533,6 +1558,8 @@ def _capability_payload(
     provider_tier: ResolutionTier | None,
     dialect: ReasoningDialect | None,
     modalities_lookup: ModalitiesLookup | None,
+    *,
+    probed_capability: ModelReasoningCapability | None = None,
 ) -> dict[str, Any]:
     described = models_dev_describes_provider(provider_id)
     provider_capability = _provider_reasoning(info)
@@ -1542,6 +1569,10 @@ def _capability_payload(
     models_dev_capability, models_dev_tiers = model_reasoning_capability_tiered(
         provider_id, model_id
     )
+    if probed_capability is not None:
+        models_dev_capability, models_dev_tiers = overlay_probed_reasoning_capability(
+            models_dev_capability, models_dev_tiers, probed_capability
+        )
     match = None if described else cross_provider_match(provider_id, model_id)
 
     provider_output = info.max_output_tokens if info is not None else None
@@ -1569,6 +1600,7 @@ def _capability_payload(
             output = _sourced(published, SOURCE_MODELS_DEV, output_tier)
 
     layers: dict[str, ModelReasoningCapability | None] = {
+        SOURCE_LEARNED: models_dev_capability,
         SOURCE_PROVIDER: provider_capability,
         SOURCE_MODELS_DEV: models_dev_capability,
         SOURCE_APPROXIMATE: models_dev_capability,
@@ -3959,6 +3991,9 @@ def _model_entry(
     # The capability record before either catalogue rung is placed: exactly
     # what ``capability_payload`` returns with no live list (the 7.85.0 display
     # rows are placed last, below, after OpenRouter's live list).
+    row_learned = (
+        () if learned is None else facts_for_row(learned, provider_id, model_id)
+    )
     capabilities = _capability_payload(
         provider_id,
         model_id,
@@ -3966,11 +4001,9 @@ def _model_entry(
         None,
         None if dialect_lookup is None else dialect_lookup(provider_id, model_id),
         catalogue_modalities,
+        probed_capability=_probed_capability_from_learned_rows(row_learned),
     )
-    learned_facts = attach_learned_facts(
-        capabilities,
-        () if learned is None else facts_for_row(learned, provider_id, model_id),
-    )
+    learned_facts = attach_learned_facts(capabilities, row_learned)
     # What MCC may be told to decide is built from the ladder routing reads,
     # before OpenRouter's live list is placed (7.84.0): an output limit or a
     # "does not reason" only that list states must not bound a preference.

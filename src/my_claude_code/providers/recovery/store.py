@@ -42,6 +42,7 @@ from my_claude_code.config.paths import learned_facts_path
 from .facts import (
     ALLOWED_FACT_KINDS,
     DOCUMENT_VERSION,
+    FACT_EFFORT_ENUM,
     FACT_EFFORT_VALUE_REJECTED,
     FACT_HISTORY_THINKING_REJECTED,
     FACT_MODEL_WITHHELD,
@@ -60,6 +61,7 @@ from .facts import (
     MAX_FACT_ROWS,
     PROVIDER_WIDE_MODEL_ID,
     SOURCE_OBSERVATION,
+    SOURCE_PROBE,
     SOURCE_REJECTION,
     VERSION_KEY,
     FactSink,
@@ -784,6 +786,16 @@ class LearnedFactStore:
                 memory.reasoning_channels.setdefault(fact.model_id, {})[fact.detail] = (
                     fact.value
                 )
+            elif fact.fact_kind == FACT_EFFORT_ENUM and isinstance(
+                fact.value, list | tuple
+            ):
+                words = tuple(
+                    w.strip().lower()
+                    for w in fact.value
+                    if isinstance(w, str) and w.strip()
+                )
+                if words:
+                    memory.effort_enums[fact.model_id] = words
 
     def _resync_memories(self) -> None:
         """Rebuild the handed-out memories after a forget.
@@ -802,6 +814,7 @@ class LearnedFactStore:
             memory.history_thinking_rejected.clear()
             memory.responses_reasoning_item_rejected.clear()
             memory.reasoning_channels.clear()
+            memory.effort_enums.clear()
             memory.responses_tool_name_max_length = None
             memory.responses_tools_max_count = None
             memory.responses_tool_choice_auto_only.clear()
@@ -885,6 +898,7 @@ def _write_failed(write: asyncio.Future[bool | None]) -> bool:
 
 
 _SINK_FACT_SOURCES: Mapping[str, str] = {
+    FACT_EFFORT_ENUM: SOURCE_PROBE,
     FACT_REASONING_CHANNEL: SOURCE_OBSERVATION,
 }
 

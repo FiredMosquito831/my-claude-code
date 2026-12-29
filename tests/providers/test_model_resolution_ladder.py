@@ -999,10 +999,47 @@ def test_a_provider_with_its_own_bucket_is_untouched_by_the_tie_break(
     )
 
     assert capability is not None
-    assert capability.supports_effort_control is False
-    assert capability.supported_efforts is None
+    # PKG-6 Commit 2: own-bucket empty reasoning_options=[] contradicted by
+    # OpenRouter / >=3-bucket consensus becomes unknown (None) so effort isn't
+    # silently dropped; positive own-bucket claims stay authoritative below.
+    assert capability.supports_effort_control is None
+    assert capability.supported_efforts == frozenset(
+        {ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MAX}
+    )
+    assert "supports_effort_control" not in tiers
+    assert tiers["supported_efforts"] is ResolutionTier.OPENROUTER_EXACT
     assert tiers["can_reason"] is ResolutionTier.MODELS_DEV_BUCKET_EXACT
     assert tiers["can_reason"].is_authoritative
+
+
+def test_a_provider_with_its_own_bucket_keeps_positive_vocabulary_against_richer_vote(
+    tmp_path: Path,
+) -> None:
+    """Positive own-bucket statements remain authoritative against wider votes."""
+
+    index: dict[str, object] = {
+        "opencode": _bucket(**{"mimo-v2.5-free": _controls_row(efforts=("low",))}),
+        "openrouter": _bucket(
+            **{"mimo-v2.5-free": _controls_row(efforts=("low", "high", "max"))}
+        ),
+        **{
+            f"host{number}": _bucket(
+                **{"mimo-v2.5-free": _controls_row(efforts=("low", "high", "max"))}
+            )
+            for number in range(3)
+        },
+    }
+    path = _cache(tmp_path, index)
+
+    capability, tiers = model_reasoning_capability_tiered(
+        "opencode", "mimo-v2.5-free", path
+    )
+
+    assert capability is not None
+    assert capability.supports_effort_control is True
+    assert capability.supported_efforts == frozenset({ReasoningEffort.LOW})
+    assert tiers["supports_effort_control"] is ResolutionTier.MODELS_DEV_BUCKET_EXACT
+    assert tiers["supported_efforts"] is ResolutionTier.MODELS_DEV_BUCKET_EXACT
 
 
 # ---------------------------------------------------------------------------

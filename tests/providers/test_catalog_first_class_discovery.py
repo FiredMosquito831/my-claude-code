@@ -912,5 +912,9 @@ def test_r01_na2_canonical_endpoint_matching_isolates_diff_port_path_and_scheme(
     cap_bound, tiers_bound = models_dev.model_reasoning_capability_tiered(
         bound_entry.provider_id, "neg-model", path=md_path
     )
-    assert cap_bound is not None and cap_bound.can_reason is False
-    assert tiers_bound["can_reason"] is ResolutionTier.MODELS_DEV_BUCKET_EXACT
+    # PKG-6 Commit 2: fixture-gw says reasoning=False while openrouter says
+    # reasoning=True, so the contradicted negative turns to None (unknown)
+    # rather than silently suppressing reasoning; non-contradicted bucket
+    # fields (npm_overrides above) remain explicitly bound.
+    assert cap_bound is not None and cap_bound.can_reason is None
+    assert "can_reason" not in tiers_bound
