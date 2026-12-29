@@ -63,6 +63,7 @@ from my_claude_code.core.version import package_version
 from my_claude_code.providers.socks_deadline import bound_socks_handshake
 
 from .catalogue_refresh import CatalogueRefreshCoordinator
+from .litellm_prices import litellm_model_supports_reasoning_hint
 
 MODELS_DEV_URL = "https://models.dev/api.json"
 #: A refresh may not shrink the cached index past this fraction of its bucket
@@ -2037,6 +2038,195 @@ def overlay_probed_reasoning_capability(
     return merged, tiers
 
 
+def _is_toggle_only(capability: ModelReasoningCapability) -> bool:
+    return (
+        capability.can_reason is True
+        and capability.supports_effort_control is False
+        and capability.supports_toggle_control is True
+        and capability.supports_budget_control is False
+    )
+
+
+def _is_empty_reasoning_options(capability: ModelReasoningCapability) -> bool:
+    return (
+        capability.can_reason is True
+        and capability.supports_effort_control is False
+        and capability.supports_toggle_control is False
+        and capability.supports_budget_control is False
+    )
+
+
+_peer_reasoning_index_lock = threading.Lock()
+_peer_reasoning_index_cache: OrderedDict[
+    Path,
+    tuple[float | None, dict[str, tuple[tuple[str, ModelReasoningCapability], ...]]],
+] = OrderedDict()
+
+
+def _cached_peer_reasoning_index_at(
+    cache_path: Path, mtime: float | None
+) -> dict[str, tuple[tuple[str, ModelReasoningCapability], ...]]:
+    with _peer_reasoning_index_lock:
+        cached = _peer_reasoning_index_cache.get(cache_path)
+        if cached is not None and cached[0] == mtime:
+            _peer_reasoning_index_cache.move_to_end(cache_path)
+            return cached[1]
+    reasoning_index = _cached_reasoning_index_at(cache_path, mtime)
+    grouped: dict[str, list[tuple[str, ModelReasoningCapability]]] = {}
+    for bucket_id, bucket in reasoning_index.items():
+        for model_key, capability in bucket.items():
+            grouped.setdefault(model_key, []).append((bucket_id, capability))
+    built = {key: tuple(rows) for key, rows in grouped.items()}
+    with _peer_reasoning_index_lock:
+        _peer_reasoning_index_cache.pop(cache_path, None)
+        _peer_reasoning_index_cache[cache_path] = (mtime, built)
+        _trim_path_cache_locked(_peer_reasoning_index_cache)
+    return built
+
+
+def _peer_negative_contradiction(
+    peer_index: Mapping[str, tuple[tuple[str, ModelReasoningCapability], ...]],
+    model_id: str,
+    own_bucket_ids: frozenset[str],
+    *,
+    check_can_reason: bool,
+) -> tuple[bool, frozenset[ReasoningEffort] | None, ResolutionTier | None]:
+    """Check whether >=3 OTHER buckets contradict a negative claim.
+
+    Deduplicates per peer bucket and strictly excludes ``own_bucket_ids`` so
+    2 peers plus the target bucket itself can never fabricate a quorum of 3.
+    """
+    candidates_by_tier: dict[ResolutionTier, list[str]] = {}
+    for tier, candidate in candidate_ladder(model_id):
+        candidates_by_tier.setdefault(tier, []).append(candidate)
+    for tier in sorted(candidates_by_tier, key=lambda t: t.value):
+        seen_buckets: dict[str, ModelReasoningCapability] = {}
+        for candidate in candidates_by_tier[tier]:
+            for bucket_id, cap in peer_index.get(candidate, ()):
+                if bucket_id in own_bucket_ids or bucket_id in seen_buckets:
+                    continue
+                seen_buckets[bucket_id] = cap
+        if not seen_buckets:
+            continue
+        if check_can_reason:
+            true_n = sum(1 for c in seen_buckets.values() if c.can_reason is True)
+            false_n = sum(1 for c in seen_buckets.values() if c.can_reason is False)
+            if true_n >= MIN_APPROXIMATE_BOOLEAN_REPORTERS and true_n > false_n:
+                return True, None, tier
+            continue
+        eff_true = sum(
+            1
+            for c in seen_buckets.values()
+            if c.supports_effort_control is True or bool(c.supported_efforts)
+        )
+        eff_false = sum(
+            1
+            for c in seen_buckets.values()
+            if c.supports_effort_control is False and not c.supported_efforts
+        )
+        if eff_true >= MIN_APPROXIMATE_BOOLEAN_REPORTERS and eff_true > eff_false:
+            vocabs = [
+                c.supported_efforts
+                for c in seen_buckets.values()
+                if c.supported_efforts
+            ]
+            vote = _modal(vocabs, _vocabulary_rank, MIN_APPROXIMATE_BOOLEAN_REPORTERS)
+            efforts = vote.value if vote is not None else None
+            return True, efforts, tier
+    return False, None, None
+
+
+def _reconcile_negative_reasoning_claim(
+    reasoning_index: Mapping[str, Mapping[str, ModelReasoningCapability]],
+    cache_path: Path,
+    mtime: float | None,
+    provider_id: str,
+    model_id: str,
+    capability: ModelReasoningCapability,
+    tiers: dict[str, ResolutionTier],
+    *,
+    bucket_alias: str | None,
+) -> tuple[ModelReasoningCapability, dict[str, ResolutionTier]]:
+    """Turn contradicted own-bucket negative claims back to unknown (``None``).
+
+    Never invents capabilities and never overrides uncontradicted negatives.
+    Only checks when an own bucket (not OpenRouter itself) states:
+
+    - ``can_reason is False`` -> contradicted by OpenRouter
+      ``can_reason=True``, >=3 OTHER buckets consensus ``can_reason=True``, OR
+      cached LiteLLM ``supports_reasoning=True`` -> ``can_reason=None``.
+    - ``TOGGLE_ONLY`` or ``reasoning_options=[]`` -> contradicted by OpenRouter
+      or >=3 OTHER buckets reporting ``supports_effort_control=True`` /
+      non-empty ``supported_efforts`` -> ``supports_effort_control=None``
+      (carrying positive ``supported_efforts`` when absent on the own bucket).
+    """
+    if provider_id == REFERENCE_BUCKET_ID or bucket_alias == REFERENCE_BUCKET_ID:
+        return capability, tiers
+    is_neg_reason = capability.can_reason is False
+    is_neg_effort = _is_toggle_only(capability) or _is_empty_reasoning_options(
+        capability
+    )
+    if not (is_neg_reason or is_neg_effort):
+        return capability, tiers
+
+    reference = _reference_bucket(reasoning_index, provider_id)
+    ref_found = (
+        None if reference is None else _lookup_in_reference_bucket(reference, model_id)
+    )
+    ref_cap, ref_tier = (None, None) if ref_found is None else ref_found
+    own_bucket_ids = frozenset(
+        bid for bid in (provider_id, bucket_alias) if bid is not None
+    )
+
+    if is_neg_reason:
+        contradicted = (
+            ref_cap is not None and ref_cap.can_reason is True
+        ) or litellm_model_supports_reasoning_hint(model_id)
+        if not contradicted:
+            peer_index = _cached_peer_reasoning_index_at(cache_path, mtime)
+            contradicted, _, _ = _peer_negative_contradiction(
+                peer_index, model_id, own_bucket_ids, check_can_reason=True
+            )
+        if not contradicted:
+            return capability, tiers
+        updated_tiers = dict(tiers)
+        updated_tiers.pop("can_reason", None)
+        return replace(capability, can_reason=None), updated_tiers
+
+    efforts = capability.supported_efforts
+    efforts_tier: ResolutionTier | None = None
+    contradicted = False
+    if ref_cap is not None and (
+        ref_cap.supports_effort_control is True or bool(ref_cap.supported_efforts)
+    ):
+        contradicted = True
+        if efforts is None and ref_cap.supported_efforts:
+            efforts = ref_cap.supported_efforts
+            efforts_tier = ref_tier
+    else:
+        peer_index = _cached_peer_reasoning_index_at(cache_path, mtime)
+        contradicted, peer_efforts, peer_tier = _peer_negative_contradiction(
+            peer_index, model_id, own_bucket_ids, check_can_reason=False
+        )
+        if contradicted and efforts is None and peer_efforts:
+            efforts = peer_efforts
+            efforts_tier = peer_tier
+    if not contradicted:
+        return capability, tiers
+    updated_tiers = dict(tiers)
+    updated_tiers.pop("supports_effort_control", None)
+    if efforts is not None and efforts_tier is not None:
+        updated_tiers["supported_efforts"] = efforts_tier
+    return (
+        replace(
+            capability,
+            supports_effort_control=None,
+            supported_efforts=efforts,
+        ),
+        updated_tiers,
+    )
+
+
 def model_reasoning_capability_tiered(
     provider_id: str,
     model_id: str,
@@ -2081,6 +2271,16 @@ def model_reasoning_capability_tiered(
         for name in (*_BOOLEAN_CAPABILITY_FIELDS, "supported_efforts")
         if getattr(capability, name) is not None
     }
+    capability, tiers = _reconcile_negative_reasoning_claim(
+        reasoning_index,
+        cache_path,
+        mtime,
+        provider_id,
+        model_id,
+        capability,
+        tiers,
+        bucket_alias=bucket_alias,
+    )
     return overlay_probed_reasoning_capability(capability, tiers, probed_capability)
 
 

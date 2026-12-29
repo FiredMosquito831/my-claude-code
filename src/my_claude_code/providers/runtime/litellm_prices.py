@@ -1574,6 +1574,8 @@ _map_facts_cache: dict[
     tuple[Path, str], dict[tuple[str, str], LiteLLMModel | None]
 ] = {}
 _MAP_FACTS_MAX_PER_GENERATION = 16_384
+#: (path, file mark) -> frozenset of lowercased keys/tails with ``supports_reasoning: true``
+_map_reasoning_keys_cache: dict[tuple[Path, str], frozenset[str]] = {}
 #: path -> (file mark, ``fetched_at``) for the "Everything known" view (7.86.0).
 _map_fetched_at: dict[Path, tuple[str, str | None]] = {}
 
@@ -1584,6 +1586,7 @@ def reset_litellm_model_map_cache() -> None:
     with _map_lock:
         _map_generations.clear()
         _map_facts_cache.clear()
+        _map_reasoning_keys_cache.clear()
         _map_fetched_at.clear()
 
 
@@ -1611,10 +1614,12 @@ def _stored_map(path: Path) -> tuple[str, Mapping[str, Any]] | None:
         previous = _map_generations.get(path)
         if previous is not None and previous[0] != mark:
             _map_facts_cache.pop((path, previous[0]), None)
+            _map_reasoning_keys_cache.pop((path, previous[0]), None)
         if path not in _map_generations and len(_map_generations) >= _MAP_MAX_PATHS:
             evicted_path = next(iter(_map_generations))
             evicted = _map_generations.pop(evicted_path)
             _map_facts_cache.pop((evicted_path, evicted[0]), None)
+            _map_reasoning_keys_cache.pop((evicted_path, evicted[0]), None)
         _map_generations[path] = stored
     return stored
 
@@ -1637,6 +1642,62 @@ def _generation_facts_lookup(
         if len(bucket) < _MAP_FACTS_MAX_PER_GENERATION:
             bucket[model_key] = facts
     return facts
+
+
+def _reasoning_true_keys_for_generation(
+    path: Path, mark: str, index: Mapping[str, Any]
+) -> frozenset[str]:
+    gen_key = (path, mark)
+    with _map_lock:
+        cached = _map_reasoning_keys_cache.get(gen_key)
+        if cached is not None:
+            return cached
+    keys: set[str] = set()
+    for raw_key, entry in index.items():
+        if raw_key in _NON_MODEL_KEYS or not isinstance(raw_key, str):
+            continue
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("supports_reasoning") is True:
+            lowered = raw_key.strip().lower()
+            if lowered:
+                keys.add(lowered)
+                tail = lowered.rsplit("/", 1)[-1]
+                if tail:
+                    keys.add(tail)
+    frozen = frozenset(keys)
+    with _map_lock:
+        _map_reasoning_keys_cache[gen_key] = frozen
+    return frozen
+
+
+def litellm_model_supports_reasoning_hint(
+    model_id: str, path: Path | None = None
+) -> bool:
+    """Whether cached LiteLLM explicitly marks ``model_id`` ``supports_reasoning=True``.
+
+    Used strictly as a conservative negative-claim cross-check (never invents
+    positive capabilities). Zero network calls; honours
+    ``MODEL_METADATA_LITELLM_ENABLED`` and fails closed when disabled or absent.
+    """
+    try:
+        if not litellm_metadata_enabled(get_settings()):
+            return False
+    except Exception:
+        return False
+    cache_path = path if path is not None else litellm_cache_path()
+    stored = _stored_map(cache_path)
+    if stored is None:
+        return False
+    mark, index = stored
+    positive_keys = _reasoning_true_keys_for_generation(cache_path, mark, index)
+    if not positive_keys:
+        return False
+    for _tier, candidate in candidate_ladder(model_id):
+        lowered = candidate.strip().lower()
+        if lowered and lowered in positive_keys:
+            return True
+    return False
 
 
 def litellm_model_catalogue(
@@ -1925,6 +1986,7 @@ __all__ = [
     "litellm_model_catalogue",
     "litellm_model_entries",
     "litellm_model_facts",
+    "litellm_model_supports_reasoning_hint",
     "litellm_pricing_enabled",
     "litellm_rate_card",
     "litellm_refresh_is_due",
