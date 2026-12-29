@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -38,7 +38,6 @@ from my_claude_code.providers.base import ProviderConfig
 from my_claude_code.providers.media.jobs import PinnedMediaClient
 from my_claude_code.providers.media.leaf import MediaLeaf, parse_driver_job
 from my_claude_code.providers.rate_limit import ProviderRateLimiter
-
 
 # ---------------------------------------------------------------- Commit 1: N-B5, N-B6, N-B3
 
@@ -542,19 +541,18 @@ def test_all_11_async_drivers_create_and_poll_via_canonical_job() -> None:
             create_job = parse_driver_job(create_body, spec)
             assert create_job is not None and create_job.id == expected_id
             store = MagicMock()
-            capture = SimpleNamespace(
+            capture: Any = MagicMock(
                 request_id="req-1",
                 proxy_label=None,
-                routed=SimpleNamespace(
-                    resolved=SimpleNamespace(
-                        provider_id="custom_a", provider_model="fixture"
-                    )
+                routed=MagicMock(
+                    resolved=MagicMock(provider_id="custom_a", provider_model="fixture")
                 ),
                 set_job=MagicMock(),
                 set_diagnostics_outputs=MagicMock(),
                 finish=AsyncMock(),
                 finish_answered=AsyncMock(),
             )
+            lease: Any = MagicMock(settings=object(), release=AsyncMock())
             req = MediaRequest(
                 operation="video_create",
                 rail=MediaRail.VIDEO,
@@ -579,7 +577,7 @@ def test_all_11_async_drivers_create_and_poll_via_canonical_job() -> None:
                         job=create_job,
                     ),
                     _empty_stream(),
-                    SimpleNamespace(settings=object(), release=AsyncMock()),
+                    lease,
                     capture,
                     MagicMock(),
                 )
@@ -612,7 +610,7 @@ def test_all_11_async_drivers_create_and_poll_via_canonical_job() -> None:
                     "poll_url": None,
                     "content_url": None,
                 }
-                client = SimpleNamespace(
+                client: Any = MagicMock(
                     call=AsyncMock(
                         return_value=MediaResponse(
                             200,

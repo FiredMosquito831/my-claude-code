@@ -1,7 +1,6 @@
 """Regression tests for PKG-3 Commit 4: N-B9, N-B11a/b/c/d/e/g."""
 
 import asyncio
-import io
 import json
 import socket
 from typing import Any
@@ -9,7 +8,7 @@ from unittest.mock import patch
 
 import httpx
 
-from my_claude_code.application.cost import RateCard, SOURCE_MODELS_DEV
+from my_claude_code.application.cost import SOURCE_MODELS_DEV, RateCard
 from my_claude_code.application.media.capabilities import (
     MediaCapabilityInputs,
     resolve_media_capability_profile,
@@ -22,7 +21,6 @@ from my_claude_code.application.media.request import (
     MediaAttempt,
     MediaRail,
     MediaRequest,
-    MediaUpload,
 )
 from my_claude_code.application.media_cost import (
     MediaRateCard,
