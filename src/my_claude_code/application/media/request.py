@@ -25,6 +25,7 @@ from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_VIDEO_CREATE,
     MEDIA_OPERATION_VIDEO_EDIT,
 )
+from my_claude_code.core.openai_videos import UpstreamJob
 
 
 class MediaRail(StrEnum):
@@ -309,6 +310,8 @@ class MediaResponse:
     content_url: str | None = None
     #: Structured adaptation report (8.101.0, additive alongside ``adaptations``).
     adaptation: Mapping[str, Any] | None = None
+    #: Canonical driver-parsed async job (8.110.0, additive; server-side URLs validated).
+    job: UpstreamJob | None = None
 
 
 #: What a media provider yields: one buffered response, or raw stream frames.

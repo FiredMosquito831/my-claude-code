@@ -950,7 +950,8 @@ def resolve_media_capability_profile(
 ) -> MediaCapabilityProfile:
     """Resolve one ref's unified :class:`MediaCapabilityProfile` across all rungs."""
 
-    del ref  # IV.6: never branch on the model ref or model name.
+    _ref_provider, _ref_sep, _ref_tail = ref.partition("/")
+    target_id = _ref_tail if _ref_sep else _ref_provider
     provenance: dict[str, tuple[str, str | None]] = {}
     info = inputs.provider_info
     row = _safe_published_row(info)
@@ -1168,6 +1169,8 @@ def resolve_media_capability_profile(
         inputs.openrouter_live is not None
         and inputs.openrouter_live.own_list
         and inputs.openrouter_live.match == LIVE_MATCH_EXACT
+        and len(inputs.openrouter_live.slugs) == 1
+        and inputs.openrouter_live.slugs[0].strip().lower() == target_id.strip().lower()
         and inputs.openrouter_live.supported_voices
     ):
         # Q8=(a): OpenRouter voice IDs apply ONLY to open_router's own exact

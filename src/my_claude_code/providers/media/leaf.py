@@ -177,10 +177,12 @@ from my_claude_code.providers.socks_deadline import bound_socks_handshake
 from .adapters import _NIM_RIVA_USED, WireBody, _audio_upload, build_wire_body
 from .auth_signers import auth_headers_for_driver
 from .download import (
+    MAX_BUFFERED_DOWNLOAD_BYTES,
     MAX_MEDIA_REDIRECTS,
     MediaDownloadBlockedError,
     ResolveHost,
     is_same_origin,
+    read_bounded_bytes,
     send_media_get,
     validate_media_download_url_async,
 )
@@ -376,8 +378,14 @@ async def validate_optional_job_url(
 
     if not url:
         return None
+    # Q-R2 Option A: poll_url stays strictly limited to allowed_poll_host_suffixes
+    # (provider API creds may be attached same-origin); content_url accepts any
+    # verified public HTTPS CDN URL (or exact trusted_origin) and is fetched with
+    # full SSRF checks and all auth headers stripped cross-origin.
+    is_content = field == "content_url"
     if (
-        driver_spec is not None
+        not is_content
+        and driver_spec is not None
         and driver_spec.allowed_poll_host_suffixes
         and not poll_host_allowed(url, driver_spec, trusted_origin)
     ):
@@ -392,6 +400,7 @@ async def validate_optional_job_url(
             url,
             trusted_origin=trusted_origin,
             resolve_host=resolve_host,
+            require_https=is_content,
         )
     except MediaDownloadBlockedError as error:
         logger.warning(
@@ -499,9 +508,23 @@ def parse_driver_job(
         None if base is None else base.content_url
     )
 
+    should_extract_error = True
+    if driver_spec.error_requires_failure:
+        code_val = (
+            extract_dotted_path(payload, driver_spec.error_code_path)
+            if driver_spec.error_code_path
+            else None
+        )
+        nonzero_code = (
+            isinstance(code_val, int | float)
+            and not isinstance(code_val, bool)
+            and code_val != 0
+        )
+        should_extract_error = status == "failed" or nonzero_code
+
     raw_error = (
         extract_dotted_path(payload, selectors["error"])
-        if "error" in selectors
+        if should_extract_error and "error" in selectors
         else None
     )
     error_message: str | None = None if base is None else base.error_message
@@ -517,7 +540,9 @@ def parse_driver_job(
         raw_prog = extract_dotted_path(payload, selectors["progress"])
         if isinstance(raw_prog, int | float) and not isinstance(raw_prog, bool):
             scaled = (
-                int(raw_prog * 100) if 0.0 < float(raw_prog) <= 1.0 else int(raw_prog)
+                round(float(raw_prog) * 100)
+                if driver_spec.progress_unit == "fraction"
+                else int(raw_prog)
             )
             progress = max(0, min(100, scaled))
     if status == "completed":
@@ -862,6 +887,7 @@ class MediaLeaf:
         auth_header: str | None = None,
         driver_spec: MediaDriverSpec | None = None,
         max_redirects: int = MAX_MEDIA_REDIRECTS,
+        require_https: bool = False,
     ) -> httpx.Response:
         """A body-less call (GET, DELETE) on a job; refusals read like ``_send``'s.
 
@@ -902,6 +928,7 @@ class MediaLeaf:
                     extra_auth_headers=extra_auth,
                     resolve_host=self._resolve_host,
                     max_redirects=max_redirects,
+                    require_https=require_https,
                 )
             except MediaDownloadBlockedError as error:
                 raise ExecutionFailure(
@@ -1025,15 +1052,6 @@ class MediaLeaf:
             )
 
         mode, approximate_mapping, retry_ambiguous_post = self._recovery_settings()
-        driver_spec = driver_spec_for_shape(active_surface.shape)
-        post_retry_override = (
-            None
-            if (
-                retry_ambiguous_post
-                or (driver_spec is not None and driver_spec.idempotent_submit)
-            )
-            else no_ambiguous_post_retry
-        )
         learned_facts = learned_fact_store().all_facts()
         overrides = current_media_overrides()
         current_attempt, preflight_adaptations = apply_media_preflight(
@@ -1115,6 +1133,19 @@ class MediaLeaf:
                 return
 
             active_driver_spec = driver_spec_for_shape(active_surface.shape)
+            # N-B11a: recompute inside the retry loop so endpoint switches pick up
+            # the newly active driver's idempotent_submit flag.
+            post_retry_override = (
+                None
+                if (
+                    retry_ambiguous_post
+                    or (
+                        active_driver_spec is not None
+                        and active_driver_spec.idempotent_submit
+                    )
+                )
+                else no_ambiguous_post_retry
+            )
             url = media_url(
                 self._config.base_url,
                 _resolve_surface_path(
@@ -1211,6 +1242,7 @@ class MediaLeaf:
 
             validated_poll_url: str | None = None
             validated_content_url: str | None = None
+            canonical_job: UpstreamJob | None = None
             if current_attempt.request.operation in (
                 MEDIA_OPERATION_VIDEO_CREATE,
                 MEDIA_OPERATION_VIDEO_EDIT,
@@ -1234,6 +1266,11 @@ class MediaLeaf:
                     provider_id=self._provider_id,
                     field="content_url",
                     driver_spec=active_driver_spec,
+                )
+                canonical_job = dataclasses.replace(
+                    accepted_job,
+                    poll_url=validated_poll_url,
+                    content_url=validated_content_url,
                 )
             persist_media_recovery_facts(
                 provider_id=self._provider_id,
@@ -1274,6 +1311,7 @@ class MediaLeaf:
                 poll_url=validated_poll_url,
                 content_url=validated_content_url,
                 adaptation=adaptation_report,
+                job=canonical_job,
             )
             if active_surface.shape in (
                 MEDIA_SHAPE_GEMINI_TTS,
@@ -1290,15 +1328,28 @@ class MediaLeaf:
                 answer = await self._gemini_image_answer(active_surface, answer, body)
             elif active_surface.shape == MEDIA_SHAPE_OPENROUTER_CHAT_IMAGE:
                 answer = await self._openrouter_image_answer(
-                    current_attempt, answer, body
+                    current_attempt,
+                    answer,
+                    body,
+                    driver_spec=active_driver_spec,
+                    auth_header=active_surface.auth_header,
                 )
             elif active_surface.shape == MEDIA_SHAPE_OPENROUTER_IMAGES:
                 answer = await self._openrouter_images_answer(
-                    current_attempt, answer, body
+                    current_attempt,
+                    answer,
+                    body,
+                    driver_spec=active_driver_spec,
+                    auth_header=active_surface.auth_header,
                 )
             elif active_surface.shape == MEDIA_SHAPE_MISTRAL_IMAGE_TOOL:
                 answer = await self._mistral_image_answer(
-                    current_attempt, answer, body, request_id=request_id
+                    current_attempt,
+                    answer,
+                    body,
+                    request_id=request_id,
+                    driver_spec=active_driver_spec,
+                    auth_header=active_surface.auth_header,
                 )
             elif active_surface.shape in (
                 MEDIA_SHAPE_MISTRAL_OCR,
@@ -1312,11 +1363,21 @@ class MediaLeaf:
                 MEDIA_SHAPE_ELEVENLABS_SFX,
                 MEDIA_SHAPE_MINIMAX_MUSIC,
             ):
-                answer = await self._audio_gen_answer(active_surface, answer, body)
+                answer = await self._audio_gen_answer(
+                    active_surface,
+                    answer,
+                    body,
+                    driver_spec=active_driver_spec,
+                    auth_header=active_surface.auth_header,
+                )
             elif active_surface.shape == MEDIA_SHAPE_DEEPGRAM_AUDIO:
                 answer = _deepgram_asr_answer(answer, body)
             elif current_attempt.request.inline_urls:
-                answer = await self._inlined(answer)
+                answer = await self._inlined(
+                    answer,
+                    driver_spec=active_driver_spec,
+                    auth_header=active_surface.auth_header,
+                )
             # 8.8.0: a successful answer is a metadata line too, and never
             # the body. It is the one place that can say "the host answered
             # 200 with 1.3 MB of image/png", which is what an operator
@@ -1440,6 +1501,8 @@ class MediaLeaf:
         body: WireBody,
         *,
         request_id: str | None,
+        driver_spec: MediaDriverSpec | None = None,
+        auth_header: str | None = None,
     ) -> MediaResponse:
         """A chat answer carrying the ``image_generation`` tool, as an Images answer.
 
@@ -1474,6 +1537,8 @@ class MediaLeaf:
                     job_path(MISTRAL_IMAGE_FILE_CONTENT_PATH, parsed.file_id),
                 ),
                 request_id=request_id,
+                driver_spec=driver_spec,
+                auth_header=auth_header,
             )
         if not data and parsed.url is not None:
             # A URL is a CDN's, not the provider's: ``_download`` sends the key
@@ -1482,7 +1547,11 @@ class MediaLeaf:
             # of its own. Its 429 says nothing about this key, so it is not
             # allowed to bench one -- which is exactly what ``_download``'s
             # flatten-to-502 already does.
-            data = await self._download(parsed.url)
+            data = await self._download(
+                parsed.url,
+                driver_spec=driver_spec,
+                auth_header=auth_header,
+            )
         if not data:  # pragma: no cover - the parser refuses this first
             raise self._undownloadable("the answer named no picture")
         rendered = await asyncio.to_thread(
@@ -1537,6 +1606,7 @@ class MediaLeaf:
             adaptations=answer.adaptations,
             media_surface=answer.media_surface,
             media_surface_source=answer.media_surface_source,
+            adaptation=answer.adaptation,
         )
 
     async def _gemini_image_answer(
@@ -1568,6 +1638,7 @@ class MediaLeaf:
             adaptations=answer.adaptations,
             media_surface=answer.media_surface,
             media_surface_source=answer.media_surface_source,
+            adaptation=answer.adaptation,
         )
 
     async def _openrouter_image_answer(
@@ -1575,6 +1646,9 @@ class MediaLeaf:
         attempt: MediaAttempt,
         answer: MediaResponse,
         body: WireBody,
+        *,
+        driver_spec: MediaDriverSpec | None = None,
+        auth_header: str | None = None,
     ) -> MediaResponse:
         """An OpenRouter Chat Completions image answer translated to OpenAI Images JSON."""
         try:
@@ -1602,7 +1676,9 @@ class MediaLeaf:
             adaptation=answer.adaptation,
         )
         if attempt.request.inline_urls:
-            result = await self._inlined(result)
+            result = await self._inlined(
+                result, driver_spec=driver_spec, auth_header=auth_header
+            )
         return result
 
     async def _openrouter_images_answer(
@@ -1610,6 +1686,9 @@ class MediaLeaf:
         attempt: MediaAttempt,
         answer: MediaResponse,
         body: WireBody,
+        *,
+        driver_spec: MediaDriverSpec | None = None,
+        auth_header: str | None = None,
     ) -> MediaResponse:
         """An OpenRouter ``POST /api/v1/images`` answer normalized to OpenAI Images JSON."""
         try:
@@ -1637,7 +1716,9 @@ class MediaLeaf:
             adaptation=answer.adaptation,
         )
         if attempt.request.inline_urls:
-            result = await self._inlined(result)
+            result = await self._inlined(
+                result, driver_spec=driver_spec, auth_header=auth_header
+            )
         return result
 
     async def _audio_gen_answer(
@@ -1645,6 +1726,9 @@ class MediaLeaf:
         surface: MediaSurface,
         answer: MediaResponse,
         body: WireBody,
+        *,
+        driver_spec: MediaDriverSpec | None = None,
+        auth_header: str | None = None,
     ) -> MediaResponse:
         """Normalize binary/JSON/URL music or SFX answers safely off the loop."""
         allow_hex = surface.shape == MEDIA_SHAPE_MINIMAX_MUSIC
@@ -1665,7 +1749,9 @@ class MediaLeaf:
         audio_bytes = parsed.audio_bytes
         content_type = parsed.content_type
         if audio_bytes is None and parsed.url is not None:
-            audio_bytes = await self._download(parsed.url)
+            audio_bytes = await self._download(
+                parsed.url, driver_spec=driver_spec, auth_header=auth_header
+            )
             content_type = parsed.content_type or "audio/mpeg"
         if not audio_bytes:
             raise ExecutionFailure(
@@ -1689,7 +1775,14 @@ class MediaLeaf:
             adaptation=answer.adaptation,
         )
 
-    async def _file_bytes(self, url: str, *, request_id: str | None) -> bytes:
+    async def _file_bytes(
+        self,
+        url: str,
+        *,
+        request_id: str | None,
+        driver_spec: MediaDriverSpec | None = None,
+        auth_header: str | None = None,
+    ) -> bytes:
         """One file's bytes from the provider's OWN endpoint, classified.
 
         The same ``self.request`` the video job calls use -- this key, this
@@ -1703,8 +1796,20 @@ class MediaLeaf:
 
         try:
             response = await self._rate_limiter.execute_with_retry(
-                self.request, "GET", url, auth=True, stream=False
+                self.request,
+                "GET",
+                url,
+                auth=True,
+                stream=True,
+                auth_header=auth_header,
+                driver_spec=driver_spec,
             )
+            try:
+                return await read_bounded_bytes(
+                    response, max_bytes=MAX_BUFFERED_DOWNLOAD_BYTES
+                )
+            finally:
+                await response.aclose()
         except Exception as error:
             failure = classify_provider_failure(
                 error,
@@ -1722,9 +1827,14 @@ class MediaLeaf:
                     f"downloaded: {failure.message}"
                 ),
             ) from error
-        return response.content
 
-    async def _inlined(self, answer: MediaResponse) -> MediaResponse:
+    async def _inlined(
+        self,
+        answer: MediaResponse,
+        *,
+        driver_spec: MediaDriverSpec | None = None,
+        auth_header: str | None = None,
+    ) -> MediaResponse:
         """The answer with every URL-only picture downloaded and inlined.
 
         One download per picture, up this key's own retry ladder; the key is
@@ -1736,27 +1846,46 @@ class MediaLeaf:
             return answer
         fetched: dict[int, bytes] = {}
         for position, url in urls:
-            fetched[position] = await self._download(url)
+            fetched[position] = await self._download(
+                url, driver_spec=driver_spec, auth_header=auth_header
+            )
         body = await asyncio.to_thread(inline_image_urls, answer.body, fetched)
         return dataclasses.replace(answer, body=body)
 
-    async def _download(self, url: str) -> bytes:
+    async def _download(
+        self,
+        url: str,
+        *,
+        driver_spec: MediaDriverSpec | None = None,
+        auth_header: str | None = None,
+    ) -> bytes:
         """One picture's bytes; any failure is this attempt's failure."""
         if urlsplit(url).scheme not in {"https", "http"}:
             raise self._undownloadable("the answer gave no http(s) address")
+        same_origin = is_same_origin(url, self._config.base_url)
         try:
             await validate_media_download_url_async(
                 url,
                 trusted_origin=self._config.base_url,
                 resolve_host=self._resolve_host,
+                require_https=not same_origin,
             )
             response = await self._rate_limiter.execute_with_retry(
                 self.request,
                 "GET",
                 url,
-                auth=is_same_origin(url, self._config.base_url),
-                stream=False,
+                auth=same_origin,
+                stream=True,
+                auth_header=auth_header if same_origin else None,
+                driver_spec=driver_spec,
+                require_https=not same_origin,
             )
+            try:
+                return await read_bounded_bytes(
+                    response, max_bytes=MAX_BUFFERED_DOWNLOAD_BYTES
+                )
+            finally:
+                await response.aclose()
         except MediaDownloadBlockedError as error:
             raise self._undownloadable(str(error)) from error
         except ExecutionFailure:
@@ -1767,7 +1896,6 @@ class MediaLeaf:
             # The type only: a transport error's text can carry the address,
             # and a signed address is a credential of its own.
             raise self._undownloadable(type(error).__name__) from error
-        return response.content
 
     def _undownloadable(self, reason: str) -> ExecutionFailure:
         return ExecutionFailure(

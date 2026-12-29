@@ -48,6 +48,7 @@ from my_claude_code.application.media_cost import (
     reported_image_tokens,
 )
 from my_claude_code.application.ports import RequestRuntimeLease
+from my_claude_code.config.media_drivers import driver_spec_for_shape
 from my_claude_code.config.media_surfaces import (
     MEDIA_OPERATION_VIDEO_CONTENT,
     MEDIA_OPERATION_VIDEO_CREATE,
@@ -266,7 +267,11 @@ def _video_complete(
                 "The provider streamed an answer that was not asked for.",
                 FailureKind.UPSTREAM,
             )
-        upstream = await asyncio.to_thread(parse_job, first.body)
+        upstream = (
+            first.job
+            if first.job is not None
+            else await asyncio.to_thread(parse_job, first.body)
+        )
         routed = capture.routed
         store = await store_from_settings_off_loop(settings)
         if upstream is None or upstream.id is None or routed is None or store is None:
@@ -310,8 +315,11 @@ def _video_complete(
             await asyncio.to_thread(store.insert_media_job, record)
         except Exception as exc:
             logger.error(
-                "MEDIA JOB: {} accepted a video job that could not be recorded: {}",
+                "MEDIA JOB: {} accepted a video job (job_id={}, upstream_id={}) "
+                "that could not be recorded: {}",
                 provider_id,
+                record.job_id,
+                record.upstream_id,
                 type(exc).__name__,
             )
             await capture.finish("error", error=exc)
@@ -603,7 +611,11 @@ async def _poll(
         job_dialect=_job_dialect(job),
         poll_url=stored_poll if isinstance(stored_poll, str) and stored_poll else None,
     )
-    upstream = await asyncio.to_thread(parse_job, answer.body)
+    upstream = (
+        answer.job
+        if answer.job is not None
+        else await asyncio.to_thread(parse_job, answer.body)
+    )
     if upstream is None:
         raise ExecutionFailure(
             kind=FailureKind.UPSTREAM,
@@ -989,11 +1001,16 @@ async def _open_download(
             if failure is not None and failure.status_code in {404, 410}:
                 return _conflict(no_address, wire)
             return wire.failure(exc)
+    driver_spec = driver_spec_for_shape(dialect) if dialect else None
+    prefer_url = bool(
+        driver_spec is not None and driver_spec.content_is_result_envelope and url
+    )
+    use_content_op = content is not None and not prefer_url
     try:
         return await client.download(
-            operation=None if content is None else MEDIA_OPERATION_VIDEO_CONTENT,
+            operation=MEDIA_OPERATION_VIDEO_CONTENT if use_content_op else None,
             upstream_id=str(job["upstream_id"]),
-            url=None if content is not None else url,
+            url=None if use_content_op else url,
             model=str(job["model"]),
             request_id=request_id,
             query=query,

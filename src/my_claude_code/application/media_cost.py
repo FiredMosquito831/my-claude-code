@@ -383,6 +383,28 @@ def unit_cost(usage: MediaUsage, card: MediaRateCard) -> float | None:
     return cost
 
 
+def _modality_token_cost(
+    usage: MediaUsage,
+    in_audio_rate: float | None,
+    out_audio_rate: float | None,
+    in_image_rate: float | None,
+    out_image_rate: float | None,
+) -> float | None:
+    total = 0.0
+    priced_any = False
+    for count, rate in (
+        (usage.input_audio_tokens, in_audio_rate),
+        (usage.output_audio_tokens, out_audio_rate),
+        (usage.input_image_tokens, in_image_rate),
+        (usage.output_image_tokens, out_image_rate),
+    ):
+        sub = _times(count, rate)
+        if sub is not None:
+            total += sub
+            priced_any = True
+    return total if priced_any else None
+
+
 def token_cost(usage: MediaUsage, card: MediaRateCard) -> float | None:
     """The host's token counts at the card's token rates, or None.
 
@@ -398,23 +420,16 @@ def token_cost(usage: MediaUsage, card: MediaRateCard) -> float | None:
     in_image_rate = _positive(card.input_image_token_price)
     out_image_rate = _positive(card.output_image_token_price)
     if rates is None or rates.is_empty:
-        total = 0.0
-        priced_any = False
-        for count, rate in (
-            (usage.input_audio_tokens, in_audio_rate),
-            (usage.output_audio_tokens, out_audio_rate),
-            (usage.input_image_tokens, in_image_rate),
-            (usage.output_image_tokens, out_image_rate),
-        ):
-            sub = _times(count, rate)
-            if sub is not None:
-                total += sub
-                priced_any = True
-        return total if priced_any else None
+        return _modality_token_cost(
+            usage, in_audio_rate, out_audio_rate, in_image_rate, out_image_rate
+        )
     tokens_in = usage.tokens_in or 0
     tokens_out = usage.tokens_out or 0
     if not tokens_in and not tokens_out:
-        return None
+        # N-B11g: still price standalone modality tokens when text totals are 0/absent.
+        return _modality_token_cost(
+            usage, in_audio_rate, out_audio_rate, in_image_rate, out_image_rate
+        )
     audio_in = (
         min(usage.input_audio_tokens or 0, tokens_in)
         if in_audio_rate is not None

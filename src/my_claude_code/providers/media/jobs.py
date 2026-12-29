@@ -17,7 +17,10 @@ media route-health books; a success clears them. What differs, by design:
   choice this call made (documented residual).
 """
 
+import asyncio
 import contextlib
+import dataclasses
+import json
 import threading
 from collections.abc import Callable, Mapping
 from urllib.parse import urlsplit
@@ -29,6 +32,7 @@ from my_claude_code.application.route_health import RouteHealthRegistry
 from my_claude_code.config.media_drivers import (
     MediaDriverSpec,
     driver_spec_for_shape,
+    extract_dotted_path,
     poll_host_allowed,
 )
 from my_claude_code.config.media_surfaces import (
@@ -47,13 +51,19 @@ from my_claude_code.core.failures import (
     failure_kind,
     find_execution_failure,
 )
+from my_claude_code.core.openai_videos import UpstreamJob
 from my_claude_code.providers.credential_rotation import CredentialRotationState
 from my_claude_code.providers.failure_policy import classify_provider_failure
 from my_claude_code.providers.http import maybe_await_aclose
 
 from .download import (
+    MAX_RESULT_ENVELOPE_BYTES,
+    MAX_STREAM_DOWNLOAD_BYTES,
     MediaDownloadBlockedError,
     is_same_origin,
+    iter_bounded_bytes,
+    read_bounded_bytes,
+    redact_url_for_log,
     validate_media_download_url_async,
 )
 from .leaf import MediaLeaf, parse_driver_job, validate_optional_job_url
@@ -173,6 +183,14 @@ class PinnedMediaClient:
             ):
                 if candidate.surface_id == job_dialect:
                     return driver_spec_for_shape(candidate.shape)
+            # Fall back across all declared surfaces (e.g. when create surface_id
+            # differs from retrieve surface_id, N-B12d).
+            for candidate in self._leaf.surfaces:
+                if (
+                    candidate.surface_id == job_dialect
+                    or candidate.shape == job_dialect
+                ):
+                    return driver_spec_for_shape(candidate.shape)
         surface = surface_for(self._leaf.surfaces, MEDIA_OPERATION_VIDEO_RETRIEVE)
         return None if surface is None else driver_spec_for_shape(surface.shape)
 
@@ -245,8 +263,11 @@ class PinnedMediaClient:
             )
         validated_poll_url: str | None = None
         validated_content_url: str | None = None
+        canonical_job: UpstreamJob | None = None
         if operation == MEDIA_OPERATION_VIDEO_RETRIEVE:
-            parsed = parse_driver_job(response.content, driver_spec)
+            parsed = await asyncio.to_thread(
+                parse_driver_job, response.content, driver_spec
+            )
             if parsed is not None:
                 validated_poll_url = await validate_optional_job_url(
                     parsed.poll_url,
@@ -264,6 +285,11 @@ class PinnedMediaClient:
                     field="content_url",
                     driver_spec=driver_spec,
                 )
+                canonical_job = dataclasses.replace(
+                    parsed,
+                    poll_url=validated_poll_url,
+                    content_url=validated_content_url,
+                )
         return MediaResponse(
             status_code=response.status_code,
             content_type=response.headers.get("content-type", "application/json"),
@@ -275,7 +301,19 @@ class PinnedMediaClient:
             },
             poll_url=validated_poll_url,
             content_url=validated_content_url,
+            job=canonical_job,
         )
+
+    def _extract_envelope_media_url(
+        self, payload: object, driver_spec: MediaDriverSpec
+    ) -> str | None:
+        if not isinstance(payload, Mapping):
+            return None
+        for path in driver_spec.result_envelope_url_paths:
+            value = extract_dotted_path(payload, path)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
 
     async def download(
         self,
@@ -312,11 +350,15 @@ class PinnedMediaClient:
                 ),
                 retryable=False,
             )
+        require_https = operation is None and not is_same_origin(
+            target, self._leaf.config.base_url
+        )
         try:
             await validate_media_download_url_async(
                 target,
                 trusted_origin=self._leaf.config.base_url,
                 resolve_host=self._leaf.resolve_host,
+                require_https=require_https,
             )
         except MediaDownloadBlockedError as error:
             raise ExecutionFailure(
@@ -331,6 +373,86 @@ class PinnedMediaClient:
         # holds it, and freed by ``close``.
         await stack.enter_async_context(self._leaf.rate_limiter.concurrency_slot())
         try:
+            if driver_spec is not None and driver_spec.content_is_result_envelope:
+                # N-B8: two-step fetch (e.g. fal_queue response_url returns a JSON
+                # envelope pointing to the actual media URL, never raw video bytes).
+                envelope_response = await self._send(
+                    "GET",
+                    target,
+                    auth=auth,
+                    stream=True,
+                    params=params,
+                    model=model,
+                    request_id=request_id,
+                    auth_header=effective_auth_header,
+                    driver_spec=driver_spec,
+                    require_https=require_https,
+                )
+                try:
+                    envelope_bytes = await read_bounded_bytes(
+                        envelope_response, max_bytes=MAX_RESULT_ENVELOPE_BYTES
+                    )
+                except MediaDownloadBlockedError as error:
+                    raise ExecutionFailure(
+                        kind=FailureKind.UPSTREAM,
+                        status_code=502,
+                        message=(
+                            f"{self._leaf.provider_id} media download blocked: {error}"
+                        ),
+                        retryable=False,
+                    ) from error
+                finally:
+                    await envelope_response.aclose()
+                try:
+                    payload = await asyncio.to_thread(json.loads, envelope_bytes)
+                except ValueError as error:
+                    raise ExecutionFailure(
+                        kind=FailureKind.UPSTREAM,
+                        status_code=502,
+                        message=(
+                            f"{self._leaf.provider_id} result envelope was not valid JSON "
+                            f"({redact_url_for_log(target)})."
+                        ),
+                        retryable=False,
+                    ) from error
+                media_target = self._extract_envelope_media_url(payload, driver_spec)
+                if not media_target:
+                    raise ExecutionFailure(
+                        kind=FailureKind.UPSTREAM,
+                        status_code=502,
+                        message=(
+                            f"{self._leaf.provider_id} result envelope contained no "
+                            f"output media URL ({redact_url_for_log(target)})."
+                        ),
+                        retryable=False,
+                    )
+                step2_same_origin = is_same_origin(
+                    media_target, self._leaf.config.base_url
+                )
+                try:
+                    await validate_media_download_url_async(
+                        media_target,
+                        trusted_origin=self._leaf.config.base_url,
+                        resolve_host=self._leaf.resolve_host,
+                        require_https=not step2_same_origin,
+                    )
+                except MediaDownloadBlockedError as error:
+                    raise ExecutionFailure(
+                        kind=FailureKind.UPSTREAM,
+                        status_code=502,
+                        message=(
+                            f"{self._leaf.provider_id} media download blocked: {error}"
+                        ),
+                        retryable=False,
+                    ) from error
+                target = media_target
+                params = {}
+                auth = step2_same_origin
+                effective_auth_header = (
+                    effective_auth_header if step2_same_origin else None
+                )
+                require_https = not step2_same_origin
+
             response = await self._send(
                 "GET",
                 target,
@@ -341,13 +463,16 @@ class PinnedMediaClient:
                 request_id=request_id,
                 auth_header=effective_auth_header,
                 driver_spec=driver_spec,
+                require_https=require_https,
             )
         except BaseException:
             await stack.aclose()
             raise
-        chunks = response.aiter_bytes()
-        # Unwound last-in first-out: the reader, the response, then the slot.
+        raw_chunks = response.aiter_bytes()
+        chunks = iter_bounded_bytes(raw_chunks, max_bytes=MAX_STREAM_DOWNLOAD_BYTES)
+        # Unwound last-in first-out: the bounded reader, raw reader, response, then slot.
         stack.push_async_callback(response.aclose)
+        stack.push_async_callback(maybe_await_aclose, raw_chunks)
         stack.push_async_callback(maybe_await_aclose, chunks)
         return MediaDownload(
             status_code=response.status_code,
@@ -368,6 +493,7 @@ class PinnedMediaClient:
         request_id: str,
         auth_header: str | None = None,
         driver_spec: MediaDriverSpec | None = None,
+        require_https: bool = False,
     ) -> httpx.Response:
         """One call up the attempt's own retry ladder, classified the same way."""
         leaf = self._leaf
@@ -383,6 +509,7 @@ class PinnedMediaClient:
                 params=params,
                 auth_header=auth_header,
                 driver_spec=driver_spec,
+                require_https=require_https,
             )
         except Exception as error:
             failure = classify_provider_failure(
