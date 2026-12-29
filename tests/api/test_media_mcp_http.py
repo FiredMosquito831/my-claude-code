@@ -605,14 +605,20 @@ def test_local_files_blocked_by_default_and_data_uri_plus_ssrf_guard(
         assert fake.calls[-1].uploads[0].size == len(PNG_BYTES)
 
         # Public https:// URL (mocked DNS + httpx.AsyncClient) succeeds cleanly!
-        fake_http_resp = MagicMock(
-            status_code=200,
-            headers={"content-type": "image/png"},
-            content=PNG_BYTES,
-        )
+        fake_http_resp = MagicMock()
+        fake_http_resp.status_code = 200
+        fake_http_resp.headers = {"content-type": "image/png"}
+
+        async def _fake_aiter_bytes() -> AsyncIterator[bytes]:
+            yield PNG_BYTES
+
+        fake_http_resp.aiter_bytes = _fake_aiter_bytes
+        fake_stream_cm = AsyncMock()
+        fake_stream_cm.__aenter__.return_value = fake_http_resp
+        fake_stream_cm.__aexit__.return_value = None
         fake_client = AsyncMock()
         fake_client.__aenter__.return_value = fake_client
-        fake_client.get.return_value = fake_http_resp
+        fake_client.stream = MagicMock(return_value=fake_stream_cm)
         with (
             patch(
                 "my_claude_code.api.media_mcp_http_routes.enforce_web_fetch_egress",
