@@ -89,6 +89,7 @@ from my_claude_code.application.model_kinds import (
 from my_claude_code.application.openrouter_live import LiveCatalogue
 from my_claude_code.application.route_health import RouteHealthRegistry
 from my_claude_code.config.admin.status import provider_config_status
+from my_claude_code.config.media_drivers import MEDIA_DRIVERS
 from my_claude_code.config.media_overrides import (
     ASYNC_MODES,
     PREFERRED_INPUT_MODES,
@@ -614,6 +615,7 @@ MEDIA_FACT_KINDS: frozenset[str] = frozenset(
 
 
 def _serialize_ladder_candidate(candidate: MediaEndpointCandidate) -> dict[str, Any]:
+    driver = MEDIA_DRIVERS.get(candidate.surface.shape)
     return {
         "surface_key": surface_key(candidate.surface),
         "operation": candidate.surface.operation,
@@ -625,6 +627,12 @@ def _serialize_ladder_candidate(candidate: MediaEndpointCandidate) -> dict[str, 
         "detail": candidate.detail,
         "guessed": candidate.guessed,
         "refused": candidate.refused,
+        "driver_id": driver.driver_id if driver is not None else None,
+        "protocol_mode": driver.protocol_mode if driver is not None else None,
+        "auth_mode": driver.auth_mode if driver is not None else None,
+        "input_media_transport": (
+            driver.input_media_transport if driver is not None else None
+        ),
     }
 
 
@@ -1191,6 +1199,8 @@ def media_models_payload(
                 "rail": rail.value,
                 "label": names.label,
                 "model_env": names.model_env,
+                "primary": primary,
+                "paused_refs": sorted(paused),
                 "operations": [
                     {"operation": op, "label": OPERATION_LABELS.get(op, op)}
                     for op in RAIL_OPERATIONS[rail]
@@ -1295,6 +1305,9 @@ def media_models_payload(
                     if _serves(descriptor, rail)
                 ],
                 "key": _key_state(keys.get(provider_id)),
+                "discovery_mode": descriptor.discovery_mode,
+                "models_dev_bucket": descriptor.models_dev_bucket,
+                "litellm_provider": descriptor.litellm_provider,
             }
         )
     return {

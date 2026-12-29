@@ -16075,7 +16075,7 @@ SECTION_NAVIGATOR_VIEWS = frozenset(
 #:   8.3.0 USAGE PR 1 -> the `usage` page (tests/api/test_admin_usage_page_jsdom.py,
 #:                      base tree bb85fe79 = v8.2.0)
 #:   8.53.0 RC-PR1     -> the `remote_control` page
-VIEWS_ADDED_AFTER_BASELINES = frozenset({"usage", "remote_control"})
+VIEWS_ADDED_AFTER_BASELINES = frozenset({"usage", "remote_control", "media_models"})
 
 
 @pytest.fixture(scope="module")

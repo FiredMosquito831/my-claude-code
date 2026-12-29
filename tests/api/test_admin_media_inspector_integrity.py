@@ -99,7 +99,8 @@ def test_nc2_admin_js_preserves_hidden_fields_expands_details_and_sends_sample_p
     assert "MEDIA_RENDERED_POLICY_KEYS" in source
     assert "capabilityOverrides: savedCapabilities" in source
     assert "policyExtra: cloneJsonObject(savedPolicyExtra)" in source
-    assert "overrideBody.capabilityOverrides = cloneJsonObject(" in source
+    assert "const capCollected = mediaCollectCapabilityOverrides(" in source
+    assert "overrideBody.capabilityOverrides = capCollected.value;" in source
     assert "const policyObj = cloneJsonObject(currentSavedExtra.policyExtra);" in source
     assert "detailsEl.open = true;" in source
     assert "badgeEl.textContent = `${count} active`;" in source
