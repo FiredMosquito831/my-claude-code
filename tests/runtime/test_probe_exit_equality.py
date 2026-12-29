@@ -47,6 +47,7 @@ from my_claude_code.providers.openai_chat.opencode_identity import (
 )
 from my_claude_code.providers.recovery import (
     FACT_CLIENT_IDENTITY_REQUIRED,
+    FACT_EFFORT_ENUM,
     FACT_OUTPUT_CAP,
     FACT_VISION_UNSUPPORTED,
     PROVIDER_WIDE_MODEL_ID,
@@ -291,6 +292,17 @@ async def test_without_a_chain_the_probes_are_unchanged(
         (provider_id, MODEL, FACT_OUTPUT_CAP, "8192", SOURCE_PROBE),
         (provider_id, MODEL, FACT_VISION_UNSUPPORTED, "True", SOURCE_PROBE),
     ]
+    if scenario.provider == "custom":
+        # PKG-6 persists the learned effort enum at Tier 0 (SOURCE_PROBE).
+        expected.append(
+            (
+                provider_id,
+                MODEL,
+                FACT_EFFORT_ENUM,
+                "['low', 'medium', 'high']",
+                SOURCE_PROBE,
+            )
+        )
     if scenario.provider == "zen":
         expected.append(
             (

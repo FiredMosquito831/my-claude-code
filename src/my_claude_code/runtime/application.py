@@ -1074,10 +1074,11 @@ class ApplicationRuntime:
                 "detail": exit_.refused,
                 "model": models[0] if models else "",
             }
+        probe_model = models[0] if models else ""
         outcome: ReasoningProbeOutcome = await probe_reasoning_dialect(
             entry.base_url,
             key,
-            models[0] if models else "",
+            probe_model,
             proxy=exit_.proxy,
         )
         registry.update(
@@ -1089,6 +1090,13 @@ class ApplicationRuntime:
             reasoning_probe_status=outcome.status,
             reasoning_probed_at=outcome.probed_at,
         )
+        if outcome.status == "learned" and outcome.effort_enum and probe_model:
+            evidence = f"probe {outcome.detail}" if outcome.detail else "probe"
+            memory = self._learned_facts.memory_for(provider_id)
+            memory.record_effort_enum(
+                probe_model, outcome.effort_enum, evidence=evidence
+            )
+            await self._learned_facts.flush_async()
         # The vocabulary is read when a provider is *built*, so the generation
         # has to be replaced before the next request can spell the new word.
         # Republish only -- explicitly no discovery sweep. A create already
@@ -1103,7 +1111,7 @@ class ApplicationRuntime:
             )
         payload = outcome.as_payload()
         payload["provider_id"] = provider_id
-        payload["model"] = models[0] if models else ""
+        payload["model"] = probe_model
         if exit_.label is not None:
             payload["proxy_exit"] = exit_.label
         return payload

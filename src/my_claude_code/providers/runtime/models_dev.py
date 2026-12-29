@@ -1985,15 +1985,72 @@ def model_reasoning_capability_from_models_dev(
     return model_reasoning_capability_tiered(provider_id, model_id, path)[0]
 
 
+def probed_capability_from_effort_enum(
+    effort_enum: Sequence[str] | None,
+) -> ModelReasoningCapability | None:
+    """Build a Tier-0 capability override from a probed ``FACT_EFFORT_ENUM``.
+
+    Maps valid :class:`ReasoningEffort` words (dropping non-rung tokens such as
+    ``"none"``/``"off"``) into a positive effort-capable statement. Returns
+    ``None`` when empty or when no token maps to a :class:`ReasoningEffort`.
+    """
+    if not effort_enum:
+        return None
+    efforts: set[ReasoningEffort] = set()
+    for word in effort_enum:
+        if not isinstance(word, str):
+            continue
+        member = EFFORT_BY_VALUE.get(word.strip().lower())
+        if member is not None:
+            efforts.add(member)
+    if not efforts:
+        return None
+    return ModelReasoningCapability(
+        can_reason=True,
+        supports_effort_control=True,
+        supported_efforts=frozenset(efforts),
+    )
+
+
+def overlay_probed_reasoning_capability(
+    base_capability: ModelReasoningCapability | None,
+    base_tiers: Mapping[str, ResolutionTier],
+    probed_capability: ModelReasoningCapability | None,
+) -> tuple[ModelReasoningCapability | None, dict[str, ResolutionTier]]:
+    """Overlay a Tier-0 ``PROBED_DEPLOYMENT`` capability over catalog answers.
+
+    Only non-``None`` fields on ``probed_capability`` replace the base values,
+    and each overridden field is stamped with
+    :attr:`ResolutionTier.PROBED_DEPLOYMENT`. Verified ``LEARNED`` 400/422
+    refusals still narrow the host dialect downstream in ``reasoning_gating``.
+    """
+    tiers = dict(base_tiers)
+    if probed_capability is None:
+        return base_capability, tiers
+    if base_capability is None:
+        merged = probed_capability
+    else:
+        merged = merge_reasoning_capabilities(probed_capability, base_capability)
+    for name in (*_BOOLEAN_CAPABILITY_FIELDS, "supported_efforts"):
+        if getattr(probed_capability, name) is not None:
+            tiers[name] = ResolutionTier.PROBED_DEPLOYMENT
+    return merged, tiers
+
+
 def model_reasoning_capability_tiered(
-    provider_id: str, model_id: str, path: Path | None = None
+    provider_id: str,
+    model_id: str,
+    path: Path | None = None,
+    *,
+    probed_capability: ModelReasoningCapability | None = None,
 ) -> tuple[ModelReasoningCapability | None, Mapping[str, ResolutionTier]]:
     """As above, plus the ladder rung that stated each field.
 
-    Tiers 3-4 when models.dev describes this provider (the whole record comes
-    off one row, so every stated field shares that rung); the reference
-    catalogue at tiers 5-6 and then the cross-provider vote at tiers 7-10, per
-    field, when it does not.
+    Tier 0 (``PROBED_DEPLOYMENT``) when ``probed_capability`` is supplied from a
+    fresh ``FACT_EFFORT_ENUM`` row; tiers 3-4 when models.dev describes this
+    provider (the whole record comes off one row, so every stated field shares
+    that rung); the reference catalogue at tiers 5-6 and then the
+    cross-provider vote at tiers 7-10, per field, when it does not.
     """
     cache_path = path if path is not None else models_dev_cache_path()
     mtime = _cache_mtime(cache_path)
@@ -2008,19 +2065,23 @@ def model_reasoning_capability_tiered(
             provider_id,
             alias_override=bucket_alias,
         ):
-            return None, {}
-        return _reference_then_vote_capability(
+            return overlay_probed_reasoning_capability(None, {}, probed_capability)
+        ref_cap, ref_tiers = _reference_then_vote_capability(
             reasoning_index, provider_id, model_id, path
+        )
+        return overlay_probed_reasoning_capability(
+            ref_cap, ref_tiers, probed_capability
         )
     found = _lookup_in_bucket_tiered(bucket, model_id)
     if found is None:
-        return None, {}
+        return overlay_probed_reasoning_capability(None, {}, probed_capability)
     capability, tier = found
-    return capability, {
+    tiers = {
         name: tier
         for name in (*_BOOLEAN_CAPABILITY_FIELDS, "supported_efforts")
         if getattr(capability, name) is not None
     }
+    return overlay_probed_reasoning_capability(capability, tiers, probed_capability)
 
 
 def _reference_then_vote_capability(
@@ -4165,29 +4226,24 @@ def resolve_model_reasoning_capability(
     model_id: str,
     provider_capability: ModelReasoningCapability | None,
     path: Path | None = None,
+    *,
+    probed_capability: ModelReasoningCapability | None = None,
 ) -> ModelReasoningCapability | None:
-    """Layer the provider's own reported capability over the models.dev one.
+    """Layer probed Tier-0, provider ``/models``, and models.dev capabilities.
 
-    Gateway first, field by field: whatever the provider's ``/models`` payload
-    stated about this model wins, and models.dev fills only the fields it left
-    unstated. models.dev's own answer may itself come from the approximate
-    cross-provider tier, which therefore can never outrank the gateway -- the
-    ordering that matters, since for ``tencent/hy3:free`` the cross-provider
-    modal output limit is 64,000 while the gateway reports 128,000.
-
-    There used to be a third and lowest layer -- a hardcoded table of the
-    effort vocabularies two endpoints (Mistral, Cohere) document for every
-    model behind them. That was a statement about the *host*, not the model,
-    and it now lives where host statements belong: those providers' own
-    ``reasoning_dialect``, which gating intersects with whatever the model
-    turns out to support. One fact, one owner.
-
-    Returns ``None`` only when no layer has any data at all.
+    Order: Tier-0 ``PROBED_DEPLOYMENT`` (when a fresh ``FACT_EFFORT_ENUM`` was
+    measured on this deployment via the operator dialect probe), then the
+    provider's ``/models`` payload field by field, then models.dev (bucket,
+    OpenRouter reference, cross-provider vote). Returns ``None`` only when no
+    layer has any data at all.
     """
-    return merge_reasoning_capabilities(
+    resolved = merge_reasoning_capabilities(
         provider_capability,
         model_reasoning_capability_from_models_dev(provider_id, model_id, path),
     )
+    if probed_capability is not None:
+        return merge_reasoning_capabilities(probed_capability, resolved)
+    return resolved
 
 
 # -- 7.86.0: every rung's own statement, for "Everything known" ---------------

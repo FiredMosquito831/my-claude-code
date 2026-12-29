@@ -72,6 +72,7 @@ from my_claude_code.providers.runtime.discovery import (
     model_cache_provider_ids_for_settings,
     model_list_provider_ids_for_settings,
 )
+from my_claude_code.providers.recovery.store import learned_fact_store
 from my_claude_code.providers.runtime.litellm_prices import (
     litellm_cache_path,
     litellm_model_catalogue,
@@ -95,6 +96,7 @@ from my_claude_code.providers.runtime.models_dev import (
     models_dev_cache_generation,
     models_dev_refresh_status,
     models_dev_type_lookup,
+    probed_capability_from_effort_enum,
     register_on_refresh,
     resolve_model_reasoning_capability,
 )
@@ -547,14 +549,22 @@ class ProviderRuntimeManager:
     ) -> bool | None:
         return self._model_cache.cached_model_supports_vision(provider_id, model_id)
 
+    def _probed_reasoning_capability(
+        self, provider_id: str, model_id: str
+    ) -> ModelReasoningCapability | None:
+        """Tier-0 reasoning capability from a fresh ``FACT_EFFORT_ENUM`` probe."""
+        words = learned_fact_store().memory_for(provider_id).effort_enum_for(model_id)
+        return probed_capability_from_effort_enum(words)
+
     def model_reasoning_capability(
         self, provider_id: str, model_id: str
     ) -> ModelReasoningCapability | None:
-        """Layer this provider's own thinking flag over models.dev metadata."""
+        """Layer Tier-0 probe and provider thinking flag over models.dev metadata."""
         return resolve_model_reasoning_capability(
             provider_id,
             model_id,
             self._model_cache.cached_model_reasoning_capability(provider_id, model_id),
+            probed_capability=self._probed_reasoning_capability(provider_id, model_id),
         )
 
     def model_reasoning_dialect(
@@ -835,6 +845,9 @@ class ProviderRuntimeManager:
         goes above models.dev's tiers 5-10 and never above a provider or a
         bucket. Display and catalogues only.
         """
+        probed = self._probed_reasoning_capability(provider_id, model_id)
+        if probed is not None and probed.can_reason is not None:
+            return probed.can_reason, ResolutionTier.PROBED_DEPLOYMENT
         found = self._model_cache.cached_model_info_tiered(provider_id, model_id)
         provider = self._model_cache.cached_model_reasoning_capability(
             provider_id, model_id

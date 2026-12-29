@@ -16,10 +16,12 @@ A bare ``RecoveryMemory()`` with no sink is still exactly what it always was:
 a per-instance memory that persists nothing.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 
 from .facts import (
+    FACT_EFFORT_ENUM,
     FACT_EFFORT_VALUE_REJECTED,
     FACT_HISTORY_THINKING_REJECTED,
     FACT_OUTPUT_CAP,
@@ -122,6 +124,11 @@ class RecoveryMemory:
     #: Bare model id -> {surface key: observed wire reasoning channel}.
     #: ``surface key`` is ``"chat_completions"`` or ``""`` (default Chat).
     reasoning_channels: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    #: Bare model id -> effort words stated by an operator-triggered dialect
+    #: probe (``FACT_EFFORT_ENUM``, ``source=probe``, 30d TTL). Tier 0 on the
+    #: reasoning capability ladder; never written on the request path.
+    effort_enums: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     #: Where a newly learned fact is written through to, or ``None`` for a
     #: memory that persists nothing.
@@ -501,4 +508,37 @@ class RecoveryMemory:
                 surface_key,
                 evidence,
             )
+        return not unchanged
+
+    def effort_enum_for(self, model: str) -> tuple[str, ...] | None:
+        """Return the probed effort vocabulary for ``model``, if fresh."""
+        return self.effort_enums.get(model)
+
+    def record_effort_enum(
+        self,
+        model: str,
+        words: Sequence[str],
+        *,
+        evidence: str = "",
+    ) -> bool:
+        """Record effort words learned from an operator dialect probe.
+
+        Persists through ``self.sink`` as :data:`FACT_EFFORT_ENUM` with
+        ``SOURCE_PROBE`` (30-day stated TTL). Zero response text is stored;
+        ``evidence`` carries only the bounded status word/code.
+        """
+        cleaned: list[str] = []
+        for word in words:
+            if not isinstance(word, str):
+                continue
+            token = word.strip().lower()
+            if token and token not in cleaned:
+                cleaned.append(token)
+        if not cleaned:
+            return False
+        normalized = tuple(cleaned)
+        unchanged = self.effort_enums.get(model) == normalized
+        self.effort_enums[model] = normalized
+        if self.sink is not None:
+            self.sink(FACT_EFFORT_ENUM, model, list(normalized), "", evidence)
         return not unchanged
