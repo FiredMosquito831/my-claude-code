@@ -47,12 +47,57 @@ from my_claude_code.core.reasoning import (
     ReasoningDialectOrigin,
     ReasoningEffort,
     ReasoningPolicy,
+    ReasoningPolicyOrigin,
     combine_reasoning_adaptations,
     effort_intersection,
     nearest_effort,
 )
 
 _UNCHANGED = ReasoningAdaptation(ReasoningAdaptationKind.UNCHANGED, None)
+_OPERATOR_FORCED_ORIGINS = frozenset(
+    {
+        ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+        ReasoningPolicyOrigin.ENV_OVERRIDE,
+    }
+)
+_EXPLICIT_SCOPED_OVERRIDE_ORIGINS = frozenset(
+    {
+        ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+    }
+)
+
+
+def _is_operator_forced(origin: ReasoningPolicyOrigin | None) -> bool:
+    """Return whether ``origin`` represents an explicit operator override."""
+
+    return origin in _OPERATOR_FORCED_ORIGINS
+
+
+def _effective_capability_for_forced(
+    capability: ModelReasoningCapability | None,
+    *,
+    bypass_supported_efforts: bool,
+) -> ModelReasoningCapability | None:
+    """Strip unverified catalog blocks while preserving positive control shapes.
+
+    ``can_reason=False`` and ``reasoning_options=[]`` (``_publishes_no_control``)
+    are bypassed for all operator-forced overrides so the host dialect (and any
+    verified ``LEARNED`` 400/422 refusal) governs instead. Positive control
+    shapes such as ``BUDGET_ONLY`` stay intact so budget synthesis still runs.
+    Only explicit per-model / per-provider overrides additionally drop catalog
+    ``supported_efforts``; global ``ENV_OVERRIDE`` preserves positively-declared
+    catalog effort clamping.
+    """
+
+    if capability is None:
+        return None
+    if capability.can_reason is False or _publishes_no_control(capability):
+        return None
+    if bypass_supported_efforts and capability.supported_efforts is not None:
+        return replace(capability, supported_efforts=None)
+    return capability
 
 
 def adapt_reasoning_policy(
@@ -64,6 +109,7 @@ def adapt_reasoning_policy(
     output_limit: int | None = None,
     answer_floor_max: int = REASONING_ANSWER_FLOOR_MAX,
     model_ref: str = "",
+    origin: ReasoningPolicyOrigin | None = None,
 ) -> tuple[ReasoningPolicy, ReasoningAdaptation]:
     """Return the policy this model on this host can be told, and what changed.
 
@@ -84,29 +130,49 @@ def adapt_reasoning_policy(
         if capability is not None and capability.mandatory is True:
             return _mandatory_off_rewrite(policy, capability, dialect, model_ref)
         return policy, _UNCHANGED
+    forced = _is_operator_forced(origin)
     if capability is not None and capability.can_reason is False:
-        return _suppress(policy, model_ref)
+        if not (forced and policy.requests_reasoning):
+            return _suppress(policy, model_ref)
+        logger.warning(
+            f"OPERATOR REASONING OVERRIDE: sending requested reasoning for"
+            f" '{model_ref}' despite catalog claiming can_reason=False"
+        )
     if not policy.requests_reasoning:
         # Nothing was asked for; there is nothing to clamp, and inventing a
         # request here would send reasoning nobody wanted.
         return policy, _UNCHANGED
 
     if capability is not None and _publishes_no_control(capability):
-        # models.dev spells this ``reasoning: true`` with ``reasoning_options:
-        # []`` -- "reasoning is on, but the caller has no control" -- and 1,223
-        # of its 5,230 reasoning models (23%) carry it. Without this branch
-        # every guard below is skipped and the raw effort falls straight
-        # through to the wire, into a field the model does not have.
-        return _drop_controls(
-            policy, _channels(capability, dialect), dialect, model_ref
+        if not forced:
+            # models.dev spells this ``reasoning: true`` with
+            # ``reasoning_options: []`` -- "reasoning is on, but the caller has
+            # no control" -- and 1,223 of its 5,230 reasoning models (23%)
+            # carry it. Without this branch every guard below is skipped and
+            # the raw effort falls straight through to the wire, into a field
+            # the model does not have.
+            return _drop_controls(
+                policy, _channels(capability, dialect), dialect, model_ref
+            )
+        logger.warning(
+            f"OPERATOR REASONING OVERRIDE: sending requested reasoning for"
+            f" '{model_ref}' despite catalog publishing no reasoning controls"
         )
 
+    effective_capability = (
+        _effective_capability_for_forced(
+            capability,
+            bypass_supported_efforts=origin in _EXPLICIT_SCOPED_OVERRIDE_ORIGINS,
+        )
+        if forced
+        else capability
+    )
     working = policy
     adaptations: list[ReasoningAdaptation] = []
     if working.budget_tokens is not None:
         working, adaptation = _adapt_budget(
             working,
-            capability,
+            effective_capability,
             dialect,
             max_tokens,
             output_limit,
@@ -117,7 +183,7 @@ def adapt_reasoning_policy(
     if working.budget_tokens is None:
         working, adaptation = _adapt_effort(
             working,
-            capability,
+            effective_capability,
             dialect,
             max_tokens,
             output_limit,
@@ -595,7 +661,26 @@ def _adapt_effort(
 
     if effort is None:
         # A bare ON: there is no level to lose, and the encoder's own on-value
-        # is exactly the right thing for "reason, I named no rung".
+        # is usually right for "reason, I named no rung". If the host itself
+        # refused every reasoning channel (LEARNED with zero channels left),
+        # returning bare ON would let encoders emit enabled_value or medium.
+        if (
+            dialect is not None
+            and dialect.origin is ReasoningDialectOrigin.LEARNED
+            and not channels.effort
+            and not channels.budget
+            and not channels.toggle
+            and not channels.on_signal_is_the_effort_field
+        ):
+            message = (
+                f"REASONING DROPPED: the host for '{model_ref}' previously refused"
+                f" its reasoning fields; sending no reasoning instruction"
+                f" -- the model's own default applies"
+            )
+            logger.warning(message)
+            return ReasoningPolicy.provider_default(), ReasoningAdaptation(
+                ReasoningAdaptationKind.NOTHING_SENT, message
+            )
         return policy, _UNCHANGED
 
     if channels.budget and not (

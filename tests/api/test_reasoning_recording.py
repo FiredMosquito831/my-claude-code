@@ -19,7 +19,11 @@ from my_claude_code.application.model_metadata import ModelReasoningCapability
 from my_claude_code.application.routing import ModelRouter
 from my_claude_code.config.reasoning import ReasoningPreference
 from my_claude_code.config.settings import Settings
-from my_claude_code.core.anthropic.models import Message, MessagesRequest
+from my_claude_code.core.anthropic.models import (
+    Message,
+    MessagesRequest,
+    ThinkingConfig,
+)
 from my_claude_code.core.export import (
     REQUEST_FIELD_IDS,
     request_detail_columns,
@@ -79,12 +83,13 @@ def _recorded(
     store: RequestLogStore,
     preference: ReasoningPreference,
     capability: ModelReasoningCapability | None,
+    request: MessagesRequest | None = None,
 ) -> dict:
     routed = ModelRouter(
         _settings(preference),
         reasoning_capability_lookup=lambda _p, _m: capability,
         output_limit_lookup=lambda _p, _m: 8192,
-    ).resolve_messages_request(_request())
+    ).resolve_messages_request(_request() if request is None else request)
     capture = RequestCapture(
         store,
         request_id="req_reasoning",
@@ -119,10 +124,28 @@ def test_a_clamped_effort_records_the_requested_and_the_applied(store) -> None:
 
 
 def test_a_suppressed_request_records_the_effort_that_was_dropped(store) -> None:
-    row = _recorded(store, ReasoningPreference.MAX, CANNOT_REASON)
+    """Updated for PKG-2c: test suppression via a client request (not ENV_OVERRIDE)."""
+
+    client_max = MessagesRequest(
+        model="claude-3-opus",
+        max_tokens=4096,
+        messages=[Message(role="user", content="hello")],
+        thinking=ThinkingConfig(type="enabled"),
+        output_config={"effort": "max"},
+    )
+    row = _recorded(store, ReasoningPreference.CLIENT, CANNOT_REASON, client_max)
 
     assert row["requested_reasoning"] == "control=on,effort=max"
     assert row["reasoning"] == "control=default"
+
+
+def test_an_env_override_on_a_non_reasoning_model_is_not_suppressed(store) -> None:
+    """PKG-2c companion: ENV_OVERRIDE MAX bypasses unverified can_reason=False."""
+
+    row = _recorded(store, ReasoningPreference.MAX, CANNOT_REASON)
+
+    assert row["requested_reasoning"] == "control=on,effort=max"
+    assert row["reasoning"] == "control=on,effort=max"
 
 
 def test_an_unknown_model_records_both_policies_equal(store) -> None:

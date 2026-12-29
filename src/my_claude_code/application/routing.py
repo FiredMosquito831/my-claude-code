@@ -48,6 +48,7 @@ from my_claude_code.core.reasoning import (
     ReasoningControl,
     ReasoningDialect,
     ReasoningPolicy,
+    ReasoningPolicyOrigin,
     combine_reasoning_adaptations,
 )
 from my_claude_code.core.tier_refs import (
@@ -62,7 +63,7 @@ from .output_tokens import (
     OutputTokenLimits,
     resolve_max_output_tokens,
 )
-from .reasoning import resolve_reasoning_policy
+from .reasoning import reasoning_policy_origin, resolve_reasoning_policy
 from .reasoning_budget import reconcile_reasoning_budget
 from .reasoning_gating import adapt_reasoning_policy
 from .tier_chains import TierChain, resolve_tier_chain
@@ -1221,13 +1222,16 @@ class ModelRouter:
         # carry different preferences gets each rung's own.
         preference, reasoning_source = self._model_reasoning_preference(resolved)
         policy = resolve_reasoning_policy(routed, preference)
+        reasoning_origin = reasoning_policy_origin(
+            preference, policy, override_scope=reasoning_source
+        )
         # Looked up once and handed to both consumers: gating decides what may
         # be sent with it, and the routed request carries it onward so the
         # execution layer can answer "is this really a thinking attempt" for
         # ADAPTIVE without a second lookup.
         dialect = self._dialect_for(resolved)
         reasoning, reasoning_adaptation = self._gate_reasoning(
-            policy, routed, resolved, dialect
+            policy, routed, resolved, dialect, origin=reasoning_origin
         )
         return RoutedMessagesRequest(
             request=routed,
@@ -1425,6 +1429,8 @@ class ModelRouter:
         request: MessagesRequest,
         resolved: ResolvedModel,
         dialect: ReasoningDialect | None,
+        *,
+        origin: ReasoningPolicyOrigin | None = None,
     ) -> tuple[ReasoningPolicy, ReasoningAdaptation]:
         """Narrow one resolved policy to what the resolved model accepts.
 
@@ -1458,6 +1464,7 @@ class ModelRouter:
             output_limit=output_limit,
             answer_floor_max=self._settings.reasoning_answer_floor_max,
             model_ref=resolved.provider_model_ref,
+            origin=origin,
         )
 
     def resolve_token_count_request(

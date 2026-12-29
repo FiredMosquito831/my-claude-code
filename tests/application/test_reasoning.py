@@ -2,6 +2,7 @@ import pytest
 
 from my_claude_code.application.reasoning import (
     client_reasoning_policy,
+    reasoning_policy_origin,
     resolve_reasoning_policy,
 )
 from my_claude_code.config.reasoning import ReasoningPreference
@@ -12,6 +13,7 @@ from my_claude_code.core.reasoning import (
     ReasoningControl,
     ReasoningEffort,
     ReasoningPolicy,
+    ReasoningPolicyOrigin,
     combine_reasoning_adaptations,
 )
 
@@ -281,3 +283,119 @@ def test_combining_a_clamp_and_a_nothing_sent_reports_nothing_sent() -> None:
 
     assert combined.kind is ReasoningAdaptationKind.NOTHING_SENT
     assert combined.message == "clamped to high. no reasoning field on this host."
+
+
+# ---------------------------------------------------------------------------
+# Side-car provenance (PKG-2c)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("preference", "policy", "override_scope", "expected"),
+    [
+        (
+            ReasoningPreference.MAX,
+            ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+            "model",
+            ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ),
+        (
+            ReasoningPreference.OFF,
+            ReasoningPolicy.off(),
+            "model",
+            ReasoningPolicyOrigin.MODEL_OVERRIDE,
+        ),
+        (
+            ReasoningPreference.CLIENT,
+            ReasoningPolicy(
+                control=ReasoningControl.DEFAULT, effort=ReasoningEffort.LOW
+            ),
+            "model",
+            ReasoningPolicyOrigin.CLIENT_REQUEST,
+        ),
+        (
+            ReasoningPreference.CLIENT,
+            ReasoningPolicy.off(),
+            "model",
+            ReasoningPolicyOrigin.CLIENT_REQUEST,
+        ),
+        (
+            ReasoningPreference.CLIENT,
+            ReasoningPolicy.provider_default(),
+            "model",
+            ReasoningPolicyOrigin.PROVIDER_DEFAULT,
+        ),
+        (
+            ReasoningPreference.HIGH,
+            ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
+            "provider",
+            ReasoningPolicyOrigin.PROVIDER_OVERRIDE,
+        ),
+        (
+            ReasoningPreference.CLIENT,
+            ReasoningPolicy(
+                control=ReasoningControl.DEFAULT, effort=ReasoningEffort.LOW
+            ),
+            "provider",
+            ReasoningPolicyOrigin.CLIENT_REQUEST,
+        ),
+        (
+            ReasoningPreference.CLIENT,
+            ReasoningPolicy.provider_default(),
+            "provider",
+            ReasoningPolicyOrigin.PROVIDER_DEFAULT,
+        ),
+        (
+            ReasoningPreference.MAX,
+            ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+            None,
+            ReasoningPolicyOrigin.ENV_OVERRIDE,
+        ),
+        (
+            ReasoningPreference.ADAPTIVE,
+            ReasoningPolicy.adaptive(),
+            None,
+            ReasoningPolicyOrigin.ENV_OVERRIDE,
+        ),
+        (
+            ReasoningPreference.CLIENT,
+            ReasoningPolicy(
+                control=ReasoningControl.DEFAULT, effort=ReasoningEffort.HIGH
+            ),
+            None,
+            ReasoningPolicyOrigin.CLIENT_REQUEST,
+        ),
+        (
+            ReasoningPreference.CLIENT,
+            ReasoningPolicy.provider_default(),
+            None,
+            ReasoningPolicyOrigin.PROVIDER_DEFAULT,
+        ),
+    ],
+)
+def test_reasoning_policy_origin_matches_precedence_and_client_semantics(
+    preference: ReasoningPreference,
+    policy: ReasoningPolicy,
+    override_scope: str | None,
+    expected: ReasoningPolicyOrigin,
+) -> None:
+    assert (
+        reasoning_policy_origin(preference, policy, override_scope=override_scope)
+        is expected
+    )
+
+
+def test_reasoning_policy_origin_rejects_unresolved_inherit() -> None:
+    with pytest.raises(ValueError, match="must be resolved"):
+        reasoning_policy_origin(
+            ReasoningPreference.INHERIT,
+            ReasoningPolicy.provider_default(),
+        )
+
+
+def test_reasoning_policy_repr_and_equality_stay_unchanged() -> None:
+    policy = ReasoningPolicy.provider_default()
+    assert repr(policy) == (
+        "ReasoningPolicy(control=<ReasoningControl.DEFAULT: 'default'>, "
+        "effort=None, budget_tokens=None, effort_budget_tokens=None)"
+    )

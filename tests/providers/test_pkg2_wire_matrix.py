@@ -15,20 +15,29 @@ from my_claude_code.api.model_admin import (
 from my_claude_code.application.litellm_model_map import (
     LITELLM_SOURCE,
 )
+from my_claude_code.application.model_metadata import ModelReasoningCapability
 from my_claude_code.application.openrouter_live import LIVE_MATCH_EXACT, LiveModel
 from my_claude_code.application.reasoning import resolve_reasoning_policy
 from my_claude_code.application.reasoning_gating import adapt_reasoning_policy
+from my_claude_code.application.routing import ModelRouter
+from my_claude_code.config.model_overrides import (
+    REASONING_PREFERENCE_OVERRIDE,
+    ModelParameterOverrides,
+)
 from my_claude_code.config.provider_registry import (
     get_provider_registry,
     reset_provider_registry,
 )
 from my_claude_code.config.reasoning import ReasoningPreference
+from my_claude_code.config.settings import Settings
 from my_claude_code.core.anthropic.models import MessagesRequest
 from my_claude_code.core.model_ids import ResolutionTier
 from my_claude_code.core.reasoning import (
     ReasoningAdaptationKind,
+    ReasoningDialect,
     ReasoningEffort,
     ReasoningPolicy,
+    narrow_dialect_by_rejections,
 )
 from my_claude_code.core.wire_capture import set_reasoning_suppressed
 from my_claude_code.providers.anthropic_messages.request import (
@@ -446,4 +455,264 @@ async def test_wire_matrix_mock_transport_chat_and_cloudflare_and_oauth(
     assert after_live["reasoning"]["can_reason"]["source"] == "openrouter_live"
     assert (
         after_live["reasoning"]["can_reason"]["also_stated"]["source"] == LITELLM_SOURCE
+    )
+
+
+def _pkg2c_settings(
+    primary: str,
+    *,
+    reasoning_opus: ReasoningPreference = ReasoningPreference.CLIENT,
+    fallbacks: str = "",
+) -> Settings:
+    settings = Settings()
+    settings.model = primary
+    settings.model_opus = primary
+    settings.model_opus_fallbacks = fallbacks
+    settings.reasoning_policy = ReasoningPreference.CLIENT
+    settings.reasoning_opus = reasoning_opus
+    return settings
+
+
+def _pkg2c_overrides(
+    *,
+    providers: dict[str, dict[str, Any]] | None = None,
+    models: dict[str, dict[str, Any]] | None = None,
+) -> ModelParameterOverrides:
+    return ModelParameterOverrides.from_document(
+        {"providers": providers or {}, "models": models or {}}
+    )
+
+
+def test_pkg2c_router_precedence_and_wire_matrix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("MCC_CONFIG_DIR", str(tmp_path / ".mcc"))
+    reset_provider_registry()
+    reg = get_provider_registry()
+    entry = reg.add(
+        display_name="PKG2c Custom",
+        base_url="https://pkg2c.example/v1",
+        api_keys=("sk-fake-pkg2c",),
+    )
+    provider_id = entry.provider_id
+    model_ref = f"{provider_id}/vendor/reasoning-m"
+    fallback_ref = f"{provider_id}/vendor/reasoning-fb"
+    cannot_reason = ModelReasoningCapability(can_reason=False)
+    no_control = ModelReasoningCapability(
+        can_reason=True,
+        supports_effort_control=False,
+        supports_toggle_control=False,
+        supports_budget_control=False,
+    )
+    narrow_cap = ModelReasoningCapability(
+        can_reason=True,
+        supports_effort_control=True,
+        supported_efforts=frozenset({ReasoningEffort.LOW, ReasoningEffort.MEDIUM}),
+    )
+    generic_dialect = GENERIC_OPENAI_PROFILE.reasoning.dialect
+    wider_profile = profile_with_learned_dialect(
+        GENERIC_OPENAI_PROFILE, ("low", "medium", "high", "xhigh", "max")
+    )
+    responses_dialect = ReasoningDialect(
+        effort_values=frozenset(ReasoningEffort),
+        effort_field="reasoning.effort",
+    )
+    client_low = MessagesRequest.model_validate(
+        {
+            "model": "claude-opus-4",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"effort": "low"},
+        }
+    )
+
+    # 1. model_override=max beats provider=low, env=medium, client=low even when can_reason=False.
+    r_model = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.MEDIUM),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+        model_preferences=lambda: _pkg2c_overrides(
+            providers={provider_id: {REASONING_PREFERENCE_OVERRIDE: "low"}},
+            models={model_ref: {REASONING_PREFERENCE_OVERRIDE: "max"}},
+        ),
+    ).resolve_messages_request(client_low)
+    assert r_model.preference_sources == ((REASONING_PREFERENCE_OVERRIDE, "model"),)
+    assert r_model.requested_reasoning == ReasoningPolicy.on(effort=ReasoningEffort.MAX)
+    assert r_model.reasoning == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert r_model.reasoning_adaptation.kind is ReasoningAdaptationKind.CLAMPED
+    chat_model = build_openai_chat_request_body(
+        r_model.request,
+        reasoning=r_model.reasoning,
+        policy=GENERIC_OPENAI_PROFILE.request_policy,
+        postprocessors=GENERIC_OPENAI_PROFILE.request_postprocessors,
+        provider_id=provider_id,
+    )
+    assert chat_model["reasoning_effort"] == "high"
+
+    # 2. model_override=inherit defers to env=high (ENV_OVERRIDE) even when can_reason=False.
+    r_inherit = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.HIGH),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+        model_preferences=lambda: _pkg2c_overrides(
+            providers={provider_id: {REASONING_PREFERENCE_OVERRIDE: "low"}},
+            models={model_ref: {REASONING_PREFERENCE_OVERRIDE: "inherit"}},
+        ),
+    ).resolve_messages_request(client_low)
+    assert r_inherit.preference_sources == ()
+    assert r_inherit.reasoning == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+
+    # 3. model_override=client takes client's low (NOT forced -> suppressed when can_reason=False).
+    r_client_sup = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.MAX),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+        model_preferences=lambda: _pkg2c_overrides(
+            models={model_ref: {REASONING_PREFERENCE_OVERRIDE: "client"}},
+        ),
+    ).resolve_messages_request(client_low)
+    assert r_client_sup.preference_sources == (
+        (REASONING_PREFERENCE_OVERRIDE, "model"),
+    )
+    assert r_client_sup.requested_reasoning.effort is ReasoningEffort.LOW
+    assert r_client_sup.reasoning == ReasoningPolicy.provider_default()
+    assert r_client_sup.reasoning_adaptation.kind is ReasoningAdaptationKind.SUPPRESSED
+
+    # 4. provider_override=high beats env=low & client=low even when reasoning_options=[].
+    r_prov = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.LOW),
+        reasoning_capability_lookup=lambda _p, _m: no_control,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+        model_preferences=lambda: _pkg2c_overrides(
+            providers={provider_id: {REASONING_PREFERENCE_OVERRIDE: "high"}},
+        ),
+    ).resolve_messages_request(client_low)
+    assert r_prov.preference_sources == ((REASONING_PREFERENCE_OVERRIDE, "provider"),)
+    assert r_prov.reasoning == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+
+    # 5. env=max beats client=low even when can_reason=False; Chat clamps to high, Responses emits max.
+    r_env_chat = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.MAX),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+    ).resolve_messages_request(client_low)
+    assert r_env_chat.reasoning == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+
+    r_env_resp = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.MAX),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: responses_dialect,
+    ).resolve_messages_request(client_low)
+    resp_body = build_responses_request_body(
+        r_env_resp.request, reasoning=r_env_resp.reasoning
+    )
+    assert resp_body["reasoning"] == {"effort": "max", "summary": "auto"}
+
+    # 6. env=client passes client's low through, still suppressed on can_reason=False.
+    r_env_client = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.CLIENT),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+    ).resolve_messages_request(client_low)
+    assert r_env_client.reasoning == ReasoningPolicy.provider_default()
+    assert r_env_client.reasoning_adaptation.kind is ReasoningAdaptationKind.SUPPRESSED
+
+    # 7. Wider configured reasoning_effort_enum sends literal xhigh/max unmodified despite narrow/false catalog.
+    for word in ("xhigh", "max"):
+        r_wide = ModelRouter(
+            _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.CLIENT),
+            reasoning_capability_lookup=lambda _p, _m: narrow_cap,
+            reasoning_dialect_lookup=lambda _p, _m: wider_profile.reasoning.dialect,
+            model_preferences=lambda w=word: _pkg2c_overrides(
+                models={model_ref: {REASONING_PREFERENCE_OVERRIDE: w}},
+            ),
+        ).resolve_messages_request(client_low)
+        wide_body = build_openai_chat_request_body(
+            r_wide.request,
+            reasoning=r_wide.reasoning,
+            policy=wider_profile.request_policy,
+            postprocessors=wider_profile.request_postprocessors,
+            provider_id=provider_id,
+        )
+        assert wide_body["reasoning_effort"] == word
+        assert r_wide.reasoning_adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+
+    # 8. model_override=off stays OFF even when can_reason=True.
+    r_off = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.MAX),
+        reasoning_capability_lookup=lambda _p, _m: narrow_cap,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+        model_preferences=lambda: _pkg2c_overrides(
+            models={model_ref: {REASONING_PREFERENCE_OVERRIDE: "off"}},
+        ),
+    ).resolve_messages_request(client_low)
+    assert r_off.reasoning == ReasoningPolicy.off()
+    assert r_off.reasoning_adaptation.kind is ReasoningAdaptationKind.UNCHANGED
+
+    # 9. Unparsable override word falls back to env=high (still ENV_OVERRIDE).
+    r_bad = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.HIGH),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+        model_preferences=lambda: _pkg2c_overrides(
+            models={model_ref: {REASONING_PREFERENCE_OVERRIDE: "not_a_real_level"}},
+        ),
+    ).resolve_messages_request(client_low)
+    assert r_bad.preference_sources == ()
+    assert r_bad.reasoning == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+
+    # 10. Verified LEARNED fieldless refusal still wins over model_override=max.
+    learned_refused = narrow_dialect_by_rejections(
+        generic_dialect, {"reasoning_effort": "400 unknown parameter"}
+    )
+    r_refused = ModelRouter(
+        _pkg2c_settings(model_ref, reasoning_opus=ReasoningPreference.CLIENT),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: learned_refused,
+        model_preferences=lambda: _pkg2c_overrides(
+            models={model_ref: {REASONING_PREFERENCE_OVERRIDE: "max"}},
+        ),
+    ).resolve_messages_request(client_low)
+    assert r_refused.reasoning == ReasoningPolicy.provider_default()
+    assert r_refused.reasoning_adaptation.kind is ReasoningAdaptationKind.NOTHING_SENT
+    refused_body = build_openai_chat_request_body(
+        r_refused.request,
+        reasoning=r_refused.reasoning,
+        policy=GENERIC_OPENAI_PROFILE.request_policy,
+        postprocessors=GENERIC_OPENAI_PROFILE.request_postprocessors,
+        provider_id=provider_id,
+    )
+    assert "reasoning_effort" not in refused_body
+    set_reasoning_suppressed(True)
+    try:
+        resp_refused = build_responses_request_body(
+            r_refused.request, reasoning=r_refused.reasoning
+        )
+    finally:
+        set_reasoning_suppressed(False)
+    assert "reasoning" not in resp_refused
+
+    # 11. Fallback chain rungs resolve provenance independently per rung.
+    plan = ModelRouter(
+        _pkg2c_settings(
+            model_ref,
+            reasoning_opus=ReasoningPreference.LOW,
+            fallbacks=fallback_ref,
+        ),
+        reasoning_capability_lookup=lambda _p, _m: cannot_reason,
+        reasoning_dialect_lookup=lambda _p, _m: generic_dialect,
+        model_preferences=lambda: _pkg2c_overrides(
+            models={
+                model_ref: {REASONING_PREFERENCE_OVERRIDE: "max"},
+                fallback_ref: {REASONING_PREFERENCE_OVERRIDE: "client"},
+            }
+        ),
+    ).resolve_messages_plan(client_low)
+    assert plan.attempts[0].reasoning == ReasoningPolicy.on(effort=ReasoningEffort.HIGH)
+    assert plan.attempts[0].reasoning_adaptation.kind is ReasoningAdaptationKind.CLAMPED
+    assert plan.attempts[1].reasoning == ReasoningPolicy.provider_default()
+    assert (
+        plan.attempts[1].reasoning_adaptation.kind is ReasoningAdaptationKind.SUPPRESSED
     )

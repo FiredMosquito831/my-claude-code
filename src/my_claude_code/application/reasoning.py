@@ -11,6 +11,7 @@ from my_claude_code.core.reasoning import (
     ReasoningControl,
     ReasoningEffort,
     ReasoningPolicy,
+    ReasoningPolicyOrigin,
 )
 
 
@@ -29,6 +30,35 @@ def resolve_reasoning_policy(
     if preference is not ReasoningPreference.CLIENT:
         return ReasoningPolicy.on(effort=ReasoningEffort(preference.value))
     return client_reasoning_policy(request)
+
+
+def reasoning_policy_origin(
+    preference: ReasoningPreference,
+    policy: ReasoningPolicy,
+    *,
+    override_scope: str | None = None,
+) -> ReasoningPolicyOrigin:
+    """Return side-car provenance for one resolved reasoning policy.
+
+    Preserves the full precedence chain:
+    model override -> provider override -> env (Model Config) -> client -> default.
+
+    An override explicitly set to ``"client"`` (``ReasoningPreference.CLIENT``)
+    still originates from the client request (or provider default when the
+    client sent no reasoning ask), never as an operator-forced effort.
+    """
+
+    if preference is ReasoningPreference.INHERIT:
+        raise ValueError("Reasoning preference must be resolved before application.")
+    if preference is ReasoningPreference.CLIENT:
+        if policy.requests_reasoning or policy.control is ReasoningControl.OFF:
+            return ReasoningPolicyOrigin.CLIENT_REQUEST
+        return ReasoningPolicyOrigin.PROVIDER_DEFAULT
+    if override_scope == "model":
+        return ReasoningPolicyOrigin.MODEL_OVERRIDE
+    if override_scope == "provider":
+        return ReasoningPolicyOrigin.PROVIDER_OVERRIDE
+    return ReasoningPolicyOrigin.ENV_OVERRIDE
 
 
 def client_reasoning_policy(request: MessagesRequest) -> ReasoningPolicy:
