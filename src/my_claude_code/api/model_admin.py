@@ -3991,7 +3991,9 @@ def _model_entry(
     # The capability record before either catalogue rung is placed: exactly
     # what ``capability_payload`` returns with no live list (the 7.85.0 display
     # rows are placed last, below, after OpenRouter's live list).
-    row_learned = () if learned is None else facts_for_row(learned, provider_id, model_id)
+    row_learned = (
+        () if learned is None else facts_for_row(learned, provider_id, model_id)
+    )
     capabilities = _capability_payload(
         provider_id,
         model_id,

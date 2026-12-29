@@ -65,6 +65,7 @@ from my_claude_code.core.wire_capture import (
 )
 from my_claude_code.providers.base import BaseProvider
 from my_claude_code.providers.model_listing import set_declared_endpoints_snapshot
+from my_claude_code.providers.recovery import learned_fact_store
 from my_claude_code.providers.runtime import ProviderRuntime
 from my_claude_code.providers.runtime.discovery import (
     FetchedModelLists,
@@ -72,7 +73,6 @@ from my_claude_code.providers.runtime.discovery import (
     model_cache_provider_ids_for_settings,
     model_list_provider_ids_for_settings,
 )
-from my_claude_code.providers.recovery import learned_fact_store
 from my_claude_code.providers.runtime.litellm_prices import (
     litellm_cache_path,
     litellm_model_catalogue,

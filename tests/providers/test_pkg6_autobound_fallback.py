@@ -104,7 +104,9 @@ def test_auto_bound_custom_unlisted_models_fall_back_to_ref_and_vote(
     )
     assert cap_or is not None and cap_or.can_reason is False
     assert tiers_or["can_reason"] is ResolutionTier.OPENROUTER_EXACT
-    assert models_dev.model_output_limit_tiered(auto.provider_id, "gpt-4o", md_path) == (
+    assert models_dev.model_output_limit_tiered(
+        auto.provider_id, "gpt-4o", md_path
+    ) == (
         16384,
         ResolutionTier.OPENROUTER_EXACT,
     )

@@ -712,7 +712,9 @@ def _provider_bucket_binding(
     if not provider_id or not provider_id.startswith(CUSTOM_PROVIDER_ID_PREFIX):
         return None, False
     cache_path = path if path is not None else models_dev_cache_path()
-    return _provider_bucket_binding_at(provider_id, cache_path, _cache_mtime(cache_path))
+    return _provider_bucket_binding_at(
+        provider_id, cache_path, _cache_mtime(cache_path)
+    )
 
 
 def _provider_bucket_alias(provider_id: str, path: Path | None = None) -> str | None:
@@ -3348,9 +3350,7 @@ def model_output_limit_tiered(
         return None, None
     reference = _reference_bucket(limit_index, provider_id)
     found = (
-        None
-        if reference is None
-        else _lookup_in_reference_bucket(reference, model_id)
+        None if reference is None else _lookup_in_reference_bucket(reference, model_id)
     )
     if found is not None and found[0] is not None:
         return found
@@ -4069,9 +4069,7 @@ def _resolve_model_field_tiered[T: Hashable](
         return None, None
     reference = _reference_bucket(field_index, provider_id)
     found = (
-        None
-        if reference is None
-        else _lookup_in_reference_bucket(reference, model_id)
+        None if reference is None else _lookup_in_reference_bucket(reference, model_id)
     )
     if found is not None:
         return found

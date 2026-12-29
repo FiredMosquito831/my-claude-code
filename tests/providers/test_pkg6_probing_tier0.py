@@ -140,7 +140,9 @@ async def test_probe_persists_fact_effort_enum_and_replays_after_reload(
         ) == ("none", "low", "medium", "high", "max")
 
         # Forget removes it from live memory immediately.
-        assert reloaded.forget(entry.provider_id, "agnes-3.0-flash", FACT_EFFORT_ENUM) == 1
+        assert (
+            reloaded.forget(entry.provider_id, "agnes-3.0-flash", FACT_EFFORT_ENUM) == 1
+        )
         assert (
             reloaded.memory_for(entry.provider_id).effort_enum_for("agnes-3.0-flash")
             is None

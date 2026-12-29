@@ -62,7 +62,9 @@ def test_can_reason_false_contradicted_by_openrouter_turns_none_keeping_bucket_f
         8192,
         ResolutionTier.MODELS_DEV_BUCKET_EXACT,
     )
-    assert models_dev.model_context_length_tiered("302ai", "deepseek-v3.2", md_path) == (
+    assert models_dev.model_context_length_tiered(
+        "302ai", "deepseek-v3.2", md_path
+    ) == (
         128000,
         ResolutionTier.MODELS_DEV_BUCKET_EXACT,
     )
@@ -281,7 +283,10 @@ def test_uncontradicted_negatives_stay_unchanged(tmp_path: Path) -> None:
     assert cap_toggle is not None
     assert cap_toggle.supports_effort_control is False
     assert cap_toggle.supports_toggle_control is True
-    assert tiers_toggle["supports_effort_control"] is ResolutionTier.MODELS_DEV_BUCKET_EXACT
+    assert (
+        tiers_toggle["supports_effort_control"]
+        is ResolutionTier.MODELS_DEV_BUCKET_EXACT
+    )
 
     cap_empty, tiers_empty = models_dev.model_reasoning_capability_tiered(
         "agnes", "agnes-empty-opts", md_path
@@ -290,4 +295,6 @@ def test_uncontradicted_negatives_stay_unchanged(tmp_path: Path) -> None:
     assert cap_empty.supports_effort_control is False
     assert cap_empty.supports_toggle_control is False
     assert cap_empty.supports_budget_control is False
-    assert tiers_empty["supports_effort_control"] is ResolutionTier.MODELS_DEV_BUCKET_EXACT
+    assert (
+        tiers_empty["supports_effort_control"] is ResolutionTier.MODELS_DEV_BUCKET_EXACT
+    )
