@@ -317,9 +317,7 @@ def test_r09_catalog_directory_snapshot_caches_and_invalidates(
         return real_ll(*args, **kwargs)
 
     monkeypatch.setattr(models_dev, "list_models_dev_catalog_providers", _counting_md)
-    monkeypatch.setattr(
-        litellm_prices, "list_litellm_catalog_providers", _counting_ll
-    )
+    monkeypatch.setattr(litellm_prices, "list_litellm_catalog_providers", _counting_ll)
 
     first = discovery.catalog_directory_snapshot(
         models_dev_path=md_path, litellm_path=ll_path, today=date(2026, 12, 29)
@@ -397,7 +395,10 @@ def test_na5_config_bootstrap_serves_all_discovery_modes_without_js_literal(
     ).read_text(encoding="utf-8")
     assert '"hybrid"' not in admin_js
     assert "'hybrid'" not in admin_js
-    assert "state.catalogDirectoryDiscoveryModes = config.available_discovery_modes;" in admin_js
+    assert (
+        "state.catalogDirectoryDiscoveryModes = config.available_discovery_modes;"
+        in admin_js
+    )
 
 
 def test_r09_prefill_defaults_to_live_listing_and_load_uses_abort_controller() -> None:
@@ -504,7 +505,9 @@ const renderCatalogDirectoryRows = (p) => {{ rendered = p; }};
   }}));
 }})();
 """
-    proc = subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
+    proc = subprocess.run(
+        [node, "-e", script], check=True, capture_output=True, text=True
+    )
     out = json.loads(proc.stdout)
     assert out["withUrl"]["discovery_mode"] == "live_listing"
     assert out["withUrl"]["models_dev_bucket"] == "fireworks"
@@ -514,5 +517,3 @@ const renderCatalogDirectoryRows = (p) => {{ rendered = p; }};
     assert out["secondAbortedBefore"] is False
     assert "Could not load" not in out["statusAfterAbort"]
     assert out["modeCount"] == 5
-
-

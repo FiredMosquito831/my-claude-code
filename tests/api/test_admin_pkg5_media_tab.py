@@ -19,7 +19,9 @@ from tests.api.support import create_test_app
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ADMIN_JS = REPO_ROOT / "src" / "my_claude_code" / "api" / "admin_static" / "admin.js"
-ADMIN_HTML = REPO_ROOT / "src" / "my_claude_code" / "api" / "admin_static" / "index.html"
+ADMIN_HTML = (
+    REPO_ROOT / "src" / "my_claude_code" / "api" / "admin_static" / "index.html"
+)
 ADMIN_CSS = REPO_ROOT / "src" / "my_claude_code" / "api" / "admin_static" / "admin.css"
 
 
@@ -142,7 +144,9 @@ process.stdout.write(JSON.stringify({{
   badDur,
 }}));
 """
-    proc = subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
+    proc = subprocess.run(
+        [node, "-e", script], check=True, capture_output=True, text=True
+    )
     out = json.loads(proc.stdout)
     assert set(out["keys"]) == CAPABILITY_OVERRIDE_KEYS
     assert len(out["keys"]) == 14
@@ -256,7 +260,9 @@ process.stdout.write(JSON.stringify({{
   bySearch: mediaFilterRows(rows, {{ query: "veo-3" }}).map((r) => r.model_ref),
 }}));
 """
-    proc = subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
+    proc = subprocess.run(
+        [node, "-e", script], check=True, capture_output=True, text=True
+    )
     out = json.loads(proc.stdout)
     assert len(out["byMod"]["all"]) == 7
     assert out["byMod"]["image"] == ["together/flux:free"]
