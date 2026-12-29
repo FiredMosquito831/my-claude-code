@@ -381,9 +381,10 @@ export function prepareDesignShellScenario({ window, ROUTES, staticDir }) {
       input2.value = "diagnostics";
       input2.dispatchEvent(new window.Event("input", { bubbles: true }));
       await wait(40);
-      sectionItem = Array.from(palette2.querySelectorAll("li[role='option']")).find((node) =>
-        flat(node.querySelector("span")).toLowerCase().includes("diagnostics"),
-      );
+      sectionItem = Array.from(palette2.querySelectorAll("li[role='option']")).find((node) => {
+        const label = flat(node.querySelector("span")).toLowerCase();
+        return label.includes("diagnostics") && flat(node).toLowerCase().includes("limits");
+      });
     }
     out.paletteSection = { found: Boolean(sectionItem) };
     if (sectionItem) {
