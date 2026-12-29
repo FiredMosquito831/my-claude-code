@@ -219,9 +219,11 @@ class MediaCapture:
         headers: Mapping[str, str] | None,
         protocol: str = MEDIA_PROTOCOL_OPENAI,
         client_gone: Callable[[], Awaitable[bool]] | None = None,
+        parent_request_id: str | None = None,
     ) -> None:
         self._store = store_from_settings(settings)
         self._protocol = protocol
+        self._parent_request_id = parent_request_id
         # 7.95.0: asked once, by ``finish_answered``, whether the client is
         # still there to receive a buffered answer (the request's own
         # ``is_disconnected``).
@@ -457,6 +459,9 @@ class MediaCapture:
             if key not in {"prompt", "input", "stream"}
         }
         media: dict[str, Any] = {"operation": self._request.operation}
+        if self._parent_request_id is not None:
+            media["parent_request_id"] = self._parent_request_id
+            media["origin"] = self._protocol
         if self._request.uploads:
             media["uploads"] = [
                 {
