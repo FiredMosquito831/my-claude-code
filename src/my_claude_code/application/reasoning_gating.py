@@ -132,13 +132,12 @@ def adapt_reasoning_policy(
         return policy, _UNCHANGED
     forced = _is_operator_forced(origin)
     if capability is not None and capability.can_reason is False:
-        if not forced:
+        if not (forced and policy.requests_reasoning):
             return _suppress(policy, model_ref)
-        if policy.requests_reasoning:
-            logger.warning(
-                f"OPERATOR REASONING OVERRIDE: sending requested reasoning for"
-                f" '{model_ref}' despite catalog claiming can_reason=False"
-            )
+        logger.warning(
+            f"OPERATOR REASONING OVERRIDE: sending requested reasoning for"
+            f" '{model_ref}' despite catalog claiming can_reason=False"
+        )
     if not policy.requests_reasoning:
         # Nothing was asked for; there is nothing to clamp, and inventing a
         # request here would send reasoning nobody wanted.
