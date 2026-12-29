@@ -66,6 +66,7 @@ DriverEncoding = Literal["json", "multipart"]
 InputMediaTransport = Literal[
     "multipart", "data_uri", "raw_b64", "file_id", "signed_url"
 ]
+ProgressUnit = Literal["percent", "fraction"]
 
 _ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 
@@ -112,6 +113,9 @@ class MediaDriverSpec:
     max_redirect_hops: int = 2
     supports_poll_url: bool = False
     allowed_poll_host_suffixes: tuple[str, ...] = ()
+    progress_unit: ProgressUnit = "percent"
+    error_requires_failure: bool = False
+    error_code_path: str | None = None
 
 
 MEDIA_DRIVERS: Mapping[str, MediaDriverSpec] = MappingProxyType(
@@ -563,6 +567,7 @@ MEDIA_DRIVERS: Mapping[str, MediaDriverSpec] = MappingProxyType(
             max_redirect_hops=2,
             supports_poll_url=True,
             allowed_poll_host_suffixes=("runwayml.com",),
+            progress_unit="fraction",
         ),
         MEDIA_SHAPE_KLING_TASKS: MediaDriverSpec(
             driver_id=MEDIA_SHAPE_KLING_TASKS,
@@ -584,6 +589,7 @@ MEDIA_DRIVERS: Mapping[str, MediaDriverSpec] = MappingProxyType(
             ),
             status_map=(
                 ("submitted", "queued"),
+                ("pending", "queued"),
                 ("processing", "in_progress"),
                 ("succeed", "completed"),
                 ("failed", "failed"),
@@ -592,6 +598,8 @@ MEDIA_DRIVERS: Mapping[str, MediaDriverSpec] = MappingProxyType(
             max_redirect_hops=2,
             supports_poll_url=True,
             allowed_poll_host_suffixes=("klingai.com",),
+            error_requires_failure=True,
+            error_code_path="code",
         ),
         MEDIA_SHAPE_LUMA_GENERATIONS: MediaDriverSpec(
             driver_id=MEDIA_SHAPE_LUMA_GENERATIONS,
@@ -650,6 +658,8 @@ MEDIA_DRIVERS: Mapping[str, MediaDriverSpec] = MappingProxyType(
             max_redirect_hops=2,
             supports_poll_url=True,
             allowed_poll_host_suffixes=("minimax.chat", "minimax.io"),
+            error_requires_failure=True,
+            error_code_path="base_resp.status_code",
         ),
         MEDIA_SHAPE_ELEVENLABS_AUDIO: MediaDriverSpec(
             driver_id=MEDIA_SHAPE_ELEVENLABS_AUDIO,

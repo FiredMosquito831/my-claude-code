@@ -499,9 +499,23 @@ def parse_driver_job(
         None if base is None else base.content_url
     )
 
+    should_extract_error = True
+    if driver_spec.error_requires_failure:
+        code_val = (
+            extract_dotted_path(payload, driver_spec.error_code_path)
+            if driver_spec.error_code_path
+            else None
+        )
+        nonzero_code = (
+            isinstance(code_val, int | float)
+            and not isinstance(code_val, bool)
+            and code_val != 0
+        )
+        should_extract_error = status == "failed" or nonzero_code
+
     raw_error = (
         extract_dotted_path(payload, selectors["error"])
-        if "error" in selectors
+        if should_extract_error and "error" in selectors
         else None
     )
     error_message: str | None = None if base is None else base.error_message
@@ -517,7 +531,9 @@ def parse_driver_job(
         raw_prog = extract_dotted_path(payload, selectors["progress"])
         if isinstance(raw_prog, int | float) and not isinstance(raw_prog, bool):
             scaled = (
-                int(raw_prog * 100) if 0.0 < float(raw_prog) <= 1.0 else int(raw_prog)
+                round(float(raw_prog) * 100)
+                if driver_spec.progress_unit == "fraction"
+                else int(raw_prog)
             )
             progress = max(0, min(100, scaled))
     if status == "completed":
