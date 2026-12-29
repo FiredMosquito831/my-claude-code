@@ -111,9 +111,10 @@ def test_na4_hybrid_precomputes_catalog_rows_outside_cache_phase() -> None:
     class _FakeProvider:
         pass
 
-    disc = discovery.ProviderModelDiscovery(
-        settings, lambda _pid: _FakeProvider(), cache
-    )
+    def _resolve(_pid: str) -> Any:
+        return _FakeProvider()
+
+    disc = discovery.ProviderModelDiscovery(settings, _resolve, cache)
 
     async def _run() -> None:
         with (

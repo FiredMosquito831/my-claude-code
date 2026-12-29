@@ -32,6 +32,8 @@ from my_claude_code.application.model_metadata import (
     ProviderModelDeclaration,
     ProviderModelInfo,
 )
+from my_claude_code.application.routing import ResolvedModel
+from my_claude_code.config.reasoning import ReasoningPreference
 from my_claude_code.config.settings import Settings
 from my_claude_code.core.model_ids import ResolutionTier
 from my_claude_code.core.openai_chat_completions import OpenAIChatCompletionRequest
@@ -343,15 +345,13 @@ def test_nb10d_fallback_asr_and_ocr_log_attributable_child_rows(
                         model="whisper-1",
                         body={},
                     ),
-                    resolved=type(
-                        "Res",
-                        (),
-                        {
-                            "provider_id": "openai",
-                            "provider_model": "whisper-1",
-                            "provider_model_ref": "openai/whisper-1",
-                        },
-                    )(),
+                    resolved=ResolvedModel(
+                        original_model="openai/whisper-1",
+                        provider_id="openai",
+                        provider_model="whisper-1",
+                        provider_model_ref="openai/whisper-1",
+                        reasoning_preference=ReasoningPreference.INHERIT,
+                    ),
                 ),
                 request_id=request_id,
             ):
