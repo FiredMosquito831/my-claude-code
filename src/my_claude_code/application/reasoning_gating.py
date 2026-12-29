@@ -44,6 +44,7 @@ from my_claude_code.core.reasoning import (
     ReasoningAdaptationKind,
     ReasoningControl,
     ReasoningDialect,
+    ReasoningDialectOrigin,
     ReasoningEffort,
     ReasoningPolicy,
     combine_reasoning_adaptations,
@@ -676,6 +677,23 @@ def _adapt_effort(
             f"REASONING LEVEL DROPPED: '{model_ref}' has an on/off switch only"
             f" and this host has no on/off field; sending no reasoning"
             f" instruction -- the model's own default applies -- instead of"
+            f" effort '{effort.value}'"
+        )
+        logger.warning(message)
+        return ReasoningPolicy.provider_default(), ReasoningAdaptation(
+            ReasoningAdaptationKind.NOTHING_SENT, message
+        )
+
+    if dialect is not None and dialect.origin is ReasoningDialectOrigin.LEARNED:
+        # The host itself refused every reasoning channel this model could use
+        # (a 400/422 narrowed the dialect to LEARNED with no effort, budget, or
+        # toggle field left). Returning ``policy, _UNCHANGED`` here would make
+        # encoders that ignore the narrowed dialect re-send the refused field
+        # on every request.
+        message = (
+            f"REASONING DROPPED: the host for '{model_ref}' previously refused"
+            f" its reasoning fields; sending no reasoning instruction"
+            f" -- the model's own default applies -- instead of"
             f" effort '{effort.value}'"
         )
         logger.warning(message)
