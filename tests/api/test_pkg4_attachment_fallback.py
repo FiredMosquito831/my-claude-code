@@ -402,7 +402,11 @@ def test_nb10d_fallback_asr_and_ocr_log_attributable_child_rows(
 
 
 def test_nb10e_strict_base64_rejects_garbage_allows_mime_wrapping() -> None:
-    # Malformed non-base64 chars rejected under validate=True
+    # Malformed non-base64 chars embedded inside valid-length base64 MUST be
+    # rejected under validate=True (validate=False silently strips punctuation
+    # and returns b"abcdef"!).
+    assert _decode_b64("YWJj$ZGVm") is None
+    assert _decode_b64("YWJj!ZGVm") is None
     assert _decode_b64("YWJj$GVm") is None
     assert _decode_b64("ab!c") is None
     assert _decode_b64("!!!@@@###===") is None
