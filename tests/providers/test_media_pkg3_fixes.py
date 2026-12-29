@@ -468,3 +468,98 @@ def test_nb11g_token_cost_prices_image_tokens_when_text_totals_are_zero() -> Non
         output_audio_tokens=200,
     )
     assert token_cost(usage_audio, card_audio) == 200 * 3e-5
+
+
+# ---------------------------------------------------------------- Commit 5: N-B12a, N-B12b, N-B12c
+
+
+def test_nb12a_single_openrouter_images_body_definition() -> None:
+    """N-B12a: adapters.py defines _openrouter_images_body exactly once."""
+
+    import ast
+    from pathlib import Path
+
+    from my_claude_code.providers.media import adapters
+
+    tree = ast.parse(
+        Path(adapters.__file__).read_text(encoding="utf-8"),
+        filename=adapters.__file__,
+    )
+    defs = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_openrouter_images_body"
+    ]
+    assert len(defs) == 1
+
+
+def test_nb12b_honest_not_forwarded_for_sfx_and_minimax_music() -> None:
+    """N-B12b: unserialized fields must appear in not_forwarded, not silently dropped."""
+
+    from my_claude_code.providers.media.adapters import (
+        _elevenlabs_sfx_body,
+        _minimax_music_body,
+    )
+
+    sfx_attempt = MediaAttempt(
+        request=MediaRequest(
+            operation="sfx_generate",
+            rail=MediaRail.AUDIO_GEN,
+            model="elevenlabs/sound",
+            body={
+                "prompt": "thunder",
+                "duration_seconds": 3,
+                "output_format": "wav",
+            },
+        ),
+        resolved=_resolved("elevenlabs", "sound"),
+    )
+    sfx_body = _elevenlabs_sfx_body(sfx_attempt)
+    assert sfx_body.json is not None
+    assert "output_format" not in sfx_body.json
+    assert "output_format" in sfx_body.not_forwarded
+    assert "duration_seconds" not in sfx_body.not_forwarded
+
+    mm_attempt = MediaAttempt(
+        request=MediaRequest(
+            operation="music_generate",
+            rail=MediaRail.AUDIO_GEN,
+            model="minimax/music-01",
+            body={
+                "prompt": "ambient piano",
+                "duration_seconds": 30,
+                "output_format": "mp3",
+            },
+        ),
+        resolved=_resolved("minimax", "music-01"),
+    )
+    mm_body = _minimax_music_body(mm_attempt)
+    assert mm_body.json is not None
+    assert "duration_seconds" not in mm_body.json
+    assert "duration_seconds" in mm_body.not_forwarded
+    assert "output_format" not in mm_body.not_forwarded
+
+
+def test_nb12c_parse_audio_gen_answer_respects_allow_hex_flag() -> None:
+    """N-B12c: nested data.audio must honor caller's allow_hex flag."""
+
+    from my_claude_code.core.audio_gen_media import (
+        AudioGenAnswerError,
+        parse_audio_gen_answer,
+    )
+
+    # 25 bytes -> 50 hex chars (not divisible by 4, so base64 rejects it and only hex matches).
+    hex_payload = (b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\x01" * 15).hex()
+    body = json.dumps({"data": {"audio": hex_payload}}).encode()
+
+    # Non-hex caller (allow_hex=False) must reject hex payload.
+    try:
+        parse_audio_gen_answer(body, "application/json", allow_hex=False)
+        raise AssertionError("expected AudioGenAnswerError with allow_hex=False")
+    except AudioGenAnswerError:
+        pass
+
+    # Explicit hex driver (e.g. minimax_music, allow_hex=True) still accepts it.
+    parsed = parse_audio_gen_answer(body, "application/json", allow_hex=True)
+    assert parsed.audio_bytes is not None
+    assert parsed.audio_bytes.startswith(b"ID3")

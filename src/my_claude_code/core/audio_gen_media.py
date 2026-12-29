@@ -304,7 +304,7 @@ def parse_audio_gen_answer(
             )
         if isinstance(nested_audio, str):
             decoded = _decode_b64_or_hex(
-                nested_audio, allow_hex=True, mime_hint=mime_hint
+                nested_audio, allow_hex=allow_hex, mime_hint=mime_hint
             )
             if decoded is not None:
                 raw_bytes, mime = decoded
