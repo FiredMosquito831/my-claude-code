@@ -234,7 +234,7 @@ def test_the_latency_cache_key_shape_changed_so_stored_answers_do_not_survive(
         key = latency_by_model_cache_key(store, since=None)
     finally:
         store.close()
-    assert key.endswith("|shape=v3-generation-rate")
+    assert key.endswith("|shape=v4-histogram-rollups")
     assert key.split("|")[1] == "since="
 
 

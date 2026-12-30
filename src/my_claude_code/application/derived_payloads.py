@@ -58,6 +58,11 @@ DERIVED_CACHE_SUBDIR = "derived"
 #: invalidation are unaffected.
 ANALYTICS_MAX_AGE_SECONDS = 900.0
 
+#: PR-IO-2 (6A): max auto-refresh age for Class 1 rollup-backed panels
+#: (< 5 MB / < 50 ms per refresh). Raw-scan fallbacks stay at
+#: ``ANALYTICS_MAX_AGE_SECONDS`` (900 s).
+REQUESTS_ROLLUP_MAX_AGE_SECONDS = 60.0
+
 #: The most filter combinations the in-memory answers keep. The same bound the
 #: store's own five-second cache uses, for the same reason: a reader trying
 #: filters must not grow a dictionary for the life of the process.
@@ -823,12 +828,9 @@ def latency_by_model_cache_key_from_mark(mark: str, *, since: float | None) -> s
     """
 
     window = "" if since is None else str(int(since))
-    # v3-generation-rate (7.122.2): every row gained ``gen_rate``,
-    # ``gen_measured``, ``gen_clock_measured``, ``throughput`` and
-    # ``throughput_measured``, and the retired ``tok/s`` column went. A stored
-    # v2 document would render a panel with no rates at all until new traffic
-    # arrived, so the token moves with the shape.
-    return "|".join([mark, f"since={window}", "shape=v3-generation-rate"])
+    # v4-histogram-rollups (PR-IO-2, v8.114.0): ``p50_source`` gained
+    # ``"histogram"`` when served from ``request_attempt_ttft_hist``.
+    return "|".join([mark, f"since={window}", "shape=v4-histogram-rollups"])
 
 
 def latency_by_model_cache_key(store: RequestLogStore, *, since: float | None) -> str:

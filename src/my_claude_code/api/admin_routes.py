@@ -84,6 +84,7 @@ from my_claude_code.application.derived_payloads import (
     ANALYTICS_MAX_AGE_SECONDS,
     LATENCY_ALL_TIME_ENTRY,
     LATENCY_DEFAULT_ENTRY,
+    REQUESTS_ROLLUP_MAX_AGE_SECONDS,
     cached_payload,
     cached_payload_async,
     cost_breakdown_cache_key,
@@ -5977,7 +5978,10 @@ async def request_log_ttft(
         filters,
         lambda matched: store.ttft_percentiles(**filters, matched=matched),
     )
-    return {"enabled": True, **result}
+    rollup_backed = await asyncio.to_thread(
+        store.panel_rollup_backed, "ttft", **filters
+    )
+    return {"enabled": True, "rollup_backed": rollup_backed, **result}
 
 
 @router.get("/admin/api/requests/no-answer")
@@ -6035,7 +6039,10 @@ async def request_log_no_answer(
         filters,
         lambda matched: store.no_answer_breakdown(**filters, matched=matched),
     )
-    return {"enabled": True, **result}
+    rollup_backed = await asyncio.to_thread(
+        store.panel_rollup_backed, "no_answer", **filters
+    )
+    return {"enabled": True, "rollup_backed": rollup_backed, **result}
 
 
 @router.get("/admin/api/requests/origin")
@@ -6095,7 +6102,10 @@ async def request_log_origin(
         filters,
         lambda matched: store.origin_breakdown(**filters, matched=matched),
     )
-    return {"enabled": True, **result}
+    rollup_backed = await asyncio.to_thread(
+        store.panel_rollup_backed, "origin", **filters
+    )
+    return {"enabled": True, "rollup_backed": rollup_backed, **result}
 
 
 @router.get("/admin/api/requests/stats")
@@ -6279,6 +6289,9 @@ async def request_log_cost(
         return store.cost_breakdown(**filters)
 
     entry_name = cost_breakdown_entry_name(**filters)
+    cost_rollup_backed = await asyncio.to_thread(
+        store.panel_rollup_backed, "cost", **filters
+    )
     if is_search(q):
         # 7.91.1: from the search's one pass, on the search pool, never on
         # the default executor. A search is a filter, so never stored.
@@ -6305,16 +6318,22 @@ async def request_log_cost(
         )
         # The key moves on every insert, so without a minimum age a busy log
         # kept one thread recomputing these thirteen seconds of scans back to
-        # back. Now at most once a minute, and the answer says how old it is.
+        # back. Rollup-backed answers refresh at most every 60 s; raw fallbacks
+        # stay capped at ANALYTICS_MAX_AGE_SECONDS (900 s).
         # R21: awaited on the loop -- the scan runs on the derived-payload
         # executor and a cold follower never parks a default-executor worker.
         result = await cached_payload_async(
             entry_name,
             key=key_for_entry,
             compute=compute,
-            min_age_seconds=ANALYTICS_MAX_AGE_SECONDS,
+            min_age_seconds=(
+                REQUESTS_ROLLUP_MAX_AGE_SECONDS
+                if cost_rollup_backed
+                else ANALYTICS_MAX_AGE_SECONDS
+            ),
         )
     result["enabled"] = True
+    result["rollup_backed"] = cost_rollup_backed
     # Whether costing is on at all, and under which rules. A page showing an
     # empty cost card has to be able to say *why* it is empty: nothing priced,
     # or nothing asked to price.
@@ -6664,12 +6683,15 @@ def _latency_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
         # the dashboard cannot hold a second, drifting copy (7.122.2).
         "generation_min_window_ms": GEN_MIN_WINDOW_MS,
         "generation_min_tokens": GEN_MIN_TOKENS,
-        # One "sampled" row makes the whole readout sampled: the cap is on the
-        # single pull every group's percentiles are bucketed out of.
+        # PR-IO-2: preserve honest percentile provenance from rollups vs raw.
         "p50_source": (
-            "sampled"
-            if any(row.get("p50_source") == "sampled" for row in rows)
-            else "exact"
+            "histogram"
+            if any(row.get("p50_source") == "histogram" for row in rows)
+            else (
+                "sampled"
+                if any(row.get("p50_source") == "sampled" for row in rows)
+                else "exact"
+            )
         ),
     }
 
@@ -6735,25 +6757,17 @@ async def request_log_latency(
             rows = store.latency_by_model(since=window, fresh=fresh)
         return {"rows": rows, **_latency_totals(rows)}
 
+    latency_rollup_backed = await asyncio.to_thread(
+        store.panel_rollup_backed, "latency", since=window
+    )
     if entry is None:
         result = await asyncio.to_thread(compute)
         result["stale"] = False
     else:
         key = await asyncio.to_thread(latency_by_model_cache_key, store, since=window)
-        # F-DB-6a: the all-time answer's key carries the log's data mark, which
-        # moves on every insert. Without a minimum age a busy log kept one
-        # worker recomputing these seconds of scans back to back (the cost
-        # breakdown got the same bound in 7.69.4). At most once a minute; an
-        # answer younger than that is served as it stands with ``stale: true``
-        # and ``refreshing: false``, and ``computed_at`` says how old it is.
-        # The default (7-day) document keeps the recompute-on-change rule.
-        # Both derived documents compute with ``fresh=True``: their key carries
-        # the data mark, so a refresh must not be answered from the store's
-        # five-second cache (rows computed under an older mark would be filed
-        # under the new key and shown as fresh). The key the document is
-        # stored under is built from the mark its own snapshot returned.
-        # R21: awaited on the loop; the query runs on the derived-payload
-        # executor and a follower never parks a default-executor worker.
+        # PR-IO-2 (6A): stop using min_age_seconds=0.0 on LATENCY_DEFAULT_ENTRY
+        # when un-backed. Raw fallbacks share ANALYTICS_MAX_AGE_SECONDS (900 s);
+        # rollup-backed reads (< 10 ms) refresh at most every 60 s.
         result = await cached_payload_async(
             entry,
             key=key,
@@ -6764,10 +6778,13 @@ async def request_log_latency(
                 else key
             ),
             min_age_seconds=(
-                ANALYTICS_MAX_AGE_SECONDS if entry == LATENCY_ALL_TIME_ENTRY else 0.0
+                REQUESTS_ROLLUP_MAX_AGE_SECONDS
+                if latency_rollup_backed
+                else ANALYTICS_MAX_AGE_SECONDS
             ),
         )
     result["enabled"] = True
+    result["rollup_backed"] = latency_rollup_backed
     result["window_since"] = window
     return result
 
