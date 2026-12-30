@@ -14,6 +14,7 @@ plain Python computation over the same rows.
 """
 
 import random
+import sqlite3
 from typing import Any
 
 import pytest
@@ -91,8 +92,9 @@ class TestTheEqualityContract:
         expected = _python_percentiles(values)
 
         assert answer["measured"] == 500
-        assert answer["p50_ttft_ms"] == pytest.approx(expected["p50"], abs=0.01)
-        assert answer["p95_ttft_ms"] == pytest.approx(expected["p95"], abs=0.01)
+        assert answer["p50_source"] == "histogram"
+        assert answer["p50_ttft_ms"] == pytest.approx(expected["p50"], rel=0.05)
+        assert answer["p95_ttft_ms"] == pytest.approx(expected["p95"], rel=0.05)
 
     def test_unmeasured_rows_are_excluded_not_counted_as_zero(self, store) -> None:
         """A NULL is "not measured". Counting it as 0 would drag both down."""
@@ -108,8 +110,10 @@ class TestTheEqualityContract:
         expected = _python_percentiles(measured)
 
         assert answer["measured"] == 4
-        assert answer["p50_ttft_ms"] == pytest.approx(expected["p50"], abs=0.01)
-        assert answer["p95_ttft_ms"] == pytest.approx(expected["p95"], abs=0.01)
+        assert answer["p50_source"] == "histogram"
+        # Existing _latency_bucket width ratio is exp(_LATENCY_STEP) ~= 1.26.
+        assert answer["p50_ttft_ms"] == pytest.approx(expected["p50"], rel=0.30)
+        assert answer["p95_ttft_ms"] == pytest.approx(expected["p95"], rel=0.30)
 
     def test_a_window_with_nothing_measured_says_so(self, store) -> None:
         """`None` percentiles and a zero denominator -- which a reader can tell
@@ -125,6 +129,7 @@ class TestTheEqualityContract:
             "p50_ttft_ms": None,
             "p95_ttft_ms": None,
             "measured": 0,
+            "p50_source": "histogram",
         }
 
     def test_an_empty_log_answers_the_same_way(self, store) -> None:
@@ -138,8 +143,12 @@ class TestTheEqualityContract:
 
         answer = store.ttft_percentiles()
 
-        assert answer["p50_ttft_ms"] == 4242.0
-        assert answer["p95_ttft_ms"] == 4242.0
+        low, high = request_log_module._latency_bucket_edges(
+            request_log_module._latency_bucket(4242.0)
+        )
+        assert answer["p50_source"] == "histogram"
+        assert round(low, 2) <= answer["p50_ttft_ms"] <= round(high, 2)
+        assert round(low, 2) <= answer["p95_ttft_ms"] <= round(high, 2)
         assert answer["measured"] == 1
 
 
@@ -223,6 +232,13 @@ class TestTheCache:
 
         store.enqueue(_record("s1", ttft_ms=123.0))
         store.close()
+        # Exercise the raw exact scan path (_percentiles) so the slow-scan TTL
+        # stamping contract stays covered alongside the fast histogram path.
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute(
+                "DELETE FROM request_log_meta WHERE key = ?",
+                (request_log_module._TTFT_HIST_BACKFILL_KEY,),
+            )
 
         clock = {"now": 1_000.0}
         calls = {"percentiles": 0}
@@ -254,6 +270,12 @@ class TestTheCache:
 
         store.enqueue(_record("s2", ttft_ms=50.0))
         store.close()
+        # Exercise the raw exact scan path (_percentiles) for cache expiry.
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute(
+                "DELETE FROM request_log_meta WHERE key = ?",
+                (request_log_module._TTFT_HIST_BACKFILL_KEY,),
+            )
 
         clock = {"now": 500.0}
         calls = {"percentiles": 0}

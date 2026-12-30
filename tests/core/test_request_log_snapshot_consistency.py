@@ -478,14 +478,13 @@ def _cost_breakdown_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
         answer = store.cost_breakdown()
         assert seam.fired == 1 and seam.errors == []
         assert seam.statements[0] == "BEGIN"
-        # PR-IO-1 collapsed cost_breakdown() to a single SELECT over requests:
-        # deferred BEGIN starts the snapshot on that first SELECT, so the row
-        # committed before it is visible consistently in every bucket (never
-        # torn between totals and breakdowns).
+        # PR-IO-2 starts the snapshot on the marker lookup before the raw cost
+        # SELECT, so the row committed on the seam is outside the snapshot and
+        # every bucket consistently reports the 2 seeded rows (never torn).
         totals = answer["totals"]
-        assert totals["requests"] == 3
-        assert sum(row["requests"] for row in answer["by_provider"]) == 3
-        assert sum(row["requests"] for row in answer["by_source"]) == 3
+        assert totals["requests"] == 2
+        assert sum(row["requests"] for row in answer["by_provider"]) == 2
+        assert sum(row["requests"] for row in answer["by_source"]) == 2
         assert (
             sum(row["reported_usd"] or 0 for row in answer["by_provider"])
             == (totals["reported_usd"])

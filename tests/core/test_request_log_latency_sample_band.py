@@ -340,6 +340,11 @@ def _reset(conn: sqlite3.Connection) -> None:
     with conn:
         conn.execute("DELETE FROM request_attempts")
         conn.execute("DELETE FROM requests")
+        # Clear IO2 latency rollup marker so raw sample-band fallback is tested.
+        conn.execute(
+            "DELETE FROM request_log_meta WHERE key = ?",
+            (request_log_module._ATTEMPT_LATENCY_ROLLUP_BACKFILL_KEY,),
+        )
 
 
 def _insert(

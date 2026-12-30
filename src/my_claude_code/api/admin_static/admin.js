@@ -556,9 +556,13 @@ const POLL_BACKOFF_CAP_MS = 60000;
 const POLL_TIMEOUT_FLOOR_MS = 5000;
 // The badge on every view but Requests needs a count, not a live picture.
 const INFLIGHT_BADGE_MIN_MS = 10000;
-// How old the heavy Analytics totals may be before an auto-refresh asks again.
+// How old Class 2 raw-fallback Analytics totals may be before auto-refresh asks again.
 // Raised from 60 s to 900 s (15 min) in PR-IO-1 to stop constant full-DB scans.
 const REQUESTS_TOTALS_MAX_AGE_MS = 900000;
+// PR-IO-2 (6A): Class 1 rollup-backed panels (< 5 MB / < 50 ms) auto-refresh
+// on pulse change when visible, at most once per 60 s.
+const REQUESTS_ROLLUP_MAX_AGE_MS = 60000;
+const REQUESTS_ROLLUP_PANELS = ["cost", "latency", "ttft", "no_answer", "origin"];
 // Tab coordination: the polling tab says it is alive this often, and one not
 // heard from for the lease is taken over by the next visible tab.
 const POLL_CHANNEL_NAME = "mcc-admin-polls";
@@ -39384,6 +39388,7 @@ const reqState = {
   totalsAt: 0,
   totalsSignature: null,
   totalsOwed: false,
+  rollupBacked: {},
   // When each group of panels was computed, as the server reports it (the
   // time it was asked for when the server does not say), for "as of".
   asOf: { totals: null, cost: null, latency: null, media: null },
@@ -40065,10 +40070,30 @@ function requestTotalsSignature() {
   return params.toString();
 }
 
-function requestTotalsDue() {
+function requestHasRawFilter(params = reqFilters()) {
+  return Boolean(
+    (params.get("q") || "").trim() ||
+      (params.get("exit") || "").trim() ||
+      (params.get("session") || "").trim() ||
+      (params.get("folder") || "").trim(),
+  );
+}
+
+function requestAutoTotalsMaxAgeMs(params = reqFilters()) {
+  if (requestHasRawFilter(params)) return REQUESTS_TOTALS_MAX_AGE_MS;
+  const backed = reqState.rollupBacked || {};
+  const allRollupBacked = REQUESTS_ROLLUP_PANELS.every(
+    (panel) => backed[panel] === true,
+  );
+  return allRollupBacked
+    ? REQUESTS_ROLLUP_MAX_AGE_MS
+    : REQUESTS_TOTALS_MAX_AGE_MS;
+}
+
+function requestTotalsDue(params = reqFilters()) {
   return (
     reqState.totalsSignature !== requestTotalsSignature() ||
-    Date.now() - reqState.totalsAt >= REQUESTS_TOTALS_MAX_AGE_MS
+    Date.now() - reqState.totalsAt >= requestAutoTotalsMaxAgeMs(params)
   );
 }
 
@@ -40180,7 +40205,7 @@ async function loadRequestsView({ auto = false } = {}) {
   // An auto-refresh tick re-reads the table every interval and the heavy
   // totals at most every 15 minutes. Anything a reader does -- open the view,
   // change a filter, page, press Refresh -- reads everything, as it always did.
-  if (auto && !requestTotalsDue()) {
+  if (auto && !requestTotalsDue(params)) {
     if (reqState.fullLoadsPending > 0) return;
     await loadRequestsTable(params);
     return;
@@ -40207,6 +40232,7 @@ async function loadRequestsView({ auto = false } = {}) {
   reqState.totalsAt = requestedAt;
   reqState.totalsSignature = requestTotalsSignature();
   reqState.totalsOwed = false;
+  reqState.rollupBacked = {};
   reqState.asOf = { totals: null, cost: null, latency: null, media: null };
   paintAnalyticsWindowCaptions();
   let stats;
@@ -41475,6 +41501,7 @@ async function loadRequestTtftPanel(loadId, params, options = {}, ready = null) 
   try {
     const panel = await api(`/admin/api/requests/ttft?${params}`, options);
     if (loadId !== reqState.loadId) return;
+    reqState.rollupBacked.ttft = Boolean(panel && panel.rollup_backed === true);
     reqState.ttft = panel;
     noteAnalyticsAsOf("totals", panel, requestedAt);
   } catch (error) {
@@ -41511,7 +41538,10 @@ async function loadRequestNoAnswerPanel(loadId, params, options = {}, ready = nu
     panel = { error: error.message };
   }
   if (loadId !== reqState.loadId) return;
-  if (!panel.error) noteAnalyticsAsOf("totals", panel, requestedAt);
+  if (!panel.error) {
+    reqState.rollupBacked.no_answer = Boolean(panel && panel.rollup_backed === true);
+    noteAnalyticsAsOf("totals", panel, requestedAt);
+  }
   reqState.noAnswer = panel;
   renderRequestNoAnswerBreakdown(panel);
   if (reqState.lastStats) renderRequestStatsCards(reqState.lastStats);
@@ -41858,6 +41888,7 @@ async function loadRequestCostPanel(loadId, params, options = {}, ready = null) 
     return;
   }
   if (loadId !== reqState.loadId) return;
+  reqState.rollupBacked.cost = Boolean(cost && cost.rollup_backed === true);
   renderRequestCost(cost);
   noteAnalyticsAsOf("cost", cost, requestedAt);
 }
@@ -42591,6 +42622,7 @@ async function loadRequestLatencyPanel(loadId, params) {
     return;
   }
   if (loadId !== reqState.loadId) return;
+  reqState.rollupBacked.latency = Boolean(latency && latency.rollup_backed === true);
   renderRequestModelLatency(latency);
   noteAnalyticsAsOf("latency", latency, requestedAt);
 }
@@ -42600,14 +42632,20 @@ async function loadRequestLatencyPanel(loadId, params) {
 function latencyPercentileCell(row) {
   const cell = document.createElement("span");
   cell.className = "req-latency-p50";
+  const isHist = row.p50_source === "histogram";
   cell.textContent =
-    row.p50_ttft_ms == null ? NOT_MEASURED : formatChainDuration(row.p50_ttft_ms);
+    row.p50_ttft_ms == null
+      ? NOT_MEASURED
+      : `${isHist ? "~" : ""}${formatChainDuration(row.p50_ttft_ms)}`;
+  const histNote = isHist
+    ? " Estimated from a 64-bucket log histogram (within ~2.3%)."
+    : "";
   cell.title =
     row.p95_ttft_ms == null
       ? "No first visible byte was measured for this group."
-      : `p95 ${formatChainDuration(row.p95_ttft_ms)} — one attempt in twenty` +
+      : `p95 ${isHist ? "~" : ""}${formatChainDuration(row.p95_ttft_ms)} — one attempt in twenty` +
         ` took at least this long to show its first byte. Median shown;` +
-        ` ${row.ttft_measured} of ${row.attempts} attempts carry a measurement.`;
+        ` ${row.ttft_measured} of ${row.attempts} attempts carry a measurement.${histNote}`;
   return cell;
 }
 
@@ -42906,10 +42944,13 @@ function latencyPanelNote(latency) {
     );
   }
   const source =
-    latency.p50_source === "sampled"
-      ? " Percentiles are over the newest measured attempts rather than all of" +
-        " them, so they are close rather than exact."
-      : " Percentiles are exact over the measured attempts.";
+    latency.p50_source === "histogram"
+      ? " Percentiles are estimated from a 64-bucket log histogram over all" +
+        " measured attempts in this range (within ~2.3%)."
+      : latency.p50_source === "sampled"
+        ? " Percentiles are over the newest measured attempts rather than all of" +
+          " them, so they are close rather than exact."
+        : " Percentiles are exact over the measured attempts.";
   const asOf = latencyAsOfNote(latency);
   return (
     `${formatAnalyticsNumber(measured)} of ${formatAnalyticsNumber(attempts)}` +
@@ -43025,6 +43066,7 @@ async function loadRequestOriginPanel(loadId, params, options = {}, ready = null
     return;
   }
   if (loadId !== reqState.loadId) return;
+  reqState.rollupBacked.origin = Boolean(origin && origin.rollup_backed === true);
   renderRequestOriginBreakdowns(origin);
   noteAnalyticsAsOf("totals", origin, requestedAt);
 }
@@ -49830,7 +49872,7 @@ async function pollRequestPulse({ timeoutMs = 0 } = {}) {
   // The totals owe a refresh for every change since they were computed, even
   // one that only the table has shown so far.
   if (changed) reqState.totalsOwed = true;
-  if (!changed && !(reqState.totalsOwed && requestTotalsDue())) return { clean };
+  if (!changed && !(reqState.totalsOwed && requestTotalsDue(params))) return { clean };
   try {
     // Awaited, so the next tick waits for this reload instead of piling on it.
     await loadRequestsView({ auto: true });

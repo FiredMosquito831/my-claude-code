@@ -79,9 +79,11 @@ from my_claude_code.core.request_search import (
     search_index_support,
 )
 from my_claude_code.core.success_reasons import (
+    EMPTY,
     SUCCESS_REASON_SOURCE_COLUMNS,
     SUCCESS_STATUS,
     SUCCESS_SUB_LABELS,
+    THOUGHT_ONLY,
     classify_success,
     classify_success_row,
     split_success_status_filter,
@@ -725,6 +727,93 @@ _UNPRICED_COST_SOURCE = "unpriced"
 #: out exactly as it leaves out ``unpriced``.
 _UNPRICED_1H_WRITE_COST_SOURCE = "unpriced_1h_write"
 _HOUR_SECONDS = 3_600
+_DAY_SECONDS = 86_400
+
+# PR-IO-2 incremental analytics rollup markers in ``request_log_meta``.
+# Each rollup tracks three keys:
+# - ``*_backfilled_at_v1``: completion marker (checked by readers; stays OUT
+#   of ``_DATA_MARK_IGNORED_KEYS`` so caches refresh once on completion).
+# - ``*_cutoff_rowid_v1``: high-water rowid recorded BEFORE the first flush
+#   that folds live rows; backfill strictly processes ``rowid <= cutoff`` so
+#   live writes (``rowid > cutoff``) are never double-counted.
+# - ``*_through_rowid_v1``: resumable cursor of the last committed chunk.
+_COST_ROLLUP_BACKFILL_KEY = "cost_rollup_backfilled_at_v1"
+_COST_ROLLUP_CUTOFF_KEY = "cost_rollup_cutoff_rowid_v1"
+_COST_ROLLUP_THROUGH_KEY = "cost_rollup_through_rowid_v1"
+
+_ATTEMPT_LATENCY_ROLLUP_BACKFILL_KEY = "attempt_latency_rollup_backfilled_at_v1"
+_ATTEMPT_LATENCY_ROLLUP_CUTOFF_KEY = "attempt_latency_rollup_cutoff_rowid_v1"
+_ATTEMPT_LATENCY_ROLLUP_THROUGH_KEY = "attempt_latency_rollup_through_rowid_v1"
+
+_TTFT_HIST_BACKFILL_KEY = "ttft_hist_backfilled_at_v1"
+_TTFT_HIST_CUTOFF_KEY = "ttft_hist_cutoff_rowid_v1"
+_TTFT_HIST_THROUGH_KEY = "ttft_hist_through_rowid_v1"
+
+_NO_ANSWER_ROLLUP_BACKFILL_KEY = "no_answer_rollup_backfilled_at_v1"
+_NO_ANSWER_ROLLUP_CUTOFF_KEY = "no_answer_rollup_cutoff_rowid_v1"
+_NO_ANSWER_ROLLUP_THROUGH_KEY = "no_answer_rollup_through_rowid_v1"
+
+_ORIGIN_ROLLUP_BACKFILL_KEY = "origin_rollup_backfilled_at_v1"
+_ORIGIN_ROLLUP_CUTOFF_KEY = "origin_rollup_cutoff_rowid_v1"
+_ORIGIN_ROLLUP_THROUGH_KEY = "origin_rollup_through_rowid_v1"
+
+_IO2_REQUESTS_ROLLUP_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "cost",
+        _COST_ROLLUP_BACKFILL_KEY,
+        _COST_ROLLUP_CUTOFF_KEY,
+        _COST_ROLLUP_THROUGH_KEY,
+    ),
+    (
+        "ttft_hist",
+        _TTFT_HIST_BACKFILL_KEY,
+        _TTFT_HIST_CUTOFF_KEY,
+        _TTFT_HIST_THROUGH_KEY,
+    ),
+    (
+        "no_answer",
+        _NO_ANSWER_ROLLUP_BACKFILL_KEY,
+        _NO_ANSWER_ROLLUP_CUTOFF_KEY,
+        _NO_ANSWER_ROLLUP_THROUGH_KEY,
+    ),
+    (
+        "origin",
+        _ORIGIN_ROLLUP_BACKFILL_KEY,
+        _ORIGIN_ROLLUP_CUTOFF_KEY,
+        _ORIGIN_ROLLUP_THROUGH_KEY,
+    ),
+)
+_IO2_ATTEMPTS_ROLLUP_SPEC = (
+    "attempt_latency",
+    _ATTEMPT_LATENCY_ROLLUP_BACKFILL_KEY,
+    _ATTEMPT_LATENCY_ROLLUP_CUTOFF_KEY,
+    _ATTEMPT_LATENCY_ROLLUP_THROUGH_KEY,
+)
+_IO2_BACKFILL_DONE_KEYS = tuple(
+    key
+    for _name, key, _cutoff, _through in (
+        *_IO2_REQUESTS_ROLLUP_SPECS,
+        _IO2_ATTEMPTS_ROLLUP_SPEC,
+    )
+)
+_IO2_BACKFILL_PROGRESS_KEYS = tuple(
+    k
+    for _name, _done, cutoff, through in (
+        *_IO2_REQUESTS_ROLLUP_SPECS,
+        _IO2_ATTEMPTS_ROLLUP_SPEC,
+    )
+    for k in (cutoff, through)
+)
+_IO2_ALL_META_KEYS = (*_IO2_BACKFILL_DONE_KEYS, *_IO2_BACKFILL_PROGRESS_KEYS)
+_IO2_STATUS_KEYS = (
+    *_IO2_BACKFILL_DONE_KEYS,
+    _COST_BACKFILL_KEY,
+    _IS_LOCAL_BACKFILL_KEY,
+    _HARNESS_BACKFILL_KEY,
+    _ATTEMPTS_TS_BACKFILL_KEY,
+    _ROLLUP_BACKFILL_KEY,
+)
+_IO2_BACKFILL_CHUNK_ROWS = 5_000
 
 # A request answered by a local optimization rule never reached a provider, so
 # its ``provider`` column is NULL by design. Grouping it under "(unknown)" was
@@ -1328,6 +1417,28 @@ _ROLLUP_COUNTERS: tuple[tuple[str, str, str], ...] = (
     ("early_retries", "INTEGER", "0"),
     ("midstream_recoveries", "INTEGER", "0"),
     ("salvages", "INTEGER", "0"),
+    # PR-IO-2 (4A): additive no-answer counters on ``request_stats_rollup``.
+    # Historical rows already contain thought_only/empty successes, so
+    # ``no_answer_breakdown()`` stays on the raw scan until
+    # ``_NO_ANSWER_ROLLUP_BACKFILL_KEY`` lands.
+    (
+        "no_answer_thought_only",
+        "INTEGER",
+        (
+            "SUM(CASE WHEN status = 'success' AND "
+            f"{success_sub_label_case_sql('requests')} = '{THOUGHT_ONLY}'"
+            " THEN 1 ELSE 0 END)"
+        ),
+    ),
+    (
+        "no_answer_empty",
+        "INTEGER",
+        (
+            "SUM(CASE WHEN status = 'success' AND "
+            f"{success_sub_label_case_sql('requests')} = '{EMPTY}'"
+            " THEN 1 ELSE 0 END)"
+        ),
+    ),
 )
 
 _ROLLUP_COUNTER_NAMES = tuple(name for name, _type, _sql in _ROLLUP_COUNTERS)
@@ -1373,13 +1484,131 @@ CREATE TABLE IF NOT EXISTS request_stats_detail (
 ) WITHOUT ROWID;
 """
 
-# Names of the three tables, for the places that treat them as one unit
+# Names of all rollup tables, for the places that treat them as one unit
 # (``clear``, and the test that asserts ``prune`` leaves them alone).
 _ROLLUP_TABLES = (
     "request_stats_rollup",
     "request_stats_latency",
     "request_stats_detail",
+    "request_cost_rollup",
+    "request_attempt_latency_rollup",
+    "request_attempt_ttft_hist",
+    "request_stats_ttft_hist",
+    "request_origin_rollup",
+    "request_origin_agents",
 )
+
+# PR-IO-2: incremental analytics rollup tables (all WITHOUT ROWID, zero new
+# B-tree indexes on ``requests`` or ``request_attempts``).
+_COST_ROLLUP_DIMENSIONS = (*_ROLLUP_DIMENSIONS, "cost_source")
+_COST_ROLLUP_COUNTERS = ("cost_usd_sum", "priced", "requests")
+
+_ATTEMPT_LATENCY_DIMENSIONS = ("hour_epoch", "model_ref", "outcome")
+_ATTEMPT_LATENCY_COUNTERS = (
+    "attempts",
+    "ttft_measured",
+    "ttft_sum",
+    "first_reasoning_measured",
+    "first_reasoning_sum",
+    "generating_measured",
+    "generating_sum",
+    "tokens_out_sum",
+    "tokens_out_measured",
+    "gen_tokens_sum",
+    "gen_ms_sum",
+    "gen_measured",
+    "gen_clock_measured",
+    "paired_tokens_sum",
+    "paired_ms_sum",
+    "paired_measured",
+)
+
+_ORIGIN_ROLLUP_DIMENSIONS = ("day_epoch", "is_local", "project_dir", "session_id")
+_ORIGIN_ROLLUP_COUNTERS = (
+    "requests",
+    "tokens_in",
+    "tokens_out",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "cache_reported",
+    "errors",
+    "duration_sum",
+    "duration_count",
+    "subagent_requests",
+)
+
+_IO2_ROLLUP_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS request_cost_rollup (
+{_ROLLUP_DIMENSION_DDL}
+    cost_source TEXT NOT NULL,
+    cost_usd_sum REAL NOT NULL DEFAULT 0.0,
+    priced INTEGER NOT NULL DEFAULT 0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY ({", ".join(_COST_ROLLUP_DIMENSIONS)})
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS request_attempt_latency_rollup (
+    hour_epoch INTEGER NOT NULL,
+    model_ref TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    ttft_measured INTEGER NOT NULL DEFAULT 0,
+    ttft_sum REAL NOT NULL DEFAULT 0.0,
+    first_reasoning_measured INTEGER NOT NULL DEFAULT 0,
+    first_reasoning_sum REAL NOT NULL DEFAULT 0.0,
+    generating_measured INTEGER NOT NULL DEFAULT 0,
+    generating_sum REAL NOT NULL DEFAULT 0.0,
+    tokens_out_sum INTEGER NOT NULL DEFAULT 0,
+    tokens_out_measured INTEGER NOT NULL DEFAULT 0,
+    gen_tokens_sum INTEGER NOT NULL DEFAULT 0,
+    gen_ms_sum REAL NOT NULL DEFAULT 0.0,
+    gen_measured INTEGER NOT NULL DEFAULT 0,
+    gen_clock_measured INTEGER NOT NULL DEFAULT 0,
+    paired_tokens_sum INTEGER NOT NULL DEFAULT 0,
+    paired_ms_sum REAL NOT NULL DEFAULT 0.0,
+    paired_measured INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY ({", ".join(_ATTEMPT_LATENCY_DIMENSIONS)})
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS request_attempt_ttft_hist (
+    day_epoch INTEGER NOT NULL,
+    model_ref TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    bucket INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day_epoch, model_ref, outcome, bucket)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS request_stats_ttft_hist (
+    day_epoch INTEGER NOT NULL,
+    is_local INTEGER NOT NULL,
+    bucket INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day_epoch, is_local, bucket)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS request_origin_rollup (
+    day_epoch INTEGER NOT NULL,
+    is_local INTEGER NOT NULL,
+    project_dir TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    requests INTEGER NOT NULL DEFAULT 0,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_reported INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0,
+    duration_sum REAL NOT NULL DEFAULT 0.0,
+    duration_count INTEGER NOT NULL DEFAULT 0,
+    subagent_requests INTEGER NOT NULL DEFAULT 0,
+    last_ts REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY ({", ".join(_ORIGIN_ROLLUP_DIMENSIONS)})
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS request_origin_agents (
+    day_epoch INTEGER NOT NULL,
+    is_local INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    PRIMARY KEY (day_epoch, is_local, session_id, agent_id)
+) WITHOUT ROWID;
+"""
 
 
 def _upsert_sql(table: str, keys: tuple[str, ...], counters: tuple[str, ...]) -> str:
@@ -1432,6 +1661,63 @@ def _is_local_value(record: RequestRecord) -> int:
 def _floor_hour(ts_epoch: float) -> int:
     """Return the start of the UTC hour containing ``ts_epoch``."""
     return int(ts_epoch // _HOUR_SECONDS) * _HOUR_SECONDS
+
+
+def _has_filter_value(value: str | None) -> bool:
+    return bool(value and value.strip())
+
+
+def _no_extra_filters(
+    *,
+    q: str | None,
+    session: str | None,
+    folder: str | None,
+    exit: str | None,
+) -> bool:
+    return not any(_has_filter_value(v) for v in (q, session, folder, exit))
+
+
+def _floor_day(ts_epoch: float) -> int:
+    """Return the start of the UTC day containing ``ts_epoch``."""
+    return int(ts_epoch // _DAY_SECONDS) * _DAY_SECONDS
+
+
+def _is_day_aligned(since: float | None, until: float | None) -> bool:
+    """Return whether ``since``/``until`` align to UTC midnight boundaries."""
+    if since is not None and (since != int(since) or int(since) % _DAY_SECONDS != 0):
+        return False
+    return not (
+        until is not None
+        and (
+            until != int(until)
+            or (int(until) % _DAY_SECONDS != 0 and (int(until) + 1) % _DAY_SECONDS != 0)
+        )
+    )
+
+
+def _interpolate_percentiles_from_buckets(
+    buckets: Sequence[tuple[int, int]],
+    fractions: tuple[float, ...],
+) -> dict[float, float | None]:
+    """Interpolate percentiles from sorted ``(bucket, count)`` histogram rows."""
+    total = sum(count for _bucket, count in buckets)
+    if not total:
+        return dict.fromkeys(fractions)
+    results: dict[float, float | None] = {}
+    for fraction in fractions:
+        target = min(float(total - 1), max(0.0, fraction * (total - 1)))
+        seen = 0
+        value: float | None = None
+        for bucket, count in buckets:
+            if seen + count > target:
+                low, high = _latency_bucket_edges(bucket)
+                value = low + (high - low) * ((target - seen) / count)
+                break
+            seen += count
+        if value is None:
+            value = _latency_bucket_edges(buckets[-1][0])[1]
+        results[fraction] = value
+    return results
 
 
 def _latency_bucket(duration_ms: float) -> int:
@@ -1493,6 +1779,46 @@ _DETAIL_UPSERT_SQL = _upsert_sql(
     "request_stats_detail",
     (*_DETAIL_DIMENSIONS, "kind", "a", "b", "c"),
     ("count", "requests"),
+)
+_COST_ROLLUP_UPSERT_SQL = _upsert_sql(
+    "request_cost_rollup", _COST_ROLLUP_DIMENSIONS, _COST_ROLLUP_COUNTERS
+)
+_COST_ROLLUP_KEY_WHERE = " AND ".join(f"{col} = ?" for col in _COST_ROLLUP_DIMENSIONS)
+_ATTEMPT_LATENCY_UPSERT_SQL = _upsert_sql(
+    "request_attempt_latency_rollup",
+    _ATTEMPT_LATENCY_DIMENSIONS,
+    _ATTEMPT_LATENCY_COUNTERS,
+)
+_ATTEMPT_TTFT_HIST_UPSERT_SQL = _upsert_sql(
+    "request_attempt_ttft_hist",
+    ("day_epoch", "model_ref", "outcome", "bucket"),
+    ("count",),
+)
+_TTFT_HIST_UPSERT_SQL = _upsert_sql(
+    "request_stats_ttft_hist",
+    ("day_epoch", "is_local", "bucket"),
+    ("count",),
+)
+_NO_ANSWER_UPSERT_SQL = _upsert_sql(
+    "request_stats_rollup",
+    _ROLLUP_DIMENSIONS,
+    ("no_answer_thought_only", "no_answer_empty"),
+)
+_ORIGIN_ROLLUP_COLUMNS = (
+    *_ORIGIN_ROLLUP_DIMENSIONS,
+    *_ORIGIN_ROLLUP_COUNTERS,
+    "last_ts",
+)
+_ORIGIN_ROLLUP_UPSERT_SQL = (
+    f"INSERT INTO request_origin_rollup ({', '.join(_ORIGIN_ROLLUP_COLUMNS)})"
+    f" VALUES ({', '.join('?' * len(_ORIGIN_ROLLUP_COLUMNS))})"
+    f" ON CONFLICT({', '.join(_ORIGIN_ROLLUP_DIMENSIONS)}) DO UPDATE SET "
+    + ", ".join(f"{col} = {col} + excluded.{col}" for col in _ORIGIN_ROLLUP_COUNTERS)
+    + ", last_ts = MAX(request_origin_rollup.last_ts, excluded.last_ts)"
+)
+_ORIGIN_AGENTS_INSERT_SQL = (
+    "INSERT OR IGNORE INTO request_origin_agents"
+    " (day_epoch, is_local, session_id, agent_id) VALUES (?, ?, ?, ?)"
 )
 
 # Request and response text, moved out of ``requests`` and compressed.
@@ -1876,7 +2202,12 @@ _INDEX_WARM_FETCH_ROWS = 20_000
 # work happens, not what any answer is, is recorded there, so the sweep's
 # per-step writes must not move the mark either.
 _DATA_MARK_IGNORED_KEYS = frozenset(
-    {_HISTORY_CONVERSION_KEY, _CHUNK_TAIL_KEY, _RETIRED_SWEEP_KEY}
+    {
+        _HISTORY_CONVERSION_KEY,
+        _CHUNK_TAIL_KEY,
+        _RETIRED_SWEEP_KEY,
+        *_IO2_BACKFILL_PROGRESS_KEYS,
+    }
 )
 # The conversion's parts, in the order they run. Each is one key of the
 # ``_HISTORY_CONVERSION_KEY`` document. A part added by a later release is
@@ -4872,6 +5203,7 @@ class RequestLogStore:
                 # new ones and leave nothing behind.
                 self._drop_superseded_rollup_tables(conn)
                 conn.executescript(_ROLLUP_SCHEMA)
+                conn.executescript(_IO2_ROLLUP_SCHEMA)
                 conn.executescript(_BODIES_SCHEMA)
                 self._ensure_added_columns(conn)
                 self._ensure_input_sha_column(conn)
@@ -4930,6 +5262,7 @@ class RequestLogStore:
             *_SUPERSEDED_ROLLUP_KEYS,
             _ROLLUP_BACKFILL_KEY,
             _ROLLUP_BACKFILL_THROUGH_KEY,
+            *_IO2_ALL_META_KEYS,
         ):
             conn.execute("DELETE FROM request_log_meta WHERE key = ?", (key,))
 
@@ -7347,6 +7680,23 @@ class RequestLogStore:
                         " WHERE rowid = ? AND project_dir IS NULL",
                         updates,
                     )
+                    if updates and (
+                        self._meta_get(conn, _ORIGIN_ROLLUP_BACKFILL_KEY) is not None
+                        or self._meta_get(conn, _ORIGIN_ROLLUP_CUTOFF_KEY) is not None
+                    ):
+                        # Historical project_dir changed in place: rebuild the
+                        # compact origin rollup on idle ticks so it never drifts.
+                        conn.execute("DELETE FROM request_origin_rollup")
+                        conn.execute("DELETE FROM request_origin_agents")
+                        for meta_key in (
+                            _ORIGIN_ROLLUP_BACKFILL_KEY,
+                            _ORIGIN_ROLLUP_CUTOFF_KEY,
+                            _ORIGIN_ROLLUP_THROUGH_KEY,
+                        ):
+                            conn.execute(
+                                "DELETE FROM request_log_meta WHERE key = ?",
+                                (meta_key,),
+                            )
                     cursor = int(rows[-1]["rowid"])
                     self._meta_set(conn, _ORIGIN_BACKFILL_THROUGH_KEY, str(cursor))
                 with self._origin_backfill_lock:
@@ -7657,7 +8007,7 @@ class RequestLogStore:
             )
 
     @classmethod
-    def _ensure_rollup_backfill(cls, conn: sqlite3.Connection) -> None:
+    def _ensure_rollup_backfill(cls, conn: sqlite3.Connection) -> bool:
         """Seed the stats rollup from rows already in the table.
 
         Runs on the writer thread before the first flush, so no request is
@@ -7670,10 +8020,14 @@ class RequestLogStore:
 
         ``stats()`` serves from raw rows until the completion marker lands, so
         a partially built rollup is never read.
+
+        Returns ``True`` when the entire rollup (including PR-IO-2's
+        ``no_answer_*`` counters) was built from scratch in this call.
         """
         if cls._meta_get(conn, _ROLLUP_BACKFILL_KEY) is not None:
-            return
+            return False
         started = time.monotonic()
+        resumed: str | None = None
         try:
             bounds = conn.execute(
                 "SELECT MIN(ts_epoch), MAX(ts_epoch) FROM requests"
@@ -7681,7 +8035,7 @@ class RequestLogStore:
             if bounds is None or bounds[0] is None:
                 with conn:
                     cls._meta_set(conn, _ROLLUP_BACKFILL_KEY, str(time.time()))
-                return
+                return True
             first = _floor_hour(float(bounds[0]))
             end = _floor_hour(float(bounds[1])) + _HOUR_SECONDS
             resumed = cls._meta_get(conn, _ROLLUP_BACKFILL_THROUGH_KEY)
@@ -7707,11 +8061,652 @@ class RequestLogStore:
             # "already done", not "corrupt". Whatever chunks committed stay,
             # and the next start resumes from the recorded hour.
             logger.warning("Request log stats rollup backfill skipped: {}", exc)
-            return
+            return False
         logger.info(
             "Request log stats rollup seeded from existing rows in {:.1f}s",
             time.monotonic() - started,
         )
+        return not resumed
+
+    @classmethod
+    def _io2_markers_ready(cls, conn: sqlite3.Connection, *keys: str) -> bool:
+        if not keys:
+            return True
+        placeholders = ", ".join("?" * len(keys))
+        found = conn.execute(
+            f"SELECT COUNT(*) FROM request_log_meta WHERE key IN ({placeholders})",
+            keys,
+        ).fetchone()[0]
+        return int(found) == len(set(keys))
+
+    def analytics_rollup_status(self) -> dict[str, bool]:
+        """Return whether each PR-IO-2 analytics rollup is ready to serve."""
+        try:
+            with self._connection() as conn:
+                meta = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT key FROM request_log_meta WHERE key IN ("
+                        + ", ".join("?" * len(_IO2_STATUS_KEYS))
+                        + ")",
+                        _IO2_STATUS_KEYS,
+                    )
+                }
+        except sqlite3.Error:
+            return {
+                "cost": False,
+                "latency": False,
+                "ttft": False,
+                "no_answer": False,
+                "origin": False,
+            }
+        return {
+            "cost": _COST_ROLLUP_BACKFILL_KEY in meta
+            and _COST_BACKFILL_KEY in meta
+            and _IS_LOCAL_BACKFILL_KEY in meta
+            and _HARNESS_BACKFILL_KEY in meta,
+            "latency": _ATTEMPT_LATENCY_ROLLUP_BACKFILL_KEY in meta
+            and _ATTEMPTS_TS_BACKFILL_KEY in meta,
+            "ttft": _TTFT_HIST_BACKFILL_KEY in meta and _IS_LOCAL_BACKFILL_KEY in meta,
+            "no_answer": _NO_ANSWER_ROLLUP_BACKFILL_KEY in meta
+            and _ROLLUP_BACKFILL_KEY in meta,
+            "origin": _ORIGIN_ROLLUP_BACKFILL_KEY in meta
+            and _IS_LOCAL_BACKFILL_KEY in meta,
+        }
+
+    def panel_rollup_backed(
+        self,
+        panel: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        status: str | None = None,
+        endpoint: str | None = None,
+        key: str | None = None,
+        since: float | None = None,
+        until: float | None = None,
+        q: str | None = None,
+        local: str | None = None,
+        harness: str | None = None,
+        session: str | None = None,
+        folder: str | None = None,
+        exit: str | None = None,
+    ) -> bool:
+        """Whether a panel call with these filters will be served by a rollup."""
+        if not _no_extra_filters(q=q, session=session, folder=folder, exit=exit):
+            return False
+        ready = self.analytics_rollup_status()
+        if panel == "cost":
+            return ready["cost"]
+        if panel == "no_answer":
+            return ready["no_answer"]
+        if panel == "latency":
+            return ready["latency"]
+        if panel == "ttft":
+            return (
+                ready["ttft"]
+                and not any(
+                    _has_filter_value(v)
+                    for v in (provider, model, status, endpoint, key, harness)
+                )
+                and _is_day_aligned(since, until)
+            )
+        if panel == "origin":
+            return (
+                ready["origin"]
+                and not any(
+                    _has_filter_value(v)
+                    for v in (provider, model, status, endpoint, key, harness)
+                )
+                and _is_day_aligned(since, until)
+            )
+        return False
+
+    @staticmethod
+    def _io2_meta_map(conn: sqlite3.Connection) -> dict[str, str]:
+        placeholders = ", ".join("?" * len(_IO2_ALL_META_KEYS))
+        return {
+            str(row[0]): str(row[1])
+            for row in conn.execute(
+                f"SELECT key, value FROM request_log_meta WHERE key IN ({placeholders})",
+                _IO2_ALL_META_KEYS,
+            )
+        }
+
+    @classmethod
+    def _init_io2_rollup_cutoffs(
+        cls, conn: sqlite3.Connection, *, stats_rollup_fresh: bool = False
+    ) -> None:
+        """Persist high-water ``rowid`` cutoffs BEFORE the first live flush.
+
+        Guarantees zero double-counting: every live row flushed afterwards gets
+        ``rowid > cutoff`` and is folded once by ``_accumulate_rollup``; the
+        idle-branch backfill strictly walks ``through < rowid <= cutoff``.
+        """
+        try:
+            meta = cls._io2_meta_map(conn)
+            max_req_rowid = int(
+                conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM requests").fetchone()[
+                    0
+                ]
+            )
+            max_att_rowid = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM request_attempts"
+                ).fetchone()[0]
+            )
+            cost_ready = cls._meta_get(conn, _COST_BACKFILL_KEY) is not None
+            att_ts_ready = cls._meta_get(conn, _ATTEMPTS_TS_BACKFILL_KEY) is not None
+            now_str = str(time.time())
+            with conn:
+                for (
+                    name,
+                    done_key,
+                    cutoff_key,
+                    through_key,
+                ) in _IO2_REQUESTS_ROLLUP_SPECS:
+                    if done_key in meta or cutoff_key in meta:
+                        continue
+                    if name == "no_answer" and stats_rollup_fresh:
+                        cls._meta_set(conn, done_key, now_str)
+                        continue
+                    if name == "cost" and not cost_ready and max_req_rowid > 0:
+                        continue
+                    if max_req_rowid == 0:
+                        cls._meta_set(conn, done_key, now_str)
+                    else:
+                        cls._meta_set(conn, cutoff_key, str(max_req_rowid))
+                        cls._meta_set(conn, through_key, "0")
+                _aname, att_done, att_cutoff, att_through = _IO2_ATTEMPTS_ROLLUP_SPEC
+                if att_done not in meta and att_cutoff not in meta:
+                    if max_att_rowid == 0:
+                        cls._meta_set(conn, att_done, now_str)
+                    elif att_ts_ready:
+                        cls._meta_set(conn, att_cutoff, str(max_att_rowid))
+                        cls._meta_set(conn, att_through, "0")
+        except sqlite3.Error as exc:
+            logger.warning("Request log IO2 rollup cutoff init skipped: {}", exc)
+
+    def _run_io2_requests_backfill(self, conn: sqlite3.Connection) -> None:
+        """One combined resumable pass over ``requests`` for 4 IO2 rollups.
+
+        Runs strictly on the writer thread's idle branch, bounded by
+        ``_HISTORY_STEP_SECONDS`` and yielding whenever a live request arrives.
+        Each rollup only reads rows with ``through < rowid <= cutoff``.
+        """
+        try:
+            meta = self._io2_meta_map(conn)
+            cost_ready = self._meta_get(conn, _COST_BACKFILL_KEY) is not None
+            # If cost backfill just finished after startup, arm cost cutoff now.
+            if (
+                cost_ready
+                and _COST_ROLLUP_BACKFILL_KEY not in meta
+                and _COST_ROLLUP_CUTOFF_KEY not in meta
+            ):
+                max_req_rowid = int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(rowid), 0) FROM requests"
+                    ).fetchone()[0]
+                )
+                with conn:
+                    if max_req_rowid == 0:
+                        self._meta_set(
+                            conn, _COST_ROLLUP_BACKFILL_KEY, str(time.time())
+                        )
+                        meta[_COST_ROLLUP_BACKFILL_KEY] = "1"
+                    else:
+                        self._meta_set(
+                            conn, _COST_ROLLUP_CUTOFF_KEY, str(max_req_rowid)
+                        )
+                        self._meta_set(conn, _COST_ROLLUP_THROUGH_KEY, "0")
+                        meta[_COST_ROLLUP_CUTOFF_KEY] = str(max_req_rowid)
+                        meta[_COST_ROLLUP_THROUGH_KEY] = "0"
+
+            active: dict[str, tuple[str, str, str, int, int]] = {}
+            for name, done_key, cutoff_key, through_key in _IO2_REQUESTS_ROLLUP_SPECS:
+                if done_key in meta:
+                    continue
+                if cutoff_key not in meta:
+                    continue
+                cutoff = int(meta[cutoff_key])
+                through = int(meta.get(through_key, "0"))
+                active[name] = (done_key, cutoff_key, through_key, through, cutoff)
+            if not active:
+                return
+
+            started = time.monotonic()
+            prev_row_factory = conn.row_factory
+            conn.row_factory = None
+            try:
+                while active:
+                    cursor = min(info[3] for info in active.values())
+                    end = max(info[4] for info in active.values())
+                    if cursor >= end:
+                        now_str = str(time.time())
+                        with conn:
+                            for done_key, _ck, _tk, _th, _co in active.values():
+                                self._meta_set(conn, done_key, now_str)
+                        return
+                    chunk_end = min(cursor + _IO2_BACKFILL_CHUNK_ROWS, end)
+                    cost_rows: dict[tuple[Any, ...], list[float]] = {}
+                    ttft_rows: dict[tuple[int, int, int], int] = {}
+                    no_answer_rows: dict[tuple[Any, ...], list[int]] = {}
+                    origin_rows: dict[tuple[int, int, str, str], list[float]] = {}
+                    origin_agents: set[tuple[int, int, str, str]] = set()
+                    last_rowid = cursor
+                    row_count = 0
+                    want_cost = "cost" in active
+                    want_ttft = "ttft_hist" in active
+                    want_na = "no_answer" in active
+                    want_origin = "origin" in active
+                    cost_lo, cost_hi = (
+                        (active["cost"][3], active["cost"][4]) if want_cost else (0, -1)
+                    )
+                    ttft_lo, ttft_hi = (
+                        (active["ttft_hist"][3], active["ttft_hist"][4])
+                        if want_ttft
+                        else (0, -1)
+                    )
+                    na_lo, na_hi = (
+                        (active["no_answer"][3], active["no_answer"][4])
+                        if want_na
+                        else (0, -1)
+                    )
+                    orig_lo, orig_hi = (
+                        (active["origin"][3], active["origin"][4])
+                        if want_origin
+                        else (0, -1)
+                    )
+                    for (
+                        rowid,
+                        ts_epoch,
+                        is_local,
+                        provider,
+                        resolved_model,
+                        requested_model,
+                        status,
+                        endpoint,
+                        key_label,
+                        optimization,
+                        harness,
+                        cost_source,
+                        cost_usd,
+                        ttft_ms,
+                        output_chars,
+                        tool_call_count,
+                        thinking_chars,
+                        reasoning_tokens,
+                        tokens_in,
+                        tokens_out,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        duration_ms,
+                        project_dir,
+                        session_id,
+                        agent_id,
+                    ) in conn.execute(
+                        "SELECT rowid, ts_epoch, is_local, provider, resolved_model,"
+                        " requested_model, status, endpoint, key_label, optimization,"
+                        " harness, cost_source, cost_usd, ttft_ms, output_chars,"
+                        " tool_call_count, thinking_chars, reasoning_tokens,"
+                        " tokens_in, tokens_out, cache_read_tokens,"
+                        " cache_write_tokens, duration_ms, project_dir, session_id,"
+                        " agent_id FROM requests"
+                        " WHERE rowid > ? AND rowid <= ? ORDER BY rowid",
+                        (cursor, chunk_end),
+                    ):
+                        row_count += 1
+                        last_rowid = int(rowid)
+                        ts_val = float(ts_epoch)
+                        hour = _floor_hour(ts_val)
+                        local_val = int(is_local or 0)
+                        dims = (
+                            hour,
+                            local_val,
+                            "" if provider is None else str(provider),
+                            "" if resolved_model is None else str(resolved_model),
+                            "" if requested_model is None else str(requested_model),
+                            "" if status is None else str(status),
+                            "" if endpoint is None else str(endpoint),
+                            "" if key_label is None else str(key_label),
+                            "" if optimization is None else str(optimization),
+                            "" if harness is None else str(harness),
+                        )
+                        if want_cost and cost_lo < last_rowid <= cost_hi:
+                            ckey = (
+                                *dims,
+                                "" if cost_source is None else str(cost_source),
+                            )
+                            cb = cost_rows.get(ckey)
+                            if cb is None:
+                                cb = [0.0, 0.0, 0.0]
+                                cost_rows[ckey] = cb
+                            if cost_usd is not None:
+                                cb[0] += float(cost_usd)
+                                cb[1] += 1.0
+                            cb[2] += 1.0
+                        if (
+                            want_ttft
+                            and ttft_lo < last_rowid <= ttft_hi
+                            and ttft_ms is not None
+                        ):
+                            tkey = (
+                                _floor_day(ts_val),
+                                local_val,
+                                _latency_bucket(float(ttft_ms)),
+                            )
+                            ttft_rows[tkey] = ttft_rows.get(tkey, 0) + 1
+                        if (
+                            want_na
+                            and na_lo < last_rowid <= na_hi
+                            and status == SUCCESS_STATUS
+                        ):
+                            label = classify_success(
+                                status=status,
+                                output_chars=output_chars,
+                                tool_call_count=tool_call_count,
+                                thinking_chars=thinking_chars,
+                                reasoning_tokens=reasoning_tokens,
+                                tokens_out=tokens_out,
+                                optimization=optimization,
+                            )
+                            if label in (THOUGHT_ONLY, EMPTY):
+                                nb = no_answer_rows.get(dims)
+                                if nb is None:
+                                    nb = [0, 0]
+                                    no_answer_rows[dims] = nb
+                                if label == THOUGHT_ONLY:
+                                    nb[0] += 1
+                                else:
+                                    nb[1] += 1
+                        if (
+                            want_origin
+                            and orig_lo < last_rowid <= orig_hi
+                            and (project_dir is not None or session_id is not None)
+                        ):
+                            day = _floor_day(ts_val)
+                            pdir = "" if project_dir is None else str(project_dir)
+                            sid = "" if session_id is None else str(session_id)
+                            okey = (day, local_val, pdir, sid)
+                            ob = origin_rows.get(okey)
+                            if ob is None:
+                                ob = [
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    ts_val,
+                                ]
+                                origin_rows[okey] = ob
+                            ob[0] += 1.0
+                            ob[1] += float(tokens_in or 0)
+                            ob[2] += float(tokens_out or 0)
+                            ob[3] += float(cache_read_tokens or 0)
+                            ob[4] += float(cache_write_tokens or 0)
+                            if cache_read_tokens is not None:
+                                ob[5] += 1.0
+                            if status == "error":
+                                ob[6] += 1.0
+                            if duration_ms is not None:
+                                ob[7] += float(duration_ms)
+                                ob[8] += 1.0
+                            if agent_id is not None:
+                                ob[9] += 1.0
+                                if sid:
+                                    origin_agents.add(
+                                        (day, local_val, sid, str(agent_id))
+                                    )
+                            if ts_val > ob[10]:
+                                ob[10] = ts_val
+
+                    advance_to = (
+                        chunk_end if row_count == 0 else max(last_rowid, chunk_end)
+                    )
+                    now_str = str(time.time())
+                    finished: list[str] = []
+                    with conn:
+                        if cost_rows:
+                            conn.executemany(
+                                _COST_ROLLUP_UPSERT_SQL,
+                                [
+                                    (*k, v[0], int(v[1]), int(v[2]))
+                                    for k, v in cost_rows.items()
+                                ],
+                            )
+                        if ttft_rows:
+                            conn.executemany(
+                                _TTFT_HIST_UPSERT_SQL,
+                                [(*k, c) for k, c in ttft_rows.items()],
+                            )
+                        if no_answer_rows:
+                            conn.executemany(
+                                _NO_ANSWER_UPSERT_SQL,
+                                [(*k, v[0], v[1]) for k, v in no_answer_rows.items()],
+                            )
+                        if origin_rows:
+                            conn.executemany(
+                                _ORIGIN_ROLLUP_UPSERT_SQL,
+                                [
+                                    (
+                                        *k,
+                                        int(v[0]),
+                                        int(v[1]),
+                                        int(v[2]),
+                                        int(v[3]),
+                                        int(v[4]),
+                                        int(v[5]),
+                                        int(v[6]),
+                                        v[7],
+                                        int(v[8]),
+                                        int(v[9]),
+                                        v[10],
+                                    )
+                                    for k, v in origin_rows.items()
+                                ],
+                            )
+                        if origin_agents:
+                            conn.executemany(
+                                _ORIGIN_AGENTS_INSERT_SQL, list(origin_agents)
+                            )
+                        for name, (
+                            done_key,
+                            cutoff_key,
+                            through_key,
+                            through,
+                            cutoff,
+                        ) in active.items():
+                            new_through = min(advance_to, cutoff)
+                            if new_through > through:
+                                self._meta_set(conn, through_key, str(new_through))
+                                active[name] = (
+                                    done_key,
+                                    cutoff_key,
+                                    through_key,
+                                    new_through,
+                                    cutoff,
+                                )
+                            if new_through >= cutoff:
+                                self._meta_set(conn, done_key, now_str)
+                                finished.append(name)
+                    for name in finished:
+                        del active[name]
+                    if active and (
+                        time.monotonic() - started >= _HISTORY_STEP_SECONDS
+                        or not self._queue.empty()
+                    ):
+                        return
+            finally:
+                conn.row_factory = prev_row_factory
+        except sqlite3.Error as exc:
+            logger.warning("Request log IO2 requests backfill skipped: {}", exc)
+
+    def _run_io2_attempts_backfill(self, conn: sqlite3.Connection) -> None:
+        """One resumable pass over ``request_attempts`` for latency + TTFT hist."""
+        try:
+            meta = self._io2_meta_map(conn)
+            _name, done_key, cutoff_key, through_key = _IO2_ATTEMPTS_ROLLUP_SPEC
+            if done_key in meta:
+                return
+            att_ts_ready = self._meta_get(conn, _ATTEMPTS_TS_BACKFILL_KEY) is not None
+            if cutoff_key not in meta:
+                if not att_ts_ready:
+                    return
+                max_att_rowid = int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(rowid), 0) FROM request_attempts"
+                    ).fetchone()[0]
+                )
+                with conn:
+                    if max_att_rowid == 0:
+                        self._meta_set(conn, done_key, str(time.time()))
+                        return
+                    self._meta_set(conn, cutoff_key, str(max_att_rowid))
+                    self._meta_set(conn, through_key, "0")
+                cutoff = max_att_rowid
+                through = 0
+            else:
+                cutoff = int(meta[cutoff_key])
+                through = int(meta.get(through_key, "0"))
+
+            started = time.monotonic()
+            prev_row_factory = conn.row_factory
+            conn.row_factory = None
+            try:
+                while through < cutoff:
+                    chunk_end = min(through + _IO2_BACKFILL_CHUNK_ROWS, cutoff)
+                    agg_rows: dict[tuple[int, str, str], list[float]] = {}
+                    hist_rows: dict[tuple[int, str, str, int], int] = {}
+                    row_count = 0
+                    last_rowid = through
+                    for (
+                        rowid,
+                        ts_epoch,
+                        model_ref,
+                        outcome,
+                        error_kind,
+                        ttft_ms,
+                        first_reasoning_ms,
+                        duration_ms,
+                        tokens_out,
+                        gen_first_ms,
+                        gen_last_ms,
+                    ) in conn.execute(
+                        "SELECT rowid, ts_epoch, model_ref, outcome, error_kind,"
+                        " ttft_ms, first_reasoning_ms, duration_ms, tokens_out,"
+                        " gen_first_ms, gen_last_ms FROM request_attempts"
+                        " WHERE rowid > ? AND rowid <= ? ORDER BY rowid",
+                        (through, chunk_end),
+                    ):
+                        row_count += 1
+                        last_rowid = int(rowid)
+                        if (
+                            model_ref is None
+                            or ts_epoch is None
+                            or outcome not in ("succeeded", "failed")
+                        ):
+                            continue
+                        ts_val = float(ts_epoch)
+                        grouped_outcome = (
+                            LATENCY_INTERRUPTED_OUTCOME
+                            if error_kind == INTERRUPTED_ERROR_KIND
+                            else str(outcome)
+                        )
+                        model_str = str(model_ref)
+                        akey = (_floor_hour(ts_val), model_str, grouped_outcome)
+                        ab = agg_rows.get(akey)
+                        if ab is None:
+                            ab = [0.0] * len(_ATTEMPT_LATENCY_COUNTERS)
+                            agg_rows[akey] = ab
+                        ab[0] += 1.0  # attempts
+                        if ttft_ms is not None:
+                            ttft_val = float(ttft_ms)
+                            ab[1] += 1.0  # ttft_measured
+                            ab[2] += ttft_val  # ttft_sum
+                            hkey = (
+                                _floor_day(ts_val),
+                                model_str,
+                                grouped_outcome,
+                                _latency_bucket(ttft_val),
+                            )
+                            hist_rows[hkey] = hist_rows.get(hkey, 0) + 1
+                        if first_reasoning_ms is not None:
+                            ab[3] += 1.0  # first_reasoning_measured
+                            ab[4] += float(first_reasoning_ms)  # first_reasoning_sum
+                        if duration_ms is not None and ttft_ms is not None:
+                            ab[5] += 1.0  # generating_measured
+                            ab[6] += float(duration_ms) - float(ttft_ms)
+                        if tokens_out is not None:
+                            tok = int(tokens_out)
+                            ab[7] += float(tok)  # tokens_out_sum
+                            ab[8] += 1.0  # tokens_out_measured
+                            if gen_first_ms is not None and gen_last_ms is not None:
+                                win = float(gen_last_ms) - float(gen_first_ms)
+                                ab[12] += 1.0  # gen_clock_measured
+                                if win >= GEN_MIN_WINDOW_MS and tok >= GEN_MIN_TOKENS:
+                                    ab[9] += float(tok)  # gen_tokens_sum
+                                    ab[10] += win  # gen_ms_sum
+                                    ab[11] += 1.0  # gen_measured
+                            if duration_ms is not None:
+                                ab[13] += float(tok)  # paired_tokens_sum
+                                ab[14] += float(duration_ms)  # paired_ms_sum
+                                ab[15] += 1.0  # paired_measured
+
+                    new_through = (
+                        chunk_end
+                        if row_count == 0
+                        else min(max(last_rowid, chunk_end), cutoff)
+                    )
+                    with conn:
+                        if agg_rows:
+                            conn.executemany(
+                                _ATTEMPT_LATENCY_UPSERT_SQL,
+                                [
+                                    (
+                                        *k,
+                                        int(v[0]),
+                                        int(v[1]),
+                                        v[2],
+                                        int(v[3]),
+                                        v[4],
+                                        int(v[5]),
+                                        v[6],
+                                        int(v[7]),
+                                        int(v[8]),
+                                        int(v[9]),
+                                        v[10],
+                                        int(v[11]),
+                                        int(v[12]),
+                                        int(v[13]),
+                                        v[14],
+                                        int(v[15]),
+                                    )
+                                    for k, v in agg_rows.items()
+                                ],
+                            )
+                        if hist_rows:
+                            conn.executemany(
+                                _ATTEMPT_TTFT_HIST_UPSERT_SQL,
+                                [(*k, c) for k, c in hist_rows.items()],
+                            )
+                        self._meta_set(conn, through_key, str(new_through))
+                        if new_through >= cutoff:
+                            self._meta_set(conn, done_key, str(time.time()))
+                    through = new_through
+                    if through < cutoff and (
+                        time.monotonic() - started >= _HISTORY_STEP_SECONDS
+                        or not self._queue.empty()
+                    ):
+                        return
+            finally:
+                conn.row_factory = prev_row_factory
+        except sqlite3.Error as exc:
+            logger.warning("Request log IO2 attempts backfill skipped: {}", exc)
 
     @staticmethod
     def _ensure_input_sha_column(conn: sqlite3.Connection) -> None:
@@ -8580,7 +9575,8 @@ class RequestLogStore:
             # Must precede the first flush: these aggregates and the live
             # accumulator would otherwise both count any request written in
             # between.
-            self._ensure_rollup_backfill(conn)
+            stats_rollup_fresh = self._ensure_rollup_backfill(conn)
+            self._init_io2_rollup_cutoffs(conn, stats_rollup_fresh=stats_rollup_fresh)
             self._ensure_totals_backfill(conn)
             self._ensure_auto_vacuum(conn)
             # Before any write, or a flush would insert into a table shape that
@@ -8654,6 +9650,8 @@ class RequestLogStore:
                     )
                     self._ensure_cost_backfill(conn)
                     self._ensure_attempts_ts_backfill(conn)
+                    self._run_io2_requests_backfill(conn)
+                    self._run_io2_attempts_backfill(conn)
                     # Only after the operator asked; see
                     # ``request_origin_backfill``.
                     if self._origin_backfill_requested.is_set():
@@ -8819,6 +9817,17 @@ class RequestLogStore:
             "ttft_winner_sum": ttft_winner if ttft_winner is not None else 0.0,
             "ttft_winner_count": int(ttft_winner is not None),
         }
+        no_answer_label = classify_success(
+            status=record.status,
+            output_chars=record.output_chars,
+            tool_call_count=record.tool_call_count,
+            thinking_chars=record.thinking_chars,
+            reasoning_tokens=record.reasoning_tokens,
+            tokens_out=record.tokens_out,
+            optimization=record.optimization,
+        )
+        values["no_answer_thought_only"] = int(no_answer_label == THOUGHT_ONLY)
+        values["no_answer_empty"] = int(no_answer_label == EMPTY)
         for name in _ROLLUP_RECOVERY_COUNTERS:
             values[name] = 0
         for attempt in record.attempts:
@@ -8879,9 +9888,30 @@ class RequestLogStore:
         """
         if not records:
             return
+        io2_meta = cls._io2_meta_map(conn)
+        fold_cost = (
+            _COST_ROLLUP_BACKFILL_KEY in io2_meta or _COST_ROLLUP_CUTOFF_KEY in io2_meta
+        )
+        fold_att = (
+            _ATTEMPT_LATENCY_ROLLUP_BACKFILL_KEY in io2_meta
+            or _ATTEMPT_LATENCY_ROLLUP_CUTOFF_KEY in io2_meta
+        )
+        fold_ttft = (
+            _TTFT_HIST_BACKFILL_KEY in io2_meta or _TTFT_HIST_CUTOFF_KEY in io2_meta
+        )
+        fold_origin = (
+            _ORIGIN_ROLLUP_BACKFILL_KEY in io2_meta
+            or _ORIGIN_ROLLUP_CUTOFF_KEY in io2_meta
+        )
         rollup: dict[tuple[Any, ...], dict[str, float]] = {}
         latency: dict[tuple[Any, ...], int] = {}
         detail: dict[tuple[Any, ...], list[int]] = {}
+        cost_rollup: dict[tuple[Any, ...], list[float]] = {}
+        att_latency: dict[tuple[int, str, str], list[float]] = {}
+        att_ttft_hist: dict[tuple[int, str, str, int], int] = {}
+        ttft_hist: dict[tuple[int, int, int], int] = {}
+        origin_rollup: dict[tuple[int, int, str, str], list[float]] = {}
+        origin_agents: set[tuple[int, int, str, str]] = set()
         for record in records:
             key = cls._rollup_key(record)
             bucket = rollup.get(key)
@@ -8903,6 +9933,132 @@ class RequestLogStore:
                 totals[0] += count
                 totals[1] += 1
 
+            # PR-IO-2: coalesce all 5 new rollups in memory per _flush() batch
+            # (1 UPSERT per touched bucket per batch, zero extra COMMITs).
+            if fold_cost:
+                ckey = (
+                    *key,
+                    "" if record.cost_source is None else str(record.cost_source),
+                )
+                cb = cost_rollup.get(ckey)
+                if cb is None:
+                    cb = [0.0, 0.0, 0.0]
+                    cost_rollup[ckey] = cb
+                if record.cost_usd is not None:
+                    cb[0] += float(record.cost_usd)
+                    cb[1] += 1.0
+                cb[2] += 1.0
+
+            if fold_ttft and record.ttft_ms is not None:
+                tkey = (
+                    _floor_day(float(record.ts_epoch)),
+                    int(key[1]),
+                    _latency_bucket(float(record.ttft_ms)),
+                )
+                ttft_hist[tkey] = ttft_hist.get(tkey, 0) + 1
+
+            if fold_origin and (
+                record.project_dir is not None or record.session_id is not None
+            ):
+                day = _floor_day(float(record.ts_epoch))
+                local_val = int(key[1])
+                pdir = "" if record.project_dir is None else str(record.project_dir)
+                sid = "" if record.session_id is None else str(record.session_id)
+                okey = (day, local_val, pdir, sid)
+                ob = origin_rollup.get(okey)
+                if ob is None:
+                    ob = [
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        float(record.ts_epoch),
+                    ]
+                    origin_rollup[okey] = ob
+                ob[0] += 1.0
+                ob[1] += float(record.tokens_in or 0)
+                ob[2] += float(record.tokens_out or 0)
+                ob[3] += float(record.cache_read_tokens or 0)
+                ob[4] += float(record.cache_write_tokens or 0)
+                if record.cache_read_tokens is not None:
+                    ob[5] += 1.0
+                if record.status == "error":
+                    ob[6] += 1.0
+                if record.duration_ms is not None:
+                    ob[7] += float(record.duration_ms)
+                    ob[8] += 1.0
+                if record.agent_id is not None:
+                    ob[9] += 1.0
+                    if sid:
+                        origin_agents.add((day, local_val, sid, str(record.agent_id)))
+                if float(record.ts_epoch) > ob[10]:
+                    ob[10] = float(record.ts_epoch)
+
+            if fold_att:
+                for attempt in record.attempts:
+                    outcome_val = attempt.outcome.value
+                    if attempt.model_ref is None or outcome_val not in (
+                        "succeeded",
+                        "failed",
+                    ):
+                        continue
+                    ts_val = float(record.ts_epoch)
+                    grouped_outcome = (
+                        LATENCY_INTERRUPTED_OUTCOME
+                        if attempt.error_kind == INTERRUPTED_ERROR_KIND
+                        else outcome_val
+                    )
+                    model_str = str(attempt.model_ref)
+                    akey = (_floor_hour(ts_val), model_str, grouped_outcome)
+                    ab = att_latency.get(akey)
+                    if ab is None:
+                        ab = [0.0] * len(_ATTEMPT_LATENCY_COUNTERS)
+                        att_latency[akey] = ab
+                    ab[0] += 1.0
+                    if attempt.ttft_ms is not None:
+                        ttft_val = float(attempt.ttft_ms)
+                        ab[1] += 1.0
+                        ab[2] += ttft_val
+                        hkey = (
+                            _floor_day(ts_val),
+                            model_str,
+                            grouped_outcome,
+                            _latency_bucket(ttft_val),
+                        )
+                        att_ttft_hist[hkey] = att_ttft_hist.get(hkey, 0) + 1
+                    if attempt.first_reasoning_ms is not None:
+                        ab[3] += 1.0
+                        ab[4] += float(attempt.first_reasoning_ms)
+                    if attempt.duration_ms is not None and attempt.ttft_ms is not None:
+                        ab[5] += 1.0
+                        ab[6] += float(attempt.duration_ms) - float(attempt.ttft_ms)
+                    if attempt.tokens_out is not None:
+                        tok = int(attempt.tokens_out)
+                        ab[7] += float(tok)
+                        ab[8] += 1.0
+                        if (
+                            attempt.gen_first_ms is not None
+                            and attempt.gen_last_ms is not None
+                        ):
+                            win = float(attempt.gen_last_ms) - float(
+                                attempt.gen_first_ms
+                            )
+                            ab[12] += 1.0
+                            if win >= GEN_MIN_WINDOW_MS and tok >= GEN_MIN_TOKENS:
+                                ab[9] += float(tok)
+                                ab[10] += win
+                                ab[11] += 1.0
+                        if attempt.duration_ms is not None:
+                            ab[13] += float(tok)
+                            ab[14] += float(attempt.duration_ms)
+                            ab[15] += 1.0
+
         conn.executemany(
             _ROLLUP_UPSERT_SQL,
             [
@@ -8919,6 +10075,70 @@ class RequestLogStore:
             conn.executemany(
                 _DETAIL_UPSERT_SQL,
                 [(*key, *totals) for key, totals in detail.items()],
+            )
+        if cost_rollup:
+            conn.executemany(
+                _COST_ROLLUP_UPSERT_SQL,
+                [(*k, v[0], int(v[1]), int(v[2])) for k, v in cost_rollup.items()],
+            )
+        if ttft_hist:
+            conn.executemany(
+                _TTFT_HIST_UPSERT_SQL,
+                [(*k, count) for k, count in ttft_hist.items()],
+            )
+        if origin_rollup:
+            conn.executemany(
+                _ORIGIN_ROLLUP_UPSERT_SQL,
+                [
+                    (
+                        *k,
+                        int(v[0]),
+                        int(v[1]),
+                        int(v[2]),
+                        int(v[3]),
+                        int(v[4]),
+                        int(v[5]),
+                        int(v[6]),
+                        v[7],
+                        int(v[8]),
+                        int(v[9]),
+                        v[10],
+                    )
+                    for k, v in origin_rollup.items()
+                ],
+            )
+        if origin_agents:
+            conn.executemany(_ORIGIN_AGENTS_INSERT_SQL, list(origin_agents))
+        if att_latency:
+            conn.executemany(
+                _ATTEMPT_LATENCY_UPSERT_SQL,
+                [
+                    (
+                        *k,
+                        int(v[0]),
+                        int(v[1]),
+                        v[2],
+                        int(v[3]),
+                        v[4],
+                        int(v[5]),
+                        v[6],
+                        int(v[7]),
+                        int(v[8]),
+                        int(v[9]),
+                        v[10],
+                        int(v[11]),
+                        int(v[12]),
+                        int(v[13]),
+                        v[14],
+                        int(v[15]),
+                    )
+                    for k, v in att_latency.items()
+                ],
+            )
+        if att_ttft_hist:
+            conn.executemany(
+                _ATTEMPT_TTFT_HIST_UPSERT_SQL,
+                [(*k, count) for k, count in att_ttft_hist.items()],
             )
 
     @classmethod
@@ -11192,57 +12412,141 @@ class RequestLogStore:
             acc.add(amount)
 
         with self._read_snapshot() as conn:
-            # 7.91.1: a search's matched rows, copied into this connection once
-            # for the read below rather than looked up again per predicate.
-            where, args = self._rows_once(conn, where, args, matched)
-            # 7.88.0: an Exit filter is read once here, not once per pass.
-            where, args = self._exit_rows_once(conn, where, args, exit)
-            scan_sql = (
-                f"SELECT cost_source, cost_usd, {provider_sql}, {model_sql},"
-                f" {harness_sql}, {day_sql} FROM requests{where}"
+            use_rollup = (
+                matched is None
+                and _no_extra_filters(q=q, session=session, folder=folder, exit=exit)
+                and self._io2_markers_ready(
+                    conn,
+                    _COST_ROLLUP_BACKFILL_KEY,
+                    _COST_BACKFILL_KEY,
+                    _IS_LOCAL_BACKFILL_KEY,
+                    _HARNESS_BACKFILL_KEY,
+                )
             )
             prev_row_factory = conn.row_factory
             conn.row_factory = None
             try:
-                for cost_source, cost_usd, prov, mod, har, day in conn.execute(
-                    scan_sql, args
-                ):
-                    tot_requests += 1
-                    dq0[prov] = dq0.get(prov, 0) + 1
-                    dq1[mod] = dq1.get(mod, 0) + 1
-                    dq2[har] = dq2.get(har, 0) + 1
-                    dq3[day] = dq3.get(day, 0) + 1
-                    if cost_source is not None:
-                        if cost_source != unpriced and cost_source != unpriced_1h:
-                            src_requests[cost_source] = (
-                                src_requests.get(cost_source, 0) + 1
-                            )
+                if use_rollup:
+                    rwhere, rargs = self._rollup_where(
+                        provider=provider,
+                        model=model,
+                        status=status,
+                        endpoint=endpoint,
+                        key=key,
+                        since=since,
+                        until=until,
+                        local=local,
+                        harness=harness,
+                    )
+                    rollup_sql = (
+                        "SELECT cost_source, cost_usd_sum, priced, requests,"
+                        f" {ROLLUP_PROVIDER_KEY_SQL},"
+                        " CASE WHEN resolved_model <> '' THEN resolved_model"
+                        " ELSE '(unknown)' END,"
+                        " CASE WHEN harness <> '' THEN harness ELSE '(unknown)' END,"
+                        " strftime('%Y-%m-%d', hour_epoch, 'unixepoch')"
+                        f" FROM request_cost_rollup{rwhere}"
+                    )
+                    for (
+                        cost_source,
+                        cost_usd_sum,
+                        priced,
+                        req_count,
+                        prov,
+                        mod,
+                        har,
+                        day,
+                    ) in conn.execute(rollup_sql, rargs):
+                        rc = int(req_count or 0)
+                        pc = int(priced or 0)
+                        if rc <= 0 and pc <= 0:
+                            continue
+                        tot_requests += rc
+                        dq0[prov] = dq0.get(prov, 0) + rc
+                        dq1[mod] = dq1.get(mod, 0) + rc
+                        dq2[har] = dq2.get(har, 0) + rc
+                        dq3[day] = dq3.get(day, 0) + rc
+                        if cost_source:
+                            if cost_source != unpriced and cost_source != unpriced_1h:
+                                src_requests[cost_source] = (
+                                    src_requests.get(cost_source, 0) + rc
+                                )
+                                if pc > 0:
+                                    _acc_add(src_sums, cost_source, cost_usd_sum)
+                            if pc > 0:
+                                tot_priced += pc
+                                dp0[prov] = dp0.get(prov, 0) + pc
+                                dp1[mod] = dp1.get(mod, 0) + pc
+                                dp2[har] = dp2.get(har, 0) + pc
+                                dp3[day] = dp3.get(day, 0) + pc
+                                if cost_source == "provider":
+                                    tot_rep.add(cost_usd_sum)
+                                    _acc_add(dr0, prov, cost_usd_sum)
+                                    _acc_add(dr1, mod, cost_usd_sum)
+                                    _acc_add(dr2, har, cost_usd_sum)
+                                    _acc_add(dr3, day, cost_usd_sum)
+                                else:
+                                    tot_est.add(cost_usd_sum)
+                                    _acc_add(de0, prov, cost_usd_sum)
+                                    _acc_add(de1, mod, cost_usd_sum)
+                                    _acc_add(de2, har, cost_usd_sum)
+                                    _acc_add(de3, day, cost_usd_sum)
+                        elif pc > 0:
+                            tot_priced += pc
+                            dp0[prov] = dp0.get(prov, 0) + pc
+                            dp1[mod] = dp1.get(mod, 0) + pc
+                            dp2[har] = dp2.get(har, 0) + pc
+                            dp3[day] = dp3.get(day, 0) + pc
+                else:
+                    # 7.91.1: a search's matched rows, copied into this connection
+                    # once for the read below rather than looked up again per
+                    # predicate.
+                    where, args = self._rows_once(conn, where, args, matched)
+                    # 7.88.0: an Exit filter is read once here, not once per pass.
+                    where, args = self._exit_rows_once(conn, where, args, exit)
+                    scan_sql = (
+                        f"SELECT cost_source, cost_usd, {provider_sql}, {model_sql},"
+                        f" {harness_sql}, {day_sql} FROM requests{where}"
+                    )
+                    for cost_source, cost_usd, prov, mod, har, day in conn.execute(
+                        scan_sql, args
+                    ):
+                        tot_requests += 1
+                        dq0[prov] = dq0.get(prov, 0) + 1
+                        dq1[mod] = dq1.get(mod, 0) + 1
+                        dq2[har] = dq2.get(har, 0) + 1
+                        dq3[day] = dq3.get(day, 0) + 1
+                        if cost_source is not None:
+                            if cost_source != unpriced and cost_source != unpriced_1h:
+                                src_requests[cost_source] = (
+                                    src_requests.get(cost_source, 0) + 1
+                                )
+                                if cost_usd is not None:
+                                    _acc_add(src_sums, cost_source, cost_usd)
                             if cost_usd is not None:
-                                _acc_add(src_sums, cost_source, cost_usd)
-                        if cost_usd is not None:
+                                tot_priced += 1
+                                dp0[prov] = dp0.get(prov, 0) + 1
+                                dp1[mod] = dp1.get(mod, 0) + 1
+                                dp2[har] = dp2.get(har, 0) + 1
+                                dp3[day] = dp3.get(day, 0) + 1
+                                if cost_source == "provider":
+                                    tot_rep.add(cost_usd)
+                                    _acc_add(dr0, prov, cost_usd)
+                                    _acc_add(dr1, mod, cost_usd)
+                                    _acc_add(dr2, har, cost_usd)
+                                    _acc_add(dr3, day, cost_usd)
+                                else:
+                                    tot_est.add(cost_usd)
+                                    _acc_add(de0, prov, cost_usd)
+                                    _acc_add(de1, mod, cost_usd)
+                                    _acc_add(de2, har, cost_usd)
+                                    _acc_add(de3, day, cost_usd)
+                        elif cost_usd is not None:
                             tot_priced += 1
                             dp0[prov] = dp0.get(prov, 0) + 1
                             dp1[mod] = dp1.get(mod, 0) + 1
                             dp2[har] = dp2.get(har, 0) + 1
                             dp3[day] = dp3.get(day, 0) + 1
-                            if cost_source == "provider":
-                                tot_rep.add(cost_usd)
-                                _acc_add(dr0, prov, cost_usd)
-                                _acc_add(dr1, mod, cost_usd)
-                                _acc_add(dr2, har, cost_usd)
-                                _acc_add(dr3, day, cost_usd)
-                            else:
-                                tot_est.add(cost_usd)
-                                _acc_add(de0, prov, cost_usd)
-                                _acc_add(de1, mod, cost_usd)
-                                _acc_add(de2, har, cost_usd)
-                                _acc_add(de3, day, cost_usd)
-                    elif cost_usd is not None:
-                        tot_priced += 1
-                        dp0[prov] = dp0.get(prov, 0) + 1
-                        dp1[mod] = dp1.get(mod, 0) + 1
-                        dp2[har] = dp2.get(har, 0) + 1
-                        dp3[day] = dp3.get(day, 0) + 1
             finally:
                 conn.row_factory = prev_row_factory
 
@@ -13413,22 +14717,68 @@ class RequestLogStore:
             matched=matched,
         )
         with self._read_snapshot() as conn:
-            # 7.91.1: a search's matched rows, copied into this connection once
-            # for the many reads below rather than looked up again by each.
-            where, args = self._rows_once(conn, where, args, matched)
-            percentiles = self._percentiles(
-                conn, where, args, (0.50, 0.95), column="ttft_ms"
+            can_use_hist = (
+                matched is None
+                and _no_extra_filters(q=q, session=session, folder=folder, exit=exit)
+                and not any(
+                    _has_filter_value(v)
+                    for v in (provider, model, status, endpoint, key, harness)
+                )
+                and _is_day_aligned(since, until)
+                and self._io2_markers_ready(
+                    conn, _TTFT_HIST_BACKFILL_KEY, _IS_LOCAL_BACKFILL_KEY
+                )
             )
-            connector = " AND" if where else " WHERE"
-            measured = conn.execute(
-                f"SELECT COUNT(*) FROM requests{where}{connector} ttft_ms IS NOT NULL",
-                args,
-            ).fetchone()[0]
-        payload: dict[str, Any] = {
-            "p50_ttft_ms": _rounded(percentiles[0.50]),
-            "p95_ttft_ms": _rounded(percentiles[0.95]),
-            "measured": int(measured or 0),
-        }
+            if can_use_hist:
+                clauses: list[str] = []
+                hargs: list[Any] = []
+                if local == "hide":
+                    clauses.append("is_local = 0")
+                elif local == "only":
+                    clauses.append("is_local = 1")
+                if since is not None:
+                    clauses.append("day_epoch >= ?")
+                    hargs.append(_floor_day(since))
+                if until is not None:
+                    clauses.append("day_epoch <= ?")
+                    hargs.append(_floor_day(until))
+                hwhere = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+                buckets = [
+                    (int(row[0]), int(row[1] or 0))
+                    for row in conn.execute(
+                        "SELECT bucket, SUM(count) FROM request_stats_ttft_hist"
+                        f"{hwhere} GROUP BY bucket ORDER BY bucket",
+                        hargs,
+                    ).fetchall()
+                ]
+                measured = sum(count for _bucket, count in buckets)
+                percentiles = _interpolate_percentiles_from_buckets(
+                    buckets, (0.50, 0.95)
+                )
+                payload = {
+                    "p50_ttft_ms": _rounded(percentiles[0.50]),
+                    "p95_ttft_ms": _rounded(percentiles[0.95]),
+                    "measured": int(measured),
+                    "p50_source": "histogram",
+                }
+            else:
+                # 7.91.1: a search's matched rows, copied into this connection
+                # once for the many reads below rather than looked up again by
+                # each.
+                where, args = self._rows_once(conn, where, args, matched)
+                percentiles = self._percentiles(
+                    conn, where, args, (0.50, 0.95), column="ttft_ms"
+                )
+                connector = " AND" if where else " WHERE"
+                measured = conn.execute(
+                    f"SELECT COUNT(*) FROM requests{where}{connector} ttft_ms IS NOT NULL",
+                    args,
+                ).fetchone()[0]
+                payload = {
+                    "p50_ttft_ms": _rounded(percentiles[0.50]),
+                    "p95_ttft_ms": _rounded(percentiles[0.95]),
+                    "measured": int(measured or 0),
+                }
         with self._stats_lock:
             # Shares ``stats()``'s cache and its 5 s TTL. The key starts with a
             # string and has its own arity, so it can never collide with the
@@ -13694,12 +15044,63 @@ class RequestLogStore:
                 matched=matched,
             )
             try:
-                with self._connection() as conn:
-                    rows = conn.execute(
-                        f"SELECT {success_sub_label_case_sql()} AS reason,"
-                        f" COUNT(*) AS n FROM requests{where} GROUP BY reason",
-                        args,
-                    ).fetchall()
+                with self._read_snapshot() as conn:
+                    can_use_rollup = (
+                        matched is None
+                        and _no_extra_filters(
+                            q=q, session=session, folder=folder, exit=exit
+                        )
+                        and self._io2_markers_ready(
+                            conn, _NO_ANSWER_ROLLUP_BACKFILL_KEY, _ROLLUP_BACKFILL_KEY
+                        )
+                    )
+                    if can_use_rollup:
+                        rwhere, rargs = self._rollup_where(
+                            provider=provider,
+                            model=model,
+                            status=SUCCESS_STATUS,
+                            endpoint=endpoint,
+                            key=key,
+                            since=since,
+                            until=until,
+                            local=local,
+                            harness=harness,
+                        )
+                        row = conn.execute(
+                            "SELECT COALESCE(SUM(requests), 0),"
+                            " COALESCE(SUM(no_answer_thought_only), 0),"
+                            " COALESCE(SUM(no_answer_empty), 0)"
+                            f" FROM request_stats_rollup{rwhere}",
+                            rargs,
+                        ).fetchone()
+                        successes = int(row[0] or 0)
+                        counts[THOUGHT_ONLY] = int(row[1] or 0)
+                        counts[EMPTY] = int(row[2] or 0)
+                        payload = {
+                            "successes": successes,
+                            "total": sum(counts.values()),
+                            "counts": counts,
+                            "selected": asked_sub_label,
+                        }
+                    else:
+                        rows = conn.execute(
+                            f"SELECT {success_sub_label_case_sql()} AS reason,"
+                            f" COUNT(*) AS n FROM requests{where} GROUP BY reason",
+                            args,
+                        ).fetchall()
+                        successes = 0
+                        for row in rows:
+                            count = int(row["n"] or 0)
+                            successes += count
+                            reason = row["reason"]
+                            if reason is not None and str(reason) in counts:
+                                counts[str(reason)] = count
+                        payload = {
+                            "successes": successes,
+                            "total": sum(counts.values()),
+                            "counts": counts,
+                            "selected": asked_sub_label,
+                        }
             except sqlite3.Error as exc:
                 raise_if_interrupted(exc)
                 logger.warning("No-answer breakdown unavailable: {}", exc)
@@ -13709,19 +15110,6 @@ class RequestLogStore:
                     "counts": counts,
                     "selected": asked_sub_label,
                 }
-            successes = 0
-            for row in rows:
-                count = int(row["n"] or 0)
-                successes += count
-                reason = row["reason"]
-                if reason is not None and str(reason) in counts:
-                    counts[str(reason)] = count
-            payload = {
-                "successes": successes,
-                "total": sum(counts.values()),
-                "counts": counts,
-                "selected": asked_sub_label,
-            }
         with self._stats_lock:
             self._remember_stats(cache_key, (now, payload))
         return dict(payload)
@@ -13809,6 +15197,122 @@ class RequestLogStore:
             # One read snapshot for the aggregate and the sample pull (R08);
             # the mark, when asked for, is read in it too (R21).
             with self._read_snapshot() as conn:
+                if self._io2_markers_ready(
+                    conn,
+                    _ATTEMPT_LATENCY_ROLLUP_BACKFILL_KEY,
+                    _ATTEMPTS_TS_BACKFILL_KEY,
+                ):
+                    rwhere = "" if since is None else " WHERE hour_epoch >= ?"
+                    rargs: list[Any] = [] if since is None else [_floor_hour(since)]
+                    agg_rows = conn.execute(
+                        "SELECT model_ref, outcome,"
+                        " SUM(attempts) AS attempts,"
+                        " SUM(ttft_measured) AS ttft_measured,"
+                        " SUM(ttft_sum) AS ttft_sum,"
+                        " SUM(first_reasoning_measured) AS first_reasoning_measured,"
+                        " SUM(first_reasoning_sum) AS first_reasoning_sum,"
+                        " SUM(generating_measured) AS generating_measured,"
+                        " SUM(generating_sum) AS generating_sum,"
+                        " SUM(tokens_out_sum) AS tokens_out_sum,"
+                        " SUM(tokens_out_measured) AS tokens_out_measured,"
+                        " SUM(gen_tokens_sum) AS gen_tokens_sum,"
+                        " SUM(gen_ms_sum) AS gen_ms_sum,"
+                        " SUM(gen_measured) AS gen_measured,"
+                        " SUM(gen_clock_measured) AS gen_clock_measured,"
+                        " SUM(paired_tokens_sum) AS paired_tokens_sum,"
+                        " SUM(paired_ms_sum) AS paired_ms_sum,"
+                        " SUM(paired_measured) AS paired_measured"
+                        f" FROM request_attempt_latency_rollup{rwhere}"
+                        " GROUP BY model_ref, outcome"
+                        " ORDER BY attempts DESC"
+                        " LIMIT ?",
+                        [*rargs, limit],
+                    ).fetchall()
+                    hist_buckets: dict[tuple[str, str], list[tuple[int, int]]] = {}
+                    if any(int(row["ttft_measured"] or 0) for row in agg_rows):
+                        hwhere = "" if since is None else " WHERE day_epoch >= ?"
+                        hargs: list[Any] = [] if since is None else [_floor_day(since)]
+                        for hrow in conn.execute(
+                            "SELECT model_ref, outcome, bucket, SUM(count)"
+                            f" FROM request_attempt_ttft_hist{hwhere}"
+                            " GROUP BY model_ref, outcome, bucket"
+                            " ORDER BY model_ref, outcome, bucket",
+                            hargs,
+                        ).fetchall():
+                            hist_buckets.setdefault(
+                                (str(hrow[0]), str(hrow[1])), []
+                            ).append((int(hrow[2]), int(hrow[3] or 0)))
+                    if snapshot_mark is not None:
+                        try:
+                            snapshot_mark.append(self._data_mark_in(conn))
+                        except sqlite3.Error:
+                            snapshot_mark.append("unavailable")
+                    payload = []
+                    for row in agg_rows:
+                        attempts_count = int(row["attempts"] or 0)
+                        ttft_m = int(row["ttft_measured"] or 0)
+                        fr_m = int(row["first_reasoning_measured"] or 0)
+                        gen_s_m = int(row["generating_measured"] or 0)
+                        tok_m = int(row["tokens_out_measured"] or 0)
+                        gen_m = int(row["gen_measured"] or 0)
+                        gen_ms = float(row["gen_ms_sum"] or 0.0)
+                        gen_tok = float(row["gen_tokens_sum"] or 0.0)
+                        paired_m = int(row["paired_measured"] or 0)
+                        paired_ms = float(row["paired_ms_sum"] or 0.0)
+                        paired_tok = float(row["paired_tokens_sum"] or 0.0)
+                        pct = _interpolate_percentiles_from_buckets(
+                            hist_buckets.get(
+                                (str(row["model_ref"]), str(row["outcome"])), ()
+                            ),
+                            (0.50, 0.95),
+                        )
+                        payload.append(
+                            {
+                                "model_ref": row["model_ref"],
+                                "outcome": row["outcome"],
+                                "attempts": attempts_count,
+                                "ttft_measured": ttft_m,
+                                "avg_ttft_ms": _rounded(
+                                    float(row["ttft_sum"]) / ttft_m
+                                    if ttft_m > 0
+                                    else None
+                                ),
+                                "avg_first_reasoning_ms": _rounded(
+                                    float(row["first_reasoning_sum"]) / fr_m
+                                    if fr_m > 0
+                                    else None
+                                ),
+                                "avg_generating_ms": _rounded(
+                                    float(row["generating_sum"]) / gen_s_m
+                                    if gen_s_m > 0
+                                    else None
+                                ),
+                                "tokens_out": (
+                                    None if tok_m == 0 else int(row["tokens_out_sum"])
+                                ),
+                                "gen_rate": _rounded(
+                                    gen_tok * 1000.0 / gen_ms
+                                    if gen_m == attempts_count and gen_ms > 0
+                                    else None
+                                ),
+                                "gen_measured": gen_m,
+                                "gen_clock_measured": int(
+                                    row["gen_clock_measured"] or 0
+                                ),
+                                "throughput": _rounded(
+                                    paired_tok * 1000.0 / paired_ms
+                                    if paired_m == attempts_count and paired_ms > 0
+                                    else None
+                                ),
+                                "throughput_measured": paired_m,
+                                "p50_ttft_ms": _rounded(pct[0.50]),
+                                "p95_ttft_ms": _rounded(pct[0.95]),
+                                "p50_source": "histogram",
+                            }
+                        )
+                    with self._stats_lock:
+                        self._remember_stats(cache_key, (now, {"rows": payload}))
+                    return [dict(row) for row in payload]
                 # The same dual shape ``reasoning_by_model`` uses, and for the
                 # same reason: the attempt's own ``ts_epoch`` is only a usable
                 # filter once every attempt carries one, and until the backfill
@@ -15632,43 +17136,162 @@ class RequestLogStore:
                 [*args, *window_args],
             )
 
-        with self._connection() as conn:
-            # 7.91.1: a search's matched rows, copied into this connection once
-            # for the many reads below rather than looked up again by each.
-            where, args = self._rows_once(conn, where, args, matched)
-            # 7.88.0: an Exit filter is read once here, not once per pass.
-            # ``carrying`` reads ``where`` when it is called, so it sees this.
-            where, args = self._exit_rows_once(conn, where, args, exit)
-            folder_where, folder_args = carrying("project_dir")
-            by_folder, by_folder_truncated = self._breakdown(
-                conn,
-                "project_dir",
-                folder_where,
-                folder_args,
-                key_sql="project_dir",
-                extra=(
-                    ("sessions", "COUNT(DISTINCT session_id)"),
-                    ("last_ts", "MAX(ts_epoch)"),
-                ),
+        with self._read_snapshot() as conn:
+            can_use_origin_rollup = (
+                matched is None
+                and _no_extra_filters(q=q, session=session, folder=folder, exit=exit)
+                and not any(
+                    _has_filter_value(v)
+                    for v in (provider, model, status, endpoint, key, harness)
+                )
+                and _is_day_aligned(since, until)
+                and self._io2_markers_ready(
+                    conn, _ORIGIN_ROLLUP_BACKFILL_KEY, _IS_LOCAL_BACKFILL_KEY
+                )
             )
-            session_where, session_args = carrying("session_id")
-            by_session, by_session_truncated = self._breakdown(
-                conn,
-                "session_id",
-                session_where,
-                session_args,
-                key_sql="session_id",
-                extra=(
-                    (
-                        "subagent_requests",
-                        "SUM(CASE WHEN agent_id IS NOT NULL THEN 1 ELSE 0 END)",
+            if can_use_origin_rollup:
+                oclauses: list[str] = []
+                oargs: list[Any] = []
+                if local == "hide":
+                    oclauses.append("is_local = 0")
+                elif local == "only":
+                    oclauses.append("is_local = 1")
+                if since is not None:
+                    oclauses.append("day_epoch >= ?")
+                    oargs.append(_floor_day(since))
+                if until is not None:
+                    oclauses.append("day_epoch <= ?")
+                    oargs.append(_floor_day(until))
+                extra_where = f" AND {' AND '.join(oclauses)}" if oclauses else ""
+                frows = conn.execute(
+                    "SELECT project_dir AS key,"
+                    " SUM(requests) AS requests,"
+                    " SUM(tokens_in) AS tokens_in,"
+                    " SUM(tokens_out) AS tokens_out,"
+                    " SUM(cache_read_tokens) AS cache_read_tokens,"
+                    " SUM(cache_write_tokens) AS cache_write_tokens,"
+                    " SUM(cache_reported) AS cache_reported,"
+                    " SUM(errors) AS errors,"
+                    " CASE WHEN SUM(duration_count) > 0"
+                    " THEN SUM(duration_sum) / SUM(duration_count) END"
+                    " AS avg_duration_ms,"
+                    " COUNT(DISTINCT NULLIF(session_id, '')) AS sessions,"
+                    " MAX(last_ts) AS last_ts"
+                    " FROM request_origin_rollup"
+                    f" WHERE project_dir <> ''{extra_where}"
+                    " GROUP BY project_dir ORDER BY requests DESC LIMIT ?",
+                    [*oargs, _BREAKDOWN_LIMIT + 1],
+                ).fetchall()
+                by_folder_truncated = len(frows) > _BREAKDOWN_LIMIT
+                by_folder = [
+                    {
+                        "key": row["key"],
+                        "requests": int(row["requests"] or 0),
+                        "tokens_in": int(row["tokens_in"] or 0),
+                        "tokens_out": int(row["tokens_out"] or 0),
+                        "cache_read_tokens": int(row["cache_read_tokens"] or 0),
+                        "cache_write_tokens": int(row["cache_write_tokens"] or 0),
+                        "cache_reported": int(row["cache_reported"] or 0),
+                        "errors": int(row["errors"] or 0),
+                        "avg_duration_ms": _rounded(row["avg_duration_ms"]),
+                        "sessions": int(row["sessions"] or 0),
+                        "last_ts": row["last_ts"],
+                    }
+                    for row in frows[:_BREAKDOWN_LIMIT]
+                ]
+                srows = conn.execute(
+                    "SELECT session_id AS key,"
+                    " SUM(requests) AS requests,"
+                    " SUM(tokens_in) AS tokens_in,"
+                    " SUM(tokens_out) AS tokens_out,"
+                    " SUM(cache_read_tokens) AS cache_read_tokens,"
+                    " SUM(cache_write_tokens) AS cache_write_tokens,"
+                    " SUM(cache_reported) AS cache_reported,"
+                    " SUM(errors) AS errors,"
+                    " CASE WHEN SUM(duration_count) > 0"
+                    " THEN SUM(duration_sum) / SUM(duration_count) END"
+                    " AS avg_duration_ms,"
+                    " SUM(subagent_requests) AS subagent_requests,"
+                    " COUNT(DISTINCT NULLIF(project_dir, '')) AS folders,"
+                    " MAX(NULLIF(project_dir, '')) AS folder,"
+                    " MAX(last_ts) AS last_ts"
+                    " FROM request_origin_rollup"
+                    f" WHERE session_id <> ''{extra_where}"
+                    " GROUP BY session_id ORDER BY requests DESC LIMIT ?",
+                    [*oargs, _BREAKDOWN_LIMIT + 1],
+                ).fetchall()
+                by_session_truncated = len(srows) > _BREAKDOWN_LIMIT
+                srows = srows[:_BREAKDOWN_LIMIT]
+                agent_counts: dict[str, int] = {}
+                session_ids = [str(row["key"]) for row in srows]
+                for start in range(0, len(session_ids), 500):
+                    chunk = session_ids[start : start + 500]
+                    placeholders = ", ".join("?" * len(chunk))
+                    for arow in conn.execute(
+                        "SELECT session_id, COUNT(DISTINCT agent_id)"
+                        " FROM request_origin_agents"
+                        f" WHERE session_id IN ({placeholders}){extra_where}"
+                        " GROUP BY session_id",
+                        [*chunk, *oargs],
+                    ).fetchall():
+                        agent_counts[str(arow[0])] = int(arow[1] or 0)
+                by_session = [
+                    {
+                        "key": row["key"],
+                        "requests": int(row["requests"] or 0),
+                        "tokens_in": int(row["tokens_in"] or 0),
+                        "tokens_out": int(row["tokens_out"] or 0),
+                        "cache_read_tokens": int(row["cache_read_tokens"] or 0),
+                        "cache_write_tokens": int(row["cache_write_tokens"] or 0),
+                        "cache_reported": int(row["cache_reported"] or 0),
+                        "errors": int(row["errors"] or 0),
+                        "avg_duration_ms": _rounded(row["avg_duration_ms"]),
+                        "subagent_requests": int(row["subagent_requests"] or 0),
+                        "subagents": agent_counts.get(str(row["key"]), 0),
+                        "folders": int(row["folders"] or 0),
+                        "folder": row["folder"],
+                        "last_ts": row["last_ts"],
+                    }
+                    for row in srows
+                ]
+            else:
+                # 7.91.1: a search's matched rows, copied into this connection
+                # once for the many reads below rather than looked up again by
+                # each.
+                where, args = self._rows_once(conn, where, args, matched)
+                # 7.88.0: an Exit filter is read once here, not once per pass.
+                # ``carrying`` reads ``where`` when it is called, so it sees this.
+                where, args = self._exit_rows_once(conn, where, args, exit)
+                folder_where, folder_args = carrying("project_dir")
+                by_folder, by_folder_truncated = self._breakdown(
+                    conn,
+                    "project_dir",
+                    folder_where,
+                    folder_args,
+                    key_sql="project_dir",
+                    extra=(
+                        ("sessions", "COUNT(DISTINCT session_id)"),
+                        ("last_ts", "MAX(ts_epoch)"),
                     ),
-                    ("subagents", "COUNT(DISTINCT agent_id)"),
-                    ("folders", "COUNT(DISTINCT project_dir)"),
-                    ("folder", "MAX(project_dir)"),
-                    ("last_ts", "MAX(ts_epoch)"),
-                ),
-            )
+                )
+                session_where, session_args = carrying("session_id")
+                by_session, by_session_truncated = self._breakdown(
+                    conn,
+                    "session_id",
+                    session_where,
+                    session_args,
+                    key_sql="session_id",
+                    extra=(
+                        (
+                            "subagent_requests",
+                            "SUM(CASE WHEN agent_id IS NOT NULL THEN 1 ELSE 0 END)",
+                        ),
+                        ("subagents", "COUNT(DISTINCT agent_id)"),
+                        ("folders", "COUNT(DISTINCT project_dir)"),
+                        ("folder", "MAX(project_dir)"),
+                        ("last_ts", "MAX(ts_epoch)"),
+                    ),
+                )
         for row in by_folder:
             row["short"] = project_short(row["key"])
         for row in by_session:
@@ -17213,6 +18836,13 @@ class RequestLogStore:
             # empty table reporting millions of requests reads as a bug.
             for table in _ROLLUP_TABLES:
                 conn.execute(f"DELETE FROM {table}")
+            # Clear IO2 backfill cursors and mark the empty rollups complete so
+            # subsequent live inserts accumulate cleanly from row 1.
+            for meta_key in _IO2_BACKFILL_PROGRESS_KEYS:
+                conn.execute("DELETE FROM request_log_meta WHERE key = ?", (meta_key,))
+            now_str = str(time.time())
+            for done_key in _IO2_BACKFILL_DONE_KEYS:
+                self._meta_set(conn, done_key, now_str)
             conn.execute("DELETE FROM request_bodies")
             conn.execute("DELETE FROM body_blobs")
             conn.execute("DELETE FROM request_images")
@@ -17453,6 +19083,12 @@ class RequestLogStore:
                     (seconds, request_id),
                 )
             else:
+                old = conn.execute(
+                    "SELECT rowid, ts_epoch, is_local, provider, resolved_model,"
+                    " requested_model, status, endpoint, key_label, optimization,"
+                    " harness, cost_source, cost_usd FROM requests WHERE id = ?",
+                    (request_id,),
+                ).fetchone()
                 # Every SET expression reads the row as it was, so both CASEs
                 # test the old ``cost_usd``.
                 cursor = conn.execute(
@@ -17463,6 +19099,65 @@ class RequestLogStore:
                     " WHERE id = ?",
                     (seconds, cost[0], cost[1], request_id),
                 )
+                # Keep ``request_cost_rollup`` exact in the same transaction:
+                # decrement the old cost_source bucket and upsert the new one
+                # whenever an unpriced row is priced in place and is already
+                # covered by the rollup (done, live row > cutoff, or <= through).
+                if cursor.rowcount > 0 and old is not None and old["cost_usd"] is None:
+                    done = self._meta_get(conn, _COST_ROLLUP_BACKFILL_KEY) is not None
+                    cutoff_raw = self._meta_get(conn, _COST_ROLLUP_CUTOFF_KEY)
+                    through_raw = self._meta_get(conn, _COST_ROLLUP_THROUGH_KEY)
+                    old_rowid = int(old["rowid"])
+                    in_rollup = done or (
+                        cutoff_raw is not None
+                        and (
+                            old_rowid > int(cutoff_raw)
+                            or (
+                                through_raw is not None
+                                and old_rowid <= int(through_raw)
+                            )
+                        )
+                    )
+                    if in_rollup:
+                        dims = (
+                            _floor_hour(float(old["ts_epoch"])),
+                            int(old["is_local"] or 0),
+                            "" if old["provider"] is None else str(old["provider"]),
+                            ""
+                            if old["resolved_model"] is None
+                            else str(old["resolved_model"]),
+                            ""
+                            if old["requested_model"] is None
+                            else str(old["requested_model"]),
+                            "" if old["status"] is None else str(old["status"]),
+                            "" if old["endpoint"] is None else str(old["endpoint"]),
+                            "" if old["key_label"] is None else str(old["key_label"]),
+                            ""
+                            if old["optimization"] is None
+                            else str(old["optimization"]),
+                            "" if old["harness"] is None else str(old["harness"]),
+                        )
+                        old_source = (
+                            ""
+                            if old["cost_source"] is None
+                            else str(old["cost_source"])
+                        )
+                        old_key = (*dims, old_source)
+                        conn.execute(
+                            "UPDATE request_cost_rollup SET requests = requests - 1"
+                            f" WHERE {_COST_ROLLUP_KEY_WHERE}",
+                            old_key,
+                        )
+                        conn.execute(
+                            "DELETE FROM request_cost_rollup"
+                            f" WHERE {_COST_ROLLUP_KEY_WHERE}"
+                            " AND requests <= 0 AND priced = 0",
+                            old_key,
+                        )
+                        conn.execute(
+                            _COST_ROLLUP_UPSERT_SQL,
+                            (*dims, cost[1], float(cost[0]), 1, 1),
+                        )
         return cursor.rowcount > 0
 
     def record_media_job_content(

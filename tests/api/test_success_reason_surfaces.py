@@ -121,6 +121,7 @@ class TestTheApiSurfaces:
         assert isinstance(body.pop("computed_at"), float)
         assert body == {
             "enabled": True,
+            "rollup_backed": True,
             "successes": 5,
             "total": 2,
             "counts": {"thought_only": 1, "empty": 1},

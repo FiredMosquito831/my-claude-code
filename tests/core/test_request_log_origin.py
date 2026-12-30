@@ -354,7 +354,7 @@ class TestTheFolderBackfill:
         assert _rows(path, "SELECT project_dir FROM requests") == [(None,)]
         assert _rows(
             path,
-            "SELECT COUNT(*) FROM request_log_meta WHERE key LIKE 'origin_%'",
+            "SELECT COUNT(*) FROM request_log_meta WHERE key LIKE 'origin_backfilled_%'",
         ) == [(0,)]
 
     def test_a_second_press_resumes_from_the_cursor(self, tmp_path) -> None:
