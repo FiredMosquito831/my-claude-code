@@ -3582,7 +3582,11 @@ def test_the_rollup_backfill_runs_once_and_is_resumable(tmp_path) -> None:
             "INSERT OR REPLACE INTO request_log_meta (key, value) VALUES (?, ?)",
             (request_log_module._ROLLUP_BACKFILL_THROUGH_KEY, str(midpoint)),
         )
-        for table in request_log_module._ROLLUP_TABLES:
+        for table in (
+            "request_stats_rollup",
+            "request_stats_latency",
+            "request_stats_detail",
+        ):
             conn.execute(f"DELETE FROM {table} WHERE hour_epoch >= ?", (midpoint,))
 
     resumed = RequestLogStore(path, max_rows=1000)
