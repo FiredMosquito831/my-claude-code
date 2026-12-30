@@ -4453,6 +4453,12 @@ class RequestLogStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # PR-IO-1: keep temp B-trees (GROUP BY / ORDER BY / DISTINCT) in RAM
+        # instead of spilling hundreds of MB per query to temp files on SSD
+        # (measured: cost_breakdown 401.4 -> 0.01 MB, latency_by_model
+        # 140.6 -> 0.00 MB, origin_breakdown 95.0 -> 0.00 MB, ttft
+        # 21.7 -> 0.00 MB; peak RSS delta +29..+95 MB).
+        conn.execute("PRAGMA temp_store = MEMORY")
         # 8.86.5: a checkpoint this connection runs may cut the WAL back to
         # 64 MB instead of leaving it at whatever the largest transaction of
         # the database's life made it (measured at 179.68 MB on the live log).
