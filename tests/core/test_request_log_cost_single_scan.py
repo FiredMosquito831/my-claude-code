@@ -48,7 +48,9 @@ def _reference_6scan(store: RequestLogStore, **kwargs: Any) -> dict[str, Any]:
     )
     result: dict[str, Any] = {}
     with store._read_snapshot() as conn:
-        totals = conn.execute(f"SELECT {measures} FROM requests{where}", args).fetchone()
+        totals = conn.execute(
+            f"SELECT {measures} FROM requests{where}", args
+        ).fetchone()
         result["totals"] = _cost_row(totals, key=None)
         result["by_source"] = [
             {
