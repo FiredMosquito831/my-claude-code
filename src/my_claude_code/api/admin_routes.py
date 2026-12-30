@@ -5978,8 +5978,10 @@ async def request_log_ttft(
         filters,
         lambda matched: store.ttft_percentiles(**filters, matched=matched),
     )
-    rollup_backed = await asyncio.to_thread(
-        store.panel_rollup_backed, "ttft", **filters
+    rollup_backed = (
+        False
+        if is_search(q)
+        else await asyncio.to_thread(store.panel_rollup_backed, "ttft", **filters)
     )
     return {"enabled": True, "rollup_backed": rollup_backed, **result}
 
@@ -6039,8 +6041,10 @@ async def request_log_no_answer(
         filters,
         lambda matched: store.no_answer_breakdown(**filters, matched=matched),
     )
-    rollup_backed = await asyncio.to_thread(
-        store.panel_rollup_backed, "no_answer", **filters
+    rollup_backed = (
+        False
+        if is_search(q)
+        else await asyncio.to_thread(store.panel_rollup_backed, "no_answer", **filters)
     )
     return {"enabled": True, "rollup_backed": rollup_backed, **result}
 
@@ -6102,8 +6106,10 @@ async def request_log_origin(
         filters,
         lambda matched: store.origin_breakdown(**filters, matched=matched),
     )
-    rollup_backed = await asyncio.to_thread(
-        store.panel_rollup_backed, "origin", **filters
+    rollup_backed = (
+        False
+        if is_search(q)
+        else await asyncio.to_thread(store.panel_rollup_backed, "origin", **filters)
     )
     return {"enabled": True, "rollup_backed": rollup_backed, **result}
 
@@ -6289,12 +6295,10 @@ async def request_log_cost(
         return store.cost_breakdown(**filters)
 
     entry_name = cost_breakdown_entry_name(**filters)
-    cost_rollup_backed = await asyncio.to_thread(
-        store.panel_rollup_backed, "cost", **filters
-    )
     if is_search(q):
         # 7.91.1: from the search's one pass, on the search pool, never on
         # the default executor. A search is a filter, so never stored.
+        cost_rollup_backed = False
         result = await answer_from_search(
             request,
             store,
@@ -6305,9 +6309,15 @@ async def request_log_cost(
     elif entry_name is None:
         # A filtered question is asked once and moved on from; it is answered
         # the way it always was.
+        cost_rollup_backed = await asyncio.to_thread(
+            store.panel_rollup_backed, "cost", **filters
+        )
         result = await asyncio.to_thread(compute)
         result["stale"] = False
     else:
+        cost_rollup_backed = await asyncio.to_thread(
+            store.panel_rollup_backed, "cost", **filters
+        )
         # The unfiltered breakdown is what the page opens with, and it is the
         # twelve seconds a restart used to cost. Answered from the stored
         # payload whenever the log has not changed under it -- and answered

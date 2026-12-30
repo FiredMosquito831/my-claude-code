@@ -188,15 +188,27 @@ def test_the_all_time_answer_is_refreshed_once_it_is_a_minute_old(
 def test_the_default_latency_window_still_recomputes_as_soon_as_the_key_moves(
     client, latency_store
 ) -> None:
-    """Only the all-time document has the minute limit; the 7-day one has none."""
+    """PR-IO-2 (6A): un-backed LATENCY_DEFAULT_ENTRY shares ANALYTICS_MAX_AGE_SECONDS."""
 
     store = latency_store
     first = client.get(_ROUTE).json()
     assert first["stale"] is False
     assert [r["model_ref"] for r in first["rows"]] == ["p1/one"]
     _append(store, _record("second", "p1/new", time.time() - 30.0))
+    young = client.get(_ROUTE).json()
+    # Inside ANALYTICS_MAX_AGE_SECONDS (900 s), un-backed default stays stale
+    # without spawning a raw scan on every single insert.
+    assert young["stale"] is True
+    assert young["refreshing"] is False
+    stored = derived_cache().read(derived_payloads.LATENCY_DEFAULT_ENTRY)
+    assert stored is not None
+    derived_cache().write(
+        derived_payloads.LATENCY_DEFAULT_ENTRY,
+        key=stored.key,
+        payload=stored.payload,
+        computed_at=time.time() - (ANALYTICS_MAX_AGE_SECONDS + 1.0),
+    )
     second = client.get(_ROUTE).json()
-    # The key no longer matches, and there is no minimum age: a refresh starts.
     assert second["stale"] is True
     assert second["refreshing"] is True
     _settle(derived_payloads.LATENCY_DEFAULT_ENTRY)
