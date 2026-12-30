@@ -470,7 +470,7 @@ def _cost_breakdown_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
         )
         seam = _CommitBetweenStatements(
             store.db_path,
-            "SELECT cost_source AS key",
+            "SELECT cost_source, cost_usd",
             _REQ_INSERT,
             _request_row("seam", BASE, cost_usd=2.0, cost_source="provider"),
         )
@@ -478,10 +478,14 @@ def _cost_breakdown_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
         answer = store.cost_breakdown()
         assert seam.fired == 1 and seam.errors == []
         assert seam.statements[0] == "BEGIN"
+        # PR-IO-1 collapsed cost_breakdown() to a single SELECT over requests:
+        # deferred BEGIN starts the snapshot on that first SELECT, so the row
+        # committed before it is visible consistently in every bucket (never
+        # torn between totals and breakdowns).
         totals = answer["totals"]
-        assert totals["requests"] == 2
-        assert sum(row["requests"] for row in answer["by_provider"]) == 2
-        assert sum(row["requests"] for row in answer["by_source"]) == 2
+        assert totals["requests"] == 3
+        assert sum(row["requests"] for row in answer["by_provider"]) == 3
+        assert sum(row["requests"] for row in answer["by_source"]) == 3
         assert (
             sum(row["reported_usd"] or 0 for row in answer["by_provider"])
             == (totals["reported_usd"])
@@ -663,7 +667,7 @@ def _matched_cost_breakdown_case(
             [_request_row("r1", BASE, cost_usd=1.0, cost_source="provider")],
         )
         seam = _DeleteBetweenStatements(
-            store.db_path, "SELECT cost_source AS key", "r1"
+            store.db_path, "SELECT cost_source, cost_usd", "r1"
         )
         _install_seam(monkeypatch, store, seam)
         answer = store.cost_breakdown(

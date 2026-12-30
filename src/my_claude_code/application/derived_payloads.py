@@ -51,14 +51,12 @@ from my_claude_code.core.request_log import RequestLogStore
 DERIVED_CACHE_DIRNAME = "cache"
 DERIVED_CACHE_SUBDIR = "derived"
 
-#: How old the Analytics totals may be, in seconds. The user's decision of
-#: 2026-10-01: the all-time cards may lag by up to a minute, and every one of
-#: them says when it was computed. It is one number for both caches below.
-#:
-#: Without it the cost breakdown never stopped: its key is the log's data mark,
-#: which moves on every insert, so while requests flowed one worker thread
-#: recomputed thirteen seconds of scans back to back, all day.
-ANALYTICS_MAX_AGE_SECONDS = 60.0
+#: How old the Analytics totals may be, in seconds. Raised from 60 s to 900 s
+#: (15 minutes) in PR-IO-1: with `data_mark` moving on every insert, a 60 s cap
+#: rebuilt the multi-GB all-time aggregates ~80 times in 14.5 h even on 1-2 new
+#: requests. Every card shows ``computed_at``; manual Refresh / Clear-log
+#: invalidation are unaffected.
+ANALYTICS_MAX_AGE_SECONDS = 900.0
 
 #: The most filter combinations the in-memory answers keep. The same bound the
 #: store's own five-second cache uses, for the same reason: a reader trying
@@ -1141,3 +1139,20 @@ def recent_analytics() -> RecentAnswers:
     """The process's in-memory Analytics answers (see ``RecentAnswers``)."""
 
     return _recent_answers
+
+
+#: On-disk derived cache entries computed from the request log. Dropped on
+#: Clear log so erased rows are never served for up to ANALYTICS_MAX_AGE_SECONDS.
+REQUEST_LOG_DERIVED_ENTRIES: tuple[str, ...] = (
+    *_CACHED_LOCAL_VALUES.values(),
+    LATENCY_DEFAULT_ENTRY,
+    LATENCY_ALL_TIME_ENTRY,
+)
+
+
+def forget_request_log_derived(cache: DerivedCache | None = None) -> None:
+    """Remove every on-disk derived document sourced from the request log."""
+
+    store = derived_cache() if cache is None else cache
+    for name in REQUEST_LOG_DERIVED_ENTRIES:
+        store.forget(name)

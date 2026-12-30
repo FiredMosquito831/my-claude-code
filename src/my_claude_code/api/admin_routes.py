@@ -88,6 +88,7 @@ from my_claude_code.application.derived_payloads import (
     cached_payload_async,
     cost_breakdown_cache_key,
     cost_breakdown_entry_name,
+    forget_request_log_derived,
     latency_by_model_cache_key,
     latency_by_model_cache_key_from_mark,
     recent_analytics,
@@ -7204,8 +7205,9 @@ async def clear_request_log(
     )
     store = await _request_log_store_or_none(settings)
     cleared = await asyncio.to_thread(store.clear) if store is not None else 0
-    # The minute-old Analytics answers describe rows that no longer exist.
+    # The cached Analytics answers describe rows that no longer exist.
     recent_analytics().clear()
+    forget_request_log_derived()
     # So do the rows a search matched; one still waited for reads again.
     if store is not None:
         search_jobs().forget(store)

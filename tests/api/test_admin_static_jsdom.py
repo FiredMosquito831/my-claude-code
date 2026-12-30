@@ -10146,8 +10146,9 @@ def test_a_finished_request_does_not_reload_the_analytics(pause_polls) -> None:
 
     Before 7.69.4 every 3 s in-flight tick that saw a finish fired the pulse
     and nine analytics queries: 260 requests in this minute, 24 of each heavy
-    query. Now the table follows the 15 s interval and the heavy totals come
-    once, at the minute."""
+    query. In PR-IO-1 REQUESTS_TOTALS_MAX_AGE_MS was raised from 60 s to 900 s
+    (15 min), so over 61 s the table follows the 15 s interval and the heavy
+    totals are not auto-reloaded at all."""
 
     ticks = pause_polls["finishTicks"]
     counts = ticks["counts"]
@@ -10157,7 +10158,7 @@ def test_a_finished_request_does_not_reload_the_analytics(pause_polls) -> None:
     assert counts["GET /admin/api/requests"] == 4
     assert counts["GET /admin/api/requests/lifetime"] == 4
     for path in HEAVY_ANALYTICS:
-        assert counts.get(path, 0) == 1, path
+        assert counts.get(path, 0) == 0, path
     assert ticks["requests"] <= 45
 
 
