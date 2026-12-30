@@ -147,8 +147,13 @@ def test_the_stats_cards_keep_every_field_they_had(client, seeded_store) -> None
 def test_clearing_the_log_forgets_every_kept_answer(
     client, seeded_store, calls
 ) -> None:
+    from my_claude_code.application import derived_payloads
+
     before = client.get("/admin/api/requests/stats").json()
     assert before["total"] == 4
+    cache = derived_payloads.derived_cache()
+    for name in derived_payloads.REQUEST_LOG_DERIVED_ENTRIES:
+        cache.write(name, key="old", payload={"total": 4}, computed_at=time.time())
 
     cleared = client.delete(
         "/admin/api/requests",
@@ -158,6 +163,8 @@ def test_clearing_the_log_forgets_every_kept_answer(
     )
     assert cleared.status_code == 200
 
+    for name in derived_payloads.REQUEST_LOG_DERIVED_ENTRIES:
+        assert cache.read(name) is None
     after = client.get("/admin/api/requests/stats").json()
     assert calls["stats"] == 2
     assert after["total"] == 0

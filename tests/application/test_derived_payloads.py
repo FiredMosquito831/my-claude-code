@@ -340,6 +340,45 @@ def test_the_cache_root_follows_the_config_directory() -> None:
     assert root.parent.parent == config_dir_path()
 
 
+def test_analytics_max_age_is_fifteen_minutes_and_forget_clears_request_log_entries() -> (
+    None
+):
+    from my_claude_code.application import derived_payloads
+
+    assert derived_payloads.ANALYTICS_MAX_AGE_SECONDS == 900.0
+    assert derived_payloads.recent_analytics()._max_age == 900.0
+    cache = derived_cache()
+    for name in derived_payloads.REQUEST_LOG_DERIVED_ENTRIES:
+        cache.write(name, key="k", payload={"ok": True}, computed_at=1.0)
+        assert cache.read(name) is not None
+    derived_payloads.forget_request_log_derived(cache)
+    for name in derived_payloads.REQUEST_LOG_DERIVED_ENTRIES:
+        assert cache.read(name) is None
+
+
+def test_admin_js_requests_totals_max_age_matches_backend() -> None:
+    import re
+    from pathlib import Path
+
+    from my_claude_code.application import derived_payloads
+
+    admin_js = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "my_claude_code"
+        / "api"
+        / "admin_static"
+        / "admin.js"
+    )
+    match = re.search(
+        r"const\s+REQUESTS_TOTALS_MAX_AGE_MS\s*=\s*(\d+)\s*;",
+        admin_js.read_text(encoding="utf-8"),
+    )
+    assert match is not None
+    assert int(match.group(1)) == 900_000
+    assert int(match.group(1)) == int(derived_payloads.ANALYTICS_MAX_AGE_SECONDS * 1000)
+
+
 # ------------------------------------------------- the minute-long limits (7.69.4)
 
 

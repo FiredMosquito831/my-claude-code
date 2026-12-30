@@ -164,7 +164,7 @@ def test_a_new_request_recomputes_at_most_once_a_minute(
     assert young["totals"]["priced"] == 4
     assert started == []
 
-    # The same stored answer, computed 61 s ago instead of just now.
+    # Still inside the 15-minute (900 s) window at 61 s ago: no refresh yet.
     cache = derived_payloads.derived_cache()
     entry = cache.read("cost-breakdown-local-hide")
     assert entry is not None
@@ -173,6 +173,18 @@ def test_a_new_request_recomputes_at_most_once_a_minute(
         key=entry.key,
         payload=entry.payload,
         computed_at=time.time() - 61.0,
+    )
+    still_young = client.get(f"{ENDPOINT}?local=hide").json()
+    assert still_young["stale"] is True
+    assert still_young["refreshing"] is False
+    assert started == []
+
+    # The same stored answer, computed 901 s ago (past the 15-minute limit).
+    assert cache.write(
+        "cost-breakdown-local-hide",
+        key=entry.key,
+        payload=entry.payload,
+        computed_at=time.time() - 901.0,
     )
     old = client.get(f"{ENDPOINT}?local=hide").json()
     assert old["stale"] is True

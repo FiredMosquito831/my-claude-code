@@ -539,7 +539,7 @@ async function apiWithTimeout(path, timeoutMs, options = {}) {
 
    - the Requests view refreshes at the interval chosen beside it, never just
      because a request finished;
-   - the heavy totals refresh at most once a minute and say when they were
+   - the heavy totals refresh at most every 15 minutes and say when they were
      computed;
    - the in-flight badge on any other view reads every 10 s;
    - one tab per browser polls, and the others paint what it shares;
@@ -557,7 +557,8 @@ const POLL_TIMEOUT_FLOOR_MS = 5000;
 // The badge on every view but Requests needs a count, not a live picture.
 const INFLIGHT_BADGE_MIN_MS = 10000;
 // How old the heavy Analytics totals may be before an auto-refresh asks again.
-const REQUESTS_TOTALS_MAX_AGE_MS = 60000;
+// Raised from 60 s to 900 s (15 min) in PR-IO-1 to stop constant full-DB scans.
+const REQUESTS_TOTALS_MAX_AGE_MS = 900000;
 // Tab coordination: the polling tab says it is alive this often, and one not
 // heard from for the lease is taken over by the next visible tab.
 const POLL_CHANNEL_NAME = "mcc-admin-polls";
@@ -39923,7 +39924,7 @@ function paintAnalyticsWindowCaptions() {
     });
 }
 
-/* "as of hh:mm:ss": the totals are refreshed at most once a minute, so every
+/* "as of hh:mm:ss": the totals are refreshed at most every 15 minutes, so every
    panel drawn from them says when its numbers were computed. In the reader's
    own time format, the one "Updated" and the cost note already use, so one
    line never mixes a 12-hour clock with a 24-hour one. */
@@ -40072,7 +40073,7 @@ function requestTotalsDue() {
 }
 
 /** The table and the all-time counters only: what an auto-refresh tick
- *  re-reads while the heavy totals are less than a minute old. */
+ *  re-reads while the heavy totals are less than 15 minutes old. */
 async function loadRequestsTable(params) {
   const listId = ++reqState.listLoadId;
   // 7.91.2: the previous refresh's search request, if still out, is older
@@ -40177,7 +40178,7 @@ function queueRequestPanels(tasks, slots = REQUEST_PANEL_SLOTS) {
 async function loadRequestsView({ auto = false } = {}) {
   const params = reqFilters();
   // An auto-refresh tick re-reads the table every interval and the heavy
-  // totals at most once a minute. Anything a reader does -- open the view,
+  // totals at most every 15 minutes. Anything a reader does -- open the view,
   // change a filter, page, press Refresh -- reads everything, as it always did.
   if (auto && !requestTotalsDue()) {
     if (reqState.fullLoadsPending > 0) return;

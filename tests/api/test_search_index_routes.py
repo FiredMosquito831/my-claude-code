@@ -213,7 +213,8 @@ def test_the_coverage_window_is_this_endpoints_alone() -> None:
 
     assert admin_routes.SEARCH_COVERAGE_MAX_AGE_SECONDS == 300.0
     assert admin_routes.SEARCH_COVERAGE_AGE_FACTOR == 10.0
-    assert derived_payloads.ANALYTICS_MAX_AGE_SECONDS == 60.0
+    # PR-IO-1 raised the heavy Analytics max age from 60 s to 900 s (15 min).
+    assert derived_payloads.ANALYTICS_MAX_AGE_SECONDS == 900.0
 
 
 def test_build_starts_only_on_a_post_and_pause_pauses_it(
