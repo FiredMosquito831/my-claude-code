@@ -575,13 +575,27 @@ def test_double_count_guard_and_kill_resume_backfill(
             "DELETE FROM request_cost_rollup WHERE hour_epoch = ?", (int(BASE_DAY),)
         )
 
-    # Run backfill directly with a simulated partial state first.
+    # Run backfill directly with mixed cutoffs (cost=10, origin=14) so the
+    # per-rollup `cost_lo < last_rowid <= cost_hi` guard is genuinely exercised.
     resumed = RequestLogStore(db_path, max_rows=1000)
     with resumed._connection() as conn:
-        # Reset cost_through to 0 and test full resumable pass over cutoff=10.
         conn.execute(
             "UPDATE request_log_meta SET value = '0' WHERE key = ?",
             (rl._COST_ROLLUP_THROUGH_KEY,),
+        )
+        conn.execute("DELETE FROM request_origin_rollup")
+        conn.execute("DELETE FROM request_origin_agents")
+        conn.execute(
+            "INSERT OR REPLACE INTO request_log_meta (key, value) VALUES (?, ?)",
+            (rl._ORIGIN_ROLLUP_CUTOFF_KEY, "14"),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO request_log_meta (key, value) VALUES (?, ?)",
+            (rl._ORIGIN_ROLLUP_THROUGH_KEY, "0"),
+        )
+        conn.execute(
+            "DELETE FROM request_log_meta WHERE key = ?",
+            (rl._ORIGIN_ROLLUP_BACKFILL_KEY,),
         )
         resumed._run_io2_requests_backfill(conn)
         resumed._run_io2_attempts_backfill(conn)
@@ -677,10 +691,23 @@ def test_prune_preserves_and_clear_empties_all_rollup_tables(tmp_path: Path) -> 
         )
     store.close()
 
+    expected_tables = (
+        "request_stats_rollup",
+        "request_stats_latency",
+        "request_stats_detail",
+        "request_cost_rollup",
+        "request_attempt_latency_rollup",
+        "request_attempt_ttft_hist",
+        "request_stats_ttft_hist",
+        "request_origin_rollup",
+        "request_origin_agents",
+    )
+    assert set(rl._ROLLUP_TABLES) == set(expected_tables)
+
     with sqlite3.connect(store.db_path) as conn:
         before = {
             t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-            for t in rl._ROLLUP_TABLES
+            for t in expected_tables
         }
     assert all(v > 0 for v in before.values()), before
 
@@ -688,19 +715,26 @@ def test_prune_preserves_and_clear_empties_all_rollup_tables(tmp_path: Path) -> 
     store.prune()
     with sqlite3.connect(store.db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 2
-        for t in rl._ROLLUP_TABLES:
+        for t in expected_tables:
             assert conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == before[t]
 
-    # clear() empties every table in _ROLLUP_TABLES atomically.
+    # clear() empties every table atomically (hard-coded list so dropping a
+    # table from _ROLLUP_TABLES turns this test RED).
     store.clear()
     with sqlite3.connect(store.db_path) as conn:
-        for t in rl._ROLLUP_TABLES:
-            assert conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == 0
+        for t in expected_tables:
+            assert conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == 0, t
 
 
 def test_pre_backfill_marker_falls_back_cleanly(tmp_path: Path) -> None:
     store = _seed_diverse_store(tmp_path)
     _clear_io2_done_markers(store.db_path)
+    with sqlite3.connect(store.db_path) as conn:
+        # Simulate pre-backfill zeroed counters so reading the rollup would lie.
+        conn.execute(
+            "UPDATE request_stats_rollup"
+            " SET no_answer_thought_only = 0, no_answer_empty = 0"
+        )
     status = store.analytics_rollup_status()
     assert not any(status.values()), status
     assert store.no_answer_breakdown()["total"] == 2
