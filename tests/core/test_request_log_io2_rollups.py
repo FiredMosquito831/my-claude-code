@@ -3,6 +3,7 @@
 import sqlite3
 import time
 from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 
@@ -25,7 +26,7 @@ def _req(
     provider: str | None = "alpha",
     resolved_model: str | None = "alpha/m1",
     requested_model: str | None = "alpha/m1",
-    status: str = "success",
+    status: Literal["success", "error", "cancelled"] = "success",
     endpoint: str = "/v1/messages",
     key_label: str = "sk-a...1",
     optimization: str | None = None,
@@ -333,13 +334,14 @@ def test_all_five_rollups_match_raw_and_video_cost_update(tmp_path: Path) -> Non
 
     # --- 1. cost_breakdown equality across local modes & filters ---
     for local in (None, "hide", "only"):
-        for extra in (
+        extras: tuple[dict[str, Any], ...] = (
             {},
             {"provider": "alpha"},
             {"harness": "codex"},
             {"since": BASE_DAY + 86400},
             {"since": BASE_DAY, "until": BASE_DAY + 2 * 86400 - 1},
-        ):
+        )
+        for extra in extras:
             store._stats_cache.clear()
             rollup_ans = store.cost_breakdown(local=local, **extra)
             with sqlite3.connect(store.db_path) as conn:
@@ -389,7 +391,8 @@ def test_all_five_rollups_match_raw_and_video_cost_update(tmp_path: Path) -> Non
 
     # --- 3. origin_breakdown exact distinct counts across multi-day window ---
     for local in (None, "hide", "only"):
-        for win in ({}, {"since": BASE_DAY + 86400}):
+        wins: tuple[dict[str, Any], ...] = ({}, {"since": BASE_DAY + 86400})
+        for win in wins:
             store._stats_cache.clear()
             rollup_orig = store.origin_breakdown(local=local, **win)
             with sqlite3.connect(store.db_path) as conn:
