@@ -391,6 +391,13 @@ def test_a_sub_label_filter_forces_the_row_scan_and_totals_stay_as_they_were(
 def test_the_breakdown_is_cached_per_filter(store) -> None:
     _populate(store)
     store.close()
+    # Exercise the raw scan path when verifying a row inserted behind the
+    # closed writer's back misses the rollup.
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            "DELETE FROM request_log_meta WHERE key = ?",
+            (request_log_module._NO_ANSWER_ROLLUP_BACKFILL_KEY,),
+        )
     first = store.no_answer_breakdown(local="hide")
     # A row written behind the store's back (the writer is closed): a
     # thought-only success, upstream.
